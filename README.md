@@ -5,7 +5,7 @@ Autopsy is a reverse engineering toolkit written in [Blood](https://github.com/a
 The goal is to do everything that Ghidra and IDA Pro do. That means loading any executable, disassembling it, finding its functions and data types, and turning the machine code back into code that a person can read.
 
 > [!NOTE]
-> Autopsy is at the very start. It recognizes ten file formats, and nothing more. The [feature scoreboard](docs/features.md) shows what is planned and what is done.
+> Autopsy is at the very start. It recognizes a dozen file formats, and nothing more. The [feature scoreboard](docs/features.md) shows what is planned and what is done.
 
 ## Try it
 
