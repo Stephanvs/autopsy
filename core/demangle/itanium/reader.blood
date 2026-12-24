@@ -1,0 +1,194 @@
+namespace autopsy.demangle
+
+/// Reads a name in the encoding of the Itanium C++ ABI.
+priv struct Itanium {
+    s: Scan
+    /// The parts that `S_`, `S0_` and so on repeat.
+    parts: Vec<NodeId>
+    /// The arguments that `T_`, `T0_` and so on name, for each level of template parameters.
+    templates: Vec<Vec<NodeId>>
+    /// The level that belongs to the lambda whose parameters come next. A template parameter that it
+    /// does not declare is an `auto`.
+    lambda_level: Option<u64>
+    /// Whether arguments behind a template parameter or an abbreviation belong to it. In the type of
+    /// a conversion they belong to the operator.
+    takes_arguments: bool
+    /// Whether a template parameter can stand for an argument that comes later.
+    looks_ahead: bool
+    /// Whether template parameters keep their encoded names, as they do in a constraint.
+    keeps_parameters: bool
+    /// The template parameters that wait for their argument.
+    waiting: Vec<NodeId>
+    /// Whether the tree has parts that `settle` has to replace.
+    unsettled: bool
+    /// How many template parameters without a name there are: types, values and templates.
+    invented: [u32; 3]
+}
+
+/// What the name of a function says about the rest of the encoding.
+@derive(Copy)
+priv struct NameNotes {
+    /// Whether this is the name of an encoding, and not a name inside a type.
+    of_encoding: bool = true
+    /// Constructors, destructors and conversions have no return type.
+    no_result: bool = false
+    ends_with_arguments: bool = false
+    takes_object: bool = false
+    qualifiers: Qualifiers = UNQUALIFIED
+    object: ObjectSort = .Any
+}
+
+/// Reads `_Z`, an encoding and what a compiler added behind it.
+priv fn decode_itanium(name: [u8]) -> Option<Tree> {
+    let p = Itanium {
+        s: Scan.new(.Itanium, name), parts: [], templates: [], lambda_level: .None, takes_arguments: true
+        looks_ahead: false, keeps_parameters: false, waiting: [], unsettled: false, invented: [0, 0, 0]
+    }
+    let .Ok(root) = try itanium_symbol(mut p) else { return .None }
+    p.s.tree.root = root
+    .Some(p.s.tree)
+}
+
+priv fn itanium_symbol(mut p: Itanium) -> NodeId fails { Refused } {
+    let root = if p.s.eat_all(b"_Z") || p.s.eat_all(b"__Z") {
+        itanium_encoding(mut p, true)?
+    } else if p.s.eat_all(b"___Z") || p.s.eat_all(b"____Z") {
+        itanium_block(mut p)?
+    } else {
+        fail Refused {}
+    }
+    if p.s.peek() == '.' {
+        let suffix = p.s.take(p.s.name.len() - p.s.at)?
+        root = p.s.add(.Suffixed { of: root, suffix })?
+    }
+    if !p.s.at_end() { fail Refused {} }
+    if p.unsettled { root = settle(mut p, root)? }
+    root
+}
+
+/// Reads the name of the function that Clang makes for a block.
+priv fn itanium_block(mut p: Itanium) -> NodeId fails { Refused } {
+    let subject = itanium_encoding(mut p, true)?
+    if !p.s.eat_all(b"_block_invoke") { fail Refused {} }
+    let numbered = p.s.eat('_')
+    let number = p.s.digits()
+    if numbered && number.is_empty() { fail Refused {} }
+    p.s.add(.About { what: .BlockInvocation, subject })?
+}
+
+priv fn itanium_ends(p: Itanium) -> bool {
+    match p.s.peek() {
+        0 | 'E' | '.' | '_' => true,
+        _ => false,
+    }
+}
+
+/// Reads a function with its parameters, a variable, or something that the compiler adds.
+priv fn itanium_encoding(mut p: Itanium, with_parameters: bool) -> NodeId fails { Refused } {
+    p.s.enter()?
+    // The template parameters inside are unrelated to those outside.
+    let outer = std.mem.replace(mut p.templates, [])
+    let encoding = itanium_encoding_inside(mut p, with_parameters)?
+    p.templates = move outer
+    p.s.leave()
+    encoding
+}
+
+priv fn itanium_encoding_inside(mut p: Itanium, with_parameters: bool) -> NodeId fails { Refused } {
+    if p.s.peek() == 'G' || p.s.peek() == 'T' { return itanium_special(mut p)? }
+    let notes = NameNotes {}
+    let waiting = p.waiting.len()
+    let name = itanium_name(mut p, mut notes)?
+    itanium_resolve_waiting(mut p, waiting)?
+    if itanium_ends(p) || !with_parameters {
+        if notes.qualifiers == UNQUALIFIED && notes.object is .Any { return name }
+        let signature = Signature { qualifiers: notes.qualifiers, object: notes.object }
+        let of = p.s.add(.Function(signature))?
+        return p.s.add(.Declaration { name, of: .Some(of), access: .None, storage: .Normal })?
+    }
+    let conditions = itanium_enable_if(mut p)?
+    let result: Option<NodeId> = .None
+    if !notes.no_result && notes.ends_with_arguments { result = .Some(itanium_type(mut p)?) }
+    let mark = p.s.start()
+    if !p.s.eat('v') {
+        loop {
+            let parameter = itanium_type(mut p)?
+            if notes.takes_object && p.s.members(mark) == 0 { parameter = p.s.add(.ObjectParameter(parameter))? }
+            p.s.push(parameter)
+            if itanium_ends(p) || p.s.peek() == 'Q' { break }
+        }
+    }
+    let parameters = p.s.finish(mark)?
+    let signature = Signature { result, parameters, qualifiers: notes.qualifiers, object: notes.object }
+    let of = p.s.add(.Function(signature))?
+    let declaration = p.s.add(.Declaration { name, of: .Some(of), access: .None, storage: .Normal })?
+    if conditions is .Some(list) { declaration = p.s.add(.EnabledIf { declaration, conditions: list })? }
+    if p.s.eat('Q') {
+        let constraint = itanium_constraint(mut p)?
+        declaration = p.s.add(.Constrained { declaration, constraint })?
+    }
+    declaration
+}
+
+priv fn itanium_enable_if(mut p: Itanium) -> Option<List> fails { Refused } {
+    if !p.s.eat_all(b"Ua9enable_ifI") { return .None }
+    let mark = p.s.start()
+    while !p.s.eat('E') {
+        let condition = itanium_argument(mut p)?
+        p.s.push(condition)
+    }
+    .Some(p.s.finish(mark)?)
+}
+
+/// Gives the template parameters in front of their arguments the meaning that they have by now.
+priv fn itanium_resolve_waiting(mut p: Itanium, from: u64) fails { Refused } {
+    for i in from..p.waiting.len() {
+        let at = p.waiting[i]
+        let .Later(index) = p.s.tree.at(at) else { fail Refused {} }
+        if p.templates.is_empty() || index.to_u64() >= p.templates[0].len() { fail Refused {} }
+        let argument = p.templates[0][index]
+        // `settle` makes a tree without cycles from this, or refuses the name.
+        p.s.tree.nodes[at.index] = .Resolved(argument)
+    }
+    p.waiting.truncate(from)
+}
+
+/// Reads the distance that a thunk moves `this` by.
+priv fn itanium_call_offset(mut p: Itanium) fails { Refused } {
+    if p.s.eat('h') {
+        itanium_signed(mut p)?
+    } else {
+        p.s.expect('v')?
+        itanium_signed(mut p)?
+        p.s.expect('_')?
+        itanium_signed(mut p)?
+    }
+    p.s.expect('_')?
+}
+
+/// Reads a number that can have an `n` for a minus sign in front.
+priv fn itanium_signed(mut p: Itanium) -> Text fails { Refused } {
+    let from = p.s.at
+    let _ = p.s.eat('n')
+    if p.s.digits().is_empty() { fail Refused {} }
+    Text { from: from.to_u32(), to: p.s.at.to_u32() }
+}
+
+/// Reads a base 36 number, as in `S1A_`. It counts from 0 for nothing and from 1 for `0`.
+priv fn itanium_sequence(mut p: Itanium) -> u64 fails { Refused } {
+    if p.s.eat('_') { return 0 }
+    let value: u64 = 0
+    loop {
+        let c = p.s.next()?
+        let digit = if is_digit(c) {
+            c - '0'
+        } else if c >= 'A' && c <= 'Z' {
+            c - 'A' + 10
+        } else {
+            fail Refused {}
+        }
+        value = value * 36 + digit.to_u64()
+        if value > LONGEST_NAME { fail Refused {} }
+        if p.s.eat('_') { return value + 1 }
+    }
+}

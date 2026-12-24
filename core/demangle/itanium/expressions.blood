@@ -1,0 +1,459 @@
+namespace autopsy.demangle
+
+priv fn itanium_expression(mut p: Itanium) -> NodeId fails { Refused } {
+    p.s.enter()?
+    let value = itanium_expression_inside(mut p)?
+    p.s.leave()
+    value
+}
+
+priv fn itanium_expression_inside(mut p: Itanium) -> NodeId fails { Refused } {
+    let global = p.s.eat_all(b"gs")
+    if itanium_operator(p.s) is .Some(row) {
+        p.s.at += 2
+        return itanium_operation(mut p, row, global)?
+    }
+    match p.s.peek() {
+        'L' => return itanium_primary(mut p)?,
+        'T' => return itanium_template_parameter(mut p)?,
+        'f' => return if p.s.peek_at(1) == 'p' || (p.s.peek_at(1) == 'L' && is_digit(p.s.peek_at(2))) {
+            itanium_function_parameter(mut p)?
+        } else {
+            itanium_fold(mut p)?
+        },
+        'u' => {
+            p.s.at += 1
+            return itanium_vendor_expression(mut p)?
+        },
+        _ => {},
+    }
+    if p.s.eat_all(b"il") {
+        let values = itanium_braced(mut p)?
+        return p.s.add(.Braces { of: .None, values })?
+    }
+    if p.s.eat_all(b"tl") {
+        let of = itanium_type(mut p)?
+        let values = itanium_braced(mut p)?
+        return p.s.add(.Braces { of: .Some(of), values })?
+    }
+    if p.s.eat_all(b"mc") {
+        // A pointer to a member, turned into one of another class at some offset.
+        let to = itanium_type(mut p)?
+        let value = itanium_expression(mut p)?
+        if p.s.peek() != 'E' { let _ = itanium_signed(mut p)? }
+        p.s.expect('E')?
+        let mark = p.s.start()
+        p.s.push(value)
+        let values = p.s.finish(mark)?
+        return p.s.add(.Convert { to, values })?
+    }
+    if p.s.eat_all(b"so") { return itanium_subobject(mut p)? }
+    if p.s.eat_all(b"rq") { return itanium_requirements(mut p, NOTHING)? }
+    if p.s.eat_all(b"rQ") {
+        let mark = p.s.start()
+        while !p.s.eat('_') {
+            let parameter = itanium_type(mut p)?
+            p.s.push(parameter)
+        }
+        let parameters = p.s.finish(mark)?
+        return itanium_requirements(mut p, parameters)?
+    }
+    if p.s.eat_all(b"sP") {
+        let mark = p.s.start()
+        while !p.s.eat('E') {
+            let argument = itanium_argument(mut p)?
+            p.s.push(argument)
+        }
+        let members = p.s.finish(mark)?
+        let pack = p.s.add(.Pack(members))?
+        return p.s.add(.CountOf(pack))?
+    }
+    if p.s.eat_all(b"sZ") {
+        let pack = if p.s.peek() == 'T' {
+            p.unsettled = true
+            let parameter = itanium_template_parameter(mut p)?
+            p.s.add(.Expansion(parameter))?
+        } else {
+            itanium_function_parameter(mut p)?
+        }
+        return p.s.add(.CountOf(pack))?
+    }
+    if p.s.eat_all(b"sp") {
+        p.unsettled = true
+        let of = itanium_expression(mut p)?
+        return p.s.add(.Expansion(of))?
+    }
+    if p.s.eat_all(b"tr") { return p.s.add(.Throw(.None))? }
+    if p.s.eat_all(b"tw") {
+        let value = itanium_expression(mut p)?
+        return p.s.add(.Throw(.Some(value)))?
+    }
+    itanium_unresolved(mut p, global)?
+}
+
+/// Reads the operands of an operator.
+priv fn itanium_operation(mut p: Itanium, row: OperatorRow, global: bool) -> NodeId fails { Refused } {
+    let operator = row.operator
+    match row.operands {
+        .Binary => {
+            let left = itanium_expression(mut p)?
+            let right = itanium_expression(mut p)?
+            p.s.add(.Binary { operator, left, right })?
+        },
+        .Prefix => {
+            let operand = itanium_expression(mut p)?
+            p.s.add(.Prefix { operator, operand })?
+        },
+        .Postfix => {
+            let in_front = p.s.eat('_')
+            let operand = itanium_expression(mut p)?
+            p.s.add(if in_front { .Prefix { operator, operand } } else { .Postfix { operator, operand } })?
+        },
+        .Subscript => {
+            let base = itanium_expression(mut p)?
+            let index = itanium_expression(mut p)?
+            p.s.add(.Subscript { base, index })?
+        },
+        .Member => {
+            let base = itanium_expression(mut p)?
+            let member = itanium_expression(mut p)?
+            p.s.add(.MemberAccess { operator, base, member })?
+        },
+        .New => {
+            let mark = p.s.start()
+            while !p.s.eat('_') {
+                let argument = itanium_expression(mut p)?
+                p.s.push(argument)
+            }
+            let placement = p.s.finish(mark)?
+            let of = itanium_type(mut p)?
+            let values = NOTHING
+            if p.s.eat_all(b"pi") { values = itanium_values(mut p)? } else { p.s.expect('E')? }
+            p.s.add(.New { global, array: operator is .NewArray, placement, of, values })?
+        },
+        .Delete => {
+            let operand = itanium_expression(mut p)?
+            p.s.add(.Delete { global, array: operator is .DeleteArray, operand })?
+        },
+        .Call | .EnclosedCall => {
+            let callee = itanium_expression(mut p)?
+            let arguments = itanium_values(mut p)?
+            p.s.add(.Call { callee, arguments, enclosed: row.operands is .EnclosedCall })?
+        },
+        .Conditional => {
+            let condition = itanium_expression(mut p)?
+            let then = itanium_expression(mut p)?
+            let other = itanium_expression(mut p)?
+            p.s.add(.Conditional { condition, then, other })?
+        },
+        .Cast => {
+            let to = itanium_type(mut p)?
+            let value = itanium_expression(mut p)?
+            p.s.add(.Cast { operator, to, value })?
+        },
+        .OfType => {
+            let operand = itanium_type(mut p)?
+            p.s.add(.Enclosed { operator, operand })?
+        },
+        .OfValue => {
+            let operand = itanium_expression(mut p)?
+            p.s.add(.Enclosed { operator, operand })?
+        },
+        .Convert => {
+            let takes_arguments = std.mem.replace(mut p.takes_arguments, false)
+            let to = itanium_type(mut p)?
+            p.takes_arguments = takes_arguments
+            let mark = p.s.start()
+            let values = if p.s.eat('_') { itanium_values(mut p)? } else {
+                let value = itanium_expression(mut p)?
+                p.s.push(value)
+                p.s.finish(mark)?
+            }
+            p.s.add(.Convert { to, values })?
+        },
+    }
+}
+
+/// Reads expressions up to an `E`.
+priv fn itanium_values(mut p: Itanium) -> List fails { Refused } {
+    let mark = p.s.start()
+    while !p.s.eat('E') {
+        let value = itanium_expression(mut p)?
+        p.s.push(value)
+    }
+    p.s.finish(mark)?
+}
+
+/// Reads the values between braces up to an `E`.
+priv fn itanium_braced(mut p: Itanium) -> List fails { Refused } {
+    let mark = p.s.start()
+    while !p.s.eat('E') {
+        let value = itanium_designated(mut p)?
+        p.s.push(value)
+    }
+    p.s.finish(mark)?
+}
+
+/// Reads a value that can say which member or which elements it is for.
+priv fn itanium_designated(mut p: Itanium) -> NodeId fails { Refused } {
+    p.s.enter()?
+    let value = if p.s.eat_all(b"di") {
+        let at = itanium_source_name(mut p)?
+        let value = itanium_designated(mut p)?
+        p.s.add(.Designated { index: false, at, value })?
+    } else if p.s.eat_all(b"dx") {
+        let at = itanium_expression(mut p)?
+        let value = itanium_designated(mut p)?
+        p.s.add(.Designated { index: true, at, value })?
+    } else if p.s.eat_all(b"dX") {
+        let first = itanium_expression(mut p)?
+        let last = itanium_expression(mut p)?
+        let value = itanium_designated(mut p)?
+        p.s.add(.DesignatedRange { first, last, value })?
+    } else {
+        itanium_expression(mut p)?
+    }
+    p.s.leave()
+    value
+}
+
+/// Reads `fp_`, `fL0p_` or `fpT`.
+priv fn itanium_function_parameter(mut p: Itanium) -> NodeId fails { Refused } {
+    if p.s.eat_all(b"fpT") { return p.s.add(.This)? }
+    if p.s.eat_all(b"fL") {
+        if p.s.digits().is_empty() { fail Refused {} }
+        p.s.expect('p')?
+    } else if !p.s.eat_all(b"fp") {
+        fail Refused {}
+    }
+    let _ = itanium_qualifiers(mut p)
+    let number = p.s.digits()
+    p.s.expect('_')?
+    p.s.add(.Parameter(number))?
+}
+
+/// Reads a fold, such as `(args + ...)`.
+priv fn itanium_fold(mut p: Itanium) -> NodeId fails { Refused } {
+    p.s.expect('f')?
+    let (left, has_start) = match p.s.next()? {
+        'l' => (true, false),
+        'L' => (true, true),
+        'r' => (false, false),
+        'R' => (false, true),
+        _ => fail Refused {},
+    }
+    let .Some(row) = itanium_operator(p.s) else { fail Refused {} }
+    if !(row.operands is .Binary | .Member) { fail Refused {} }
+    p.s.at += 2
+    let first = itanium_expression(mut p)?
+    let start: Option<NodeId> = .None
+    if has_start { start = .Some(itanium_expression(mut p)?) }
+    let pack = first
+    if left && start is .Some(second) {
+        // The start comes first when the fold goes from the left.
+        pack = second
+        start = .Some(first)
+    }
+    p.unsettled = true
+    let expanded = p.s.add(.Expansion(pack))?
+    p.s.add(.Fold { operator: row.operator, left, pack: expanded, start })?
+}
+
+priv fn itanium_subobject(mut p: Itanium) -> NodeId fails { Refused } {
+    let of = itanium_type(mut p)?
+    let value = itanium_expression(mut p)?
+    let from = p.s.at
+    if p.s.peek() == 'n' || is_digit(p.s.peek()) { let _ = itanium_signed(mut p)? }
+    let offset = Text { from: from.to_u32(), to: p.s.at.to_u32() }
+    while p.s.eat('_') { let _ = p.s.digits() }
+    let _ = p.s.eat('p')
+    p.s.expect('E')?
+    p.s.add(.Subobject { of, value, offset })?
+}
+
+/// Reads the conditions of a `requires` expression.
+priv fn itanium_requirements(mut p: Itanium, parameters: List) -> NodeId fails { Refused } {
+    let mark = p.s.start()
+    loop {
+        let condition = match p.s.next()? {
+            'X' => {
+                let value = itanium_expression(mut p)?
+                let safe = p.s.eat('N')
+                let constraint: Option<NodeId> = .None
+                if p.s.eat('R') {
+                    let notes = NameNotes { of_encoding: false }
+                    constraint = .Some(itanium_name(mut p, mut notes)?)
+                }
+                p.s.add(.ValueCondition { value, safe, constraint })?
+            },
+            'T' => {
+                let of = itanium_type(mut p)?
+                p.s.add(.TypeCondition(of))?
+            },
+            'Q' => {
+                // The parameters keep their encoded names only if they do so already.
+                let value = itanium_constraint(mut p)?
+                p.s.add(.NestedCondition(value))?
+            },
+            _ => fail Refused {},
+        }
+        p.s.push(condition)
+        if p.s.eat('E') { break }
+    }
+    let conditions = p.s.finish(mark)?
+    p.s.add(.Requires { parameters, conditions })?
+}
+
+/// Reads a built-in function of one compiler, such as `__uuidof`.
+priv fn itanium_vendor_expression(mut p: Itanium) -> NodeId fails { Refused } {
+    let name = itanium_source_text(mut p)?
+    let callee = p.s.add(.Name(name))?
+    let mark = p.s.start()
+    let of_uuid = p.s.tree.bytes(name).eq(b"__uuidof")
+    if of_uuid && p.s.eat('t') {
+        let of = itanium_type(mut p)?
+        p.s.push(of)
+    } else if of_uuid && p.s.eat('z') {
+        let value = itanium_expression(mut p)?
+        p.s.push(value)
+    } else {
+        while !p.s.eat('E') {
+            let argument = itanium_argument(mut p)?
+            p.s.push(argument)
+        }
+    }
+    let arguments = p.s.finish(mark)?
+    p.s.add(.Call { callee, arguments, enclosed: false })?
+}
+
+/// Reads a name that depends on template parameters.
+priv fn itanium_unresolved(mut p: Itanium, global: bool) -> NodeId fails { Refused } {
+    if !p.s.eat_all(b"sr") {
+        let name = itanium_unresolved_base(mut p)?
+        return if global { p.s.add(.Global(name))? } else { name }
+    }
+    let scope = if p.s.eat('N') {
+        let outer = itanium_unresolved_type(mut p)?
+        while !p.s.eat('E') {
+            let name = itanium_simple_name(mut p)?
+            outer = p.s.add(.Nested { scope: outer, name })?
+        }
+        outer
+    } else if is_digit(p.s.peek()) {
+        let first = itanium_simple_name(mut p)?
+        let outer = if global { p.s.add(.Global(first))? } else { first }
+        while !p.s.eat('E') {
+            let name = itanium_simple_name(mut p)?
+            outer = p.s.add(.Nested { scope: outer, name })?
+        }
+        outer
+    } else {
+        itanium_unresolved_type(mut p)?
+    }
+    let name = itanium_unresolved_base(mut p)?
+    p.s.add(.Nested { scope, name })?
+}
+
+/// Reads the type that starts an unresolved name.
+priv fn itanium_unresolved_type(mut p: Itanium) -> NodeId fails { Refused } {
+    let c = p.s.peek()
+    let of = if c == 'T' {
+        let parameter = itanium_template_parameter(mut p)?
+        p.parts.push(parameter)
+        parameter
+    } else if c == 'D' {
+        let computed = itanium_decltype(mut p)?
+        p.parts.push(computed)
+        computed
+    } else if c == 'S' && p.s.peek_at(1) == 't' {
+        // GCC gives the names of `std` here as well.
+        let notes = NameNotes { of_encoding: false }
+        let (name, _) = itanium_unscoped(mut p, mut notes, false)?
+        p.parts.push(name)
+        name
+    } else {
+        itanium_part(mut p)?
+    }
+    if p.s.peek() != 'I' { return of }
+    let arguments = itanium_arguments(mut p, false)?
+    let whole = p.s.add(.Template { name: of, arguments })?
+    p.parts.push(whole)
+    whole
+}
+
+priv fn itanium_simple_name(mut p: Itanium) -> NodeId fails { Refused } {
+    let name = itanium_source_name(mut p)?
+    if p.s.peek() != 'I' { return name }
+    let arguments = itanium_arguments(mut p, false)?
+    p.s.add(.Template { name, arguments })?
+}
+
+priv fn itanium_unresolved_base(mut p: Itanium) -> NodeId fails { Refused } {
+    if is_digit(p.s.peek()) { return itanium_simple_name(mut p)? }
+    if p.s.eat_all(b"dn") {
+        let class = if is_digit(p.s.peek()) { itanium_simple_name(mut p)? } else { itanium_unresolved_type(mut p)? }
+        return p.s.add(.Destructor(class))?
+    }
+    let _ = p.s.eat_all(b"on")
+    let notes = NameNotes { of_encoding: false }
+    let name = itanium_operator_name(mut p, mut notes)?
+    if p.s.peek() != 'I' { return name }
+    let arguments = itanium_arguments(mut p, false)?
+    p.s.add(.Template { name, arguments })?
+}
+
+/// Reads a constant between `L` and `E`.
+priv fn itanium_primary(mut p: Itanium) -> NodeId fails { Refused } {
+    p.s.expect('L')?
+    let c = p.s.peek()
+    if c == 'b' && p.s.peek_at(2) == 'E' && (p.s.peek_at(1) == '0' || p.s.peek_at(1) == '1') {
+        let value = p.s.peek_at(1) == '1'
+        p.s.at += 3
+        return p.s.add(.Boolean(value))?
+    }
+    if p.s.eat_all(b"_Z") {
+        let object = itanium_encoding(mut p, true)?
+        p.s.expect('E')?
+        return object
+    }
+    if p.s.eat_all(b"Dn") {
+        let _ = p.s.eat('0')
+        p.s.expect('E')?
+        return p.s.add(.NullPointer)?
+    }
+    if c == 'T' { fail Refused {} }
+    if c == 'U' {
+        if p.s.peek_at(1) != 'l' { fail Refused {} }
+        let lambda = itanium_unnamed(mut p, false)?
+        p.s.expect('E')?
+        return p.s.add(.LambdaValue(lambda))?
+    }
+    if c == 'f' || c == 'd' || c == 'e' {
+        p.s.at += 1
+        return itanium_float(mut p, if c == 'f' { .Float } else if c == 'd' { .Double } else { .LongDouble })?
+    }
+    let of = itanium_type(mut p)?
+    if p.s.eat('E') {
+        if p.s.tree.at(of) is .Array { .. } { return p.s.add(.StringOf(of))? }
+        return of
+    }
+    let negative = p.s.eat('n')
+    let digits = p.s.digits()
+    if digits.is_empty() { fail Refused {} }
+    p.s.expect('E')?
+    p.s.add(.Integer { of: .Some(of), digits, negative })?
+}
+
+/// Reads the bits of a floating point number.
+priv fn itanium_float(mut p: Itanium, of: Builtin) -> NodeId fails { Refused } {
+    let from = p.s.at
+    loop {
+        let c = p.s.peek()
+        if !is_digit(c) && (c < 'a' || c > 'f') { break }
+        p.s.at += 1
+    }
+    let digits = Text { from: from.to_u32(), to: p.s.at.to_u32() }
+    if digits.is_empty() { fail Refused {} }
+    p.s.expect('E')?
+    p.s.add(.FloatBits { of, digits })?
+}

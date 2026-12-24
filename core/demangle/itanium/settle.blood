@@ -1,0 +1,223 @@
+namespace autopsy.demangle
+
+/// The state of `settle`.
+priv struct Settling {
+    /// For each node that the reader made, whether it leads to a part that has to go.
+    unsettled: Vec<bool>
+    /// What became of a node outside every expansion.
+    settled: Vec<Option<NodeId>>
+    /// The visited nodes. Repeated parts can make a small name visit very many.
+    steps: u32
+}
+
+/// The most nodes that `settle` visits.
+priv const MOST_VISITS: u32 = 0x4_0000
+
+/// Makes a tree without the parts that only make sense next to other parts: arguments that came
+/// later in the name, and packs, of which each copy of an expansion takes one member.
+priv fn settle(mut p: Itanium, root: NodeId) -> NodeId fails { Refused } {
+    let count = p.s.tree.nodes.len()
+    let state = Settling { unsettled: Vec.with_capacity(count), settled: Vec.filled(count, .None), steps: 0 }
+    let parts: Vec<NodeId> = []
+    for i in 0..count {
+        let id = NodeId { index: i.to_u32() }
+        let own = p.s.tree.at(id) is .Later(_) | .Resolved(_) | .Chosen(_) | .Expansion(_)
+        if !own {
+            parts.clear()
+            p.s.tree.parts(id, mut parts)
+            for part in parts { if state.unsettled[part.index] { own = true } }
+        }
+        state.unsettled.push(own)
+    }
+    settle_part(mut p, mut state, root, .None)?
+}
+
+/// Whether a node stays as it is. The nodes that `settle` adds are all settled.
+priv fn is_settled(state: Settling, id: NodeId) -> bool {
+    id.index >= state.unsettled.len() || !state.unsettled[id.index]
+}
+
+/// The settled form of a node. `member` is the member of each pack to take inside an expansion.
+priv fn settle_part(mut p: Itanium, mut state: Settling, id: NodeId, member: Option<u32>) -> NodeId fails { Refused } {
+    if is_settled(state, id) { return id }
+    if member is .None { if state.settled[id.index] is .Some(done) { return done } }
+    state.steps += 1
+    if state.steps > MOST_VISITS { fail Refused {} }
+    p.s.enter()?
+    let settled = match p.s.tree.at(id) {
+        .Later(_) => fail Refused {},
+        .Resolved(argument) => settle_part(mut p, mut state, argument, member)?,
+        .Chosen(members) => {
+            let index = member ?? 0
+            if index < members.count {
+                let chosen = p.s.tree.list(members)[index]
+                settle_part(mut p, mut state, chosen, member)?
+            } else {
+                p.s.add(.Pack(NOTHING))?
+            }
+        },
+        .Expansion(of) => {
+            if pack_size(p.s.tree, mut state, of)? is .Some(count) {
+                let mark = p.s.start()
+                for i in 0..count {
+                    let copy = settle_part(mut p, mut state, of, .Some(i))?
+                    p.s.push(copy)
+                }
+                let members = p.s.finish(mark)?
+                p.s.add(.Pack(members))?
+            } else {
+                let inner = settle_part(mut p, mut state, of, .None)?
+                p.s.add(.Expansion(inner))?
+            }
+        },
+        .Pointer { to, sort, .. } => {
+            let settled_to = settle_part(mut p, mut state, to, member)?
+            itanium_point_to(mut p, settled_to, sort)?
+        },
+        node => {
+            let copy = settle_node(mut p, mut state, node, member)?
+            p.s.add(copy)?
+        },
+    }
+    p.s.leave()
+    if member is .None { state.settled[id.index] = .Some(settled) }
+    settled
+}
+
+/// The number of members of the first pack in an expansion. Expansions inside have their own packs.
+priv fn pack_size(t: Tree, mut state: Settling, id: NodeId) -> Option<u32> fails { Refused } {
+    if is_settled(state, id) { return .None }
+    let waiting: Vec<NodeId> = [id]
+    let parts: Vec<NodeId> = []
+    while (try waiting.pop()).ok() is .Some(next) {
+        state.steps += 1
+        if state.steps > MOST_VISITS { fail Refused {} }
+        match t.at(next) {
+            .Chosen(members) => return .Some(members.count),
+            .Expansion(_) => {},
+            _ => {
+                if is_settled(state, next) { continue }
+                parts.clear()
+                t.parts(next, mut parts)
+                // The first part has to come off the end first.
+                while (try parts.pop()).ok() is .Some(part) { waiting.push(part) }
+            },
+        }
+    }
+    .None
+}
+
+priv fn settle_optional(mut p: Itanium, mut state: Settling, id: Option<NodeId>, member: Option<u32>) -> Option<NodeId> fails { Refused } {
+    let .Some(part) = id else { return .None }
+    .Some(settle_part(mut p, mut state, part, member)?)
+}
+
+/// Settles the members of a list. The members of an expansion join the list.
+priv fn settle_list(mut p: Itanium, mut state: Settling, list: List, member: Option<u32>) -> List fails { Refused } {
+    let mark = p.s.start()
+    for i in 0..list.count {
+        let id = p.s.tree.lists[(list.from + i).to_u64()]
+        let expands = p.s.tree.at(id) is .Expansion(_)
+        let settled = settle_part(mut p, mut state, id, member)?
+        if expands && p.s.tree.at(settled) is .Pack(members) {
+            for j in 0..members.count { p.s.push(p.s.tree.lists[(members.from + j).to_u64()]) }
+        } else {
+            p.s.push(settled)
+        }
+    }
+    p.s.finish(mark)?
+}
+
+/// A copy of a node with settled parts.
+priv fn settle_node(mut p: Itanium, mut s: Settling, node: Node, m: Option<u32>) -> Node fails { Refused } {
+    match node {
+        .Nested { scope, name } => .Nested { scope: settle_part(mut p, mut s, scope, m)?, name: settle_part(mut p, mut s, name, m)? },
+        .Global(name) => .Global(settle_part(mut p, mut s, name, m)?),
+        .Local { function, entity } => .Local { function: settle_part(mut p, mut s, function, m)?, entity: settle_part(mut p, mut s, entity, m)? },
+        .Template { name, arguments } => .Template { name: settle_part(mut p, mut s, name, m)?, arguments: settle_list(mut p, mut s, arguments, m)? },
+        .Constructor(class) => .Constructor(settle_part(mut p, mut s, class, m)?),
+        .Destructor(class) => .Destructor(settle_part(mut p, mut s, class, m)?),
+        .Conversion(to) => .Conversion(settle_part(mut p, mut s, to, m)?),
+        .AbiTag { name, tag } => .AbiTag { name: settle_part(mut p, mut s, name, m)?, tag },
+        .InModule { name, module } => .InModule { name: settle_part(mut p, mut s, name, m)?, module },
+        .Friend { scope, name } => .Friend { scope: settle_part(mut p, mut s, scope, m)?, name: settle_part(mut p, mut s, name, m)? },
+        .Lambda { parameters, templates, constraint, condition, number } => .Lambda {
+            parameters: settle_list(mut p, mut s, parameters, m)?, templates: settle_list(mut p, mut s, templates, m)?
+            constraint: settle_optional(mut p, mut s, constraint, m)?, condition: settle_optional(mut p, mut s, condition, m)?, number
+        },
+        .BitInt { signed, size } => .BitInt { signed, size: settle_part(mut p, mut s, size, m)? },
+        .Qualified { to, qualifiers } => .Qualified { to: settle_part(mut p, mut s, to, m)?, qualifiers },
+        .Vendor { to, qualifier, arguments } => .Vendor { to: settle_part(mut p, mut s, to, m)?, qualifier, arguments: settle_optional(mut p, mut s, arguments, m)? },
+        .MemberPointer { class, to, qualifiers } => .MemberPointer { class: settle_part(mut p, mut s, class, m)?, to: settle_part(mut p, mut s, to, m)?, qualifiers },
+        .Array { of, size } => .Array { of: settle_part(mut p, mut s, of, m)?, size: settle_optional(mut p, mut s, size, m)? },
+        .Function(signature) => {
+            let exceptions: Exceptions = match signature.exceptions {
+                .NoneIf(condition) => .NoneIf(settle_part(mut p, mut s, condition, m)?),
+                .Only(types) => .Only(settle_list(mut p, mut s, types, m)?),
+                plain => plain,
+            }
+            .Function(Signature {
+                result: settle_optional(mut p, mut s, signature.result, m)?
+                parameters: settle_list(mut p, mut s, signature.parameters, m)?, exceptions, ..signature
+            })
+        },
+        .Vector { of, size } => .Vector { of: settle_part(mut p, mut s, of, m)?, size: settle_optional(mut p, mut s, size, m)? },
+        .PixelVector(size) => .PixelVector(settle_part(mut p, mut s, size, m)?),
+        .Complex(of) => .Complex(settle_part(mut p, mut s, of, m)?),
+        .Imaginary(of) => .Imaginary(settle_part(mut p, mut s, of, m)?),
+        .Tagged { keyword, name } => .Tagged { keyword, name: settle_part(mut p, mut s, name, m)? },
+        .Decltype(value) => .Decltype(settle_part(mut p, mut s, value, m)?),
+        .Placeholder { concept, exact } => .Placeholder { concept: settle_part(mut p, mut s, concept, m)?, exact },
+        .Computed { name, of } => .Computed { name, of: settle_part(mut p, mut s, of, m)? },
+        .Protocol { of, name } => .Protocol { of: settle_part(mut p, mut s, of, m)?, name },
+        .Pack(members) => .Pack(settle_list(mut p, mut s, members, m)?),
+        .ArgumentList(members) => .ArgumentList(settle_list(mut p, mut s, members, m)?),
+        .ObjectParameter(of) => .ObjectParameter(settle_part(mut p, mut s, of, m)?),
+        .TypeParameter { name, constraint } => .TypeParameter { name, constraint: settle_optional(mut p, mut s, constraint, m)? },
+        .ValueParameter { name, of } => .ValueParameter { name, of: settle_part(mut p, mut s, of, m)? },
+        .TemplateParameter { name, parameters, constraint } => .TemplateParameter {
+            name, parameters: settle_list(mut p, mut s, parameters, m)?, constraint: settle_optional(mut p, mut s, constraint, m)?
+        },
+        .PackParameter(parameter) => .PackParameter(settle_part(mut p, mut s, parameter, m)?),
+        .Binary { operator, left, right } => .Binary { operator, left: settle_part(mut p, mut s, left, m)?, right: settle_part(mut p, mut s, right, m)? },
+        .Prefix { operator, operand } => .Prefix { operator, operand: settle_part(mut p, mut s, operand, m)? },
+        .Postfix { operator, operand } => .Postfix { operator, operand: settle_part(mut p, mut s, operand, m)? },
+        .Subscript { base, index } => .Subscript { base: settle_part(mut p, mut s, base, m)?, index: settle_part(mut p, mut s, index, m)? },
+        .MemberAccess { operator, base, member } => .MemberAccess { operator, base: settle_part(mut p, mut s, base, m)?, member: settle_part(mut p, mut s, member, m)? },
+        .Conditional { condition, then, other } => .Conditional {
+            condition: settle_part(mut p, mut s, condition, m)?, then: settle_part(mut p, mut s, then, m)?, other: settle_part(mut p, mut s, other, m)?
+        },
+        .Call { callee, arguments, enclosed } => .Call { callee: settle_part(mut p, mut s, callee, m)?, arguments: settle_list(mut p, mut s, arguments, m)?, enclosed },
+        .Convert { to, values } => .Convert { to: settle_part(mut p, mut s, to, m)?, values: settle_list(mut p, mut s, values, m)? },
+        .Cast { operator, to, value } => .Cast { operator, to: settle_part(mut p, mut s, to, m)?, value: settle_part(mut p, mut s, value, m)? },
+        .Enclosed { operator, operand } => .Enclosed { operator, operand: settle_part(mut p, mut s, operand, m)? },
+        .CountOf(pack) => .CountOf(settle_part(mut p, mut s, pack, m)?),
+        .New { global, array, placement, of, values } => .New {
+            global, array, placement: settle_list(mut p, mut s, placement, m)?, of: settle_part(mut p, mut s, of, m)?, values: settle_list(mut p, mut s, values, m)?
+        },
+        .Delete { global, array, operand } => .Delete { global, array, operand: settle_part(mut p, mut s, operand, m)? },
+        .Fold { operator, left, pack, start } => .Fold { operator, left, pack: settle_part(mut p, mut s, pack, m)?, start: settle_optional(mut p, mut s, start, m)? },
+        .Throw(value) => .Throw(settle_optional(mut p, mut s, value, m)?),
+        .Braces { of, values } => .Braces { of: settle_optional(mut p, mut s, of, m)?, values: settle_list(mut p, mut s, values, m)? },
+        .Designated { index, at, value } => .Designated { index, at: settle_part(mut p, mut s, at, m)?, value: settle_part(mut p, mut s, value, m)? },
+        .DesignatedRange { first, last, value } => .DesignatedRange {
+            first: settle_part(mut p, mut s, first, m)?, last: settle_part(mut p, mut s, last, m)?, value: settle_part(mut p, mut s, value, m)?
+        },
+        .Subobject { of, value, offset } => .Subobject { of: settle_part(mut p, mut s, of, m)?, value: settle_part(mut p, mut s, value, m)?, offset },
+        .LambdaValue(lambda) => .LambdaValue(settle_part(mut p, mut s, lambda, m)?),
+        .StringOf(of) => .StringOf(settle_part(mut p, mut s, of, m)?),
+        .Integer { of, digits, negative } => .Integer { of: settle_optional(mut p, mut s, of, m)?, digits, negative },
+        .Requires { parameters, conditions } => .Requires { parameters: settle_list(mut p, mut s, parameters, m)?, conditions: settle_list(mut p, mut s, conditions, m)? },
+        .ValueCondition { value, safe, constraint } => .ValueCondition { value: settle_part(mut p, mut s, value, m)?, safe, constraint: settle_optional(mut p, mut s, constraint, m)? },
+        .TypeCondition(of) => .TypeCondition(settle_part(mut p, mut s, of, m)?),
+        .NestedCondition(condition) => .NestedCondition(settle_part(mut p, mut s, condition, m)?),
+        .Declaration { name, of, access, storage } => .Declaration { name: settle_part(mut p, mut s, name, m)?, of: settle_optional(mut p, mut s, of, m)?, access, storage },
+        .Constrained { declaration, constraint } => .Constrained { declaration: settle_part(mut p, mut s, declaration, m)?, constraint: settle_part(mut p, mut s, constraint, m)? },
+        .EnabledIf { declaration, conditions } => .EnabledIf { declaration: settle_part(mut p, mut s, declaration, m)?, conditions: settle_list(mut p, mut s, conditions, m)? },
+        .About { what, subject } => .About { what, subject: settle_part(mut p, mut s, subject, m)? },
+        .ConstructionTable { base, complete } => .ConstructionTable { base: settle_part(mut p, mut s, base, m)?, complete: settle_part(mut p, mut s, complete, m)? },
+        .Suffixed { of, suffix } => .Suffixed { of: settle_part(mut p, mut s, of, m)?, suffix },
+        // Nothing else has parts, or the reader of this scheme does not make it.
+        plain => plain,
+    }
+}

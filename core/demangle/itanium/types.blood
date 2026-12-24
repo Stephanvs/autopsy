@@ -1,0 +1,381 @@
+namespace autopsy.demangle
+
+/// The built-in type with a one-letter code.
+priv fn itanium_builtin(code: u8) -> Option<Builtin> {
+    match code {
+        'v' => .Some(.Void),
+        'w' => .Some(.WideChar),
+        'b' => .Some(.Bool),
+        'c' => .Some(.Char),
+        'a' => .Some(.SignedChar),
+        'h' => .Some(.UnsignedChar),
+        's' => .Some(.Short),
+        't' => .Some(.UnsignedShort),
+        'i' => .Some(.Int),
+        'j' => .Some(.UnsignedInt),
+        'l' => .Some(.Long),
+        'm' => .Some(.UnsignedLong),
+        'x' => .Some(.LongLong),
+        'y' => .Some(.UnsignedLongLong),
+        'n' => .Some(.Int128),
+        'o' => .Some(.UnsignedInt128),
+        'f' => .Some(.Float),
+        'd' => .Some(.Double),
+        'e' => .Some(.LongDouble),
+        'g' => .Some(.Float128),
+        'z' => .Some(.Ellipsis),
+        _ => .None,
+    }
+}
+
+/// The built-in type whose code is a `D` and this letter.
+priv fn itanium_newer_builtin(code: u8) -> Option<Builtin> {
+    match code {
+        'd' => .Some(.Decimal64),
+        'e' => .Some(.Decimal128),
+        'f' => .Some(.Decimal32),
+        'h' => .Some(.HalfFloat),
+        'i' => .Some(.Char32),
+        's' => .Some(.Char16),
+        'u' => .Some(.Char8),
+        'a' => .Some(.Auto),
+        'c' => .Some(.DecltypeAuto),
+        'n' => .Some(.NullPointer),
+        _ => .None,
+    }
+}
+
+priv fn itanium_type(mut p: Itanium) -> NodeId fails { Refused } {
+    p.s.enter()?
+    if itanium_builtin(p.s.peek()) is .Some(builtin) {
+        p.s.at += 1
+        p.s.leave()
+        return p.s.add(.Builtin(builtin))?
+    }
+    if p.s.peek() == 'D' && itanium_newer_builtin(p.s.peek_at(1)) is .Some(builtin) {
+        p.s.at += 2
+        p.s.leave()
+        return p.s.add(.Builtin(builtin))?
+    }
+    let (of, is_new) = itanium_compound(mut p)?
+    if is_new { p.parts.push(of) }
+    p.s.leave()
+    of
+}
+
+/// Reads a type that is made of other types or names. The second result says that later parts of the
+/// name can repeat it.
+priv fn itanium_compound(mut p: Itanium) -> (NodeId, bool) fails { Refused } {
+    let of = match p.s.peek() {
+        'r' | 'V' | 'K' => if itanium_starts_function(p) { itanium_function(mut p)? } else { itanium_qualified(mut p)? },
+        'U' => itanium_qualified(mut p)?,
+        'u' => {
+            p.s.at += 1
+            let name = itanium_source_name(mut p)?
+            if p.s.eat('I') {
+                let of = itanium_type(mut p)?
+                p.s.expect('E')?
+                p.s.add(.Computed { name, of })?
+            } else {
+                name
+            }
+        },
+        'D' => match p.s.peek_at(1) {
+            't' | 'T' => itanium_decltype(mut p)?,
+            'v' => itanium_vector(mut p)?,
+            'p' => {
+                p.s.at += 2
+                let of = itanium_type(mut p)?
+                p.unsettled = true
+                p.s.add(.Expansion(of))?
+            },
+            'o' | 'O' | 'w' | 'x' => itanium_function(mut p)?,
+            _ => return (itanium_sized(mut p)?, false),
+        },
+        'F' => itanium_function(mut p)?,
+        'A' => itanium_array(mut p)?,
+        'M' => {
+            p.s.at += 1
+            let class = itanium_type(mut p)?
+            let to = itanium_type(mut p)?
+            p.s.add(.MemberPointer { class, to, qualifiers: UNQUALIFIED })?
+        },
+        'T' => {
+            let next = p.s.peek_at(1)
+            if next == 's' || next == 'u' || next == 'e' {
+                itanium_tagged(mut p)?
+            } else {
+                let parameter = itanium_template_parameter(mut p)?
+                if p.takes_arguments && p.s.peek() == 'I' {
+                    p.parts.push(parameter)
+                    let arguments = itanium_arguments(mut p, false)?
+                    p.s.add(.Template { name: parameter, arguments })?
+                } else {
+                    parameter
+                }
+            }
+        },
+        'P' => itanium_pointer(mut p, .Pointer)?,
+        'R' => itanium_pointer(mut p, .Reference)?,
+        'O' => itanium_pointer(mut p, .RvalueReference)?,
+        'C' => {
+            p.s.at += 1
+            let of = itanium_type(mut p)?
+            p.s.add(.Complex(of))?
+        },
+        'G' => {
+            p.s.at += 1
+            let of = itanium_type(mut p)?
+            p.s.add(.Imaginary(of))?
+        },
+        'S' if p.s.peek_at(1) != 't' => {
+            let notes = NameNotes { of_encoding: false }
+            let (name, repeated) = itanium_unscoped(mut p, mut notes, true)?
+            if p.s.peek() == 'I' && (!repeated || p.takes_arguments) {
+                if !repeated { p.parts.push(name) }
+                let arguments = itanium_arguments(mut p, false)?
+                p.s.add(.Template { name, arguments })?
+            } else {
+                if repeated { return (name, false) }
+                name
+            }
+        },
+        _ => {
+            let notes = NameNotes { of_encoding: false }
+            itanium_name(mut p, mut notes)?
+        },
+    }
+    (of, true)
+}
+
+/// Whether the qualifiers that come next belong to a function type.
+priv fn itanium_starts_function(p: Itanium) -> bool {
+    let ahead: u64 = 0
+    for qualifier in b"rVK" { if p.s.peek_at(ahead) == qualifier { ahead += 1 } }
+    let after = p.s.peek_at(ahead + 1)
+    p.s.peek_at(ahead) == 'F' || (p.s.peek_at(ahead) == 'D' && (after == 'o' || after == 'O' || after == 'w' || after == 'x'))
+}
+
+priv fn itanium_qualifiers(mut p: Itanium) -> Qualifiers {
+    let restrict = p.s.eat('r')
+    let volatile = p.s.eat('V')
+    let constant = p.s.eat('K')
+    Qualifiers { constant, volatile, restrict }
+}
+
+priv fn itanium_object_sort(mut p: Itanium) -> ObjectSort {
+    if p.s.eat('R') { .Lvalue } else if p.s.eat('O') { .Rvalue } else { .Any }
+}
+
+/// Reads qualifiers and the type that they belong to.
+priv fn itanium_qualified(mut p: Itanium) -> NodeId fails { Refused } {
+    p.s.enter()?
+    let of = if p.s.eat('U') { itanium_vendor(mut p)? } else {
+        let qualifiers = itanium_qualifiers(mut p)
+        let to = itanium_type(mut p)?
+        if qualifiers == UNQUALIFIED { to } else { p.s.add(.Qualified { to, qualifiers })? }
+    }
+    p.s.leave()
+    of
+}
+
+/// Reads a qualifier that is not part of C++, such as an address space or an Objective-C protocol.
+priv fn itanium_vendor(mut p: Itanium) -> NodeId fails { Refused } {
+    let qualifier = itanium_source_text(mut p)?
+    if p.s.tree.bytes(qualifier).starts_with(b"objcproto") {
+        let end = p.s.at
+        p.s.at = qualifier.from.to_u64() + 9
+        let name = itanium_source_text(mut p)?
+        p.s.at = end
+        let of = itanium_qualified(mut p)?
+        return p.s.add(.Protocol { of, name })?
+    }
+    let arguments: Option<NodeId> = .None
+    if p.s.peek() == 'I' {
+        let list = itanium_arguments(mut p, false)?
+        arguments = .Some(p.s.add(.ArgumentList(list))?)
+    }
+    let to = itanium_qualified(mut p)?
+    p.s.add(.Vendor { to, qualifier, arguments })?
+}
+
+priv fn itanium_pointer(mut p: Itanium, sort: PointerSort) -> NodeId fails { Refused } {
+    p.s.at += 1
+    let to = itanium_type(mut p)?
+    if sort is .Pointer {
+        // Clang spells `id<Protocol>` as a pointer to the structure behind it.
+        if p.s.tree.at(to) is .Protocol { of, name } && p.s.tree.at(of) is .Name(class) && p.s.tree.bytes(class).eq(b"objc_object") {
+            let id = p.s.tree.add_name(b"id")?
+            return p.s.add(.Protocol { of: id, name })?
+        }
+    }
+    itanium_point_to(mut p, to, sort)?
+}
+
+/// A pointer or a reference. A reference to a reference is one reference, and `&` wins over `&&`.
+priv fn itanium_point_to(mut p: Itanium, to: NodeId, sort: PointerSort) -> NodeId fails { Refused } {
+    if sort != .Pointer && p.s.tree.at(to) is .Pointer { to: inner, sort: inner_sort, .. } && inner_sort != .Pointer {
+        if inner_sort is .Reference || sort is .RvalueReference { return to }
+        return p.s.add(.Pointer { to: inner, sort: .Reference, qualifiers: UNQUALIFIED })?
+    }
+    p.s.add(.Pointer { to, sort, qualifiers: UNQUALIFIED })?
+}
+
+priv fn itanium_tagged(mut p: Itanium) -> NodeId fails { Refused } {
+    p.s.expect('T')?
+    let keyword: Keyword = match p.s.next()? {
+        's' => .Struct,
+        'u' => .Union,
+        _ => .Enum,
+    }
+    let notes = NameNotes { of_encoding: false }
+    let name = itanium_name(mut p, mut notes)?
+    p.s.add(.Tagged { keyword, name })?
+}
+
+/// Reads a function type with its qualifiers and its exception specification.
+priv fn itanium_function(mut p: Itanium) -> NodeId fails { Refused } {
+    let qualifiers = itanium_qualifiers(mut p)
+    let exceptions: Exceptions = .Unknown
+    if p.s.eat_all(b"Do") {
+        exceptions = .None
+    } else if p.s.eat_all(b"DO") {
+        let condition = itanium_expression(mut p)?
+        p.s.expect('E')?
+        exceptions = .NoneIf(condition)
+    } else if p.s.eat_all(b"Dw") {
+        exceptions = .Only(itanium_types(mut p)?)
+    }
+    // A function that is safe in a transaction looks like any other.
+    let _ = p.s.eat_all(b"Dx")
+    p.s.expect('F')?
+    // A `Y` says that the function has the calling convention of C.
+    let _ = p.s.eat('Y')
+    let result = itanium_type(mut p)?
+    let object: ObjectSort = .Any
+    let mark = p.s.start()
+    while !p.s.eat('E') {
+        if p.s.eat('v') { continue }
+        if p.s.eat_all(b"RE") {
+            object = .Lvalue
+            break
+        }
+        if p.s.eat_all(b"OE") {
+            object = .Rvalue
+            break
+        }
+        let parameter = itanium_type(mut p)?
+        p.s.push(parameter)
+    }
+    let parameters = p.s.finish(mark)?
+    p.s.add(.Function(Signature { result: .Some(result), parameters, qualifiers, object, exceptions }))?
+}
+
+/// Reads types up to an `E`.
+priv fn itanium_types(mut p: Itanium) -> List fails { Refused } {
+    let mark = p.s.start()
+    while !p.s.eat('E') {
+        let of = itanium_type(mut p)?
+        p.s.push(of)
+    }
+    p.s.finish(mark)?
+}
+
+/// Reads a number as it stands, or an expression.
+priv fn itanium_size(mut p: Itanium) -> NodeId fails { Refused } {
+    if is_digit(p.s.peek()) {
+        let digits = p.s.digits()
+        return p.s.add(.Integer { of: .None, digits, negative: false })?
+    }
+    itanium_expression(mut p)?
+}
+
+priv fn itanium_array(mut p: Itanium) -> NodeId fails { Refused } {
+    p.s.expect('A')?
+    let size: Option<NodeId> = .None
+    if !p.s.eat('_') {
+        size = .Some(itanium_size(mut p)?)
+        p.s.expect('_')?
+    }
+    let of = itanium_type(mut p)?
+    p.s.add(.Array { of, size })?
+}
+
+priv fn itanium_vector(mut p: Itanium) -> NodeId fails { Refused } {
+    if !p.s.eat_all(b"Dv") { fail Refused {} }
+    let size: Option<NodeId> = .None
+    if !p.s.eat('_') {
+        size = .Some(itanium_size(mut p)?)
+        p.s.expect('_')?
+        if p.s.eat('p') { return p.s.add(.PixelVector(size ?? NodeId { index: 0 }))? }
+    }
+    let of = itanium_type(mut p)?
+    p.s.add(.Vector { of, size })?
+}
+
+/// Reads the built-in types that have a size or a precision in their code, and constrained
+/// placeholders.
+priv fn itanium_sized(mut p: Itanium) -> NodeId fails { Refused } {
+    p.s.expect('D')?
+    match p.s.next()? {
+        'F' => {
+            if p.s.eat_all(b"16b") { return p.s.add(.Builtin(.BrainFloat))? }
+            let bits = p.s.digits()
+            if bits.is_empty() { fail Refused {} }
+            let extended = p.s.eat('x')
+            if !extended { p.s.expect('_')? }
+            p.s.add(.FloatOf { bits, extended })?
+        },
+        'B' => itanium_bit_int(mut p, true)?,
+        'U' => itanium_bit_int(mut p, false)?,
+        'k' => itanium_placeholder(mut p, false)?,
+        'K' => itanium_placeholder(mut p, true)?,
+        'S' => {
+            if !p.s.eat('D') { fail Refused {} }
+            itanium_fixed_point(mut p, "_Sat ")?
+        },
+        'A' | 'R' => {
+            p.s.at -= 1
+            itanium_fixed_point(mut p, "")?
+        },
+        _ => fail Refused {},
+    }
+}
+
+priv fn itanium_bit_int(mut p: Itanium, signed: bool) -> NodeId fails { Refused } {
+    let size = itanium_size(mut p)?
+    p.s.expect('_')?
+    p.s.add(.BitInt { signed, size })?
+}
+
+priv fn itanium_placeholder(mut p: Itanium, exact: bool) -> NodeId fails { Refused } {
+    let notes = NameNotes { of_encoding: false }
+    let concept = itanium_name(mut p, mut notes)?
+    p.s.add(.Placeholder { concept, exact })?
+}
+
+/// Reads one of the fixed point types of Embedded C, such as `short _Accum`.
+priv fn itanium_fixed_point(mut p: Itanium, saturation: str) -> NodeId fails { Refused } {
+    let kind = match p.s.next()? {
+        'A' => " _Accum",
+        'R' => " _Fract",
+        _ => fail Refused {},
+    }
+    let size = match p.s.next()? {
+        's' => "short",
+        't' => "unsigned short",
+        'i' => "",
+        'j' => "unsigned",
+        'l' => "long",
+        'm' => "unsigned long",
+        _ => fail Refused {},
+    }
+    p.s.tree.add_name("$saturation$size$kind".trim())?
+}
+
+priv fn itanium_decltype(mut p: Itanium) -> NodeId fails { Refused } {
+    p.s.at += 2
+    let value = itanium_expression(mut p)?
+    p.s.expect('E')?
+    p.s.add(.Decltype(value))?
+}

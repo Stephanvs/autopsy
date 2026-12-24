@@ -1,0 +1,361 @@
+namespace autopsy.demangle
+
+/// Reads the name of a function, a variable or a type, with its scopes.
+priv fn itanium_name(mut p: Itanium, mut notes: NameNotes) -> NodeId fails { Refused } {
+    match p.s.peek() {
+        'N' => itanium_nested(mut p, mut notes)?,
+        'Z' => itanium_local(mut p, mut notes)?,
+        _ => {
+            let (name, repeated) = itanium_unscoped(mut p, mut notes, true)?
+            if p.s.peek() != 'I' {
+                if repeated { fail Refused {} }
+                return name
+            }
+            if !repeated { p.parts.push(name) }
+            itanium_with_arguments(mut p, name, mut notes)?
+        },
+    }
+}
+
+/// Reads the arguments behind a name.
+priv fn itanium_with_arguments(mut p: Itanium, name: NodeId, mut notes: NameNotes) -> NodeId fails { Refused } {
+    let arguments = itanium_arguments(mut p, notes.of_encoding)?
+    notes.ends_with_arguments = true
+    p.s.add(.Template { name, arguments })?
+}
+
+/// Reads a name without a scope, or with the scope `std`. The second result says that the name is a
+/// repeated part.
+priv fn itanium_unscoped(mut p: Itanium, mut notes: NameNotes, may_repeat: bool) -> (NodeId, bool) fails { Refused } {
+    let scope: Option<NodeId> = .None
+    if p.s.eat_all(b"St") { scope = .Some(p.s.tree.add_name(b"std")?) }
+    let module: Option<NodeId> = .None
+    if p.s.peek() == 'S' {
+        let part = itanium_part(mut p)?
+        if p.s.tree.at(part) is .Module { .. } {
+            module = .Some(part)
+        } else {
+            if scope.is_some() || !may_repeat { fail Refused {} }
+            return (part, true)
+        }
+    }
+    (itanium_unqualified(mut p, mut notes, scope, module)?, false)
+}
+
+/// Reads a name inside other names, such as `N3foo3barE`.
+priv fn itanium_nested(mut p: Itanium, mut notes: NameNotes) -> NodeId fails { Refused } {
+    p.s.expect('N')?
+    if p.s.eat('H') {
+        notes.takes_object = true
+    } else {
+        notes.qualifiers = itanium_qualifiers(mut p)
+        notes.object = itanium_object_sort(mut p)
+    }
+    let so_far: Option<NodeId> = .None
+    while !p.s.eat('E') {
+        notes.ends_with_arguments = false
+        let next = p.s.peek_at(1)
+        let whole = match p.s.peek() {
+            'T' => {
+                if so_far.is_some() { fail Refused {} }
+                itanium_template_parameter(mut p)?
+            },
+            'I' => {
+                let .Some(name) = so_far else { fail Refused {} }
+                // Two sets of arguments need a name between them.
+                if p.s.tree.at(name) is .Template { .. } { fail Refused {} }
+                itanium_with_arguments(mut p, name, mut notes)?
+            },
+            'D' if next == 't' || next == 'T' => {
+                if so_far.is_some() { fail Refused {} }
+                itanium_decltype(mut p)?
+            },
+            _ => {
+                let module: Option<NodeId> = .None
+                if p.s.peek() == 'S' {
+                    let part = if p.s.eat_all(b"St") { p.s.tree.add_name(b"std")? } else { itanium_part(mut p)? }
+                    if p.s.tree.at(part) is .Module { .. } {
+                        module = .Some(part)
+                    } else {
+                        if so_far.is_some() { fail Refused {} }
+                        so_far = .Some(part)
+                        continue
+                    }
+                }
+                itanium_unqualified(mut p, mut notes, so_far, module)?
+            },
+        }
+        so_far = .Some(whole)
+        p.parts.push(whole)
+        let _ = p.s.eat('M')
+    }
+    let .Some(name) = so_far else { fail Refused {} }
+    // The whole name is no part of its own. A type adds itself again.
+    if (try p.parts.pop()).is_err() { fail Refused {} }
+    name
+}
+
+/// Reads something that a function declares.
+priv fn itanium_local(mut p: Itanium, mut notes: NameNotes) -> NodeId fails { Refused } {
+    p.s.expect('Z')?
+    let function = itanium_encoding(mut p, true)?
+    p.s.expect('E')?
+    if p.s.eat('s') {
+        itanium_discriminator(mut p)
+        let entity = p.s.tree.add_name(b"string literal")?
+        return p.s.add(.Local { function, entity })?
+    }
+    let in_default_value = p.s.eat('d')
+    if in_default_value {
+        // The number of the parameter that has the default value.
+        let _ = p.s.digits()
+        p.s.expect('_')?
+    }
+    // The template parameters of the entity are unrelated to those outside. The parameters of an
+    // encoding come later and name the ones of its own entity, so those stay.
+    let outer = std.mem.replace(mut p.templates, [])
+    let entity = itanium_name(mut p, mut notes)?
+    if !notes.of_encoding { p.templates = move outer }
+    if !in_default_value { itanium_discriminator(mut p) }
+    p.s.add(.Local { function, entity })?
+}
+
+/// Skips the number that tells entities with the same name in one function apart.
+priv fn itanium_discriminator(mut p: Itanium) {
+    let start = p.s.at
+    if p.s.eat('_') {
+        if p.s.eat('_') {
+            let _ = p.s.digits()
+            if !p.s.eat('_') { p.s.at = start }
+        } else if is_digit(p.s.peek()) {
+            p.s.at += 1
+        } else {
+            p.s.at = start
+        }
+    } else if is_digit(p.s.peek()) {
+        let _ = p.s.digits()
+        if !p.s.at_end() { p.s.at = start }
+    }
+}
+
+/// Reads the last part of a name, and puts it into its scope and its module.
+priv fn itanium_unqualified(mut p: Itanium, mut notes: NameNotes, scope: Option<NodeId>, outer_module: Option<NodeId>) -> NodeId fails { Refused } {
+    let module = itanium_module(mut p, outer_module)?
+    let is_friend = scope.is_some() && p.s.eat('F')
+    let _ = p.s.eat('L')
+    let c = p.s.peek()
+    let name = if c == 'U' {
+        itanium_unnamed(mut p, notes.of_encoding)?
+    } else if c >= '1' && c <= '9' {
+        itanium_source_name(mut p)?
+    } else if p.s.eat_all(b"DC") {
+        itanium_bindings(mut p)?
+    } else if c == 'C' || c == 'D' {
+        let .Some(class) = scope else { fail Refused {} }
+        itanium_constructor(mut p, mut notes, class)?
+    } else {
+        itanium_operator_name(mut p, mut notes)?
+    }
+    if module is .Some(home) { name = p.s.add(.InModule { name, module: home })? }
+    name = itanium_tags(mut p, name)?
+    let .Some(outside) = scope else { return name }
+    if is_friend { return p.s.add(.Friend { scope: outside, name })? }
+    let around = outside
+    if p.s.tree.at(outside) is .Standard(standard) && p.s.tree.at(name) is .Constructor(_) | .Destructor(_) {
+        around = itanium_in_full(mut p, standard)?
+    }
+    p.s.add(.Nested { scope: around, name })?
+}
+
+/// Reads the name of a module and its partitions, such as `W3fooWP3bar`.
+priv fn itanium_module(mut p: Itanium, outer: Option<NodeId>) -> Option<NodeId> fails { Refused } {
+    let module = outer
+    while p.s.eat('W') {
+        let partition = p.s.eat('P')
+        let name = itanium_source_text(mut p)?
+        let part = p.s.add(.Module { parent: module, name, partition })?
+        p.parts.push(part)
+        module = .Some(part)
+    }
+    module
+}
+
+priv fn itanium_bindings(mut p: Itanium) -> NodeId fails { Refused } {
+    let mark = p.s.start()
+    loop {
+        let name = itanium_source_name(mut p)?
+        p.s.push(name)
+        if p.s.eat('E') { break }
+    }
+    let names = p.s.finish(mark)?
+    p.s.add(.Bindings(names))?
+}
+
+/// Reads the length of a name and the name.
+priv fn itanium_source_text(mut p: Itanium) -> Text fails { Refused } {
+    let length = p.s.number()?
+    if length == 0 { fail Refused {} }
+    p.s.take(length)?
+}
+
+priv fn itanium_source_name(mut p: Itanium) -> NodeId fails { Refused } {
+    let text = itanium_source_text(mut p)?
+    if p.s.tree.bytes(text).starts_with(b"_GLOBAL__N") { return p.s.tree.add_name(b"(anonymous namespace)")? }
+    p.s.add(.Name(text))?
+}
+
+/// Reads the ABI tags behind a name.
+priv fn itanium_tags(mut p: Itanium, name: NodeId) -> NodeId fails { Refused } {
+    let tagged = name
+    while p.s.eat('B') {
+        let tag = itanium_source_text(mut p)?
+        tagged = p.s.add(.AbiTag { name: tagged, tag })?
+    }
+    tagged
+}
+
+priv fn itanium_constructor(mut p: Itanium, mut notes: NameNotes, class: NodeId) -> NodeId fails { Refused } {
+    let name = itanium_class_name(mut p, class)?
+    if p.s.eat('C') {
+        let inherits = p.s.eat('I')
+        let variant = p.s.next()?
+        if variant < '1' || variant > '5' { fail Refused {} }
+        if inherits {
+            // The base class whose constructor this one passes its arguments to.
+            let base = NameNotes { of_encoding: notes.of_encoding }
+            let _ = itanium_name(mut p, mut base)?
+        }
+        notes.no_result = true
+        return p.s.add(.Constructor(name))?
+    }
+    p.s.expect('D')?
+    let variant = p.s.next()?
+    if variant > '5' || variant < '0' || variant == '3' { fail Refused {} }
+    notes.no_result = true
+    p.s.add(.Destructor(name))?
+}
+
+/// The name of a class without scopes and template arguments, which its constructors have.
+priv fn itanium_class_name(mut p: Itanium, class: NodeId) -> NodeId fails { Refused } {
+    let at = class
+    loop {
+        match p.s.tree.at(at) {
+            .Nested { name, .. } | .Template { name, .. } | .AbiTag { name, .. } | .InModule { name, .. } | .Friend { name, .. } => at = name,
+            .Local { entity, .. } => at = entity,
+            .Standard(name) => return itanium_standard_class(mut p, name)?,
+            _ => return at,
+        }
+    }
+}
+
+priv fn itanium_standard_class(mut p: Itanium, name: StandardName) -> NodeId fails { Refused } {
+    let class = match name {
+        .Allocator => "allocator",
+        .BasicString | .String => "basic_string",
+        .InputStream => "basic_istream",
+        .OutputStream => "basic_ostream",
+        .InputOutputStream => "basic_iostream",
+    }
+    p.s.tree.add_name(class)?
+}
+
+/// Spells out a class that has an abbreviation, as in `std::basic_istream<char, ...>`.
+priv fn itanium_in_full(mut p: Itanium, standard: StandardName) -> NodeId fails { Refused } {
+    let scope = p.s.tree.add_name(b"std")?
+    let class = itanium_standard_class(mut p, standard)?
+    let name = p.s.add(.Nested { scope, name: class })?
+    if standard is .Allocator | .BasicString { return name }
+    let char_type = p.s.add(.Builtin(.Char))?
+    let mark = p.s.start()
+    p.s.push(char_type)
+    let traits = itanium_of_char(mut p, scope, char_type, "char_traits")?
+    p.s.push(traits)
+    if standard is .String {
+        let allocator = itanium_of_char(mut p, scope, char_type, "allocator")?
+        p.s.push(allocator)
+    }
+    let arguments = p.s.finish(mark)?
+    p.s.add(.Template { name, arguments })?
+}
+
+/// `std::class<char>`
+priv fn itanium_of_char(mut p: Itanium, scope: NodeId, char_type: NodeId, class: str) -> NodeId fails { Refused } {
+    let own = p.s.tree.add_name(class)?
+    let name = p.s.add(.Nested { scope, name: own })?
+    let mark = p.s.start()
+    p.s.push(char_type)
+    let arguments = p.s.finish(mark)?
+    p.s.add(.Template { name, arguments })?
+}
+
+/// Reads a lambda, a block or a type without a name.
+priv fn itanium_unnamed(mut p: Itanium, of_encoding: bool) -> NodeId fails { Refused } {
+    // Template parameters from here on belong to the innermost arguments, not to outer ones.
+    if of_encoding { p.templates.clear() }
+    if p.s.eat_all(b"Ut") {
+        let number = p.s.digits()
+        p.s.expect('_')?
+        return p.s.add(.Unnamed(number))?
+    }
+    if p.s.eat_all(b"Ub") {
+        let _ = p.s.digits()
+        p.s.expect('_')?
+        return p.s.tree.add_name(b"'block-literal'")?
+    }
+    if !p.s.eat_all(b"Ul") { fail Refused {} }
+    let levels = p.templates.len()
+    let outer = std.mem.replace(mut p.lambda_level, .Some(levels))
+    p.templates.push([])
+    let mark = p.s.start()
+    while itanium_starts_declaration(p) {
+        let parameter = itanium_declaration(mut p, true)?
+        p.s.push(parameter)
+    }
+    if p.s.members(mark) == 0 { p.templates.truncate(levels) }
+    let templates = p.s.finish(mark)?
+    let constraint: Option<NodeId> = .None
+    if p.s.eat('Q') { constraint = .Some(itanium_constraint(mut p)?) }
+    if !p.s.eat('v') {
+        loop {
+            let parameter = itanium_type(mut p)?
+            p.s.push(parameter)
+            if p.s.peek() == 'E' || p.s.peek() == 'Q' { break }
+        }
+    }
+    let parameters = p.s.finish(mark)?
+    let condition: Option<NodeId> = .None
+    if p.s.eat('Q') { condition = .Some(itanium_constraint(mut p)?) }
+    p.s.expect('E')?
+    let number = p.s.digits()
+    p.s.expect('_')?
+    p.templates.truncate(levels)
+    p.lambda_level = outer
+    p.s.add(.Lambda { parameters, templates, constraint, condition, number })?
+}
+
+/// Reads `operator+` and the like, a conversion, or a literal operator.
+priv fn itanium_operator_name(mut p: Itanium, mut notes: NameNotes) -> NodeId fails { Refused } {
+    if p.s.eat_all(b"cv") {
+        let takes_arguments = std.mem.replace(mut p.takes_arguments, false)
+        let looks_ahead = std.mem.replace(mut p.looks_ahead, p.looks_ahead || notes.of_encoding)
+        let to = itanium_type(mut p)?
+        p.takes_arguments = takes_arguments
+        p.looks_ahead = looks_ahead
+        notes.no_result = true
+        return p.s.add(.Conversion(to))?
+    }
+    if p.s.eat_all(b"li") {
+        let name = itanium_source_name(mut p)?
+        return p.s.add(.LiteralOperator(name))?
+    }
+    if p.s.peek() == 'v' && is_digit(p.s.peek_at(1)) {
+        // An operator that only some compilers have. The digit counts its operands.
+        p.s.at += 2
+        let name = itanium_source_name(mut p)?
+        return p.s.add(.Conversion(name))?
+    }
+    let .Some(row) = itanium_operator(p.s) else { fail Refused {} }
+    if !row.names_function { fail Refused {} }
+    p.s.at += 2
+    p.s.add(.OperatorName(row.operator))?
+}

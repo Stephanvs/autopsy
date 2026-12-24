@@ -1,0 +1,323 @@
+namespace autopsy.demangle
+
+/// How tightly the parts of an expression bind, from the tightest.
+priv const PRIMARY: u8 = 0
+priv const POSTFIX: u8 = 1
+priv const UNARY: u8 = 2
+priv const CAST: u8 = 3
+priv const OR_OR: u8 = 15
+priv const CONDITIONAL: u8 = 16
+priv const ASSIGNMENT: u8 = 17
+/// Looser than every operator.
+priv const LOOSEST: u8 = 19
+
+priv fn binary_precedence(o: Operator) -> u8 {
+    match o {
+        .DotStar | .ArrowStar => 4,
+        .Star | .Remainder => 5,
+        .Plus | .Minus => 6,
+        .ShiftLeft | .ShiftRight => 7,
+        .Order => 8,
+        .Less | .Greater | .LessEqual | .GreaterEqual => 9,
+        .Equal | .NotEqual => 10,
+        .And => 11,
+        .Xor => 12,
+        .Or => 13,
+        .AndAnd => 14,
+        .OrOr => OR_OR,
+        .Comma => 18,
+        .Dot | .Arrow => POSTFIX,
+        // A division gets more brackets than it needs, because that is how LLVM writes it.
+        .Divide => ASSIGNMENT,
+        _ => ASSIGNMENT,
+    }
+}
+
+priv fn precedence(t: Tree, id: NodeId) -> u8 {
+    match t.at(id) {
+        .Binary { operator, .. } | .MemberAccess { operator, .. } => binary_precedence(operator),
+        .Prefix { .. } | .New { .. } | .Delete { .. } => UNARY,
+        .Postfix { .. } | .Subscript { .. } | .Call { .. } | .Cast { .. } => POSTFIX,
+        .Enclosed { operator, .. } => if operator is .TypeId { POSTFIX } else { UNARY },
+        .Conditional { .. } => CONDITIONAL,
+        .Convert { .. } => CAST,
+        _ => PRIMARY,
+    }
+}
+
+/// Writes an operand, with brackets around it when it binds less tightly than `level` asks for.
+priv fn write_operand(t: Tree, mut w: Writer, id: NodeId, level: u8, same_level: bool) {
+    let own = precedence(t, id)
+    if own > level || (own == level && !same_level) {
+        write_enclosed(t, mut w, id)
+    } else {
+        write(t, mut w, id)
+    }
+}
+
+priv fn write_spaced(mut w: Writer, operator: Operator) {
+    if operator != .Comma { put(mut w, b" ") }
+    put(mut w, operator.label())
+    put(mut w, b" ")
+}
+
+priv fn write_braces(t: Tree, mut w: Writer, list: List) {
+    put(mut w, b"{")
+    write_list(t, mut w, list)
+    put(mut w, b"}")
+}
+
+priv fn write_call(t: Tree, mut w: Writer, list: List) {
+    open(mut w)
+    write_list(t, mut w, list)
+    close(mut w)
+}
+
+/// Writes the parts of an expression in a template argument or in a `decltype`.
+priv fn write_expression(t: Tree, mut w: Writer, id: NodeId) {
+    match t.at(id) {
+        .Binary { operator, left: a, right: b } => {
+            let guarded = w.brackets == 0 && operator is .Greater | .ShiftRight
+            if guarded { open(mut w) }
+            let level = binary_precedence(operator)
+            // An assignment groups from the right.
+            let assigns = level == ASSIGNMENT
+            write_operand(t, mut w, a, if assigns { OR_OR } else { level }, !assigns)
+            write_spaced(mut w, operator)
+            write_operand(t, mut w, b, level, assigns)
+            if guarded { close(mut w) }
+        },
+        .Prefix { operator, operand } => {
+            put(mut w, operator.label())
+            if operator is .Await { put(mut w, b" ") }
+            write_operand(t, mut w, operand, UNARY, false)
+        },
+        .Postfix { operator, operand } => {
+            write_operand(t, mut w, operand, POSTFIX, true)
+            put(mut w, operator.label())
+        },
+        .Subscript { base, index } => {
+            write_operand(t, mut w, base, POSTFIX, false)
+            put(mut w, b"[")
+            write(t, mut w, index)
+            put(mut w, b"]")
+        },
+        .MemberAccess { operator, base, member } => {
+            let level = binary_precedence(operator)
+            write_operand(t, mut w, base, level, true)
+            put(mut w, operator.label())
+            write_operand(t, mut w, member, level, false)
+        },
+        .Conditional { condition, then, other } => {
+            write_operand(t, mut w, condition, CONDITIONAL, false)
+            put(mut w, b" ? ")
+            write(t, mut w, then)
+            put(mut w, b" : ")
+            write_operand(t, mut w, other, ASSIGNMENT, true)
+        },
+        .Call { callee, arguments, enclosed } => {
+            if enclosed { write_enclosed(t, mut w, callee) } else { write(t, mut w, callee) }
+            write_call(t, mut w, arguments)
+        },
+        .Convert { to, values } => {
+            write_enclosed(t, mut w, to)
+            write_call(t, mut w, values)
+        },
+        .Cast { operator, to, value } => {
+            put(mut w, operator.label())
+            let brackets = std.mem.replace(mut w.brackets, 0)
+            let outer = std.mem.replace(mut w.in_arguments, true)
+            put(mut w, b"<")
+            write(t, mut w, to)
+            put(mut w, b">")
+            w.brackets = brackets
+            w.in_arguments = outer
+            write_enclosed(t, mut w, value)
+        },
+        .Enclosed { operator, operand } => {
+            put(mut w, operator.label())
+            put(mut w, b" ")
+            write_enclosed(t, mut w, operand)
+        },
+        .CountOf(pack) => {
+            put(mut w, b"sizeof...")
+            write_enclosed(t, mut w, pack)
+        },
+        .New { global, array, placement, of, values } => {
+            if global { put(mut w, b"::") }
+            put(mut w, if array { "new[]" } else { "new" })
+            if placement.count > 0 { write_call(t, mut w, placement) }
+            put(mut w, b" ")
+            write(t, mut w, of)
+            if values.count > 0 { write_call(t, mut w, values) }
+        },
+        .Delete { global, array, operand } => {
+            if global { put(mut w, b"::") }
+            put(mut w, if array { "delete[] " } else { "delete " })
+            write(t, mut w, operand)
+        },
+        .Fold { operator, left: from_left, pack, start } => write_fold(t, mut w, operator, from_left, pack, start),
+        .Throw(value) => {
+            put(mut w, b"throw")
+            if value is .Some(thrown) {
+                put(mut w, b" ")
+                write(t, mut w, thrown)
+            }
+        },
+        .Braces { of, values } => {
+            if of is .Some(kind) { write(t, mut w, kind) }
+            write_braces(t, mut w, values)
+        },
+        .Designated { index, at, value } => {
+            put(mut w, if index { "[" } else { "." })
+            write(t, mut w, at)
+            if index { put(mut w, b"]") }
+            write_designated(t, mut w, value)
+        },
+        .DesignatedRange { first, last: end, value } => {
+            put(mut w, b"[")
+            write(t, mut w, first)
+            put(mut w, b" ... ")
+            write(t, mut w, end)
+            put(mut w, b"]")
+            write_designated(t, mut w, value)
+        },
+        .Subobject { of, value, offset } => {
+            write(t, mut w, value)
+            put(mut w, b".<")
+            write(t, mut w, of)
+            put(mut w, b" at offset ")
+            write_signed(t, mut w, offset)
+            put(mut w, b">")
+        },
+        .Parameter(number) => {
+            put(mut w, b"fp")
+            put(mut w, t.bytes(number))
+        },
+        .This => put(mut w, b"this"),
+        .LambdaValue(lambda) => {
+            put(mut w, b"[]")
+            write_lambda_signature(t, mut w, lambda)
+            put(mut w, b"{...}")
+        },
+        .StringOf(of) => {
+            put(mut w, b"\"<")
+            write(t, mut w, of)
+            put(mut w, b">\"")
+        },
+        .Integer { of, digits, negative } => write_integer(t, mut w, of, digits, negative),
+        .FloatBits { of, digits } => write_float(t, mut w, of, digits),
+        .Boolean(value) => put(mut w, if value { "true" } else { "false" }),
+        .NullPointer => put(mut w, b"nullptr"),
+        .AddressOf { object, reference } => {
+            if !reference { put(mut w, b"&") }
+            write(t, mut w, object)
+        },
+        .Parts(values) => write_braces(t, mut w, values),
+        .Requires { parameters, conditions } => {
+            put(mut w, b"requires")
+            if parameters.count > 0 {
+                put(mut w, b" ")
+                write_call(t, mut w, parameters)
+            }
+            put(mut w, b" {")
+            for condition in t.list(conditions) { write(t, mut w, condition) }
+            put(mut w, b" }")
+        },
+        .ValueCondition { value, safe, constraint } => {
+            let braced = safe || constraint.is_some()
+            put(mut w, if braced { " {" } else { " " })
+            write(t, mut w, value)
+            if braced { put(mut w, b"}") }
+            if safe { put(mut w, b" noexcept") }
+            if constraint is .Some(concept) {
+                put(mut w, b" -> ")
+                write(t, mut w, concept)
+            }
+            put(mut w, b";")
+        },
+        .TypeCondition(of) => {
+            put(mut w, b" typename ")
+            write(t, mut w, of)
+            put(mut w, b";")
+        },
+        .NestedCondition(condition) => {
+            put(mut w, b" requires ")
+            write(t, mut w, condition)
+            put(mut w, b";")
+        },
+        _ => write_rust(t, mut w, id),
+    }
+}
+
+/// Writes `(start + ... + pack)` or `(pack + ... + start)`, where one side can be missing.
+priv fn write_fold(t: Tree, mut w: Writer, operator: Operator, from_left: bool, pack: NodeId, start: Option<NodeId>) {
+    open(mut w)
+    if from_left {
+        if start is .Some(value) {
+            write_operand(t, mut w, value, CAST, true)
+            write_fold_operator(mut w, operator)
+        }
+    } else {
+        write_enclosed(t, mut w, pack)
+        write_fold_operator(mut w, operator)
+    }
+    put(mut w, b"...")
+    if from_left {
+        write_fold_operator(mut w, operator)
+        write_enclosed(t, mut w, pack)
+    } else if start is .Some(value) {
+        write_fold_operator(mut w, operator)
+        write_operand(t, mut w, value, CAST, true)
+    }
+    close(mut w)
+}
+
+priv fn write_fold_operator(mut w: Writer, operator: Operator) {
+    put(mut w, b" ")
+    put(mut w, operator.label())
+    put(mut w, b" ")
+}
+
+/// Designators can follow each other, as in `.a[3] = value`.
+priv fn write_designated(t: Tree, mut w: Writer, value: NodeId) {
+    if !(t.at(value) is .Designated { .. } | .DesignatedRange { .. }) { put(mut w, b" = ") }
+    write(t, mut w, value)
+}
+
+/// Writes a number that the name spells with an `n` for a minus sign.
+priv fn write_signed(t: Tree, mut w: Writer, number: Text) {
+    let digits = t.bytes(number)
+    if digits.is_empty() {
+        put(mut w, b"0")
+    } else if digits[0] == 'n' {
+        put(mut w, b"-")
+        put(mut w, digits[1..])
+    } else {
+        put(mut w, digits)
+    }
+}
+
+/// The letters behind a number of this type, or `None` when C++ has none for the type.
+priv fn number_suffix(b: Builtin) -> Option<str> {
+    match b {
+        .Int => .Some(""),
+        .UnsignedInt => .Some("u"),
+        .Long => .Some("l"),
+        .UnsignedLong => .Some("ul"),
+        .LongLong => .Some("ll"),
+        .UnsignedLongLong => .Some("ull"),
+        _ => .None,
+    }
+}
+
+priv fn write_integer(t: Tree, mut w: Writer, of: Option<NodeId>, digits: Text, negative: bool) {
+    let suffix: Option<str> = .None
+    if of is .Some(kind) {
+        if t.at(kind) is .Builtin(builtin) { suffix = number_suffix(builtin) }
+        if suffix is .None { write_enclosed(t, mut w, kind) }
+    }
+    if negative { put(mut w, b"-") }
+    put(mut w, t.bytes(digits))
+    if suffix is .Some(letters) { put(mut w, letters) }
+}
