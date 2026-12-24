@@ -7,6 +7,7 @@ Gutted reads these files when it opens a program. They say how to decode the ins
 | [`Processors/`](Processors) | The processor definitions of Ghidra |
 | [`languages.tsv`](languages.tsv) | The id of every language, and the file that describes it |
 | [`machines.tsv`](machines.tsv) | The language for each machine number that a file can have |
+| [`functions.tsv`](functions.tsv) | Functions of well-known libraries: whether they return, and which of their arguments are functions |
 
 ## Where the definitions come from
 
@@ -21,7 +22,11 @@ Gutted reads these files when it opens a program. They say how to decode the ins
 | `*.opinion` | The languages for the machine numbers in executable files |
 | `patterns/*.xml` | Bytes that functions often start with |
 
-The two tables are made from the `.ldefs` and `.opinion` files, so that opening a program does not have to read all of them. A test checks that they fit.
+`languages.tsv` and `machines.tsv` are made from the `.ldefs` and `.opinion` files, so that opening a program does not have to read all of them. A test checks that they fit.
+
+## Add a function
+
+`functions.tsv` is written by hand, from the documentation of the libraries, and sorted by name. `returns` is `no` for a function that never comes back to its caller. `functions` lists the arguments that are functions, counted from 0. A name behind the number is the name that such a function always has, as `main` is the first argument of `__libc_start_main`.
 
 ## Update the definitions
 

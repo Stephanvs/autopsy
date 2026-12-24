@@ -1,0 +1,108 @@
+namespace gutted.analysis
+
+/// Follows known numbers through each function, and says to which places its instructions refer.
+pub fn constants_pass() -> Pass {
+    Pass { name: "constants", about: "Follow known numbers to the places they mean", strength: .Derived, phase: .Shape, wakes: each_function, run: constants_run }
+}
+
+priv fn constants_run(mut work: Work) {
+    let .Function(entry) = work.unit else { return }
+    if work.knowledge.processor.is_none() { return }
+    let reached = reach(mut work, entry, work.knowledge.default_context(entry)) { mut work, move at, move context => work.decode(at, context) }
+    let body = body_of(mut work, entry, reached, other_functions(reached))
+    let joins = joins_of(reached, body, entry)
+    // The state in which code reaches each place where paths meet. It only ever loses values, so this ends.
+    let known: std.BTreeMap<gutted.model.Address, State> = std.BTreeMap.new()
+    let found: std.BTreeMap<gutted.model.Address, Effects> = std.BTreeMap.new()
+    let waiting: Vec<(gutted.model.Address, State)> = [(entry, entry_state(work.knowledge, entry))]
+    while waiting.try_pop() is .Some(next) {
+        let (at, state) = move next
+        while work.lens.step() {
+            if joins.contains(at) {
+                if known.get_cloned(at) is .Some(before) {
+                    if !meet(mut before, state) { break }
+                    state = before.clone()
+                }
+                known.insert(at, state.clone())
+            }
+            let node = reached.instructions.get_cloned(at) ?? break
+            let effects = run_step(work.knowledge, mut work.lens, mut work.scratch, at, reached.contexts[node.context], mut state) ?? break
+            // A call of the next instruction only finds out where it is.
+            let successors = reached.successors.view_of()[node.first_successor..node.first_successor + node.successor_count]
+            let is_real = !successors.any({ to => effects.callee == .Some(to) })
+            let callee = if effects.callee.is_some() { effects.callee } else { effects.target }
+            if effects.calls && callee is .Some(to) { effects.callbacks = callbacks_of(mut work, state, to) }
+            leave(work.knowledge, mut state, mut effects, is_real)
+            found.insert(at, move effects)
+            let next: Option<gutted.model.Address> = .None
+            for i in node.first_successor..node.first_successor + node.successor_count {
+                let to = reached.successors[i]
+                let is_slot = if reached.instructions.get_cloned(to) is .Some(there) { there.only_in_delay_slot } else { true }
+                if is_slot || !body.contains(to) { continue }
+                if next is .Some(other) { waiting.push((other, state.clone())) }
+                next = .Some(to)
+            }
+            at = next ?? break
+        }
+    }
+    say_references(mut work, found)
+}
+
+priv fn say_references(mut work: Work, found: std.BTreeMap<gutted.model.Address, Effects>) {
+    let counted_on: std.BTreeSet<gutted.model.Address> = std.BTreeSet.new()
+    let taken: std.BTreeSet<gutted.model.Address> = std.BTreeSet.new()
+    found.for_each { _, effects =>
+        for at in effects.counted_on { let _ = counted_on.insert(at) }
+        for at in effects.taken { let _ = taken.insert(at) }
+    }
+    let has_whole_addresses = if work.knowledge.processor is .Some(processor) { processor.alignment() == 1 } else { false }
+    found.for_each { at, effects =>
+        // Processors whose instructions all have the same size build an address in two steps. There, a
+        // number is only one when somebody takes it as it is.
+        let is_complete = has_whole_addresses || effects.counted_on.is_empty() && !counted_on.contains(at)
+        if taken.contains(at) || is_complete {
+            for number in effects.made { say_reference(mut work, at, gutted.model.Address.new(number), .Pointer) }
+        }
+        for one in effects.uses { say_reference(mut work, at, one.to, one.kind) }
+        for (callback, role) in effects.callbacks { say_callback(mut work, callback, role) }
+        if effects.target is .Some(to) { say_reference(mut work, at, to, if effects.calls { .Call } else { .Jump }) }
+    }
+}
+
+priv fn say_reference(mut work: Work, from: gutted.model.Address, to: gutted.model.Address, kind: gutted.model.LinkKind) {
+    if is_place(mut work.lens, to) { work.draft.say(.Link { link: .{ from, to }, kind }) }
+}
+
+/// The instructions that more than one path leads to.
+priv fn joins_of(reached: Reached, body: std.BTreeSet<gutted.model.Address>, entry: gutted.model.Address) -> std.BTreeSet<gutted.model.Address> {
+    let once: std.BTreeSet<gutted.model.Address> = std.BTreeSet.new()
+    let joins: std.BTreeSet<gutted.model.Address> = std.BTreeSet.new()
+    let _ = once.insert(entry)
+    body.for_each { at =>
+        if reached.instructions.get_cloned(at) is .Some(node) {
+            for i in node.first_successor..node.first_successor + node.successor_count {
+                if !once.insert(reached.successors[i]) { let _ = joins.insert(reached.successors[i]) }
+            }
+        }
+    }
+    joins
+}
+
+/// What a call or a return does to the values. A call takes the registers of its arguments, and a return
+/// takes the result.
+priv fn leave(knowledge: Knowledge, mut state: State, mut effects: Effects, is_real_call: bool) {
+    if effects.calls && !is_real_call { return }
+    if knowledge.convention is .Some(known) {
+        let registers: Vec<gutted.pcode.Varnode> = if effects.calls { known.arguments.clone() } else { [] }
+        if effects.returns && known.result is .Some(result) { registers.push(result) }
+        for register in registers {
+            if find_held(state, register.space.index, register.offset, register.size) is .Some(held) && held.known.made_at is .Some(maker) { effects.taken.push(maker) }
+        }
+    }
+    if effects.calls { forget_after_call(knowledge, mut state) }
+}
+
+/// Whether there is anything at `at`, here or in another file.
+priv fn is_place(mut lens: gutted.model.Lens, at: gutted.model.Address) -> bool {
+    at.space == gutted.model.Space.external() || lens.region_at(at).is_some()
+}

@@ -1,0 +1,235 @@
+/// The analyses that Gutted ships, on small pieces of real machine code.
+namespace gutted.analysis
+
+@derive(Copy)
+priv struct Shipped {}
+
+impl Roster for Shipped {
+    fn passes() -> Vec<Pass> { [known_pass(), thunks_pass(), flow_pass(), constants_pass()] }
+}
+
+layer Files: gutted.model.Library needs { std.sys.Fs } {
+    fn read(name: str) -> Option<Vec<u8>> { (try std.sys.Fs.read("library/$name")).ok() }
+}
+
+priv const START: u64 = 0x1000
+
+/// A program with code at 0x1000, as a loader would describe it.
+priv struct Subject { program: gutted.model.Program, engine: Engine, file_size: u64 }
+
+priv fn subject(code: Vec<u8>) -> Subject {
+    let engine = Engine.new<Shipped>()
+    let authors = engine.authors()
+    authors.push(("file", .Loaded))
+    authors.push(("person", .Stated))
+    Subject { file_size: code.len(), program: gutted.model.Program.new(code.clone(), move authors), engine: move engine }
+}
+
+/// The bytes in hexadecimal, where spaces do not count.
+priv fn code_of(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let _ = (try out.push_hex_decoded(text.replace(" ", ""))).is_ok()
+    out
+}
+
+/// Everything that the file says: one region with all bytes, and functions with their names.
+priv fn describe_file(mut s: Subject, functions: [(u64, str)]) {
+    let draft = gutted.model.Draft.new()
+    draft.say(.Region { at: at(START), mapped: .{ name: "code", size: s.file_size, access: .{ execute: true }, file_offset: 0, file_size: s.file_size } })
+    for (offset, name) in functions {
+        draft.say(.Function(at(offset)))
+        if !name.is_empty() { draft.say(.Name { at: at(offset), name: .{ text: name.clone(), role: .Function } }) }
+    }
+    tell_subject(mut s, "file", move draft)
+}
+
+priv fn tell_subject(mut s: Subject, author: str, move draft: gutted.model.Draft) {
+    let .Some(by) = s.program.layer_of(author) else { return }
+    s.engine.notice(s.program.absorb(by, .Whole, move draft))
+}
+
+priv fn knowledge_of(language: str) -> Knowledge needs { gutted.model.Library } {
+    let processor = gutted.library.open_processor(language) catch { _ => return Knowledge.none() }
+    let convention = gutted.library.open_convention(processor, gutted.library.usual_compiler(.Elf, language))
+    Knowledge { processor: .Some(move processor), convention, functions: gutted.library.open_functions() }
+}
+
+/// What the analyses say, as text: functions, how they end, code, references and problems.
+priv fn findings(s: Subject) -> str {
+    let out: Vec<str> = []
+    for author in s.engine.authors() {
+        let .Some(by) = s.program.layer_of(author.0) else { continue }
+        let facts = s.program.layer(by).facts
+        facts.functions.for_each { place, unit, _ => if unit is .Function(claimant) && claimant != place { out.push("function ${short(place)}") } }
+        facts.names.for_each { place, _, name => out.push("name ${short(place)} ${name.text}") }
+        facts.returns.for_each { place, _, returns => if !returns { out.push("endless ${short(place)}") } }
+        facts.thunks.for_each { place, _, to => out.push("stub ${short(place)} ${short(to)}") }
+        facts.bodies.for_each { part, _, size => out.push("body ${short(part.function)} ${short(part.at)}+$size") }
+        facts.links.for_each { link, _, kind => out.push("${link_text(kind)} ${short(link.from)} ${short(link.to)}") }
+        facts.problems.for_each { item, _, problem => out.push("problem ${short(item.at)} ${problem.cause.name()}: ${problem.subject}") }
+    }
+    out.sort()
+    out.dedup()
+    std.text.join(out, "\n")
+}
+
+priv fn short(place: gutted.model.Address) -> str { "$place".replace("0x", "") }
+
+priv fn link_text(kind: gutted.model.LinkKind) -> str {
+    match kind {
+        .Call => "call",
+        .Jump => "jump",
+        .Read => "read",
+        .Write => "write",
+        .Pointer => "point",
+    }
+}
+
+/// Analyzes code whose functions the file names.
+priv fn found(
+    language: str, code: str, functions: [(u64, str)],
+) -> str needs { gutted.model.Library, std.tasks.Tasks } {
+    let s = subject(code_of(code))
+    describe_file(mut s, functions)
+    provide { Monitor.Silent } { let _ = s.engine.run<Shipped>(mut s.program, knowledge_of(language)) }
+    findings(s)
+}
+
+bundle Real = { std.sys.SystemFs, std.tasks.PoolTasks }
+
+priv const X64: str = "x86:LE:64:default"
+
+test "flow follows jumps and calls, and stops at functions of the file" {
+    provide { Real } { provide { Files } {
+        // test edi,edi; je +5; call 100b; ret; nop; xor eax,eax; ret
+        assert found(X64, "85ff 7405 e802000000 c3 90 31c0 c3", [(0x1000, "")]) == "body 1000 1000+10\nbody 100b 100b+3\ncall 1004 100b\nfunction 100b\njump 1002 1009"
+        // The same code falls into a function that the file knows.
+        assert found(X64, "90 90 c3", [(0x1000, ""), (0x1001, "")]) == "body 1000 1000+1\nbody 1001 1001+2"
+    } }
+}
+
+test "code after a call that never returns is not reached" {
+    provide { Real } { provide { Files } {
+        // call 1006; int3; then exit, which only has a name; and a function that ends in a loop.
+        assert found(X64, "e801000000 cc c3", [(0x1000, ""), (0x1006, "exit")]) == "body 1000 1000+5\nbody 1006 1006+1\ncall 1000 1006\nendless 1000\nendless 1006\nfunction 1006"
+        assert found(X64, "e801000000 c3 ebfe", [(0x1000, "")]) == "body 1000 1000+5\nbody 1006 1006+2\ncall 1000 1006\nendless 1000\nendless 1006\nfunction 1006\njump 1006 1006"
+    } }
+}
+
+test "functions that call each other in a circle return unless every way out is closed" {
+    provide { Real } { provide { Files } {
+        // 1000: test edi,edi; je 100a; call 1010; ret; 100a: ret; 1010: call 1000; ret
+        let open = found(X64, "85ff 7406 e807000000 c3 c3 9090909090 e8ebffffff c3", [(0x1000, "")])
+        assert !open.contains("endless") && open.contains("body 1010 1010+6")
+        // 1000: call 1008; jmp 1000; 1008: call 1000; ret. Neither can come back.
+        let closed = found(X64, "e803000000 ebf9 90 e8f3ffffff c3", [(0x1000, "")])
+        assert closed.contains("endless 1000") && closed.contains("endless 1008")
+    } }
+}
+
+test "a jump out of the function is a call of another one" {
+    provide { Real } { provide { Files } {
+        // 1000: jmp 1004; 1002: ret; 1004: ret. A function begins in between, so 1004 is one too.
+        assert found(X64, "eb02 c3 90 c3", [(0x1000, ""), (0x1002, "")]) == "body 1000 1000+2\nbody 1002 1002+1\nbody 1004 1004+1\nfunction 1004\njump 1000 1004\nstub 1000 1004"
+        // Without that function, the code is one function in two parts.
+        assert found(X64, "eb02 c3 90 c3", [(0x1000, "")]) == "body 1000 1000+2\nbody 1000 1004+1\njump 1000 1004"
+        // A jump back to before the entry leaves as well, and one under a condition does not.
+        assert found(X64, "c3 90 ebfc", [(0x1002, "")]).contains("function 1000")
+        assert !found(X64, "c3 90 74fc c3", [(0x1002, "")]).contains("function 1000")
+    } }
+}
+
+test "overlapping instructions are both there" {
+    provide { Real } { provide { Files } {
+        // jmp 1001, which is the second byte of the jump itself: inc eax; ret
+        assert found(X64, "ebff c0 c3", [(0x1000, "")]) == "body 1000 1000+2\nbody 1000 1001+3\njump 1000 1001"
+        // je 1003, into the number of mov eax,0xc3909090
+        assert found(X64, "7401 b8 909090c3 c3", [(0x1000, "")]).contains("jump 1000 1003")
+    } }
+}
+
+test "bytes that are no instruction are a problem where code runs into them" {
+    provide { Real } { provide { Files } {
+        assert found(X64, "90 06", [(0x1000, "")]) == "body 1000 1000+1\nproblem 1001 no instruction: instruction"
+        // Without bytes, there is nothing wrong with the code there. And the last instruction is cut off.
+        assert found(X64, "90", [(0x1000, "")]) == "body 1000 1000+1"
+        assert found(X64, "90 e800", [(0x1000, "")]) == "body 1000 1000+1\nproblem 1001 no instruction: instruction"
+        assert found(X64, "ffe0", [(0x1000, "")]) == "body 1000 1000+2\nproblem 1000 not supported: computed jump"
+    } }
+}
+
+test "a delay slot belongs to its jump" {
+    provide { Real } { provide { Files } {
+        let mips = "MIPS:BE:32:default"
+        // jr ra; li v0,1. The slot runs before the function returns.
+        assert found(mips, "03e00008 24020001 00000000", [(0x1000, "")]) == "body 1000 1000+8"
+        // b 100c; nop; jr ra; nop, where the jump leads over a word that is no instruction
+        assert found(mips, "10000002 00000000 ffffffff 03e00008 00000000", [(0x1000, "")]) == "body 1000 1000+8\nbody 1000 100c+8\njump 1000 100c"
+        // The file ends before the slot, and the slot holds another jump.
+        assert found(mips, "03e00008", [(0x1000, "")]) == "body 1000 1000+4\nproblem 1000 cut off: delay slot"
+        assert found(mips, "03e00008 03e00008 00000000", [(0x1000, "")]).contains("problem 1000 no instruction: delay slot")
+    } }
+}
+
+test "the context goes along with the flow" {
+    provide { Real } { provide { Files } {
+        // Thumb: it eq; moveq r0,#1; bx lr. Without the context of `it`, the move would not be conditional.
+        let s = subject(code_of("08bf 0120 7047"))
+        describe_file(mut s, [(0x1000, "")])
+        provide { Monitor.Silent } { let _ = s.engine.run<Shipped>(mut s.program, knowledge_of("ARM:LE:32:v8T")) }
+        assert findings(s) == "body 1000 1000+2\nbody 1000 1002+2\nbody 1000 1004+2"
+        let .Some(cover) = s.program.cover_at(at(0x1002)) else { fail NotFound {} }
+        assert cover.value is .Code { context, .. } && !context.is_empty()
+    } }
+}
+
+test "a stub shows where it leads" {
+    provide { Real } { provide { Files } {
+        // jmp [1006], where 1006 holds 100e, which returns. Nothing writes that memory.
+        assert found(X64, "ff2500000000 0e10000000000000 c3", [(0x1000, "")]) == "body 1000 1000+6\nbody 100e 100e+1\nfunction 100e\njump 1000 100e\nread 1000 1006\nstub 1000 100e"
+        // One that leads to a function without an end has none either.
+        assert found(X64, "ff2500000000 0e10000000000000 ebfe", [(0x1000, "")]).contains("endless 1000\nendless 100e")
+    } }
+}
+
+test "known numbers become references" {
+    provide { Real } { provide { Files } {
+        // lea rdi,[1010]; mov eax,[1014]; mov [1018],eax; ret
+        let x64 = found(X64, "488d3d09000000 8b0507000000 890505000000 c3 00000000 00000000", [(0x1000, "")])
+        assert x64.contains("point 1000 1010") && x64.contains("read 1007 1014") && x64.contains("write 100d 1018")
+        // adrp x0,1000; add x0,x0,#0x10; nop; ret. The first half of the address is no reference.
+        let arm = found("AARCH64:LE:64:v8A", "00000090 00400091 1f2003d5 c0035fd6 00000000", [(0x1000, "")])
+        assert arm == "body 1000 1000+16\npoint 1004 1010"
+        // Two ways lead to the read, with different numbers in rax: lea rax,[1020]; je 1010; lea rax,[1028]; mov ecx,[rax]; ret
+        let two = found(X64, "488d0519000000 7407 488d0518000000 8b08 c3 ${"00".repeat(40)}", [(0x1000, "")])
+        assert two.contains("point 1000 1020") && two.contains("point 1009 1028") && !two.contains("read")
+    } }
+}
+
+test "a function that a call hands over is found, and gets its name" {
+    provide { Real } { provide { Files } {
+        // lea rdi,[1010]; call 1011, with a ret at 1010 and at 1011
+        let handed = found(X64, "488d3d09000000 e805000000 f4 909090 c3 c3", [(0x1000, "_start"), (0x1011, "__libc_start_main")])
+        assert handed.contains("function 1010\n") && handed.contains("name 1010 main") && handed.contains("endless 1000")
+        // push 100c; call 100b; on the stack of a 32-bit processor, with a ret at each.
+        let pushed = found("x86:LE:32:default", "680c100000 e801000000 f4 c3 c3", [(0x1000, "_start"), (0x100B, "__libc_start_main")])
+        assert pushed.contains("function 100c\n") && pushed.contains("name 100c main")
+    } }
+}
+
+test "a function with 100,000 blocks is analyzed" {
+    // je to the next instruction, 100,000 times
+    let code: Vec<u8> = []
+    for _ in 0u64..100_000 { code.push_bytes([0x74, 0x00]) }
+    code.push(0xC3)
+    let s = subject(code)
+    describe_file(mut s, [(0x1000, "")])
+    provide { Real } { provide { Files, Monitor.Silent } {
+        assert s.engine.run<Shipped>(mut s.program, knowledge_of(X64)) == .Finished
+    } }
+    let size: u64 = 0
+    let .Some(flow) = s.program.layer_of("flow") else { fail NotFound {} }
+    s.program.layer(flow).facts.bodies.for_each { _, _, count => size += count.to_u64() }
+    assert size == 200_001
+    s.program.for_each_problem { _, _, problem => assert problem.subject.is_empty() }
+}
