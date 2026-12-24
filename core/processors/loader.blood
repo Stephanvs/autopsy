@@ -1,0 +1,551 @@
+namespace autopsy.processors
+
+/// What a symbol of the definition turned out to be. Symbols refer to each other by id, in any
+/// order, so the loader resolves them when it has read all of them.
+@derive(Copy)
+priv enum Symbol {
+    Absent
+    Meaning(Meaning)
+    /// An index into `Loader.operands`.
+    Operand { index: u32 }
+}
+
+/// An operand before its symbol is resolved. One of `symbol` and `formula` is `NONE`.
+@derive(Copy)
+priv struct RawOperand { index: u32, base: u32, offset: u32, min_length: u32, is_code: bool, symbol: u32, formula: u32 }
+
+/// A formula that refers to an operand of a constructor, by the ids in the file.
+@derive(Copy)
+priv struct Link { formula: u32, table: u32, constructor: u32, operand: u32 }
+
+/// A commit that names its target by a symbol, and the constructor that holds it.
+@derive(Copy)
+priv struct PendingCommit { change: u32, symbol: u32, operands: u32 }
+
+priv struct Loader {
+    r: Records
+    d: Definition
+    /// Names of the symbols by id.
+    names: Vec<str>
+    symbols: Vec<Symbol>
+    /// The constructors and the first decision of each table, by symbol id.
+    tables: Vec<Table>
+    operands: Vec<RawOperand>
+    /// The symbols of `Definition.operands`, in the same order.
+    operand_symbols: Vec<u32>
+    links: Vec<Link>
+    commits: Vec<PendingCommit>
+}
+
+@derive(Copy)
+priv struct Table { exists: bool, constructors: Range, root: u32 }
+
+// The limits keep a damaged or malicious definition from taking memory or time without end. In Ghidra
+// 12.2, the largest definition takes 4.5 MB, and no constructor has more than 27 operands, 26 prints
+// or 16 context changes. No node has more than 16 patterns.
+priv const MOST_BYTES: u64 = 0x200_0000
+/// Operands, prints, changes or inputs of one owner, and patterns in one node.
+priv const MOST_PARTS: u64 = 1024
+/// Offsets, lengths and counts beyond this do not occur in any instruction set.
+priv const MOST_SMALL: u32 = 0xFFFF
+priv const MOST_CONTEXT_WORDS: u32 = 64
+priv const MOST_SPACES: u64 = 256
+priv const MOST_SECTIONS: u32 = 16
+priv const MOST_VARIABLES: u64 = 1024
+priv const MOST_SYMBOLS: u32 = 0x40_0000
+
+priv const FORMAT_VERSION: u8 = 4
+
+/// The tagged records inside a `.sla` file.
+priv fn unpack(file: [u8]) -> Vec<u8> fails { LoadError } {
+    if file.len() < 4 || !file[0..3].eq(b"sla") { fail LoadError { defect: .NotADefinition, offset: 0 } }
+    if file[3] != FORMAT_VERSION { fail LoadError { defect: .UnsupportedVersion, offset: 3 } }
+    let options = std.compress.deflate.Options { max_out: MOST_BYTES, size_hint: file.len() * 10 }
+    std.compress.deflate.inflate_zlib(file[4..], options) catch {
+        _error => fail LoadError { defect: .BadCompression, offset: 0 },
+    }
+}
+
+/// Reads the records of a definition and checks that everything they refer to exists.
+priv fn load_definition(move data: Vec<u8>) -> Definition fails { LoadError } {
+    let l = Loader {
+        r: new_records(move data), d: empty_definition(), names: [], symbols: [], tables: []
+        operands: [], operand_symbols: [], links: [], commits: []
+    }
+    read_definition(mut l)?
+    resolve_symbols(mut l)?
+    check_formulas(l.r, l.d)?
+    let Loader { d, .. } = move l
+    d
+}
+
+priv fn read_definition(mut l: Loader) fails { LoadError } {
+    open_record(mut l.r, REC_DEFINITION)?
+    if signed_of(l.r, ATT_VERSION)? != FORMAT_VERSION.to_i64() { fail stop_at(l.r, .UnsupportedVersion) }
+    l.d.big_endian = flag_of(l.r, ATT_BIG_ENDIAN)?
+    let alignment = signed_or(l.r, ATT_ALIGN, 1)?
+    if alignment < 1 || alignment > 64 { fail stop_at(l.r, .OutOfRange) }
+    l.d.alignment = alignment.to_u32()
+    l.d.unique_base = unsigned_of(l.r, ATT_UNIQUE_BASE)?
+    l.d.unique_mask = unsigned_or(l.r, ATT_UNIQUE_MASK, 0)?
+    if l.d.unique_mask > 0xFFFF_FFFF { fail stop_at(l.r, .OutOfRange) }
+    let sections = unsigned_or(l.r, ATT_SECTION_COUNT, 0)?
+    if sections > MOST_SECTIONS { fail stop_at(l.r, .OutOfRange) }
+    l.d.section_count = sections.to_u32()
+
+    open_record(mut l.r, REC_SOURCE_FILES)?
+    skip_rest(mut l.r)?
+    read_spaces(mut l)?
+    read_symbols(mut l)?
+    close_record(mut l.r)?
+}
+
+priv fn read_spaces(mut l: Loader) fails { LoadError } {
+    open_record(mut l.r, REC_SPACES)?
+    let default_name = text_of(l.r, ATT_DEFAULT_SPACE)?
+    l.d.spaces.push(autopsy.pcode.Space.new("const", .Constant, 0, 8, 1, .Flat))
+    while has_record(l.r) {
+        let kind = open_any(mut l.r)?
+        let name = text_of(l.r, ATT_NAME)?
+        // Records and varnodes name a space by this number, so the table keeps the same order.
+        let number = small_of(l.r, ATT_INDEX, MOST_SMALL)?
+        if number != l.d.spaces.len() || number >= MOST_SPACES { fail stop_at(l.r, .OutOfRange) }
+        let size = small_of(l.r, ATT_SIZE, 8)?
+        let word_size = signed_or(l.r, ATT_WORD_SIZE, 1)?
+        if size == 0 || word_size < 1 || word_size > 8 || (size == 8 && word_size > 1) { fail stop_at(l.r, .OutOfRange) }
+        let holds: autopsy.pcode.SpaceKind = match kind {
+            REC_SPACE_UNIQUE => .Unique,
+            REC_SPACE_OTHER => .Memory,
+            REC_SPACE => if signed_of(l.r, ATT_DELAY)? > 0 { .Memory } else { .Register },
+            _ => fail stop_at(l.r, .UnexpectedRecord),
+        }
+        let id = autopsy.pcode.SpaceId { index: number }
+        if holds is .Unique { l.d.unique_space = id }
+        if name == default_name { l.d.default_space = id }
+        l.d.spaces.push(autopsy.pcode.Space.new(name, holds, number, size, word_size.to_u32(), .Flat))
+        close_record(mut l.r)?
+    }
+    if l.d.default_space == autopsy.pcode.CONSTANT || l.d.unique_space == autopsy.pcode.CONSTANT {
+        fail stop_at(l.r, .BadReference)
+    }
+    close_record(mut l.r)?
+}
+
+priv fn read_space_id(l: Loader) -> autopsy.pcode.SpaceId fails { LoadError } {
+    let number = space_of(l.r, ATT_SPACE)?
+    if number >= l.d.spaces.len() { fail stop_at(l.r, .BadReference) }
+    autopsy.pcode.SpaceId { index: number.to_u32() }
+}
+
+priv fn read_symbols(mut l: Loader) fails { LoadError } {
+    open_record(mut l.r, REC_SYMBOLS)?
+    let scopes = small_of(l.r, ATT_SCOPE_COUNT, MOST_SYMBOLS)?
+    let count = small_of(l.r, ATT_SYMBOL_COUNT, MOST_SYMBOLS)?
+    for _ in 0..scopes {
+        open_record(mut l.r, REC_SCOPE)?
+        close_record(mut l.r)?
+    }
+    let root_table = NONE
+    for id in 0..count {
+        let kind = open_any(mut l.r)?
+        if id_of(l.r, ATT_ID)? != id { fail stop_at(l.r, .BadReference) }
+        let name = text_of(l.r, ATT_NAME)?
+        if kind == REC_TABLE_HEAD && name == "instruction" { root_table = id }
+        l.names.push(move name)
+        l.symbols.push(.Absent)
+        l.tables.push(Table { exists: false, constructors: EMPTY, root: NONE })
+        close_record(mut l.r)?
+    }
+    while has_record(l.r) { read_symbol(mut l)? }
+    close_record(mut l.r)?
+    if root_table == NONE || !l.tables[root_table].exists { fail stop_at(l.r, .BadReference) }
+    l.d.root = l.tables[root_table].root
+}
+
+/// The id of a symbol that an attribute names.
+priv fn symbol_of(l: Loader, attribute: u32) -> u32 fails { LoadError } {
+    let id = id_of(l.r, attribute)?
+    if id >= l.symbols.len() { fail stop_at(l.r, .BadReference) }
+    id
+}
+
+priv fn read_symbol(mut l: Loader) fails { LoadError } {
+    let kind = open_any(mut l.r)?
+    let id = symbol_of(l, ATT_ID)?
+    match kind {
+        REC_USER_OPERATION => {
+            let index = small_of(l.r, ATT_INDEX, MOST_SMALL)?
+            for _ in l.d.user_operations.len()..=index.to_u64() { l.d.user_operations.push("") }
+            l.d.user_operations[index] = l.names[id].clone()
+        },
+        REC_VARNODE => {
+            let place = l.d.places.len().to_u32()
+            l.d.places.push(Place {
+                name: l.names[id].clone()
+                space: read_space_id(l)?
+                offset: unsigned_of(l.r, ATT_OFFSET)?
+                size: small_of(l.r, ATT_SIZE, 0xFF_FFFF)?
+            })
+            l.symbols[id] = .Meaning(.Fixed { place })
+        },
+        REC_VALUE => {
+            let formula = read_formula(mut l)?
+            l.symbols[id] = .Meaning(.Value { formula })
+        },
+        REC_CONTEXT => {
+            let follows_flow = if find_attribute(l.r, ATT_FLOW) is .Some(_) { flag_of(l.r, ATT_FLOW)? } else { false }
+            let formula = read_formula(mut l)?
+            l.symbols[id] = .Meaning(.Value { formula })
+            note_context_variable(mut l, id, formula, follows_flow)?
+        },
+        REC_VALUE_MAP => {
+            let formula = read_formula(mut l)?
+            let entries = read_numbers(mut l)?
+            l.symbols[id] = .Meaning(.Mapped { formula, entries })
+        },
+        REC_NAMES => {
+            let formula = read_formula(mut l)?
+            let entries = read_labels(mut l)?
+            l.symbols[id] = .Meaning(.Named { formula, entries })
+        },
+        REC_VARNODE_LIST => {
+            let formula = read_formula(mut l)?
+            let entries = read_choices(mut l)?
+            l.symbols[id] = .Meaning(.Selected { formula, entries })
+            note_context_variable(mut l, id, formula, true)?
+        },
+        REC_OPERAND => {
+            let index = l.operands.len().to_u32()
+            let operand = read_operand(mut l)?
+            l.operands.push(operand)
+            l.symbols[id] = .Operand { index }
+        },
+        REC_EPSILON => l.symbols[id] = .Meaning(.Epsilon),
+        REC_START_SYMBOL => l.symbols[id] = .Meaning(.Start),
+        REC_NEXT_SYMBOL => l.symbols[id] = .Meaning(.Next),
+        REC_NEXT2_SYMBOL => l.symbols[id] = .Meaning(.Next2),
+        REC_TABLE => read_table(mut l, id)?,
+        _ => fail stop_at(l.r, .UnexpectedRecord),
+    }
+    close_record(mut l.r)?
+}
+
+/// Symbols that name bits of the context become variables that a caller can set.
+priv fn note_context_variable(mut l: Loader, id: u32, formula: u32, follows_flow: bool) fails { LoadError } {
+    if l.d.formulas[formula] is .Context { start, width, .. } {
+        if l.d.context_variables.len() == MOST_VARIABLES { fail stop_at(l.r, .OutOfRange) }
+        l.d.context_variables.push(ContextVariable {
+            name: l.names[id].clone(), first_bit: start, last_bit: start + width.to_u32() - 1, follows_flow
+        })
+    }
+}
+
+/// Ghidra marks missing entries of a value map with this number.
+priv const NO_VALUE: i64 = 0xBAD_BEEF
+
+priv fn read_numbers(mut l: Loader) -> Range fails { LoadError } {
+    let first = l.d.numbers.len()
+    while has_record(l.r) {
+        open_record(mut l.r, REC_MAPPED_VALUE)?
+        let value = signed_of(l.r, ATT_VALUE)?
+        l.d.numbers.push(if value == NO_VALUE { .None } else { .Some(value) })
+        close_record(mut l.r)?
+    }
+    since(first, l.d.numbers.len())
+}
+
+priv fn read_labels(mut l: Loader) -> Range fails { LoadError } {
+    let first = l.d.labels.len()
+    while has_record(l.r) {
+        open_record(mut l.r, REC_NAME)?
+        if find_attribute(l.r, ATT_NAME) is .Some(_) {
+            l.d.labels.push(l.d.names.len().to_u32())
+            l.d.names.push(text_of(l.r, ATT_NAME)?)
+        } else {
+            l.d.labels.push(NONE)
+        }
+        close_record(mut l.r)?
+    }
+    since(first, l.d.labels.len())
+}
+
+/// The entries are symbol ids until `resolve_symbols` turns them into places.
+priv fn read_choices(mut l: Loader) -> Range fails { LoadError } {
+    let first = l.d.choices.len()
+    while has_record(l.r) {
+        let kind = open_any(mut l.r)?
+        l.d.choices.push(if kind == REC_VARNODE_REFERENCE { symbol_of(l, ATT_ID)? } else { NONE })
+        close_record(mut l.r)?
+    }
+    since(first, l.d.choices.len())
+}
+
+priv fn read_operand(mut l: Loader) -> RawOperand fails { LoadError } {
+    let base = signed_of(l.r, ATT_BASE)?
+    if base > MOST_SMALL.to_i64() { fail stop_at(l.r, .OutOfRange) }
+    let operand = RawOperand {
+        index: small_of(l.r, ATT_INDEX, MOST_SMALL)?
+        base: if base < 0 { NONE } else { base.to_u32() }
+        offset: small_of(l.r, ATT_OFFSET, MOST_SMALL)?
+        min_length: small_of(l.r, ATT_MIN_LENGTH, MOST_SMALL)?
+        is_code: if find_attribute(l.r, ATT_CODE) is .Some(_) { flag_of(l.r, ATT_CODE)? } else { false }
+        symbol: if find_attribute(l.r, ATT_SUBSYMBOL) is .Some(_) { symbol_of(l, ATT_SUBSYMBOL)? } else { NONE }
+        formula: NONE
+    }
+    // The first formula only says which operand this is, and that is known already.
+    let _ = read_formula(mut l)?
+    if has_record(l.r) { operand.formula = read_formula(mut l)? }
+    if operand.symbol == NONE && operand.formula == NONE { fail stop_at(l.r, .BadReference) }
+    operand
+}
+
+priv fn add_formula(mut l: Loader, formula: Formula) -> u32 {
+    l.d.formulas.push(formula)
+    (l.d.formulas.len() - 1).to_u32()
+}
+
+priv fn read_formula(mut l: Loader) -> u32 fails { LoadError } {
+    let kind = open_any(mut l.r)?
+    let formula: Formula = match kind {
+        REC_TOKEN_FIELD => read_token_field(l)?,
+        REC_CONTEXT_FIELD => read_context_field(mut l)?,
+        REC_INTEGER => .Constant(signed_of(l.r, ATT_VALUE)?),
+        REC_OPERAND_VALUE => {
+            l.links.push(Link {
+                formula: l.d.formulas.len().to_u32()
+                table: symbol_of(l, ATT_TABLE)?
+                constructor: id_of(l.r, ATT_CONSTRUCTOR)?
+                operand: small_of(l.r, ATT_INDEX, MOST_SMALL)?
+            })
+            .Operand { constructor: NONE, operand: NONE }
+        },
+        REC_START_VALUE => .Start,
+        REC_NEXT_VALUE => .Next,
+        REC_NEXT2_VALUE => .Next2,
+        REC_NEGATE => .Negate(read_formula(mut l)?),
+        REC_NOT => .Not(read_formula(mut l)?),
+        REC_ADD => read_binary(mut l, .Add)?,
+        REC_SUBTRACT => read_binary(mut l, .Subtract)?,
+        REC_MULTIPLY => read_binary(mut l, .Multiply)?,
+        REC_DIVIDE => read_binary(mut l, .Divide)?,
+        REC_SHIFT_LEFT => read_binary(mut l, .ShiftLeft)?,
+        REC_SHIFT_RIGHT => read_binary(mut l, .ShiftRight)?,
+        REC_AND => read_binary(mut l, .And)?,
+        REC_OR => read_binary(mut l, .Or)?,
+        REC_XOR => read_binary(mut l, .Xor)?,
+        _ => fail stop_at(l.r, .UnexpectedRecord),
+    }
+    close_record(mut l.r)?
+    add_formula(mut l, formula)
+}
+
+priv fn read_binary(mut l: Loader, how: Arithmetic) -> Formula fails { LoadError } {
+    let left = read_formula(mut l)?
+    let right = read_formula(mut l)?
+    .Binary { how, left, right }
+}
+
+priv fn read_token_field(l: Loader) -> Formula fails { LoadError } {
+    let first_bit = small_of(l.r, ATT_START_BIT, 63)?
+    let last_bit = small_of(l.r, ATT_END_BIT, 63)?
+    let from = small_of(l.r, ATT_START_BYTE, MOST_SMALL)?
+    let to = small_of(l.r, ATT_END_BYTE, MOST_SMALL)?
+    let shift = small_of(l.r, ATT_SHIFT, 63)?
+    if last_bit < first_bit || to < from || to - from > 7 { fail stop_at(l.r, .OutOfRange) }
+    let width = last_bit - first_bit + 1
+    if shift + width > 64 { fail stop_at(l.r, .OutOfRange) }
+    .Token {
+        from, size: (to - from + 1).to_u8(), shift: shift.to_u8(), width: width.to_u8()
+        signed: flag_of(l.r, ATT_SIGN_BIT)?, big_endian: flag_of(l.r, ATT_BIG_ENDIAN)?
+    }
+}
+
+priv fn read_context_field(mut l: Loader) -> Formula fails { LoadError } {
+    let start = small_of(l.r, ATT_START_BIT, MOST_SMALL)?
+    let end = small_of(l.r, ATT_END_BIT, MOST_SMALL)?
+    let last_byte = small_of(l.r, ATT_END_BYTE, MOST_SMALL)?
+    let shift = small_of(l.r, ATT_SHIFT, 7)?
+    if end < start || end - start > 31 || last_byte * 8 + 7 - shift != end { fail stop_at(l.r, .OutOfRange) }
+    need_context(mut l, end / 32 + 1)?
+    .Context { start, width: (end - start + 1).to_u8(), signed: flag_of(l.r, ATT_SIGN_BIT)? }
+}
+
+/// Makes sure that the context has at least `words` words.
+priv fn need_context(mut l: Loader, words: u32) fails { LoadError } {
+    if words > MOST_CONTEXT_WORDS { fail stop_at(l.r, .OutOfRange) }
+    if words > l.d.context_words { l.d.context_words = words }
+}
+
+priv fn read_table(mut l: Loader, id: u32) fails { LoadError } {
+    let count = small_of(l.r, ATT_CONSTRUCTOR_COUNT, MOST_SYMBOLS)?
+    let first = l.d.constructors.len()
+    for _ in 0..count {
+        let constructor = read_constructor(mut l)?
+        l.d.constructors.push(constructor)
+    }
+    let constructors = since(first, l.d.constructors.len())
+    let root = if has_record(l.r) {
+        read_decision(mut l, constructors)?
+    } else {
+        l.d.decisions.push(.Match { patterns: EMPTY })
+        (l.d.decisions.len() - 1).to_u32()
+    }
+    l.tables[id] = Table { exists: true, constructors, root }
+}
+
+priv fn read_constructor(mut l: Loader) -> Constructor fails { LoadError } {
+    open_record(mut l.r, REC_CONSTRUCTOR)?
+    let space_at = signed_of(l.r, ATT_FIRST)?
+    let out = Constructor {
+        operands: EMPTY
+        min_length: small_of(l.r, ATT_LENGTH, MOST_SMALL)?
+        prints: EMPTY
+        mnemonic_end: if space_at < 0 || space_at > MOST_SMALL.to_i64() { NONE } else { space_at.to_u32() }
+        alias: NONE, changes: EMPTY, template: NONE, sections: EMPTY
+    }
+    let operands = l.operand_symbols.len()
+    let prints = l.d.prints.len()
+    let changes = l.d.changes.len()
+    let sections: Vec<u32> = []
+    while has_record(l.r) {
+        let kind = open_any(mut l.r)?
+        let count = (l.operand_symbols.len() - operands).to_u32()
+        match kind {
+            REC_OPERAND_REFERENCE => {
+                l.operand_symbols.push(symbol_of(l, ATT_ID)?)
+            },
+            REC_PRINT => {
+                l.d.prints.push(.Text { name: l.d.names.len().to_u32() })
+                l.d.names.push(text_of(l.r, ATT_PIECE)?)
+            },
+            REC_PRINT_OPERAND => l.d.prints.push(.Operand { index: operand_of(l, signed_of(l.r, ATT_ID)?.to_u64(), count)? }),
+            REC_CONTEXT_CHANGE => {
+                let word = small_of(l.r, ATT_I, MOST_CONTEXT_WORDS - 1)?
+                let shift = small_of(l.r, ATT_SHIFT, 31)?
+                let mask = id_of(l.r, ATT_MASK)?
+                need_context(mut l, word + 1)?
+                let formula = read_formula(mut l)?
+                l.d.changes.push(.Set { formula, word, shift, mask })
+            },
+            REC_COMMIT => {
+                let word = small_of(l.r, ATT_NUMBER, MOST_CONTEXT_WORDS - 1)?
+                need_context(mut l, word + 1)?
+                l.commits.push(PendingCommit {
+                    change: l.d.changes.len().to_u32(), symbol: symbol_of(l, ATT_ID)?, operands: count
+                })
+                l.d.changes.push(.Commit { target: .Operand { index: 0 }, word, mask: id_of(l.r, ATT_MASK)? })
+            },
+            REC_TEMPLATE => {
+                let section = signed_or(l.r, ATT_SECTION, -1)?
+                let template = read_template(mut l, count)?
+                if section < 0 {
+                    if out.template != NONE { fail stop_at(l.r, .UnexpectedRecord) }
+                    out.template = template
+                } else {
+                    if section >= l.d.section_count.to_i64() { fail stop_at(l.r, .OutOfRange) }
+                    while sections.len() <= section.to_u64() { sections.push(NONE) }
+                    sections[section.to_u64()] = template
+                }
+            },
+            _ => fail stop_at(l.r, .UnexpectedRecord),
+        }
+        close_record(mut l.r)?
+    }
+    close_record(mut l.r)?
+    out.operands = parts_since(l, operands, l.operand_symbols.len())?
+    out.prints = parts_since(l, prints, l.d.prints.len())?
+    out.changes = parts_since(l, changes, l.d.changes.len())?
+    out.sections = Range { first: l.d.sections.len().to_u32(), count: sections.len().to_u32() }
+    for section in sections { l.d.sections.push(section) }
+    if out.prints.count == 1 && l.d.prints[prints] is .Operand { index } { out.alias = index }
+    out
+}
+
+/// Like `since`, for entries that belong to one constructor, node or operation.
+priv fn parts_since(l: Loader, first: u64, now: u64) -> Range fails { LoadError } {
+    if now - first > MOST_PARTS { fail stop_at(l.r, .OutOfRange) }
+    since(first, now)
+}
+
+/// `index` as the index of one of `count` operands.
+priv fn operand_of(l: Loader, index: u64, count: u32) -> u32 fails { LoadError } {
+    if index >= count { fail stop_at(l.r, .BadReference) }
+    index.to_u32()
+}
+
+priv fn read_decision(mut l: Loader, constructors: Range) -> u32 fails { LoadError } {
+    open_record(mut l.r, REC_DECISION)?
+    let on_context = flag_of(l.r, ATT_CONTEXT)?
+    let start = small_of(l.r, ATT_START_BIT, MOST_SMALL)?
+    let bits = small_of(l.r, ATT_SIZE, 16)?
+    let decision: Decision = if bits == 0 {
+        let first = l.d.patterns.len()
+        while has_record(l.r) {
+            open_record(mut l.r, REC_PAIR)?
+            let constructor = small_of(l.r, ATT_ID, MOST_SYMBOLS)?
+            if constructor >= constructors.count { fail stop_at(l.r, .BadReference) }
+            let pattern = read_pattern(mut l, constructors.first + constructor)?
+            l.d.patterns.push(pattern)
+            close_record(mut l.r)?
+        }
+        .Match { patterns: parts_since(l, first, l.d.patterns.len())? }
+    } else {
+        let children: Vec<u32> = []
+        while has_record(l.r) { children.push(read_decision(mut l, constructors)?) }
+        if children.len() != 1u64 << bits { fail stop_at(l.r, .BadReference) }
+        let first = l.d.branches.len().to_u32()
+        l.d.branches.append_copy(children)
+        if on_context {
+            need_context(mut l, (start + bits - 1) / 32 + 1)?
+            .Context { start, bits: bits.to_u8(), first }
+        } else {
+            .Instruction { byte: start / 8, skip: (start % 8).to_u8(), bits: bits.to_u8(), first }
+        }
+    }
+    close_record(mut l.r)?
+    l.d.decisions.push(decision)
+    (l.d.decisions.len() - 1).to_u32()
+}
+
+priv fn read_pattern(mut l: Loader, constructor: u32) -> Pattern fails { LoadError } {
+    let out = Pattern { constructor, never: false, bytes: EMPTY, context: EMPTY }
+    let kind = open_any(mut l.r)?
+    match kind {
+        REC_INSTRUCTION_PATTERN => out.bytes = read_mask(mut l, mut out.never, false)?,
+        REC_CONTEXT_PATTERN => out.context = read_mask(mut l, mut out.never, true)?,
+        REC_COMBINED_PATTERN => {
+            open_record(mut l.r, REC_CONTEXT_PATTERN)?
+            out.context = read_mask(mut l, mut out.never, true)?
+            close_record(mut l.r)?
+            open_record(mut l.r, REC_INSTRUCTION_PATTERN)?
+            out.bytes = read_mask(mut l, mut out.never, false)?
+            close_record(mut l.r)?
+        },
+        _ => fail stop_at(l.r, .UnexpectedRecord),
+    }
+    close_record(mut l.r)?
+    out
+}
+
+/// The words of a mask. A mask without any ones always matches, or never when its length is negative.
+priv fn read_mask(mut l: Loader, mut never: bool, on_context: bool) -> Range fails { LoadError } {
+    open_record(mut l.r, REC_PATTERN_BLOCK)?
+    let at = small_of(l.r, ATT_OFFSET, MOST_SMALL)?
+    let length = signed_of(l.r, ATT_NONZERO)?
+    if length < 0 { never = true }
+    let first = l.d.words.len()
+    while has_record(l.r) {
+        open_record(mut l.r, REC_MASK_WORD)?
+        let mask = id_of(l.r, ATT_MASK)?
+        let value = id_of(l.r, ATT_VALUE)?
+        if length > 0 && (mask != 0 || value != 0) {
+            if on_context { need_context(mut l, at / 4 + 1)? }
+            l.d.words.push(MaskWord { at, mask, value })
+        }
+        at += 4
+        if at > MOST_SMALL { fail stop_at(l.r, .OutOfRange) }
+        close_record(mut l.r)?
+    }
+    close_record(mut l.r)?
+    since(first, l.d.words.len())
+}

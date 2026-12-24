@@ -1,0 +1,191 @@
+namespace autopsy.processors
+
+/// What an operand of an instruction is.
+@derive(Copy, Eq, Show)
+pub enum OperandKind {
+    Register
+    Constant
+    /// The address of an instruction that this one jumps to or calls.
+    Code
+    /// The address of data.
+    Data
+    /// Something that the program computes, such as memory that a register points to.
+    Computed
+}
+
+/// An operand in the order of the text.
+@derive(Copy, Eq, Show)
+pub struct OperandValue {
+    pub kind: OperandKind
+    /// The register, the address or the constant. `None` for computed operands.
+    pub value: Option<autopsy.pcode.Varnode>
+}
+
+/// The nodes of the operands that the text shows after the mnemonic, in order.
+priv fn shown_operands(d: Definition, i: Instruction) -> Vec<u32> {
+    let node = i.nodes[display_node(d, i)]
+    let constructor = d.constructors[node.constructor]
+    if constructor.mnemonic_end == NONE { return [] }
+    let shown: Vec<u32> = []
+    for at in constructor.prints.first + constructor.mnemonic_end + 1..constructor.prints.first + constructor.prints.count {
+        if d.prints[at] is .Operand { index } { shown.push(node.first_child + index) }
+    }
+    shown
+}
+
+/// The operands of an instruction in the order of the text.
+pub fn Processor.operands(p: Processor, mut i: Instruction) -> Vec<OperandValue> {
+    if !(try resolve_handles(p.d, mut i)).is_ok() { return [] }
+    [value_of_operand(p.d, i, at) for at in shown_operands(p.d, i)]
+}
+
+priv fn value_of_operand(d: Definition, i: Instruction, at: u32) -> OperandValue {
+    let handle = i.handles[at]
+    let computed = OperandValue { kind: .Computed, value: .None }
+    if handle.space == NONE || handle.pointer_space != NONE { return computed }
+    let space: view autopsy.pcode.Space = d.spaces[handle.space]
+    let kind: OperandKind = match space.kind {
+        .Register => .Register,
+        .Constant => .Constant,
+        .Memory => if d.operands[i.nodes[at].operand].is_code { .Code } else { .Data },
+        .Unique => return computed,
+    }
+    OperandValue {
+        kind
+        value: .Some(autopsy.pcode.Varnode {
+            space: autopsy.pcode.SpaceId { index: handle.space }, size: handle.size, offset: space.wrap(handle.offset)
+        })
+    }
+}
+
+/// The constructors that make up an instruction, as numbers that only its definition gives a meaning.
+/// Two instructions with the same numbers differ only in the values of their fields.
+pub fn Instruction.form(i: Instruction) -> Vec<u32> {
+    [node.constructor for node in i.nodes if node.constructor != NONE]
+}
+
+/// Finds the bits that encode each operand. The result has a mask for every operand in the order of
+/// the text, and each mask has a byte for every byte of the instruction. An operand without a field
+/// of its own, such as a register that the opcode implies, gets the bits that select it.
+pub fn Processor.operand_bits(p: Processor, mut i: Instruction) -> Vec<Vec<u8>> {
+    [bits_of_operand(p.d, mut i, at) for at in shown_operands(p.d, i)]
+}
+
+/// Finds the bits that make this instruction what it is, whatever its operands are. Bits in no mask
+/// have no meaning to the decoder.
+pub fn Processor.opcode_bits(p: Processor, mut i: Instruction) -> Vec<u8> {
+    let bits = selection_bits(p.d, mut i, 0)
+    for mask in p.operand_bits(mut i) {
+        for at in 0..bits.len() { bits[at] = bits[at] & ~mask[at] }
+    }
+    bits
+}
+
+priv fn bits_of_operand(d: Definition, mut i: Instruction, at: u32) -> Vec<u8> {
+    let bits: Vec<u8> = Vec.filled(i.length.to_u64(), 0)
+    let budget = MOST_ACTIONS
+    let _ = (try mark_fields(d, i, at, mut bits, mut budget)).is_ok()
+    for byte in bits { if byte != 0 { return bits } }
+    selection_bits(d, mut i, at)
+}
+
+/// The bits that decided which constructors a node and everything below it have.
+priv fn selection_bits(d: Definition, mut i: Instruction, wanted: u32) -> Vec<u8> {
+    let bits: Vec<u8> = Vec.filled(i.length.to_u64(), 0)
+    // A constructor can change the context for the ones inside it, so the changes happen again.
+    let before = i.before.clone()
+    let after = std.mem.replace(mut i.context, move before)
+    let _ = (try replay(d, mut i, 0, d.root, wanted, false, mut bits)).is_ok()
+    i.context = move after
+    bits
+}
+
+priv fn replay(
+    d: Definition, mut i: Instruction, at: u32, root: u32, wanted: u32, inside: bool, mut bits: Vec<u8>,
+) fails { Refusal } {
+    let mark = inside || at == wanted
+    let node = i.nodes[at]
+    if mark { mark_decisions(d, i, node, root, mut bits) }
+    let changes = d.constructors[node.constructor].changes
+    for change in changes.first..changes.first + changes.count {
+        if d.changes[change] is .Set { formula, word, shift, mask } { set_context(d, mut i, at, formula, word, shift, mask)? }
+    }
+    for child in node.first_child..node.first_child + node.visited {
+        if d.operands[i.nodes[child].operand].meaning is .Table { root: inner } {
+            replay(d, mut i, child, inner, wanted, mark, mut bits)?
+        }
+    }
+}
+
+/// Marks the fields that an operand shows.
+priv fn mark_fields(d: Definition, i: Instruction, at: u32, mut bits: Vec<u8>, mut budget: u64) fails { Refusal } {
+    spend(mut budget)?
+    let node = i.nodes[at]
+    if node.constructor == NONE {
+        if formula_of(d.operands[node.operand].meaning) is .Some(formula) {
+            mark_formula(d, i, formula, point_at(i, at), mut bits)?
+        }
+        return
+    }
+    let prints = d.constructors[node.constructor].prints
+    for print in prints.first..prints.first + prints.count {
+        if d.prints[print] is .Operand { index } { mark_fields(d, i, node.first_child + index, mut bits, mut budget)? }
+    }
+}
+
+priv fn mark_formula(d: Definition, i: Instruction, formula: u32, at: Point, mut bits: Vec<u8>) fails { Refusal } {
+    match d.formulas[formula] {
+        .Token { from, size, shift, width, big_endian, .. } => {
+            for bit in shift.to_u32()..(shift + width).to_u32() {
+                let byte = if big_endian { size.to_u32() - 1 - bit / 8 } else { bit / 8 }
+                mark_bit(mut bits, at.offset + from + byte, bit % 8)
+            }
+        },
+        .Operand { constructor, operand } => {
+            let inner = point_of_operand(d, i, constructor, operand, at)?
+            if formula_of(d.operands[operand].meaning) is .Some(inside) { mark_formula(d, i, inside, inner, mut bits)? }
+        },
+        .Negate(inner) | .Not(inner) => mark_formula(d, i, inner, at, mut bits)?,
+        .Binary { left, right, .. } => {
+            mark_formula(d, i, left, at, mut bits)?
+            mark_formula(d, i, right, at, mut bits)?
+        },
+        _ => {},
+    }
+}
+
+priv fn mark_bit(mut bits: Vec<u8>, byte: u32, bit: u32) {
+    if byte < bits.len() && bit < 8 { bits[byte] = bits[byte] | 1u8 << bit.to_u8() }
+}
+
+/// Marks the bits that a decision tree looks at to find the constructor of a node.
+priv fn mark_decisions(d: Definition, i: Instruction, node: Node, root: u32, mut bits: Vec<u8>) {
+    let decision = root
+    loop {
+        match d.decisions[decision] {
+            .Instruction { byte, skip, bits: count, first } => {
+                for bit in skip.to_u32()..(skip + count).to_u32() { mark_bit(mut bits, node.offset + byte + bit / 8, 7 - bit % 8) }
+                let value = word_at(i, node.offset + byte) << skip >> (32 - count)
+                decision = d.branches[first + value]
+            },
+            .Context { start, bits: count, first } => {
+                decision = d.branches[first + context_bits(i.context.words, start, count.to_u32())]
+            },
+            .Match { patterns } => return mark_pattern(d, i, node, patterns, mut bits),
+        }
+    }
+}
+
+priv fn mark_pattern(d: Definition, i: Instruction, node: Node, patterns: Range, mut bits: Vec<u8>) {
+    for index in patterns.first..patterns.first + patterns.count {
+        let pattern = d.patterns[index]
+        if pattern.constructor != node.constructor || !matches(d, i, pattern, node.offset) { continue }
+        for at in pattern.bytes.first..pattern.bytes.first + pattern.bytes.count {
+            let word = d.words[at]
+            for bit in 0u32..32 {
+                if word.mask << bit & 0x8000_0000 != 0 { mark_bit(mut bits, node.offset + word.at + bit / 8, 7 - bit % 8) }
+            }
+        }
+        return
+    }
+}

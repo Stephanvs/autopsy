@@ -1,0 +1,194 @@
+namespace autopsy.processors
+
+/// The value of an operand: a place, or a pointer to a place.
+@derive(Copy)
+priv struct Handle {
+    /// The space of the value, or `NONE` when the operand has no value.
+    space: u32
+    size: u32
+    /// The offset of the value, or of the pointer.
+    offset: u64
+    /// The space of the pointer, or `NONE` when the offset is known.
+    pointer_space: u32
+    pointer_size: u32
+    /// Where the operations of the instruction keep what the pointer points to.
+    temporary_space: u32
+    temporary_offset: u64
+}
+
+priv const NO_HANDLE: Handle = Handle {
+    space: NONE, size: 0, offset: 0, pointer_space: NONE, pointer_size: 0, temporary_space: NONE, temporary_offset: 0
+}
+
+/// The addresses that templates name.
+@derive(Copy)
+priv struct Here { start: u64, next: u64 }
+
+priv fn here_of(d: Definition, i: Instruction) -> Here { Here { start: i.address, next: next_address(d, i) } }
+
+/// Finds the value of every node. Children come after their parents in the list, so going backwards
+/// needs no recursion.
+priv fn resolve_handles(d: Definition, mut i: Instruction) fails { Refusal } {
+    if i.resolved { return }
+    i.handles.clear()
+    for _ in 0..i.nodes.len() { i.handles.push(NO_HANDLE) }
+    let at = i.nodes.len().to_u32()
+    while at > 0 {
+        at -= 1
+        let node = i.nodes[at]
+        i.handles[at] = if node.constructor == NONE {
+            handle_of(d, i, d.operands[node.operand].meaning, at)?
+        } else {
+            exported_handle(d, i, d.constructors[node.constructor], node)?
+        }
+    }
+    i.resolved = true
+}
+
+priv fn constant(offset: i64) -> Handle { Handle { space: autopsy.pcode.CONSTANT.index, offset: offset.to_u64(), ..NO_HANDLE } }
+
+/// The value of an operand that is not a table.
+priv fn handle_of(d: Definition, i: Instruction, meaning: Meaning, at: u32) -> Handle fails { Refusal } {
+    match meaning {
+        .Table => fail .Unknown,
+        .Computed { formula } | .Value { formula } => constant(evaluate(d, i, formula, point_at(i, at))?),
+        .Named { formula, .. } => constant(evaluate(d, i, formula, point_at(i, at))?),
+        .Mapped { formula, entries } => {
+            let .Some(number) = d.numbers[entry_at(d, i, formula, entries, at)?] else { fail .Unknown }
+            constant(number)
+        },
+        .Selected { formula, entries } => {
+            let place = d.choices[entry_at(d, i, formula, entries, at)?]
+            if place == NONE { fail .Unknown }
+            handle_of_place(d.places[place])
+        },
+        .Fixed { place } => handle_of_place(d.places[place]),
+        .Epsilon => constant(0),
+        .Start => handle_of_address(d, i.address),
+        .Next => handle_of_address(d, next_address(d, i)),
+        .Next2 => handle_of_address(d, after_next(d, i)),
+    }
+}
+
+priv fn handle_of_place(place: Place) -> Handle {
+    Handle { space: place.space.index, size: place.size, offset: place.offset, ..NO_HANDLE }
+}
+
+priv fn handle_of_address(d: Definition, address: u64) -> Handle {
+    Handle { space: d.default_space.index, size: code_space(d).pointer_size, offset: address, ..NO_HANDLE }
+}
+
+/// The operand that a part of a template gets its value from, or `NONE`.
+@inline
+priv fn operand_in(part: Part) -> u32 {
+    match part {
+        .HandleSpace { operand } | .HandleOffset { operand } | .HandleSize { operand } => operand,
+        .HandlePlus { operand, .. } => operand,
+        _ => NONE,
+    }
+}
+
+/// The value that a constructor passes on to the operand that it stands for.
+priv fn exported_handle(d: Definition, i: Instruction, constructor: Constructor, node: Node) -> Handle fails { Refusal } {
+    if constructor.template == NONE { return NO_HANDLE }
+    let result = d.templates[constructor.template].result
+    if result == NONE { return NO_HANDLE }
+    let export: view HandleTemplate = d.exports[result]
+    let here = here_of(d, i)
+    let out = NO_HANDLE
+    if export.pointer_space is .Real(_) {
+        out.space = if operand_in(export.space) != NONE {
+            i.handles[node.first_child + operand_in(export.space)].space
+        } else {
+            space_of_part(d, i, export.space, node)?
+        }
+        out.size = value_of_part(d, i, export.size, node, here)?.to_u32()
+        let source = operand_in(export.pointer_offset)
+        if source != NONE {
+            let from = i.handles[node.first_child + source]
+            return Handle { space: out.space, size: out.size, ..from }
+        }
+        if out.space == NONE { fail .Unknown }
+        out.offset = d.spaces[out.space].wrap(value_of_part(d, i, export.pointer_offset, node, here)?)
+        return out
+    }
+    out.space = space_of_part(d, i, export.space, node)?
+    out.size = value_of_part(d, i, export.size, node, here)?.to_u32()
+    out.offset = value_of_part(d, i, export.pointer_offset, node, here)?
+    let pointer_space = space_of_part(d, i, export.pointer_space, node)?
+    if d.spaces[pointer_space].kind is .Constant {
+        // The pointer turned out to be a known address, which counts words.
+        let space: view autopsy.pcode.Space = d.spaces[out.space]
+        out.offset = space.wrap(out.offset.wrapping_mul(space.word_size.to_u64()))
+    } else {
+        out.pointer_space = pointer_space
+        out.pointer_size = value_of_part(d, i, export.pointer_size, node, here)?.to_u32()
+        out.temporary_space = space_of_part(d, i, export.temporary_space, node)?
+        out.temporary_offset = value_of_part(d, i, export.temporary_offset, node, here)?
+    }
+    out
+}
+
+/// The space where the operations of the instruction find the value of an operand.
+@inline
+priv fn usable_space(handle: Handle) -> u32 {
+    if handle.pointer_space == NONE { handle.space } else { handle.temporary_space }
+}
+
+@inline
+priv fn usable_offset(handle: Handle) -> u64 {
+    if handle.pointer_space == NONE { handle.offset } else { handle.temporary_offset }
+}
+
+priv fn space_of_part(d: Definition, i: Instruction, part: Part, node: Node) -> u32 fails { Refusal } {
+    let space = match part {
+        .Space(id) => id.index,
+        .CurrentSpace => d.default_space.index,
+        .HandleSpace { operand } => usable_space(i.handles[node.first_child + operand]),
+        _ => NONE,
+    }
+    if space == NONE { fail .Unknown }
+    space
+}
+
+/// The number that a part of a template stands for. A space counts as its code.
+priv fn value_of_part(d: Definition, i: Instruction, part: Part, node: Node, here: Here) -> u64 fails { Refusal } {
+    match part {
+        .Real(value) | .Label(value) => value,
+        .HandleOffset { operand } => usable_offset(i.handles[node.first_child + operand]),
+        .HandleSize { operand } => i.handles[node.first_child + operand].size.to_u64(),
+        .HandlePlus { operand, plus } => {
+            let handle = i.handles[node.first_child + operand]
+            if handle.space == NONE { fail .Unknown }
+            let offset = usable_offset(handle)
+            if d.spaces[handle.space].kind is .Constant {
+                (offset.to_i64() >> ((plus >> 16) * 8 & 63).to_i64()).to_u64()
+            } else {
+                offset.wrapping_add((plus & 0xFFFF).to_u64())
+            }
+        },
+        .Start => here.start,
+        .Next => here.next,
+        .Next2 => after_next(d, i),
+        .CurrentSpaceSize => code_space(d).pointer_size.to_u64(),
+        .Space(_) | .CurrentSpace | .HandleSpace => d.spaces[space_of_part(d, i, part, node)?].code,
+        .Injected => fail .Unknown,
+    }
+}
+
+/// Turns the commits of an instruction into changes at the addresses that they name.
+priv fn commit_changes(p: Processor, mut i: Instruction) fails { Refusal } {
+    resolve_handles(p.d, mut i)?
+    for index in 0..i.commits.len() {
+        let commit = i.commits[index]
+        let handle = match commit.target {
+            .Operand { index } => i.handles[i.nodes[commit.node].first_child + index],
+            .Symbol { meaning } => handle_of(p.d, i, meaning, 0)?,
+        }
+        if handle.space == NONE { fail .Unknown }
+        let code = code_space(p.d)
+        let scale = if p.d.spaces[handle.space].kind is .Constant { code.word_size.to_u64() } else { 1 }
+        let .Some(address) = code.check(handle.offset.wrapping_mul(scale)) else { fail .Unknown }
+        i.changes.push(ContextChange { address, word: commit.word, mask: commit.mask, value: commit.value })
+    }
+}

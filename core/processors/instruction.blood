@@ -1,0 +1,273 @@
+namespace autopsy.processors
+
+/// Why bytes are not an instruction.
+@derive(Copy, Eq, Show)
+pub enum Refusal {
+    /// The address is not a multiple of the alignment.
+    Misaligned
+    /// There are no bytes at the address.
+    NoBytes
+    /// No instruction of the processor starts with these bytes.
+    Unknown
+    /// The instruction needs more steps than any real one, which means that the definition is wrong.
+    TooComplex
+}
+
+/// A decoded instruction. It also holds the memory that decoding needs, so decoding many
+/// instructions into the same value allocates nothing.
+pub struct Instruction {
+    /// The offset in the code space.
+    pub address: u64
+    /// In bytes. This can be more than the bytes that `decode` got, and missing bytes count as 0.
+    pub length: u32
+    /// What the instruction changes about the context of other instructions.
+    pub changes: Vec<ContextChange>
+    /// The first bytes at the address, and then `PADDING` zeros.
+    window: Vec<u8>
+    /// The bytes in `window` without the padding.
+    available: u64
+    /// The context that `decode` got, and the same after the changes that only this instruction sees.
+    before: Context
+    context: Context
+    /// The constructors and operands that make up the instruction. The first one is the root, and
+    /// the operands of a constructor follow each other.
+    nodes: Vec<Node>
+    /// What each node stands for, once `resolved` is true.
+    handles: Vec<Handle>
+    resolved: bool
+    commits: Vec<Commit>
+    printed: PrintState
+    /// Whether this was decoded only to learn something about an instruction before it.
+    is_neighbor: bool
+}
+
+/// A constructor or an operand in the tree of an instruction.
+@derive(Copy)
+priv struct Node {
+    /// `NONE` for an operand that is not a table.
+    constructor: u32
+    /// The index in `Definition.operands`, or `NONE` for the root.
+    operand: u32
+    parent: u32
+    first_child: u32
+    /// How many children are decoded.
+    visited: u32
+    /// Bytes from the start of the instruction.
+    offset: u32
+    length: u32
+}
+
+/// A commit that waits until the length of the instruction is known.
+@derive(Copy)
+priv struct Commit { node: u32, target: CommitTarget, word: u32, mask: u32, value: u32 }
+
+priv const BLANK: Node = Node { constructor: NONE, operand: NONE, parent: NONE, first_child: 0, visited: 0, offset: 0, length: 0 }
+
+/// Zeros after the bytes, so that reading a word near the end needs no special case.
+priv const PADDING: u64 = 8
+/// All instructions but a few jump tables of virtual machines fit in this, with their delay slots.
+priv const FIRST_WINDOW: u64 = 64
+priv const LARGEST_WINDOW: u64 = 0x10_0000
+
+priv const DEEPEST_TREE: u32 = 64
+priv const MOST_NODES: u64 = 0x2000
+/// Longer than any instruction, and small enough that adding to an offset cannot overflow.
+priv const MOST_LENGTH: u32 = 0x100_0000
+
+/// An empty instruction to decode into.
+pub fn Instruction.new() -> Instruction {
+    Instruction {
+        address: 0, length: 0, changes: [], window: [], available: 0
+        before: Context { words: [] }, context: Context { words: [] }
+        nodes: [], handles: [], resolved: false, commits: [], printed: new_print_state(), is_neighbor: false
+    }
+}
+
+/// Decodes the instruction that `bytes` start with. After a failure, `into` holds nothing useful.
+/// The caller applies `into.changes` if it accepts the instruction.
+pub fn Processor.decode(p: Processor, bytes: [u8], address: u64, context: Context, mut into: Instruction) fails { Refusal } {
+    if address % p.d.alignment.to_u64() != 0 { fail .Misaligned }
+    if bytes.is_empty() { fail .NoBytes }
+    into.address = address
+    copy_words(mut into.before.words, context.words, p.d.context_words)
+    let size = std.num.min(bytes.len(), FIRST_WINDOW)
+    loop {
+        fill_window(mut into, bytes[0..size])
+        let outcome = try parse(p.d, mut into)
+        // A longer instruction needs another look with more bytes, because the window ends in zeros.
+        if size < bytes.len() && size < LARGEST_WINDOW && reach(into) + PADDING > size {
+            size = std.num.min(bytes.len(), size * 8)
+            continue
+        }
+        outcome?
+        break
+    }
+    if !into.commits.is_empty() { commit_changes(p, mut into)? }
+}
+
+priv fn copy_words(mut to: Vec<u32>, from: [u32], count: u32) {
+    to.clear()
+    for at in 0..count.to_u64() { to.push(if at < from.len() { from[at] } else { 0 }) }
+}
+
+priv fn fill_window(mut i: Instruction, bytes: [u8]) {
+    i.window.clear()
+    i.window.push_bytes(bytes)
+    i.window.push_bytes([0, 0, 0, 0, 0, 0, 0, 0])
+    i.available = bytes.len()
+}
+
+/// How many bytes the parsed part of an instruction covers.
+priv fn reach(i: Instruction) -> u64 {
+    let furthest = i.length
+    for node in i.nodes { furthest = std.num.max(furthest, node.offset + node.length) }
+    furthest.to_u64()
+}
+
+/// Builds the tree of constructors and operands.
+priv fn parse(d: Definition, mut i: Instruction) fails { Refusal } {
+    i.length = 0
+    i.changes.clear()
+    i.commits.clear()
+    i.resolved = false
+    i.context.words.clear()
+    i.context.words.append_copy(i.before.words)
+    i.nodes.clear()
+    i.nodes.push(BLANK)
+    enter(d, mut i, 0, d.root)?
+    let at: u32 = 0
+    let depth: u32 = 0
+    loop {
+        let node = i.nodes[at]
+        let constructor = d.constructors[node.constructor]
+        if node.visited == constructor.operands.count {
+            if at == 0 { break }
+            at = node.parent
+            depth -= 1
+            include(mut i, at, node.offset + node.length)
+            continue
+        }
+        // Ghidra has the same limit, which matters for long jump tables of virtual machines.
+        if depth == DEEPEST_TREE { fail .TooComplex }
+        let child = node.first_child + node.visited
+        let index = constructor.operands.first + node.visited
+        let operand = d.operands[index]
+        let start = if operand.base == NONE {
+            node.offset
+        } else {
+            let base = i.nodes[node.first_child + operand.base]
+            base.offset + base.length
+        }
+        if start > MOST_LENGTH { fail .TooComplex }
+        i.nodes[at].visited += 1
+        i.nodes[child].operand = index
+        i.nodes[child].parent = at
+        i.nodes[child].offset = start + operand.offset
+        if operand.meaning is .Table { root } {
+            enter(d, mut i, child, root)?
+            at = child
+            depth += 1
+            continue
+        }
+        check_entry(d, i, operand.meaning, child)?
+        i.nodes[child].length = operand.min_length
+        include(mut i, at, start + operand.offset + operand.min_length)
+    }
+    i.length = i.nodes[0].length
+    if i.length == 0 { fail .Unknown }
+}
+
+/// Makes a constructor at least long enough to end at `end`.
+@inline
+priv fn include(mut i: Instruction, at: u32, end: u32) {
+    let node = i.nodes[at]
+    if end > node.offset + node.length { i.nodes[at].length = end - node.offset }
+}
+
+/// Finds the constructor of a node, makes room for its operands and applies its context changes.
+priv fn enter(d: Definition, mut i: Instruction, at: u32, root: u32) fails { Refusal } {
+    let index = choose(d, i, root, i.nodes[at].offset)?
+    let constructor = d.constructors[index]
+    let first_child = i.nodes.len()
+    if first_child + constructor.operands.count.to_u64() > MOST_NODES { fail .TooComplex }
+    i.nodes[at].constructor = index
+    i.nodes[at].first_child = first_child.to_u32()
+    i.nodes[at].length = constructor.min_length
+    for _ in 0..constructor.operands.count { i.nodes.push(BLANK) }
+    for change in 0..constructor.changes.count {
+        match d.changes[constructor.changes.first + change] {
+            .Set { formula, word, shift, mask } => set_context(d, mut i, at, formula, word, shift, mask)?,
+            .Commit { target, word, mask } => {
+                i.commits.push(Commit { node: at, target, word, mask, value: i.context.words[word] & mask })
+            },
+        }
+    }
+}
+
+/// Gives some bits of the context the value of a formula.
+priv fn set_context(d: Definition, mut i: Instruction, at: u32, formula: u32, word: u32, shift: u32, mask: u32) fails { Refusal } {
+    let value = evaluate(d, i, formula, point_at(i, at))?.to_u32() << shift
+    i.context.words[word] = i.context.words[word] & ~mask | value & mask
+}
+
+/// Walks a decision tree for the bytes at `offset`.
+priv fn choose(d: Definition, i: Instruction, root: u32, offset: u32) -> u32 fails { Refusal } {
+    let at = root
+    loop {
+        match d.decisions[at] {
+            .Instruction { byte, skip, bits, first } => {
+                let word = word_at(i, offset + byte)
+                at = d.branches[first + (word << skip >> (32 - bits))]
+            },
+            .Context { start, bits, first } => {
+                at = d.branches[first + context_bits(i.context.words, start, bits.to_u32())]
+            },
+            .Match { patterns } => {
+                for index in patterns.first..patterns.first + patterns.count {
+                    let pattern = d.patterns[index]
+                    if matches(d, i, pattern, offset) { return pattern.constructor }
+                }
+                fail .Unknown
+            },
+        }
+    }
+}
+
+@inline
+priv fn matches(d: Definition, i: Instruction, pattern: Pattern, offset: u32) -> bool {
+    if pattern.never { return false }
+    for index in pattern.bytes.first..pattern.bytes.first + pattern.bytes.count {
+        let word = d.words[index]
+        if word_at(i, offset + word.at) & word.mask != word.value { return false }
+    }
+    for index in pattern.context.first..pattern.context.first + pattern.context.count {
+        let word = d.words[index]
+        if context_bits(i.context.words, word.at * 8, 32) & word.mask != word.value { return false }
+    }
+    true
+}
+
+/// Four bytes of the instruction, highest first. Bytes past the end are 0.
+@inline
+priv fn word_at(i: Instruction, offset: u32) -> u32 {
+    let at = offset.to_u64()
+    if at + 4 > i.window.len() { 0 } else { std.bytes.load_u32_be(i.window, at) }
+}
+
+/// Some values of a field select nothing, and bytes with such a value are no instruction.
+priv fn check_entry(d: Definition, i: Instruction, meaning: Meaning, at: u32) fails { Refusal } {
+    let found = match meaning {
+        .Mapped { formula, entries } => d.numbers[entry_at(d, i, formula, entries, at)?] is .Some(_),
+        .Named { formula, entries } => d.labels[entry_at(d, i, formula, entries, at)?] != NONE,
+        .Selected { formula, entries } => d.choices[entry_at(d, i, formula, entries, at)?] != NONE,
+        _ => true,
+    }
+    if !found { fail .Unknown }
+}
+
+/// The index in its table of the entry that a field selects.
+priv fn entry_at(d: Definition, i: Instruction, formula: u32, entries: Range, node: u32) -> u32 fails { Refusal } {
+    let value = evaluate(d, i, formula, point_at(i, node))?
+    if value < 0 || value >= entries.count.to_i64() { fail .Unknown }
+    entries.first + value.to_u32()
+}

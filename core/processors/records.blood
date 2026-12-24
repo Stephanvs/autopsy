@@ -1,0 +1,216 @@
+namespace autopsy.processors
+
+/// Why a processor definition could not be loaded.
+@derive(Copy, Eq, Show)
+pub enum Defect {
+    /// The file does not start with the signature of a compiled definition.
+    NotADefinition
+    /// The file has a version other than 4.
+    UnsupportedVersion
+    /// The compressed stream is damaged, or larger than any real definition.
+    BadCompression
+    /// The stream ends inside a record.
+    Truncated
+    /// A record has the wrong kind for its place.
+    UnexpectedRecord
+    /// A record lacks an attribute, or the attribute has the wrong type.
+    BadAttribute
+    /// A number is outside the range that the engine supports.
+    OutOfRange
+    /// Something refers to a symbol, a constructor or an operand that does not exist.
+    BadReference
+    /// Records or expressions nest too deeply, or an expression refers to itself.
+    TooDeep
+    /// A name is not valid UTF-8.
+    BadText
+    /// The processor specification is not well-formed, or sets something that the definition lacks.
+    BadSpecification
+}
+
+/// Why and where loading stopped.
+@derive(Copy, Eq, Show)
+pub struct LoadError {
+    pub defect: Defect
+    /// The offset in the decompressed definition, or in the specification for `BadSpecification`.
+    pub offset: u64
+}
+
+/// A record of the stream holds attributes and then other records. Record and attribute kinds are
+/// numbers, which `tags.blood` names.
+@derive(Copy)
+priv enum Attribute {
+    Flag(bool)
+    Signed(i64)
+    Unsigned(u64)
+    Space(u64)
+    Text { from: u64, to: u64 }
+}
+
+/// Reads the tagged records of a compiled definition in order.
+priv struct Records {
+    data: Vec<u8>
+    at: u64
+    /// The kinds of the records that are open, outermost first.
+    open: Vec<u32>
+    /// The attributes of the record that was opened last.
+    attributes: Vec<(u32, Attribute)>
+}
+
+priv const KIND_BITS: u8 = 0xC0
+priv const RECORD_START: u8 = 0x40
+priv const RECORD_END: u8 = 0x80
+priv const ATTRIBUTE: u8 = 0xC0
+/// The kind continues in the next byte.
+priv const LONG_KIND: u8 = 0x20
+
+priv const DEEPEST_RECORD: u64 = 64
+
+priv fn new_records(move data: Vec<u8>) -> Records {
+    Records { data: move data, at: 0, open: [], attributes: [] }
+}
+
+priv fn stop_at(r: Records, defect: Defect) -> LoadError { LoadError { defect, offset: r.at } }
+
+priv fn next_byte(mut r: Records) -> u8 fails { LoadError } {
+    if r.at >= r.data.len() { fail stop_at(r, .Truncated) }
+    let byte = r.data[r.at]
+    r.at += 1
+    byte
+}
+
+priv fn kind_after(mut r: Records, first: u8) -> u32 fails { LoadError } {
+    let low = (first & 0x1F).to_u32()
+    if first & LONG_KIND == 0 { return low }
+    low << 7 | (next_byte(mut r)? & 0x7F).to_u32()
+}
+
+/// A number of `count` bytes with seven bits in each, highest first.
+priv fn number_of(mut r: Records, count: u8) -> u64 fails { LoadError } {
+    let value: u64 = 0
+    for _ in 0..count.to_u64() { value = value << 7 | (next_byte(mut r)? & 0x7F).to_u64() }
+    value
+}
+
+priv fn read_attribute(mut r: Records) fails { LoadError } {
+    let first = next_byte(mut r)?
+    let kind = kind_after(mut r, first)?
+    let shape = next_byte(mut r)?
+    let count = shape & 0x0F
+    let value: Attribute = match shape >> 4 {
+        1 => .Flag(count != 0),
+        2 => .Signed(number_of(mut r, count)?.to_i64()),
+        3 => .Signed(number_of(mut r, count)?.to_i64().wrapping_neg()),
+        4 => .Unsigned(number_of(mut r, count)?),
+        5 => .Space(number_of(mut r, count)?),
+        7 => {
+            let length = number_of(mut r, count)?
+            if length > r.data.len() - r.at { fail stop_at(r, .Truncated) }
+            let from = r.at
+            r.at += length
+            .Text { from, to: r.at }
+        },
+        _ => fail stop_at(r, .BadAttribute),
+    }
+    r.attributes.push((kind, value))
+}
+
+/// Whether the open record holds another record.
+priv fn has_record(r: Records) -> bool { r.at < r.data.len() && r.data[r.at] & KIND_BITS == RECORD_START }
+
+/// Opens the next record, reads its attributes and returns its kind. Attributes of the enclosing
+/// record are gone after this, so read them first.
+priv fn open_any(mut r: Records) -> u32 fails { LoadError } {
+    if !has_record(r) { fail stop_at(r, .UnexpectedRecord) }
+    if r.open.len() == DEEPEST_RECORD { fail stop_at(r, .TooDeep) }
+    let first = next_byte(mut r)?
+    let kind = kind_after(mut r, first)?
+    r.open.push(kind)
+    r.attributes.clear()
+    while r.at < r.data.len() && r.data[r.at] & KIND_BITS == ATTRIBUTE { read_attribute(mut r)? }
+    kind
+}
+
+priv fn open_record(mut r: Records, kind: u32) fails { LoadError } {
+    let at = r.at
+    if open_any(mut r)? != kind { fail LoadError { defect: .UnexpectedRecord, offset: at } }
+}
+
+/// Closes the record that was opened last. It must have no records left.
+priv fn close_record(mut r: Records) fails { LoadError } {
+    let first = next_byte(mut r)?
+    if first & KIND_BITS != RECORD_END { fail stop_at(r, .UnexpectedRecord) }
+    let kind = kind_after(mut r, first)?
+    let expected = r.open.pop() catch { NotFound => fail stop_at(r, .UnexpectedRecord) }
+    if kind != expected { fail stop_at(r, .UnexpectedRecord) }
+}
+
+/// Skips the records that are left in the open one and closes it.
+priv fn skip_rest(mut r: Records) fails { LoadError } {
+    let depth = r.open.len()
+    while r.open.len() >= depth {
+        if has_record(r) {
+            let _ = open_any(mut r)?
+        } else {
+            close_record(mut r)?
+        }
+    }
+}
+
+priv fn find_attribute(r: Records, kind: u32) -> Option<Attribute> {
+    for entry in r.attributes { if entry.0 == kind { return .Some(entry.1) } }
+    .None
+}
+
+priv fn signed_or(r: Records, kind: u32, default: i64) -> i64 fails { LoadError } {
+    match find_attribute(r, kind) {
+        .None => default,
+        .Some(.Signed(value)) => value,
+        .Some(_) => fail stop_at(r, .BadAttribute),
+    }
+}
+
+priv fn unsigned_or(r: Records, kind: u32, default: u64) -> u64 fails { LoadError } {
+    match find_attribute(r, kind) {
+        .None => default,
+        .Some(.Unsigned(value)) => value,
+        .Some(_) => fail stop_at(r, .BadAttribute),
+    }
+}
+
+priv fn signed_of(r: Records, kind: u32) -> i64 fails { LoadError } {
+    if find_attribute(r, kind) is .Some(.Signed(value)) { value } else { fail stop_at(r, .BadAttribute) }
+}
+
+priv fn unsigned_of(r: Records, kind: u32) -> u64 fails { LoadError } {
+    if find_attribute(r, kind) is .Some(.Unsigned(value)) { value } else { fail stop_at(r, .BadAttribute) }
+}
+
+/// A signed attribute that has to lie in `0..=most`.
+priv fn small_of(r: Records, kind: u32, most: u32) -> u32 fails { LoadError } {
+    let value = signed_of(r, kind)?
+    if value < 0 || value > most.to_i64() { fail stop_at(r, .OutOfRange) }
+    value.to_u32()
+}
+
+/// An unsigned attribute that has to fit in 32 bits, such as the id of a symbol.
+priv fn id_of(r: Records, kind: u32) -> u32 fails { LoadError } {
+    let value = unsigned_of(r, kind)?
+    if value > std.u32.MAX.to_u64() { fail stop_at(r, .OutOfRange) }
+    value.to_u32()
+}
+
+priv fn flag_of(r: Records, kind: u32) -> bool fails { LoadError } {
+    if find_attribute(r, kind) is .Some(.Flag(value)) { value } else { fail stop_at(r, .BadAttribute) }
+}
+
+priv fn space_of(r: Records, kind: u32) -> u64 fails { LoadError } {
+    if find_attribute(r, kind) is .Some(.Space(value)) { value } else { fail stop_at(r, .BadAttribute) }
+}
+
+priv fn text_of(r: Records, kind: u32) -> str fails { LoadError } {
+    if find_attribute(r, kind) is .Some(.Text { from, to }) {
+        r.data.to_str_range(from, to) catch { std.Malformed => fail stop_at(r, .BadText) }
+    } else {
+        fail stop_at(r, .BadAttribute)
+    }
+}

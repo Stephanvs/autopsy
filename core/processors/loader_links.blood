@@ -1,0 +1,110 @@
+namespace autopsy.processors
+
+/// Replaces symbol ids by indexes into the tables, now that every symbol has been read.
+priv fn resolve_symbols(mut l: Loader) fails { LoadError } {
+    let position: u32 = 0
+    let owner: u64 = 0
+    for symbol in l.operand_symbols {
+        while position >= l.d.constructors[owner].operands.first + l.d.constructors[owner].operands.count { owner += 1 }
+        let .Operand { index } = l.symbols[symbol] else { fail stop_at(l.r, .BadReference) }
+        let raw = l.operands[index]
+        // Operands follow each other, so one can only start where an earlier one ends.
+        if raw.base != NONE && raw.base >= position - l.d.constructors[owner].operands.first {
+            fail stop_at(l.r, .BadReference)
+        }
+        let meaning = if raw.symbol == NONE { Meaning.Computed { formula: raw.formula } } else { meaning_of(l, raw.symbol)? }
+        l.d.operands.push(Operand {
+            meaning, base: raw.base, offset: raw.offset, min_length: raw.min_length, is_code: raw.is_code
+        })
+        position += 1
+    }
+    for constructor in mut l.d.constructors {
+        // Only a table has a mnemonic of its own.
+        if constructor.alias != NONE {
+            let operand = l.d.operands[constructor.operands.first + constructor.alias]
+            if !(operand.meaning is .Table) { constructor.alias = NONE }
+        }
+    }
+    for link in l.links {
+        let table = l.tables[link.table]
+        if link.constructor >= table.constructors.count { fail stop_at(l.r, .BadReference) }
+        let constructor = table.constructors.first + link.constructor
+        let operands = l.d.constructors[constructor].operands
+        if link.operand >= operands.count { fail stop_at(l.r, .BadReference) }
+        l.d.formulas[link.formula] = .Operand { constructor, operand: operands.first + link.operand }
+    }
+    for at in 0..l.d.choices.len() {
+        let symbol = l.d.choices[at]
+        if symbol != NONE {
+            let .Meaning(.Fixed { place }) = l.symbols[symbol] else { fail stop_at(l.r, .BadReference) }
+            l.d.choices[at] = place
+        }
+    }
+    for commit in l.commits {
+        let target: CommitTarget = if l.symbols[commit.symbol] is .Operand { index } {
+            let position = l.operands[index].index
+            if position >= commit.operands { fail stop_at(l.r, .BadReference) }
+            .Operand { index: position }
+        } else {
+            .Symbol { meaning: meaning_of(l, commit.symbol)? }
+        }
+        if l.d.changes[commit.change] is .Commit { word, mask, .. } {
+            l.d.changes[commit.change] = .Commit { target, word, mask }
+        }
+    }
+}
+
+priv fn meaning_of(l: Loader, symbol: u32) -> Meaning fails { LoadError } {
+    if l.tables[symbol].exists { return .Table { root: l.tables[symbol].root } }
+    if l.symbols[symbol] is .Meaning(meaning) { meaning } else { fail stop_at(l.r, .BadReference) }
+}
+
+/// The formula that gives an operand its value inside other formulas. `None` means the value 0.
+priv fn formula_of(meaning: Meaning) -> Option<u32> {
+    match meaning {
+        .Computed { formula } | .Value { formula } => .Some(formula),
+        .Mapped { formula, .. } | .Named { formula, .. } | .Selected { formula, .. } => .Some(formula),
+        _ => .None,
+    }
+}
+
+/// How much work a formula is, including the operands that it refers to.
+@derive(Copy)
+priv struct Effort { state: EffortState, depth: u32, steps: u32 }
+
+@derive(Copy, Eq)
+priv enum EffortState { Unknown, Measuring, Known }
+
+priv const DEEPEST_FORMULA: u32 = 48
+priv const MOST_FORMULA_STEPS: u32 = 4096
+
+/// Refuses formulas that refer to themselves or take too long, so that evaluation always ends.
+priv fn check_formulas(r: Records, d: Definition) fails { LoadError } {
+    let efforts: Vec<Effort> = Vec.filled(d.formulas.len(), Effort { state: .Unknown, depth: 0, steps: 0 })
+    for formula in 0..d.formulas.len() {
+        if !measure(d, formula.to_u32(), 0, mut efforts) { fail stop_at(r, .TooDeep) }
+    }
+}
+
+priv fn measure(d: Definition, formula: u32, depth: u32, mut efforts: Vec<Effort>) -> bool {
+    if efforts[formula].state is .Known { return depth + efforts[formula].depth <= DEEPEST_FORMULA }
+    if efforts[formula].state is .Measuring || depth > DEEPEST_FORMULA { return false }
+    efforts[formula].state = .Measuring
+    let parts: [u32; 2] = match d.formulas[formula] {
+        .Binary { left, right, .. } => [left, right],
+        .Negate(inner) | .Not(inner) => [inner, NONE],
+        .Operand { operand, .. } => [formula_of(d.operands[operand].meaning) ?? NONE, NONE],
+        _ => [NONE, NONE],
+    }
+    let height: u32 = 0
+    let steps: u32 = 1
+    for part in parts {
+        if part != NONE {
+            if !measure(d, part, depth + 1, mut efforts) { return false }
+            height = std.num.max(height, efforts[part].depth + 1)
+            steps += efforts[part].steps
+        }
+    }
+    efforts[formula] = Effort { state: .Known, depth: height, steps }
+    depth + height <= DEEPEST_FORMULA && steps <= MOST_FORMULA_STEPS
+}
