@@ -1,0 +1,222 @@
+namespace gutted.decompile
+
+/// What the code says about the types of its values. Values that have to agree share a class. Every use
+/// adds to what is known about the class, and `type_of` weighs it at the end.
+pub struct Typing {
+    leader: Vec<u32>
+    facts: Vec<Facts>
+    records: Vec<Record>
+}
+
+priv struct Facts {
+    declared: Option<CType> = .None
+    is_pointer: bool = false
+    /// Uses that only make sense for a number with a sign, or without one.
+    signed: u32 = 0
+    unsigned: u32 = 0
+    accesses: Vec<MemoryUse> = []
+    record: Option<u32> = .None
+}
+
+/// A load or a store through a pointer.
+@derive(Copy, Eq)
+priv struct MemoryUse { offset: i64, size: u8, is_indexed: bool, value: gutted.ir.ValueId }
+
+/// An address as a pointer and a distance from it.
+priv struct Reach {
+    base: Option<gutted.ir.ValueId>
+    offset: i64
+    /// The other parts, each with the number that it is multiplied by.
+    indexes: Vec<(gutted.ir.ValueId, u64)>
+}
+
+pub fn Typing.find(t: Typing, id: gutted.ir.ValueId) -> u32 { find_leader(t.leader, id.index) }
+
+priv fn Typing.join(mut t: Typing, a: gutted.ir.ValueId, b: gutted.ir.ValueId) {
+    let x = t.find(a)
+    let y = t.find(b)
+    if x == y { return }
+    let more = std.mem.replace(mut t.facts[y], Facts {})
+    if t.facts[x].declared.is_none() { t.facts[x].declared = more.declared }
+    t.facts[x].is_pointer = t.facts[x].is_pointer || more.is_pointer
+    t.facts[x].signed += more.signed
+    t.facts[x].unsigned += more.unsigned
+    t.facts[x].accesses.append_copy(more.accesses)
+    t.leader[y] = x
+}
+
+priv fn Typing.declare(mut t: Typing, id: gutted.ir.ValueId, of: CType) {
+    let class = t.find(id)
+    if of == (CType { base: .Void, stars: 1 }) { t.facts[class].is_pointer = true } else if t.facts[class].declared.is_none() { t.facts[class].declared = .Some(of) }
+}
+
+/// Splits an address into parts. Without a pointer among the parts, the base is `None`.
+priv fn reach_of(f: gutted.ir.Function, t: Typing, address: gutted.ir.ValueId) -> Reach {
+    let reach = Reach { base: .None, offset: 0, indexes: [] }
+    let plain: Vec<gutted.ir.ValueId> = []
+    let open: Vec<gutted.ir.ValueId> = [address]
+    while open.try_pop() is .Some(at) {
+        if frame_offset(f, at).is_some() {
+            plain.push(at)
+            continue
+        }
+        match f.op(at) {
+            .Constant => reach.offset = reach.offset.wrapping_add(f.values[at.index].number.to_i64()),
+            .Add => {
+                open.push(f.arg(at, 1))
+                open.push(f.arg(at, 0))
+            },
+            .Mul => if f.constant(f.arg(at, 1)) is .Some(scale) { reach.indexes.push((f.arg(at, 0), scale)) } else { reach.indexes.push((at, 1)) },
+            .ZeroExtend | .SignExtend => reach.indexes.push((at, 1)),
+            _ => plain.push(at),
+        }
+    }
+    let best: Option<u64> = .None
+    for at in 0..plain.len() {
+        let facts = t.facts[t.find(plain[at])]
+        let is_known = facts.is_pointer || facts.declared is .Some(of) && of.is_pointer() || frame_offset(f, plain[at]).is_some()
+        if is_known && best.is_none() { best = .Some(at) }
+    }
+    if best.is_none() && !plain.is_empty() { best = .Some(0) }
+    for at in 0..plain.len() { if best == .Some(at) { reach.base = .Some(plain[at]) } else { reach.indexes.push((plain[at], 1)) } }
+    reach
+}
+
+priv fn infer_types(mut lens: gutted.model.Lens, plan: Plan, variables: Variables, parameters: [(gutted.ir.ValueId, CType)]) -> Typing {
+    let f = plan.f
+    let count = f.values.len()
+    let t = Typing { leader: [at.to_u32() for at in 0..count], facts: [Facts {} for _ in 0..count], records: [] }
+    for values in variables.values { for value in values { if f.width(value) == f.width(values[0]) { t.join(values[0], value) } } }
+    for parameter in parameters { t.declare(parameter.0, parameter.1) }
+    let (values, _) = f.live_values(plan.order)
+    for block in plan.order { for phi in f.blocks[block.index].phis { for arg in f.args(phi) { if !(f.op(arg) is .Constant) { t.join(phi, arg) } } } }
+    for id in values { gather(mut lens, f, mut t, id) }
+    // An address needs to know which of its parts is a pointer, so those that are clear come first.
+    for only_clear in [true, false] {
+        for id in values {
+            if !(f.op(id) is .Load | .Store) { continue }
+            let reach = reach_of(f, t, f.arg(id, 0))
+            let .Some(base) = reach.base else { continue }
+            if only_clear != reach.indexes.is_empty() { continue }
+            let class = t.find(base)
+            let value = if f.op(id) is .Load { id } else { f.arg(id, 1) }
+            t.facts[class].is_pointer = true
+            t.facts[class].accesses.push(MemoryUse { offset: reach.offset, size: f.width(value), is_indexed: !reach.indexes.is_empty(), value })
+        }
+    }
+    // What is read from the same place has the same type.
+    for class in 0..count {
+        let accesses = t.facts[class].accesses.clone()
+        let is_array = is_array_like(accesses)
+        for at in 1..accesses.len() {
+            for before in 0..at {
+                let same = accesses[before].size == accesses[at].size && (is_array || accesses[before].offset == accesses[at].offset)
+                if !same || f.op(accesses[at].value) is .Constant { continue }
+                if !(f.op(accesses[before].value) is .Constant) {
+                    t.join(accesses[before].value, accesses[at].value)
+                    break
+                }
+            }
+        }
+    }
+    t
+}
+
+/// Whether all accesses fit an array of equal elements.
+priv fn is_array_like(accesses: [MemoryUse]) -> bool {
+    if accesses.is_empty() { return true }
+    let size = accesses[0].size
+    let offsets: Set<i64> = Set.new()
+    for access in accesses {
+        if access.size != size || access.offset % size.to_i64() != 0 { return false }
+        let _ = offsets.insert(access.offset)
+        if access.is_indexed || size == 1 { return true }
+    }
+    offsets.len() == 1 && offsets.contains(0) || size < 8 && offsets.contains(0)
+}
+
+priv fn vote(mut t: Typing, at: gutted.ir.ValueId, signed: bool) {
+    let class = t.find(at)
+    if signed { t.facts[class].signed += 1 } else { t.facts[class].unsigned += 1 }
+}
+
+priv fn gather(mut lens: gutted.model.Lens, f: gutted.ir.Function, mut t: Typing, id: gutted.ir.ValueId) {
+    let v = f.values[id.index]
+    let args = f.args(id)
+    match v.op {
+        .SignedDiv | .SignedRem | .Sar => {
+            vote(mut t, id, true)
+            vote(mut t, args[0], true)
+        },
+        .SignedLess | .SignedLessEqual | .SignedMulHigh | .SignedBorrow | .SignedCarry => for arg in args { vote(mut t, arg, true) },
+        .SignExtend => vote(mut t, args[0], true),
+        .Div | .Rem | .Shr => {
+            vote(mut t, id, false)
+            vote(mut t, args[0], false)
+        },
+        .Less | .LessEqual | .MulHigh | .Carry => for arg in args { vote(mut t, arg, false) },
+        .ZeroExtend => if f.width(args[0]) < 4 && !f.is_bool(args[0]) { vote(mut t, args[0], false) },
+        _ => {},
+    }
+    match v.op {
+        .Eq | .Ne | .Less | .LessEqual | .SignedLess | .SignedLessEqual => {
+            if !(f.op(args[0]) is .Constant) && !(f.op(args[1]) is .Constant) && f.width(args[0]) > 1 { t.join(args[0], args[1]) }
+        },
+        .Select => for arg in args[1..] { if !(f.op(arg) is .Constant) { t.join(id, arg) } },
+        .Add | .Sub | .Mul | .And | .Or | .Xor | .Div | .Rem | .SignedDiv | .SignedRem if v.width < 8 && !f.is_bool(id) => {
+            for arg in args { if !(f.op(arg) is .Constant) { t.join(id, arg) } }
+        },
+        .Call => if f.calls[v.number].target is .Some(target) && lens.prototype_at(gutted.model.Address.new(target)) is .Some(prototype) {
+            if v.width > 0 { t.declare(id, from_model(prototype.result)) }
+            for at in 0..std.num.min(args.len(), prototype.parameters.len()) {
+                if !(f.op(args[at]) is .Constant) && f.width(args[at]) == from_model(prototype.parameters[at].of).size() { t.declare(args[at], from_model(prototype.parameters[at].of)) }
+            }
+        },
+        _ => {},
+    }
+}
+
+/// The type of a value. `depth` counts pointers that lead to pointers.
+pub fn Typing.type_of(mut t: Typing, f: gutted.ir.Function, id: gutted.ir.ValueId, depth: u32) -> CType {
+    let width = f.width(id)
+    if width == 1 && f.is_bool(id) && !(f.op(id) is .Constant) { return BOOL }
+    let class = t.find(id)
+    if t.facts[class].declared is .Some(of) && of.size() == width { return of }
+    if width == 8 && (t.facts[class].is_pointer || !t.facts[class].accesses.is_empty()) { return t.pointer_type(f, class, depth) }
+    CType.integer(std.num.min(width, 8), t.facts[class].signed > 0 || t.facts[class].unsigned == 0)
+}
+
+priv fn Typing.pointer_type(mut t: Typing, f: gutted.ir.Function, class: u32, depth: u32) -> CType {
+    if t.facts[class].record is .Some(index) { return CType { base: .Record(index), stars: 1 } }
+    let accesses = t.facts[class].accesses.clone()
+    if accesses.is_empty() || depth > 4 { return CType { base: .Void, stars: 1 } }
+    if is_array_like(accesses) { return t.element_type(f, accesses, 0, true, depth).pointer() }
+    // Fields that overlap cannot be printed as a structure without a union.
+    let sorted: Vec<(i64, u8)> = [(access.offset, access.size) for access in accesses]
+    sorted.sort()
+    sorted.dedup()
+    let fits = sorted[0].0 >= 0
+    for at in 1..sorted.len() { if sorted[at - 1].0 + sorted[at - 1].1.to_i64() > sorted[at].0 { fits = false } }
+    for access in accesses { if access.is_indexed || access.size > 8 || access.offset % access.size.to_i64() != 0 { fits = false } }
+    if !fits { return CType { base: .Integer { size: 1, signed: false }, stars: 1 } }
+    let index = t.records.len().to_u32()
+    let size = (sorted[sorted.len() - 1].0 + sorted[sorted.len() - 1].1.to_i64()).to_u64()
+    t.records.push(Record { name: "record_${index + 1}", size, fields: [] })
+    t.facts[class].record = .Some(index)
+    let fields = [(field.0.to_u64(), t.element_type(f, accesses, field.0, false, depth)) for field in sorted]
+    t.records[index].fields = move fields
+    CType { base: .Record(index), stars: 1 }
+}
+
+/// The type of what is at `offset`, or anywhere when `is_array`.
+priv fn Typing.element_type(mut t: Typing, f: gutted.ir.Function, accesses: [MemoryUse], offset: i64, is_array: bool, depth: u32) -> CType {
+    let size: u8 = 1
+    for access in accesses {
+        if !is_array && access.offset != offset { continue }
+        size = access.size
+        if f.op(access.value) is .Constant { continue }
+        let of = t.type_of(f, access.value, depth + 1)
+        return if of == BOOL { CType.integer(1, false) } else { of }
+    }
+    CType.integer(std.num.min(size, 8), size > 1)
+}

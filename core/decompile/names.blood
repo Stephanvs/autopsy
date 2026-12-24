@@ -1,0 +1,377 @@
+namespace gutted.decompile
+
+/// Makes the tree for a function whose values are final. The function comes back, because the writer looks
+/// up in it where things came from.
+priv fn make_tree(mut lens: gutted.model.Lens, convention: Convention, move f: gutted.ir.Function) -> (Tree, gutted.ir.Function) {
+    let known = lens.prototype_at(gutted.model.Address.new(f.address))
+    let parameters = find_parameters(f, convention, known)
+    let readable = read_program(mut lens, f)
+    let plan = new_plan(move f)
+    let variables = find_variables(plan)
+    let typing = infer_types(mut lens, plan, variables, [(p.0, p.1) for p in parameters if p.0.index != gutted.ir.NOT_THERE])
+    let tree = Tree { name: name_of(mut lens, plan.f.address) }
+    let e = Expresser { plan: move plan, variables: move variables, typing: move typing, tree: move tree, names: [], objects: [], readable: move readable }
+    e.name_variables(mut lens, parameters)
+    e.name_objects(convention)
+    e.tree.result = result_type(mut e, known)
+    let origins = e.plan.f.clone()
+    let made = shape(move e)
+    declare_variables(mut made)
+    (move made, move origins)
+}
+
+priv fn name_of(mut lens: gutted.model.Lens, address: u64) -> str {
+    if lens.name_at(gutted.model.Address.new(address)) is .Some(name) && is_word(name.text) { return name.text }
+    let out = std.bytes.Bytes.new()
+    out.push_hex(address, 1, .Lower)
+    "function_${out.to_str() ?? ""}"
+}
+
+/// Whether C accepts the text as a name.
+priv fn is_word(text: str) -> bool {
+    if text.is_empty() { return false }
+    for at in 0..text.len() {
+        let c = text.byte(at)
+        let is_letter = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_'
+        if !is_letter && !(at > 0 && c >= '0' && c <= '9') { return false }
+    }
+    true
+}
+
+/// The value and the type of each parameter, in order. A parameter that the function does not read has no value.
+priv fn find_parameters(f: gutted.ir.Function, convention: Convention, known: Option<gutted.model.Prototype>) -> Vec<(gutted.ir.ValueId, CType)> {
+    let none = gutted.ir.ValueId { index: gutted.ir.NOT_THERE }
+    let (values, _) = f.live_values(f.order())
+    let found: Vec<gutted.ir.ValueId> = []
+    for id in values {
+        if !(f.op(id) is .Input) { continue }
+        let at: Option<u64> = match f.inputs[f.values[id.index].number] {
+            .Register(register) => convention.arguments.find_index({ a => a == register }),
+            .Stack(offset) => if offset >= convention.stack_arguments.to_i64() {
+                .Some(convention.arguments.len() + (offset.to_u64() - convention.stack_arguments) / 8)
+            } else {
+                .None
+            },
+            _ => .None,
+        }
+        let .Some(position) = at else { continue }
+        if position >= MOST_PARAMETERS { continue }
+        while found.len() <= position { found.push(none) }
+        found[position] = id
+    }
+    let result: Vec<(gutted.ir.ValueId, CType)> = []
+    if known is .Some(prototype) {
+        for at in 0..prototype.parameters.len() { result.push((found.get_cloned(at) ?? none, from_model(prototype.parameters[at].of))) }
+        for at in result.len()..found.len() { result.push((found[at], CType { base: .Void, stars: 1 })) }
+        return result
+    }
+    [(id, CType { base: .Void, stars: 0 }) for id in found]
+}
+
+priv const MOST_PARAMETERS: u64 = 64
+
+/// Reads the names, the texts and the prototypes that the function refers to.
+priv fn read_program(mut lens: gutted.model.Lens, f: gutted.ir.Function) -> Readable {
+    let readable = Readable { names: Map.new(), texts: Map.new(), results: Map.new(), parameters: Map.new() }
+    for call in f.calls {
+        let .Some(target) = call.target else { continue }
+        readable.names.insert(target, name_of(mut lens, target))
+        if lens.prototype_at(gutted.model.Address.new(target)) is .Some(known) {
+            readable.results.insert(target, from_model(known.result))
+            readable.parameters.insert(target, [from_model(parameter.of) for parameter in known.parameters])
+        }
+    }
+    for v in f.values {
+        if !(v.op is .Constant) || v.width != 8 || v.number < 0x100 || readable.texts.contains(v.number) { continue }
+        if text_at(mut lens, v.number) is .Some(text) { readable.texts.insert(v.number, move text) }
+    }
+    readable
+}
+
+/// The text at an address that cannot be written to.
+priv fn text_at(mut lens: gutted.model.Lens, address: u64) -> Option<str> {
+    let place = gutted.model.Address.new(address)
+    let there = lens.region_at(place)?
+    if there.value.access.write { return .None }
+    let bytes: [u8; 256] = [0; 256]
+    let count = lens.read(place, mut bytes)
+    for at in 0..count {
+        let c = bytes[at]
+        if c == 0 { return if at < 2 { .None } else { .Some(std.text.from_utf8_lossy(bytes[0..at])) } }
+        if !(c >= 32 && c < 127 || c >= 9 && c <= 13) { return .None }
+    }
+    .None
+}
+
+/// Gives every variable a name and a type. A person's choice comes first.
+priv fn Expresser.name_variables(mut e: Expresser, mut lens: gutted.model.Lens, parameters: [(gutted.ir.ValueId, CType)]) {
+    let given: Vec<Option<VariableId>> = Vec.filled(e.variables.values.len(), .None)
+    for at in 0..parameters.len() {
+        let (id, declared) = parameters[at]
+        let name = VariableId { index: e.tree.variables.len().to_u32() }
+        let is_read = id.index != gutted.ir.NOT_THERE
+        let of = if declared.size() > 0 && !(declared == CType { base: .Void, stars: 1 }) { declared } else if is_read { e.typing.type_of(e.plan.f, id, 0) } else if declared.size() > 0 { declared } else { CType.integer(8, true) }
+        e.tree.variables.push(Variable { name: letter_name(at), of })
+        e.tree.parameters.push(name)
+        if is_read && e.variables.of[id.index] is .Some(variable) { given[variable.index] = .Some(name) }
+    }
+    let counters: u64 = 0
+    let others: u64 = 0
+    for index in 0..given.len() {
+        if given[index] is .Some(name) {
+            e.names.push(name)
+            continue
+        }
+        let values = e.variables.values[index].clone()
+        let of = e.typing.type_of(e.plan.f, values[0], 0)
+        // Values that are always 0 or 1 can share a variable with others that are not.
+        for id in values { if of == BOOL && e.typing.type_of(e.plan.f, id, 0) != BOOL { of = CType.integer(1, false) } }
+        let name = if e.is_counter(values) {
+            counters += 1
+            counter_name(counters - 1)
+        } else {
+            others += 1
+            "v$others"
+        }
+        e.names.push(VariableId { index: e.tree.variables.len().to_u32() })
+        e.tree.variables.push(Variable { name: move name, of })
+    }
+}
+
+priv fn letter_name(at: u64) -> str { if at < 8 { "abcdefgh"[at..at + 1].clone() } else { "a${at + 1}" } }
+
+priv fn counter_name(at: u64) -> str { if at < 6 { "ijklmn"[at..at + 1].clone() } else { "i$at" } }
+
+/// Whether the variable starts at a constant and changes by one.
+priv fn Expresser.is_counter(e: Expresser, values: [gutted.ir.ValueId]) -> bool {
+    let f = e.plan.f
+    for id in values {
+        if !(f.op(id) is .Phi) { continue }
+        let (starts, steps) = (false, false)
+        for arg in f.args(id) {
+            if f.op(arg) is .Constant { starts = true }
+            if f.op(arg) is .Add && f.arg(arg, 0) == id && f.constant(f.arg(arg, 1)) is .Some(step) { steps = step == 1 || step == gutted.ir.mask_of(f.width(id)) }
+        }
+        if starts && steps { return true }
+    }
+    false
+}
+
+/// Makes variables for the objects in the frame that stayed in memory.
+priv fn Expresser.name_objects(mut e: Expresser, convention: Convention) {
+    let (values, _) = e.plan.f.live_values(e.plan.order)
+    let objects = shared_objects(e.plan.f, e.plan.order, values, convention)
+    for object in objects {
+        let end = if object.1 == std.i64.MAX { object.0 + 8 } else { object.1 }
+        let size: u8 = 0
+        let is_even = true
+        let of = CType.integer(1, false)
+        for id in values {
+            if !(e.plan.f.op(id) is .Load | .Store) { continue }
+            let reach = reach_of(e.plan.f, e.typing, e.plan.f.arg(id, 0))
+            let .Some(start) = (if reach.base is .Some(base) { frame_offset(e.plan.f, base) } else { Option<i64>.None }) else { continue }
+            let offset = start + reach.offset
+            if offset < object.0 || offset >= end { continue }
+            let value = if e.plan.f.op(id) is .Load { id } else { e.plan.f.arg(id, 1) }
+            let width = e.plan.f.width(value)
+            if size != 0 && size != width || (offset - object.0) % width.to_i64() != 0 { is_even = false }
+            size = width
+            let own = e.typing.type_of(e.plan.f, value, 0)
+            if own != BOOL && !(e.plan.f.op(value) is .Constant) || of.size() != width { of = if own == BOOL { CType.integer(1, false) } else { own } }
+        }
+        if !is_even || size == 0 || of.size() != size { of = CType { base: .Character } }
+        let count = (end - object.0).to_u64() / std.num.max(of.size(), 1).to_u64()
+        let name = VariableId { index: e.tree.variables.len().to_u32() }
+        e.tree.variables.push(Variable { name: "local_${0u64.wrapping_sub(object.0.to_u64())}", of, count: if count == 1 { .None } else { .Some(count) } })
+        e.objects.push((object.0, end, name))
+    }
+}
+
+priv fn result_type(mut e: Expresser, known: Option<gutted.model.Prototype>) -> CType {
+    if known is .Some(prototype) { return from_model(prototype.result) }
+    for block in e.plan.order {
+        let .Return { value: .Some(id) } = e.plan.f.blocks[block.index].end else { continue }
+        if e.plan.f.op(id) is .Constant { continue }
+        let of = e.typing.type_of(e.plan.f, id, 0)
+        return if of == BOOL { CType.integer(4, true) } else { of }
+    }
+    for block in e.plan.order { if e.plan.f.blocks[block.index].end is .Return { value: .Some(id) } { return CType.integer(e.plan.f.width(id), true) } }
+    CType { base: .Void }
+}
+
+/// Puts declarations into the tree: where a variable gets its first value, if everything that uses it comes
+/// after that in the same list, or in front of the first statement that uses it.
+priv fn declare_variables(mut tree: Tree) {
+    let body = std.mem.take(mut tree.body)
+    let open = Vec.filled(tree.variables.len(), true)
+    for parameter in tree.parameters { open[parameter.index] = false }
+    if tree.statements.find_index({ s => s is .GoTo(_) }).is_some() {
+        // A jump could pass a declaration and its value, so all of them go to the top.
+        let all: Vec<StatementId> = []
+        let used = Vec.filled(open.len(), false)
+        for id in body { mark_statement(tree, id, mut used) }
+        for v in 0..open.len() { if open[v] && used[v] { all.push(tree.state(.Declare { variable: VariableId { index: v.to_u32() }, value: .None })) } }
+        all.append_copy(body)
+        tree.body = move all
+        return
+    }
+    tree.body = declare_in(mut tree, move body, open)
+}
+
+/// Declares the variables that are only used inside of this list, where `open` says which ones need it.
+priv fn declare_in(mut tree: Tree, move list: Vec<StatementId>, open: Vec<bool>) -> Vec<StatementId> {
+    let users: Vec<(u32, u64)> = Vec.filled(open.len(), (0, 0))
+    for at in 0..list.len() {
+        let used = Vec.filled(open.len(), false)
+        mark_statement(tree, list[at], mut used)
+        for v in 0..open.len() { if used[v] { users[v] = (users[v].0 + 1, if users[v].0 == 0 { at } else { users[v].1 }) } }
+    }
+    let out: Vec<StatementId> = []
+    for at in 0..list.len() {
+        let id = list[at]
+        let inner = Vec.filled(open.len(), false)
+        for v in 0..open.len() {
+            if !open[v] || users[v].0 == 0 || users[v].1 != at { continue }
+            let variable = VariableId { index: v.to_u32() }
+            if users[v].0 == 1 && can_declare_inside(tree, id, variable) {
+                inner[v] = true
+                continue
+            }
+            if given_value(tree, id, variable) is .Some(value) {
+                tree.statements[id.index] = .Declare { variable, value: .Some(value) }
+                continue
+            }
+            out.push(tree.state(.Declare { variable, value: .None }))
+        }
+        declare_below(mut tree, id, inner)
+        out.push(id)
+    }
+    out
+}
+
+/// The value that a statement gives a variable, if the statement does nothing else and does not read it.
+priv fn given_value(tree: Tree, id: StatementId, variable: VariableId) -> Option<ExpressionId> {
+    let .Assign { to, value } = tree.statements[id.index] else { return .None }
+    if !(tree.expressions[to.index].form is .Variable(other) && other == variable) { return .None }
+    let used = Vec.filled(tree.variables.len(), false)
+    mark_expression(tree, value, mut used)
+    if used[variable.index] || tree.variables[variable.index].count.is_some() { .None } else { .Some(value) }
+}
+
+/// Whether everything that uses the variable is in one list inside of the statement, or in a `for`.
+priv fn can_declare_inside(tree: Tree, id: StatementId, variable: VariableId) -> bool {
+    match tree.statements[id.index] {
+        .If { condition, yes, no } => !expression_uses(tree, condition, variable) && list_uses(tree, yes, variable) != list_uses(tree, no, variable),
+        .While { condition, body } => !(condition is .Some(check) && expression_uses(tree, check, variable)) && starts_anew(tree, body, variable),
+        .DoWhile { condition, body } => !expression_uses(tree, condition, variable) && starts_anew(tree, body, variable),
+        .For { first, condition, step, body } => given_value(tree, first, variable).is_some() || {
+            !list_uses(tree, [first, step], variable) && !expression_uses(tree, condition, variable) && starts_anew(tree, body, variable)
+        },
+        _ => false,
+    }
+}
+
+/// Whether every round of a loop gives the variable a new value before it reads it.
+priv fn starts_anew(tree: Tree, body: [StatementId], variable: VariableId) -> bool {
+    for id in body { if list_uses(tree, [id], variable) { return given_value(tree, id, variable).is_some() } }
+    false
+}
+
+priv fn declare_below(mut tree: Tree, id: StatementId, inner: Vec<bool>) {
+    let statement = tree.statements[id.index].clone()
+    match statement {
+        .If { condition, yes, no } => {
+            let (first, second) = (yes.clone(), no.clone())
+            let a = declare_in(mut tree, move first, inner)
+            let b = declare_in(mut tree, move second, inner)
+            tree.statements[id.index] = .If { condition, yes: move a, no: move b }
+        },
+        .While { condition, body } => {
+            let inside = body.clone()
+            let list = declare_in(mut tree, move inside, inner)
+            tree.statements[id.index] = .While { condition, body: move list }
+        },
+        .DoWhile { condition, body } => {
+            let inside = body.clone()
+            let list = declare_in(mut tree, move inside, inner)
+            tree.statements[id.index] = .DoWhile { condition, body: move list }
+        },
+        .For { first, condition, step, body } => {
+            let rest = inner.clone()
+            if tree.statements[first.index] is .Assign { to, value } && tree.expressions[to.index].form is .Variable(variable) && inner[variable.index] {
+                tree.statements[first.index] = .Declare { variable, value: .Some(value) }
+                rest[variable.index] = false
+            }
+            let inside = body.clone()
+            let list = declare_in(mut tree, move inside, rest)
+            tree.statements[id.index] = .For { first, condition, step, body: move list }
+        },
+        _ => {},
+    }
+}
+
+priv fn expression_uses(tree: Tree, id: ExpressionId, variable: VariableId) -> bool {
+    let used = Vec.filled(tree.variables.len(), false)
+    mark_expression(tree, id, mut used)
+    used[variable.index]
+}
+
+priv fn list_uses(tree: Tree, list: [StatementId], variable: VariableId) -> bool {
+    let used = Vec.filled(tree.variables.len(), false)
+    for id in list { mark_statement(tree, id, mut used) }
+    used[variable.index]
+}
+
+priv fn mark_statement(tree: Tree, id: StatementId, mut used: Vec<bool>) {
+    match tree.statements[id.index] {
+        .Assign { to, value } => {
+            mark_expression(tree, to, mut used)
+            mark_expression(tree, value, mut used)
+        },
+        .Do(value) => mark_expression(tree, value, mut used),
+        .If { condition, yes, no } => {
+            mark_expression(tree, condition, mut used)
+            for one in yes { mark_statement(tree, one, mut used) }
+            for one in no { mark_statement(tree, one, mut used) }
+        },
+        .While { condition, body } => {
+            if condition is .Some(check) { mark_expression(tree, check, mut used) }
+            for one in body { mark_statement(tree, one, mut used) }
+        },
+        .DoWhile { body, condition } => {
+            mark_expression(tree, condition, mut used)
+            for one in body { mark_statement(tree, one, mut used) }
+        },
+        .For { first, condition, step, body } => {
+            mark_statement(tree, first, mut used)
+            mark_expression(tree, condition, mut used)
+            mark_statement(tree, step, mut used)
+            for one in body { mark_statement(tree, one, mut used) }
+        },
+        .Return(value) => if value is .Some(result) { mark_expression(tree, result, mut used) },
+        .Declare { variable, value } => {
+            used[variable.index] = true
+            if value is .Some(first) { mark_expression(tree, first, mut used) }
+        },
+        .Break | .Continue | .GoTo(_) | .Label(_) => {},
+    }
+}
+
+priv fn mark_expression(tree: Tree, id: ExpressionId, mut used: Vec<bool>) {
+    match tree.expressions[id.index].form {
+        .Variable(variable) => used[variable.index] = true,
+        .Binary { left, right, .. } | .Index { base: left, index: right } => {
+            mark_expression(tree, left, mut used)
+            mark_expression(tree, right, mut used)
+        },
+        .Not(inner) | .Negate(inner) | .Invert(inner) | .Cast(inner) | .Follow(inner) | .AddressOf(inner) => mark_expression(tree, inner, mut used),
+        .Field { base, .. } => mark_expression(tree, base, mut used),
+        .Choice { condition, yes, no } => for part in [condition, yes, no] { mark_expression(tree, part, mut used) },
+        .Call { arguments, .. } => for argument in arguments { mark_expression(tree, argument, mut used) },
+        .CallPointer { pointer, arguments } => {
+            mark_expression(tree, pointer, mut used)
+            for argument in arguments { mark_expression(tree, argument, mut used) }
+        },
+        .Number(_) | .Text(_) => {},
+    }
+}

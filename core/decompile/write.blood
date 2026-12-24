@@ -1,0 +1,424 @@
+namespace gutted.decompile
+
+/// Prints a tree as C, with a link from every name and number to the instructions behind it.
+priv struct Writer {
+    tree: view Tree
+    f: view gutted.ir.Function
+    text: gutted.model.Text
+    level: u64
+}
+
+/// How tightly an expression holds together. An operand that holds less tightly needs parentheses.
+priv const POSTFIX: u8 = 15
+priv const PREFIX: u8 = 14
+priv const CHOICE: u8 = 2
+
+priv fn Operator.strength(operator: Operator) -> u8 {
+    match operator {
+        .Multiply | .Divide | .Remainder => 13,
+        .Add | .Subtract => 12,
+        .ShiftLeft | .ShiftRight => 11,
+        .Less | .LessEqual | .Greater | .GreaterEqual => 10,
+        .Equal | .NotEqual => 9,
+        .BitAnd => 8,
+        .BitXor => 7,
+        .BitOr => 6,
+        .And => 5,
+        .Or => 4,
+    }
+}
+
+priv fn Operator.sign(operator: Operator) -> str {
+    match operator {
+        .Multiply => "*", .Divide => "/", .Remainder => "%", .Add => "+", .Subtract => "-", .ShiftLeft => "<<", .ShiftRight => ">>"
+        .Less => "<", .LessEqual => "<=", .Greater => ">", .GreaterEqual => ">=", .Equal => "==", .NotEqual => "!="
+        .BitAnd => "&", .BitXor => "^", .BitOr => "|", .And => "&&", .Or => "||"
+    }
+}
+
+/// Whether C needs no parentheses, but people do.
+priv fn is_confusing(outer: Operator, inner: Operator) -> bool {
+    outer != inner && outer is .BitAnd | .BitOr | .BitXor | .ShiftLeft | .ShiftRight || (outer is .Or && inner is .And)
+}
+
+pub fn Tree.write_c(tree: Tree, f: gutted.ir.Function) -> gutted.model.Text {
+    let w = Writer { tree, f, text: gutted.model.Text {}, level: 0 }
+    for record in tree.records { w.record(record) }
+    w.type_name(tree.result)
+    if !tree.result.is_pointer() { w.text.plain(" ") }
+    w.text.write(tree.name, .Name, .Some(gutted.model.Address.new(f.address)), .Some(.Name(gutted.model.Address.new(f.address))))
+    w.text.plain("(")
+    if tree.parameters.is_empty() { w.text.write("void", .Type, .None, .None) }
+    for at in 0..tree.parameters.len() {
+        if at > 0 { w.text.plain(", ") }
+        w.declaration(tree.parameters[at])
+    }
+    w.text.plain(") {\n")
+    w.level = 1
+    w.list(tree.body)
+    w.text.plain("}\n")
+    move w.text
+}
+
+priv fn Writer.record(mut w: Writer, record: Record) {
+    w.text.write("struct", .Keyword, .None, .None)
+    w.text.plain(" ${record.name} {\n")
+    let next: u64 = 0
+    for field in record.fields {
+        if field.0 > next { w.text.plain("    uint8_t gap_$next[${field.0 - next}];\n") }
+        w.text.plain("    ")
+        w.type_name(field.1)
+        w.text.plain("${if field.1.is_pointer() { "" } else { " " }}field_${field.0};\n")
+        next = field.0 + field.1.size().to_u64()
+    }
+    w.text.plain("};\n\n")
+}
+
+/// The name of a type. A pointer ends in its stars, so a name follows without a space.
+priv fn Writer.type_name(mut w: Writer, of: CType) {
+    let name = match of.base {
+        .Void => "void",
+        .Bool => "bool",
+        .Character => "char",
+        .Integer { size: 4, signed: true } => "int",
+        .Integer { size: 4, signed: false } => "unsigned",
+        .Integer { size, signed } => "${if signed { "" } else { "u" }}int${8 * size.to_u32()}_t",
+        .Record(index) => "struct ${w.tree.records[index].name}",
+    }
+    w.text.write(name, .Type, .None, .None)
+    if of.stars > 0 {
+        w.text.plain(" ")
+        for _ in 0..of.stars { w.text.plain("*") }
+    }
+}
+
+priv fn Writer.declaration(mut w: Writer, id: VariableId) {
+    let of = w.tree.variables[id.index].of
+    let count = w.tree.variables[id.index].count
+    w.type_name(of)
+    if !of.is_pointer() { w.text.plain(" ") }
+    w.text.write(w.tree.variables[id.index].name, .Name, .None, w.tree.variables[id.index].about)
+    if count is .Some(elements) { w.text.plain("[$elements]") }
+}
+
+priv fn Writer.line(mut w: Writer) { for _ in 0..w.level { w.text.plain("    ") } }
+
+priv fn Writer.word(mut w: Writer, word: str) { w.text.write(word, .Keyword, .None, .None) }
+
+priv fn Writer.list(mut w: Writer, list: [StatementId]) { for id in list { w.statement(id) } }
+
+priv fn Writer.block(mut w: Writer, list: [StatementId]) {
+    w.text.plain(" {\n")
+    w.level += 1
+    w.list(list)
+    w.level -= 1
+    w.line()
+    w.text.plain("}")
+}
+
+/// The body of an `if` or a loop. One short statement needs no braces.
+priv fn Writer.body(mut w: Writer, list: [StatementId]) {
+    let is_short = list.len() == 1 && w.tree.statements[list[0].index] is .Assign { .. } | .Do(_) | .Return(_) | .Break | .Continue | .GoTo(_)
+    if is_short {
+        w.text.plain("\n")
+        w.level += 1
+        w.statement(list[0])
+        w.level -= 1
+    } else {
+        w.block(list)
+        w.text.plain("\n")
+    }
+}
+
+priv fn Writer.statement(mut w: Writer, id: StatementId) {
+    if w.tree.statements[id.index] is .Label(at) {
+        w.text.plain("label_$at:;\n")
+        return
+    }
+    w.line()
+    let statement = w.tree.statements[id.index].clone()
+    match statement {
+        .Assign { .. } | .Do(_) | .Declare { .. } => {
+            w.simple(id)
+            w.text.plain(";\n")
+        },
+        .If { condition, yes, no } => {
+            w.word("if")
+            w.text.plain(" (")
+            w.expression(condition, 0)
+            w.text.plain(")")
+            if no.is_empty() {
+                w.body(yes)
+                return
+            }
+            w.block(yes)
+            w.text.plain(" ")
+            w.word("else")
+            if no.len() == 1 && w.tree.statements[no[0].index] is .If { .. } {
+                // The next `if` starts on this line.
+                w.text.plain(" ")
+                let level = w.level
+                w.level = 0
+                w.chained(no[0], level)
+            } else {
+                w.block(no)
+                w.text.plain("\n")
+            }
+        },
+        .While { condition, body } => {
+            if condition is .Some(check) {
+                w.word("while")
+                w.text.plain(" (")
+                w.expression(check, 0)
+                w.text.plain(")")
+            } else {
+                w.word("for")
+                w.text.plain(" (;;)")
+            }
+            if body.is_empty() { w.text.plain(" {}\n") } else { w.body(body) }
+        },
+        .DoWhile { body, condition } => {
+            w.word("do")
+            w.block(body)
+            w.text.plain(" ")
+            w.word("while")
+            w.text.plain(" (")
+            w.expression(condition, 0)
+            w.text.plain(");\n")
+        },
+        .For { first, condition, step, body } => {
+            w.word("for")
+            w.text.plain(" (")
+            w.simple(first)
+            w.text.plain("; ")
+            w.expression(condition, 0)
+            w.text.plain("; ")
+            w.simple(step)
+            w.text.plain(")")
+            if body.is_empty() { w.text.plain(" {}\n") } else { w.body(body) }
+        },
+        .Break => {
+            w.word("break")
+            w.text.plain(";\n")
+        },
+        .Continue => {
+            w.word("continue")
+            w.text.plain(";\n")
+        },
+        .Return(value) => {
+            w.word("return")
+            if value is .Some(result) {
+                w.text.plain(" ")
+                w.expression(result, 0)
+            }
+            w.text.plain(";\n")
+        },
+        .GoTo(to) => {
+            w.word("goto")
+            w.text.plain(" label_$to;\n")
+        },
+        .Label(_) => {},
+    }
+}
+
+priv fn Writer.chained(mut w: Writer, id: StatementId, level: u64) {
+    let statement = w.tree.statements[id.index].clone()
+    let .If { condition, yes, no } = statement else { return }
+    w.level = level
+    w.word("if")
+    w.text.plain(" (")
+    w.expression(condition, 0)
+    w.text.plain(")")
+    w.block(yes)
+    if no.is_empty() {
+        w.text.plain("\n")
+        return
+    }
+    w.text.plain(" ")
+    w.word("else")
+    if no.len() == 1 && w.tree.statements[no[0].index] is .If { .. } {
+        w.text.plain(" ")
+        w.chained(no[0], level)
+    } else {
+        w.block(no)
+        w.text.plain("\n")
+    }
+}
+
+/// A statement that can also stand in the head of a `for`.
+priv fn Writer.simple(mut w: Writer, id: StatementId) {
+    let statement = w.tree.statements[id.index].clone()
+    match statement {
+        .Do(value) => w.expression(value, 0),
+        .Declare { variable, value } => {
+            w.declaration(variable)
+            if value is .Some(first) {
+                w.text.plain(" = ")
+                w.expression(first, 1)
+            }
+        },
+        .Assign { to, value } => {
+            // `x = x + 1` becomes `x++`, and `x = x + y` becomes `x += y`.
+            if w.tree.expressions[value.index].form is .Binary { operator, left, right } && w.tree.same(to, left) && operator.strength() >= 6 && !(operator.strength() is 9 | 10) {
+                w.expression(to, PREFIX)
+                if w.tree.expressions[right.index].form is .Number(1) && operator is .Add | .Subtract {
+                    w.text.plain(if operator is .Add { "++" } else { "--" })
+                } else {
+                    w.text.plain(" ${operator.sign()}= ")
+                    w.expression(right, 1)
+                }
+                return
+            }
+            w.expression(to, PREFIX)
+            w.text.plain(" = ")
+            w.expression(value, 1)
+        },
+        _ => {},
+    }
+}
+
+priv fn Writer.at(w: Writer, origin: gutted.ir.OriginId) -> Option<gutted.model.Address> {
+    let addresses = w.f.addresses(origin)
+    if addresses.is_empty() { .None } else { .Some(gutted.model.Address.new(addresses[0])) }
+}
+
+/// Prints an expression, in parentheses if it holds less tightly than `least`.
+priv fn Writer.expression(mut w: Writer, id: ExpressionId, least: u8) {
+    let form = w.tree.expressions[id.index].form.clone()
+    let of = w.tree.expressions[id.index].of
+    let strength: u8 = match form {
+        .Binary { operator, .. } => operator.strength(),
+        .Choice { .. } => CHOICE,
+        .Not(_) | .Negate(_) | .Invert(_) | .Cast(_) | .Follow(_) | .AddressOf(_) => PREFIX,
+        .Number(value) => if of.is_signed() && gutted.ir.signed(value, of.size()) < 0 { PREFIX } else { POSTFIX },
+        _ => POSTFIX,
+    }
+    let open = strength < least
+    if open { w.text.plain("(") }
+    let at = w.at(w.tree.expressions[id.index].origin)
+    match form {
+        .Number(value) => w.text.write(number_text(value, of), .Number, at, .None),
+        .Text(text) => w.text.write(quoted(text), .Text, at, .None),
+        .Variable(variable) => w.text.write(w.tree.variables[variable.index].name, .Name, at, w.tree.variables[variable.index].about),
+        .Binary { operator, left, right } => {
+            w.operand(operator, left, strength)
+            w.text.plain(" ${operator.sign()} ")
+            w.operand(operator, right, strength + 1)
+        },
+        .Not(inner) => w.prefixed("!", inner),
+        .Negate(inner) => w.prefixed("-", inner),
+        .Invert(inner) => w.prefixed("~", inner),
+        .Follow(inner) => w.prefixed("*", inner),
+        .AddressOf(inner) => w.prefixed("&", inner),
+        .Cast(inner) => {
+            if of.is_pointer() && w.tree.expressions[inner.index].form is .Number(0) {
+                w.word("NULL")
+            } else {
+                w.text.plain("(")
+                w.type_name(of)
+                w.text.plain(")")
+                w.expression(inner, PREFIX)
+            }
+        },
+        .Choice { condition, yes, no } => {
+            w.expression(condition, CHOICE + 1)
+            w.text.plain(" ? ")
+            w.expression(yes, CHOICE + 1)
+            w.text.plain(" : ")
+            w.expression(no, CHOICE)
+        },
+        .Index { base, index } => {
+            w.expression(base, POSTFIX)
+            w.text.plain("[")
+            w.expression(index, 0)
+            w.text.plain("]")
+        },
+        .Field { base, offset } => {
+            w.expression(base, POSTFIX)
+            w.text.plain("->field_$offset")
+        },
+        .Call { name, at: target, arguments } => {
+            let about: Option<gutted.model.Slot> = if target is .Some(to) { .Some(.Name(gutted.model.Address.new(to))) } else { .None }
+            w.text.write(name, .Name, at, about)
+            w.arguments(arguments)
+        },
+        .CallPointer { pointer, arguments } => {
+            // The type of the function is made up from the arguments.
+            w.text.plain("((")
+            w.type_name(of)
+            w.text.plain(" (*)(")
+            for i in 0..arguments.len() {
+                if i > 0 { w.text.plain(", ") }
+                w.type_name(w.tree.type_of(arguments[i]))
+            }
+            if arguments.is_empty() { w.text.plain("void") }
+            w.text.plain("))")
+            w.expression(pointer, PREFIX)
+            w.text.plain(")")
+            w.arguments(arguments)
+        },
+    }
+    if open { w.text.plain(")") }
+}
+
+priv fn Writer.operand(mut w: Writer, outer: Operator, id: ExpressionId, least: u8) {
+    let needs = if w.tree.expressions[id.index].form is .Binary { operator, .. } && is_confusing(outer, operator) { PREFIX } else { least }
+    w.expression(id, needs)
+}
+
+priv fn Writer.prefixed(mut w: Writer, sign: str, inner: ExpressionId) {
+    w.text.plain(sign)
+    // Two minus signs next to each other would be another operator.
+    let is_same = sign == "-" && w.tree.expressions[inner.index].form is .Negate(_) | .Number(_)
+    w.expression(inner, if is_same { POSTFIX + 1 } else { PREFIX })
+}
+
+priv fn Writer.arguments(mut w: Writer, arguments: [ExpressionId]) {
+    w.text.plain("(")
+    for at in 0..arguments.len() {
+        if at > 0 { w.text.plain(", ") }
+        w.expression(arguments[at], 1)
+    }
+    w.text.plain(")")
+}
+
+/// Small numbers and round ones are decimal, and the others are hexadecimal.
+priv fn number_text(value: u64, of: CType) -> str {
+    let size = std.num.max(of.size(), 1)
+    if of.base is .Character && of.stars == 0 && value >= 32 && value < 127 {
+        let letter = std.text.from_utf8_lossy([value.to_u8()])
+        return if value == 39 || value == 92 { "'\\$letter'" } else { "'$letter'" }
+    }
+    let number = gutted.ir.signed(value, size)
+    let is_negative = of.is_signed() && number < 0
+    let amount = if is_negative { 0u64.wrapping_sub(number.to_u64()) } else { value }
+    if is_negative && amount == gutted.ir.sign_of(size) { return if size == 8 { "INT64_MIN" } else { "(-0x7fffffff - 1)" } }
+    let is_round = amount < 1024 || amount % 100 == 0 && amount < 10_000_000_000
+    let digits = if is_round { "$amount" } else {
+        let out = std.bytes.Bytes.new()
+        out.push_hex(amount, 1, .Lower)
+        "0x${out.to_str() ?? ""}"
+    }
+    let ending = if !of.is_signed() && size == 4 && amount > 0x7FFF_FFFF { "u" } else if size == 8 && !of.is_signed() && amount > 0x7FFF_FFFF_FFFF_FFFF { "u" } else { "" }
+    "${if is_negative { "-" } else { "" }}$digits$ending"
+}
+
+priv fn quoted(text: str) -> str {
+    let out = "\""
+    for c in text.chars() {
+        match c {
+            '"' => out.push("\\\""),
+            '\\' => out.push("\\\\"),
+            '\n' => out.push("\\n"),
+            '\t' => out.push("\\t"),
+            '\r' => out.push("\\r"),
+            _ => {
+                let bytes: Vec<u8> = []
+                let _ = bytes.push_scalar(c)
+                out.push(std.text.from_utf8_lossy(bytes))
+            },
+        }
+    }
+    out.push("\"")
+    out
+}
