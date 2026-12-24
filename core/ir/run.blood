@@ -1,0 +1,139 @@
+namespace gutted.ir
+
+/// Memory and callees for a run. The same world can serve the machine code, so that both see the same.
+pub struct World {
+    /// Where each page of `PAGE` bytes starts in `bytes`.
+    pages: Map<u64, u64>
+    bytes: Vec<u8>
+    pub big_endian: bool = false
+    pub calls: Vec<Called> = []
+    /// Decides what the callees answer.
+    pub seed: u64 = 0
+}
+
+@derive(Eq, Show)
+pub struct Called { pub target: u64, pub arguments: Vec<u64>, pub answer: u64 }
+
+@derive(Copy, Eq, Show)
+pub enum Outcome {
+    Returned(Option<u64>)
+    /// The run took more steps than it may.
+    TooLong
+    /// The value is wider than the interpreter can handle.
+    Unsupported(Op)
+    Stopped
+}
+
+priv const PAGE: u64 = 4096
+
+pub fn World.new() -> World { World { pages: Map.new(), bytes: [] } }
+
+pub fn World.read(world: World, address: u64) -> u8 {
+    if world.pages.lookup(address / PAGE) is .Some(page) { world.bytes[page + address % PAGE] } else { 0 }
+}
+
+pub fn World.write(mut world: World, address: u64, value: u8) {
+    let page = world.pages.lookup(address / PAGE) ?? {
+        let start = world.bytes.len()
+        world.bytes.resize_u8(start + PAGE, 0)
+        world.pages.insert(address / PAGE, start)
+        start
+    }
+    world.bytes[page + address % PAGE] = value
+}
+
+pub fn World.load(world: World, address: u64, width: u8) -> u64 {
+    let value: u64 = 0
+    for at in 0..width.to_u64() {
+        let from = address.wrapping_add(if world.big_endian { at } else { width.to_u64() - 1 - at })
+        value = value << 8 | world.read(from).to_u64()
+    }
+    value
+}
+
+pub fn World.store(mut world: World, address: u64, width: u8, value: u64) {
+    for at in 0..width.to_u64() {
+        let to = address.wrapping_add(if world.big_endian { width.to_u64() - 1 - at } else { at })
+        world.write(to, (value >> (8 * at)).to_u8())
+    }
+}
+
+/// What an unknown function returns. It depends on everything that the caller can see, so a wrong argument
+/// or a wrong order changes the result.
+@overflow(wrap)
+pub fn World.call(mut world: World, target: u64, arguments: [u64]) -> u64 {
+    let answer = world.seed + target
+    for argument in arguments { answer = (answer ^ argument) * 0x100_0000_01B3 + 0x9E37_79B9 }
+    answer = answer ^ answer >> 29 ^ world.calls.len()
+    world.calls.push(Called { target, arguments: arguments.to_vec(), answer })
+    answer
+}
+
+/// Runs a function. `inputs` has a value for each of `f.inputs`.
+pub fn Function.run(f: Function, inputs: [u64], mut world: World, limit: u64) -> Outcome {
+    let known: Vec<u64> = Vec.filled(f.values.len(), 0)
+    let order = f.pure_order()
+    let at = ENTRY
+    let from = ENTRY
+    let steps = limit
+    // Only the pure values that depend on something new are worked out again, one block after another.
+    loop {
+        if steps == 0 { return .TooLong }
+        steps -= 1
+        let block = f.blocks[at.index]
+        if block.before.find_index({ b => b == from }) is .Some(edge) {
+            let arriving = [known[f.arg(phi, edge.to_u32()).index] for phi in block.phis]
+            for i in 0..arriving.len() { known[block.phis[i].index] = arriving[i] }
+        }
+        if compute(f, order, inputs, mut known) is .Some(op) { return .Unsupported(op) }
+        for effect in block.effects {
+            let v = f.values[effect.index]
+            let args = [known[arg.index] for arg in f.args(effect)]
+            known[effect.index] = match v.op {
+                .Load => world.load(args[0], v.width),
+                .Store => {
+                    world.store(args[0], f.width(f.arg(effect, 1)), args[1])
+                    0
+                },
+                .Call => match f.calls[v.number].target {
+                    .Some(target) => world.call(target, args) & mask_of(v.width),
+                    .None => world.call(args[0], args[1..]) & mask_of(v.width),
+                },
+                _ => world.call(v.number, args) & mask_of(v.width),
+            }
+            if compute(f, order, inputs, mut known) is .Some(op) { return .Unsupported(op) }
+        }
+        from = at
+        match block.end {
+            .Jump(to) => at = to,
+            .Branch { condition, yes, no } => at = if known[condition.index] != 0 { yes } else { no },
+            .Return { value } => return .Returned(if value is .Some(id) { .Some(known[id.index]) } else { .None }),
+            .Stop => return .Stopped,
+        }
+    }
+}
+
+/// The pure values in use, each behind its arguments.
+priv fn Function.pure_order(f: Function) -> Vec<ValueId> {
+    let (values, _) = f.live_values(f.order())
+    [id for id in values if !f.op(id).has_effect()]
+}
+
+priv fn compute(f: Function, order: [ValueId], inputs: [u64], mut known: Vec<u64>) -> Option<Op> {
+    for id in order {
+        let v = f.values[id.index]
+        let numbers: [u64; 3] = [0, 0, 0]
+        for at in 0..std.num.min(v.count, 3) { numbers[at] = known[f.arg(id, at).index] }
+        known[id.index] = match v.op {
+            .Constant => v.number,
+            .Input => inputs[v.number] & mask_of(v.width),
+            .Unknown => 0,
+            _ => {
+                let from = if v.count == 0 { 0u8 } else { f.width(f.arg(id, 0)) }
+                let .Some(result) = fold(v.op, v.width, from, numbers[0], numbers[1], numbers[2]) else { return .Some(v.op) }
+                result
+            },
+        }
+    }
+    .None
+}

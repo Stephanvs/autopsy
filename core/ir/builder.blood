@@ -1,0 +1,337 @@
+namespace gutted.ir
+
+/// Fills a function with values in normal form: every pure value exists once, constants are folded, and no
+/// rule applies to it.
+pub struct Builder {
+    pub f: Function
+    rules: view Rules
+    known: Map<Key, ValueId>
+    /// Rules that are being applied inside each other.
+    depth: u32
+}
+
+@derive(Copy, Eq, Hash)
+priv struct Key { op: Op, width: u8, a: u32, b: u32, c: u32, number: u64 }
+
+priv const NONE: u32 = 0xFFFF_FFFF
+/// Past this depth a value stays as it is. No rule needs more than a few levels.
+priv const DEEPEST: u32 = 24
+
+pub fn Builder.new(move f: Function, rules: Rules) -> Builder { Builder { f: move f, rules, known: Map.new(), depth: 0 } }
+
+pub fn Builder.constant(mut b: Builder, width: u8, number: u64, origin: OriginId) -> ValueId {
+    b.intern(.Constant, width, [], number & mask_of(width), origin)
+}
+
+priv fn Builder.intern(mut b: Builder, op: Op, width: u8, args: [ValueId], number: u64, origin: OriginId) -> ValueId {
+    let parts: [u32; 3] = [NONE, NONE, NONE]
+    for at in 0..args.len() { parts[at] = args[at].index }
+    let key = Key { op, width, a: parts[0], b: parts[1], c: parts[2], number }
+    let found = b.known.lookup(key)
+    if found.is_none() && op.commutes() { found = b.known.lookup(Key { a: key.b, b: key.a, ..key }) }
+    if found is .Some(id) {
+        b.f.values[id.index].origin = b.f.join_origins(b.f.values[id.index].origin, origin)
+        return id
+    }
+    let id = b.f.push(op, width, args, number, origin)
+    b.known.insert(key, id)
+    id
+}
+
+/// The value that an operation gives. `number` is the block of a division, and 0 for everything else.
+pub fn Builder.make(mut b: Builder, op: Op, width: u8, args: [ValueId], number: u64, origin: OriginId) -> ValueId {
+    if op.has_effect() || op is .Phi | .Unknown { return b.f.push(op, width, args, number, origin) }
+    let numbers: [u64; 3] = [0, 0, 0]
+    let all_known = args.len() > 0
+    for at in 0..args.len() {
+        if b.f.constant(args[at]) is .Some(value) { numbers[at] = value } else { all_known = false }
+    }
+    let from = if args.is_empty() { 0u8 } else { b.f.width(args[0]) }
+    if all_known && fold(op, width, from, numbers[0], numbers[1], numbers[2]) is .Some(value) {
+        let whole = origin
+        for arg in args { whole = b.f.join_origins(whole, b.f.values[arg.index].origin) }
+        return b.constant(width, value, whole)
+    }
+    if args.len() == 2 && op.commutes() && b.f.constant(args[0]).is_some() { return b.make(op, width, [args[1], args[0]], number, origin) }
+    // A division by a constant cannot go wrong, so it may be computed anywhere.
+    let home = if op.is_division() && numbers[1] == 0 { number } else { 0 }
+    if b.depth < DEEPEST {
+        b.depth += 1
+        let better = b.convert(op, width, args, home, origin)
+        if better.is_none() { better = apply_rules(mut b, op, width, args, home, origin) }
+        b.depth -= 1
+        if better is .Some(id) {
+            b.f.values[id.index].origin = b.f.join_origins(b.f.values[id.index].origin, origin)
+            return id
+        }
+    }
+    b.intern(op, width, args, home, origin)
+}
+
+/// Whether the value is always 0 or 1.
+pub fn Function.is_bool(f: Function, id: ValueId) -> bool { bits_of(f, id, 0) <= 1 }
+
+/// How many low bits of a value can be other than 0.
+pub fn Function.bits(f: Function, id: ValueId) -> u32 { bits_of(f, id, 0) }
+
+priv fn bits_of_arg(f: Function, id: ValueId, at: u32, depth: u32) -> u32 { bits_of(f, f.arg(id, at), depth + 1) }
+
+priv fn bits_of(f: Function, id: ValueId, depth: u32) -> u32 {
+    let v = f.values[id.index]
+    let all = 8 * v.width.to_u32()
+    if v.op.compares() { return 1 }
+    if depth > 5 || v.count == 0 && !(v.op is .Constant) { return all }
+    match v.op {
+        .Constant => 64 - v.number.leading_zeros().to_u32(),
+        .ZeroExtend => bits_of_arg(f, id, 0, depth),
+        .Truncate => std.num.min(all, bits_of_arg(f, id, 0, depth)),
+        .And => std.num.min(bits_of_arg(f, id, 0, depth), bits_of_arg(f, id, 1, depth)),
+        .Or | .Xor => std.num.max(bits_of_arg(f, id, 0, depth), bits_of_arg(f, id, 1, depth)),
+        .Select => std.num.max(bits_of_arg(f, id, 1, depth), bits_of_arg(f, id, 2, depth)),
+        .Div | .Shr => {
+            let shift = if v.op is .Shr { f.constant(f.arg(id, 1)) ?? 0 } else { 0 }
+            bits_of_arg(f, id, 0, depth) - std.num.min(shift.to_u32(), bits_of_arg(f, id, 0, depth))
+        },
+        .Rem => std.num.min(bits_of_arg(f, id, 0, depth), bits_of_arg(f, id, 1, depth)),
+        .Shl => if f.constant(f.arg(id, 1)) is .Some(count) && count < 64 { std.num.min(all, bits_of_arg(f, id, 0, depth) + count.to_u32()) } else { all },
+        .PopCount | .LeadingZeros => 8,
+        .Phi => {
+            let most: u32 = 0
+            for at in 0..v.count {
+                if f.arg(id, at) == id { continue }
+                most = std.num.max(most, bits_of(f, f.arg(id, at), depth + 2))
+            }
+            most
+        },
+        _ => all,
+    }
+}
+
+/// Rewrites that depend on the widths of values.
+priv fn Builder.convert(mut b: Builder, op: Op, width: u8, args: [ValueId], number: u64, origin: OriginId) -> Option<ValueId> {
+    let x = if args.is_empty() { return .None } else { args[0] }
+    let inner = b.f.values[x.index]
+    let from = inner.width
+    let y = if args.len() > 1 { args[1] } else { x }
+    let c: Option<u64> = if args.len() > 1 { b.f.constant(y) } else { .None }
+    match op {
+        .ZeroExtend | .SignExtend => {
+            if width == from { return .Some(x) }
+            if inner.op is .ZeroExtend { return .Some(b.make(.ZeroExtend, width, [b.f.arg(x, 0)], 0, inner.origin)) }
+            if inner.op == op { return .Some(b.make(op, width, [b.f.arg(x, 0)], 0, inner.origin)) }
+            if op is .SignExtend && b.f.bits(x) < 8 * from.to_u32() { return .Some(b.make(.ZeroExtend, width, [x], 0, origin)) }
+            if op is .ZeroExtend && inner.op is .Truncate {
+                let whole = b.f.arg(x, 0)
+                if b.f.width(whole) == width && b.f.bits(whole) <= 8 * from.to_u32() { return .Some(whole) }
+            }
+            if inner.op is .Select && (b.f.constant(b.f.arg(x, 1)).is_some() || b.f.constant(b.f.arg(x, 2)).is_some()) {
+                let yes = b.make(op, width, [b.f.arg(x, 1)], 0, origin)
+                let no = b.make(op, width, [b.f.arg(x, 2)], 0, origin)
+                return .Some(b.make(.Select, width, [b.f.arg(x, 0), yes, no], 0, origin))
+            }
+        },
+        .Truncate => return b.truncate(width, x, origin),
+        .And => if c is .Some(mask) && width <= 8 {
+            if mask.popcount().to_u32() == 64 - mask.leading_zeros().to_u32() {
+                let kept = mask.popcount().to_u32()
+                if b.f.bits(x) <= kept { return .Some(x) }
+                if kept is 8 | 16 | 32 && kept < 8 * width.to_u32() {
+                    let low = b.make(.Truncate, (kept / 8).to_u8(), [x], 0, origin)
+                    return .Some(b.make(.ZeroExtend, width, [low], 0, origin))
+                }
+            }
+            if (inner.op is .ZeroExtend) && mask <= mask_of(b.f.width(b.f.arg(x, 0))) {
+                let narrow = b.f.width(b.f.arg(x, 0))
+                let part = b.constant(narrow, mask, origin)
+                return .Some(b.make(.ZeroExtend, width, [b.make(.And, narrow, [b.f.arg(x, 0), part], 0, origin)], 0, origin))
+            }
+        },
+        .Or => {
+            // The halves of a number that a sign was spread into are the number with its sign.
+            let high = if inner.op is .Shl { x } else { y }
+            let low = if high == x { y } else { x }
+            if !(b.f.op(high) is .Shl) || !(b.f.op(low) is .ZeroExtend) { return .None }
+            let half = b.f.arg(low, 0)
+            let top = b.f.arg(high, 0)
+            let bits = 8 * b.f.width(half).to_u64()
+            if b.f.constant(b.f.arg(high, 1)) != .Some(bits) || !(b.f.op(top) is .ZeroExtend | .SignExtend) { return .None }
+            let sign = b.f.arg(top, 0)
+            if b.f.op(sign) is .Sar && b.f.arg(sign, 0) == half && b.f.constant(b.f.arg(sign, 1)) == .Some(bits - 1) && b.f.width(half) * 2 == width {
+                return .Some(b.make(.SignExtend, width, [half], 0, origin))
+            }
+        },
+        .Shr | .Sar => if c is .Some(count) {
+            if count == 0 { return .Some(x) }
+            if op is .Sar && b.f.bits(x) < 8 * from.to_u32() { return .Some(b.make(.Shr, width, args, 0, origin)) }
+            if op is .Shr && count >= b.f.bits(x) { return .Some(b.constant(width, 0, origin)) }
+            if (inner.op is .ZeroExtend && op is .Shr) || (inner.op is .SignExtend && op is .Sar) {
+                let narrow = b.f.width(b.f.arg(x, 0))
+                let most = 8 * narrow.to_u64() - 1
+                let shift = b.constant(narrow, std.num.min(count, most), origin)
+                if op is .Shr && count > most { return .Some(b.constant(width, 0, origin)) }
+                return .Some(b.make(inner.op, width, [b.make(op, narrow, [b.f.arg(x, 0), shift], 0, origin)], 0, origin))
+            }
+            if op is .Shr && inner.op is .Or {
+                for at in 0u32..2 {
+                    let high = b.f.arg(x, at)
+                    let low = b.f.arg(x, 1 - at)
+                    if b.f.op(high) is .Shl && b.f.constant(b.f.arg(high, 1)) == .Some(count) && b.f.bits(low) <= count {
+                        if b.f.bits(b.f.arg(high, 0)) + count.to_u32() <= 8 * width.to_u32() { return .Some(b.f.arg(high, 0)) }
+                    }
+                }
+            }
+        },
+        .Div | .Rem => {
+            if inner.op is .ZeroExtend && from <= 16 {
+                let narrow = b.f.width(b.f.arg(x, 0))
+                if b.narrowed(y, narrow, false, origin) is .Some(small) {
+                    return .Some(b.make(.ZeroExtend, width, [b.make(op, narrow, [b.f.arg(x, 0), small], number, origin)], 0, origin))
+                }
+            }
+        },
+        .Eq | .Ne | .Less | .LessEqual | .SignedLess | .SignedLessEqual => {
+            if from == 1 && op is .Eq | .Ne && c is .Some(value) && b.f.is_bool(x) {
+                if (op is .Ne) == (value == 0) { return .Some(x) }
+                if value == 0 && b.inverted(x, origin) is .Some(opposite) { return .Some(opposite) }
+                return if value == 0 { .None } else { .Some(b.make(.Eq, 1, [x, b.constant(1, 0, origin)], 0, origin)) }
+            }
+            let wide = if inner.op is .ZeroExtend | .SignExtend { x } else { y }
+            let extension = b.f.values[wide.index].op
+            if !(extension is .ZeroExtend | .SignExtend) { return .None }
+            let with_sign = extension is .SignExtend
+            let narrow = b.f.width(b.f.arg(wide, 0))
+            let .Some(left) = b.narrowed(x, narrow, with_sign, origin) else { return .None }
+            let .Some(right) = b.narrowed(y, narrow, with_sign, origin) else { return .None }
+            let small: Op = match op {
+                .SignedLess => if with_sign { Op.SignedLess } else { Op.Less },
+                .SignedLessEqual => if with_sign { Op.SignedLessEqual } else { Op.LessEqual },
+                _ => op,
+            }
+            return .Some(b.make(small, 1, [left, right], 0, origin))
+        },
+        .Select => return b.choose(width, args, origin),
+        _ => {},
+    }
+    .None
+}
+
+/// A value of `width` bytes that gives `x` when it is extended again.
+priv fn Builder.narrowed(mut b: Builder, x: ValueId, width: u8, with_sign: bool, origin: OriginId) -> Option<ValueId> {
+    let v = b.f.values[x.index]
+    if v.op is .Constant {
+        let low = v.number & mask_of(width)
+        let again = if with_sign { signed(low, width).to_u64() & mask_of(v.width) } else { low }
+        return if again == v.number { .Some(b.constant(width, low, v.origin)) } else { .None }
+    }
+    let wanted: Op = if with_sign { .SignExtend } else { .ZeroExtend }
+    if v.op == wanted && b.f.width(b.f.arg(x, 0)) == width { return .Some(b.f.arg(x, 0)) }
+    if v.op is .ZeroExtend && b.f.width(b.f.arg(x, 0)) < width { return .Some(b.make(.ZeroExtend, width, [b.f.arg(x, 0)], 0, origin)) }
+    .None
+}
+
+/// The opposite of a condition, if it is as short as the condition.
+priv fn Builder.inverted(mut b: Builder, x: ValueId, origin: OriginId) -> Option<ValueId> {
+    let v = b.f.values[x.index]
+    let left = if v.count > 0 { b.f.arg(x, 0) } else { x }
+    let right = if v.count > 1 { b.f.arg(x, 1) } else { x }
+    match v.op {
+        .Eq => .Some(b.make(.Ne, 1, [left, right], 0, origin)),
+        .Ne => .Some(b.make(.Eq, 1, [left, right], 0, origin)),
+        .Less => .Some(b.make(.LessEqual, 1, [right, left], 0, origin)),
+        .LessEqual => .Some(b.make(.Less, 1, [right, left], 0, origin)),
+        .SignedLess => .Some(b.make(.SignedLessEqual, 1, [right, left], 0, origin)),
+        .SignedLessEqual => .Some(b.make(.SignedLess, 1, [right, left], 0, origin)),
+        .And | .Or => {
+            let a = b.inverted(left, origin)?
+            let c = b.inverted(right, origin)?
+            .Some(b.make(if v.op is .And { .Or } else { .And }, 1, [a, c], 0, origin))
+        },
+        _ => .None,
+    }
+}
+
+pub fn Builder.opposite(mut b: Builder, x: ValueId, origin: OriginId) -> ValueId {
+    b.make(.Eq, 1, [x, b.constant(1, 0, origin)], 0, origin)
+}
+
+priv fn Builder.choose(mut b: Builder, width: u8, args: [ValueId], origin: OriginId) -> Option<ValueId> {
+    let when = args[0]
+    let (yes, no) = (args[1], args[2])
+    if yes == no { return .Some(yes) }
+    if b.f.constant(when) is .Some(value) { return .Some(if value != 0 { yes } else { no }) }
+    let (one, other) = (b.f.constant(yes), b.f.constant(no))
+    if one == .Some(1) && other == .Some(0) { return .Some(b.make(.ZeroExtend, width, [when], 0, origin)) }
+    if one == .Some(0) && other == .Some(1) { return .Some(b.make(.ZeroExtend, width, [b.opposite(when, origin)], 0, origin)) }
+    if !b.f.is_bool(yes) || !b.f.is_bool(no) || !b.f.is_bool(when) || (one.is_none() && other.is_none()) { return .None }
+    let both = match (one, other) {
+        (.Some(0), _) => b.make(.And, 1, [b.opposite(when, origin), b.make(.Truncate, 1, [no], 0, origin)], 0, origin),
+        (.Some(_), _) => b.make(.Or, 1, [when, b.make(.Truncate, 1, [no], 0, origin)], 0, origin),
+        (_, .Some(0)) => b.make(.And, 1, [when, b.make(.Truncate, 1, [yes], 0, origin)], 0, origin),
+        _ => b.make(.Or, 1, [b.opposite(when, origin), b.make(.Truncate, 1, [yes], 0, origin)], 0, origin),
+    }
+    .Some(b.make(.ZeroExtend, width, [both], 0, origin))
+}
+
+/// Whether the low bytes of a value are simpler than the value.
+priv fn narrows(f: Function, x: ValueId, depth: u32) -> bool {
+    match f.op(x) {
+        .Constant | .ZeroExtend | .SignExtend | .Truncate => true,
+        .Add | .Sub | .Mul | .And | .Or | .Xor => depth < 4 && (narrows(f, f.arg(x, 0), depth + 1) || narrows(f, f.arg(x, 1), depth + 1)),
+        .Shl => depth < 4 && f.constant(f.arg(x, 1)).is_some() && narrows(f, f.arg(x, 0), depth + 1),
+        .Select => depth < 4 && narrows(f, f.arg(x, 1), depth + 1) && narrows(f, f.arg(x, 2), depth + 1),
+        _ => false,
+    }
+}
+
+priv fn Builder.truncate(mut b: Builder, width: u8, x: ValueId, origin: OriginId) -> Option<ValueId> {
+    let v = b.f.values[x.index]
+    if v.width == width { return .Some(x) }
+    match v.op {
+        .Truncate => .Some(b.make(.Truncate, width, [b.f.arg(x, 0)], 0, origin)),
+        .ZeroExtend | .SignExtend => {
+            let part = b.f.arg(x, 0)
+            let op: Op = if b.f.width(part) >= width { .Truncate } else { v.op }
+            .Some(b.make(op, width, [part], 0, origin))
+        },
+        .Add | .Sub | .Mul | .And | .Or | .Xor => {
+            if !narrows(b.f, x, 0) { return .None }
+            let left = b.make(.Truncate, width, [b.f.arg(x, 0)], 0, origin)
+            let right = b.make(.Truncate, width, [b.f.arg(x, 1)], 0, origin)
+            .Some(b.make(v.op, width, [left, right], 0, v.origin))
+        },
+        .Shl => {
+            let .Some(count) = b.f.constant(b.f.arg(x, 1)) else { return .None }
+            if !narrows(b.f, b.f.arg(x, 0), 0) { return .None }
+            if count >= 8 * width.to_u64() { return .Some(b.constant(width, 0, origin)) }
+            let left = b.make(.Truncate, width, [b.f.arg(x, 0)], 0, origin)
+            .Some(b.make(.Shl, width, [left, b.constant(width, count, origin)], 0, v.origin))
+        },
+        .Select => {
+            if !narrows(b.f, x, 0) { return .None }
+            let yes = b.make(.Truncate, width, [b.f.arg(x, 1)], 0, origin)
+            let no = b.make(.Truncate, width, [b.f.arg(x, 2)], 0, origin)
+            .Some(b.make(.Select, width, [b.f.arg(x, 0), yes, no], 0, v.origin))
+        },
+        .SignedDiv | .SignedRem => {
+            let left = b.narrowed(b.f.arg(x, 0), width, true, origin)?
+            let right = b.narrowed(b.f.arg(x, 1), width, true, origin)?
+            .Some(b.make(v.op, width, [left, right], v.number, v.origin))
+        },
+        .Shr => {
+            // The upper half of a product of two numbers that were extended to twice their width.
+            let .Some(count) = b.f.constant(b.f.arg(x, 1)) else { return .None }
+            let product = b.f.arg(x, 0)
+            if count != 8 * width.to_u64() || v.width != 2 * width || width != 8 || !(b.f.op(product) is .Mul) { return .None }
+            let with_sign = b.f.op(b.f.arg(product, 0)) is .SignExtend || b.f.op(b.f.arg(product, 1)) is .SignExtend
+            let left = b.narrowed(b.f.arg(product, 0), width, with_sign, origin)?
+            let right = b.narrowed(b.f.arg(product, 1), width, with_sign, origin)?
+            .Some(b.make(if with_sign { .SignedMulHigh } else { .MulHigh }, width, [left, right], 0, origin))
+        },
+        _ => .None,
+    }
+}
+
+/// Inputs and unknown values are kept as they are. An unknown value is never equal to another one.
+pub fn Builder.keep(mut b: Builder, op: Op, width: u8, number: u64, origin: OriginId) -> ValueId {
+    if op is .Unknown { b.f.push(op, width, [], number, origin) } else { b.intern(op, width, [], number, origin) }
+}

@@ -1,0 +1,198 @@
+namespace gutted.ir
+
+/// The rules in a form that is quick to match, sorted by the operation at the top.
+pub struct Rules {
+    terms: Vec<Term>
+    ready: Vec<ReadyRule>
+    /// For each operation, the rules in `ready` that start with it.
+    by_op: Map<Op, Vec<u32>>
+}
+
+@derive(Copy)
+priv struct ReadyRule { from: u32, to: u32, when: Option<u32> }
+
+@derive(Copy, Eq)
+priv enum Term {
+    /// A letter of the rule, as an index into `LETTERS`.
+    Letter(u8)
+    Number(i64)
+    Top(u8)
+    Apply { op: Op, count: u8, a: u32, b: u32 }
+}
+
+/// Values, then conditions, then constants.
+priv const LETTERS: str = "xyzpqCD"
+priv const FIRST_CONDITION: u8 = 3
+priv const FIRST_CONSTANT: u8 = 5
+
+priv const NAMES: [(str, Op); 24] = [
+    ("add", .Add), ("sub", .Sub), ("mul", .Mul), ("and", .And), ("or", .Or), ("xor", .Xor), ("shl", .Shl), ("shr", .Shr), ("sar", .Sar)
+    ("div", .Div), ("sdiv", .SignedDiv), ("rem", .Rem), ("srem", .SignedRem), ("eq", .Eq), ("ne", .Ne), ("lt", .Less), ("le", .LessEqual)
+    ("slt", .SignedLess), ("sle", .SignedLessEqual), ("carry", .Carry), ("scarry", .SignedCarry), ("sborrow", .SignedBorrow)
+    ("popcount", .PopCount), ("select", .Select)
+]
+
+/// What the letters of a rule stand for, and what else the match says.
+@derive(Copy)
+priv struct Match { letters: [u32; 7], origins: [OriginId; 6], origin_count: u8, block: u64 }
+
+/// A row of the table that is no rule.
+@derive(Eq, Show)
+pub struct BadRule { pub text: str }
+
+pub fn Rules.new() -> Rules fails { BadRule } {
+    let rules = Rules { terms: [], ready: [], by_op: Map.new() }
+    for rule in RULES { rules.add(rule)? }
+    rules
+}
+
+/// Without rules, the builder still folds constants and simplifies conversions.
+pub fn Rules.none() -> Rules { Rules { terms: [], ready: [], by_op: Map.new() } }
+
+priv fn Rules.add(mut rules: Rules, rule: Rule) fails { BadRule } {
+    let from = rules.parse(rule.from)?
+    let to = rules.parse(rule.to)?
+    let when: Option<u32> = if rule.when.is_empty() { .None } else { .Some(rules.parse(rule.when)?) }
+    let .Apply { op, .. } = rules.terms[from] else { fail BadRule { text: rule.from.clone() } }
+    let at = rules.ready.len().to_u32()
+    rules.ready.push(ReadyRule { from, to, when })
+    rules.by_op.push_entry(op, at)
+}
+
+priv fn Rules.parse(mut rules: Rules, text: str) -> u32 fails { BadRule } {
+    let words = text.replace("(", "( ").replace(")", " )").split(" ")
+    let at: u64 = 0
+    let term = rules.parse_term(words, mut at, text)?
+    if at != words.len() { fail BadRule { text: text.clone() } }
+    term
+}
+
+priv fn Rules.parse_term(mut rules: Rules, words: [str], mut at: u64, text: str) -> u32 fails { BadRule } {
+    if at >= words.len() { fail BadRule { text: text.clone() } }
+    let word: view str = words[at]
+    at += 1
+    let term: Term = if word == "(" {
+        if at >= words.len() { fail BadRule { text: text.clone() } }
+        let name: view str = words[at]
+        at += 1
+        let parts: Vec<u32> = []
+        while at < words.len() && words[at] != ")" { parts.push(rules.parse_term(words, mut at, text)?) }
+        at += 1
+        if name == "top" && parts.len() == 1 && rules.terms[parts[0]] is .Letter(letter) {
+            .Top(letter)
+        } else {
+            let .Some(index) = NAMES[..].find_index({ n => n.0 == name }) else { fail BadRule { text: text.clone() } }
+            if parts.is_empty() || parts.len() > 2 { fail BadRule { text: text.clone() } }
+            .Apply { op: NAMES[index].1, count: parts.len().to_u8(), a: parts[0], b: parts[parts.len() - 1] }
+        }
+    } else if (try LETTERS.find(word)).ok() is .Some(letter) {
+        .Letter(letter.to_u8())
+    } else {
+        .Number(std.num.parse_i64(word) catch { _ => fail BadRule { text: text.clone() } })
+    }
+    rules.terms.push(term)
+    (rules.terms.len() - 1).to_u32()
+}
+
+/// The value that the first fitting rule gives.
+priv fn apply_rules(mut b: Builder, op: Op, width: u8, args: [ValueId], number: u64, origin: OriginId) -> Option<ValueId> {
+    if b.rules.ready.is_empty() || args.len() != 2 || width > 8 || b.f.width(args[0]) > 8 { return .None }
+    let .Some(candidates) = b.rules.by_op.get_view(op) else { return .None }
+    for index in candidates.view_of() {
+        let rule = b.rules.ready[index]
+        let .Apply { a, b: second, .. } = b.rules.terms[rule.from] else { continue }
+        let start = Match { letters: [NONE; 7], origins: [NOWHERE; 6], origin_count: 0, block: number }
+        let found = both_match(b.f, b.rules, op, a, second, args[0], args[1], start)
+        let .Some(m) = found else { continue }
+        if rule.when is .Some(condition) {
+            let .Some(holds) = value_of(b.f, b.rules, condition, m) else { continue }
+            if holds.0 != 1 { continue }
+        }
+        let whole = origin
+        for at in 0..m.origin_count { whole = b.f.join_origins(whole, m.origins[at]) }
+        return .Some(b.build(rule.to, width, m, whole))
+    }
+    .None
+}
+
+priv fn both_match(f: Function, rules: Rules, op: Op, a: u32, b: u32, x: ValueId, y: ValueId, m: Match) -> Option<Match> {
+    if matches(f, rules, a, x, m) is .Some(first) {
+        if matches(f, rules, b, y, first) is .Some(found) { return .Some(found) }
+    }
+    if !op.commutes() { return .None }
+    let first = matches(f, rules, a, y, m)?
+    matches(f, rules, b, x, first)
+}
+
+priv fn matches(f: Function, rules: Rules, term: u32, id: ValueId, m: Match) -> Option<Match> {
+    let v = f.values[id.index]
+    match rules.terms[term] {
+        .Letter(letter) => {
+            if m.letters[letter] != NONE { return if m.letters[letter] == id.index { .Some(m) } else { .None } }
+            if letter >= FIRST_CONSTANT && !(v.op is .Constant && v.number != 0) { return .None }
+            if letter >= FIRST_CONDITION && letter < FIRST_CONSTANT && !(v.width == 1 && f.is_bool(id)) { return .None }
+            let more = m
+            more.letters[letter] = id.index
+            .Some(more)
+        },
+        .Number(number) => if v.op is .Constant && v.number == number.to_u64() & mask_of(v.width) { .Some(m) } else { .None },
+        .Top(_) => .None,
+        .Apply { op, count, a, b } => {
+            if v.op != op || v.count != count { return .None }
+            let more = m
+            if m.origin_count < 6 {
+                more.origins[m.origin_count] = v.origin
+                more.origin_count += 1
+            }
+            if op.is_division() { more.block = std.num.max(m.block, v.number) }
+            if count == 1 { return matches(f, rules, a, f.arg(id, 0), more) }
+            both_match(f, rules, op, a, b, f.arg(id, 0), f.arg(id, 1), more)
+        },
+    }
+}
+
+/// The number that a term without values stands for, and its width.
+priv fn value_of(f: Function, rules: Rules, term: u32, m: Match) -> Option<(u64, u8)> {
+    match rules.terms[term] {
+        .Letter(letter) => {
+            let id = ValueId { index: m.letters[letter] }
+            .Some((f.constant(id)?, f.width(id)))
+        },
+        .Number(number) => .Some((number.to_u64(), 0)),
+        .Top(letter) => {
+            let width = f.width(ValueId { index: m.letters[letter] })
+            .Some((8 * width.to_u64() - 1, width))
+        },
+        .Apply { op, a, b, .. } => {
+            let left = value_of(f, rules, a, m)?
+            let right = value_of(f, rules, b, m)?
+            let width = std.num.max(left.1, right.1)
+            let mask = mask_of(width)
+            let result = if op.compares() { 1u8 } else { width }
+            .Some((fold(op, result, width, left.0 & mask, right.0 & mask, 0)?, result))
+        },
+    }
+}
+
+/// The width that a term has on its own, or 0 for a number.
+priv fn width_of(f: Function, rules: Rules, term: u32, m: Match) -> u8 {
+    match rules.terms[term] {
+        .Letter(letter) | .Top(letter) => f.width(ValueId { index: m.letters[letter] }),
+        .Number(_) => 0,
+        .Apply { op, a, b, .. } => if op.compares() { 1 } else { std.num.max(width_of(f, rules, a, m), width_of(f, rules, b, m)) },
+    }
+}
+
+priv fn Builder.build(mut b: Builder, term: u32, width: u8, m: Match, origin: OriginId) -> ValueId {
+    match b.rules.terms[term] {
+        .Letter(letter) => ValueId { index: m.letters[letter] },
+        .Number(number) => b.constant(width, number.to_u64(), origin),
+        .Top(letter) => b.constant(width, 8 * b.f.width(ValueId { index: m.letters[letter] }).to_u64() - 1, origin),
+        .Apply { op, a, b: second, .. } => {
+            let inside = if op.compares() { std.num.max(width_of(b.f, b.rules, a, m), width_of(b.f, b.rules, second, m)) } else { width }
+            let left = b.build(a, inside, m, origin)
+            let right = b.build(second, inside, m, origin)
+            b.make(op, width, [left, right], if op.is_division() { m.block } else { 0 }, origin)
+        },
+    }
+}
