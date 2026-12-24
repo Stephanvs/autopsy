@@ -84,15 +84,52 @@ priv struct Scratch {
     instruction: gutted.processors.Instruction
     targets: Vec<gutted.pcode.Address>
     code: gutted.pcode.Code
+    state: State
+    window: Window
+    /// The context for `decode_here`.
+    context: gutted.processors.Context
 }
 
 priv fn new_scratch() -> Scratch {
-    Scratch { instruction: gutted.processors.Instruction.new(), targets: [], code: gutted.pcode.Code.new() }
+    Scratch {
+        instruction: gutted.processors.Instruction.new(), targets: [], code: gutted.pcode.Code.new(), state: new_state(), context: gutted.processors.Context.from_words([])
+        window: Window { start: gutted.model.Address.new(0), count: 0, is_all: false, bytes: [] }
+    }
 }
 
-/// Enough for every instruction of a real processor with its delay slot. `Work.decode` reads more when
-/// one is longer.
+/// Bytes of the program that a unit read at once, because the next instruction is nearly always close to
+/// the one before.
+priv struct Window {
+    start: gutted.model.Address
+    count: u64
+    /// No bytes follow these.
+    is_all: bool
+    bytes: Vec<u8>
+}
+
+/// A unit has to read its bytes itself, so that its lens knows what it depends on.
+priv fn for_next_unit(move scratch: Scratch) -> Scratch {
+    scratch.window.count = 0
+    scratch.window.is_all = false
+    scratch
+}
+
+priv const WINDOW: u64 = 1024
+
+/// Enough for every instruction of a real processor with its delay slot. `load_instruction` takes more
+/// when one is longer.
 priv const USUAL_BYTES: u64 = 64
+
+/// Where `at` is in the window, which gets `wanted` bytes from there on if the program has them.
+priv fn look_at(mut window: Window, mut lens: gutted.model.Lens, at: gutted.model.Address, wanted: u64) -> u64 {
+    if window.count > 0 && at.since(window.start) is .Some(distance) && distance <= window.count && (window.is_all || window.count - distance >= wanted) { return distance }
+    let size = std.num.max(WINDOW, wanted)
+    if window.bytes.len() < size { window.bytes = Vec.filled(size, 0) }
+    window.start = at
+    window.count = lens.read(at, mut window.bytes[0..size])
+    window.is_all = window.count < size
+    0
+}
 
 pub struct Step {
     /// In bytes, without a delay slot.
@@ -111,12 +148,19 @@ pub fn Work.decode(mut work: Work, at: gutted.model.Address, context: gutted.pro
     decode_step(work.knowledge, mut work.lens, mut work.scratch, at, context)
 }
 
+/// As `Work.decode`, in the context that the walk has set.
+priv fn decode_here(mut work: Work, at: gutted.model.Address) -> Option<Step> {
+    let context = std.mem.replace(mut work.scratch.context, gutted.processors.Context.from_words([]))
+    let step = work.decode(at, context)
+    work.scratch.context = move context
+    step
+}
+
 priv fn decode_step(
-    knowledge: Knowledge, mut lens: gutted.model.Lens, mut scratch: Scratch, at: gutted.model.Address,
-    context: gutted.processors.Context,
+    knowledge: Knowledge, mut lens: gutted.model.Lens, mut scratch: Scratch, at: gutted.model.Address, context: gutted.processors.Context,
 ) -> Option<Step> {
     let .Some(processor) = knowledge.processor else { return .None }
-    if !load_instruction(processor, mut lens, mut scratch.instruction, at, context) { return .None }
+    if !load_instruction(processor, mut lens, mut scratch, at, context) { return .None }
     let flow = processor.flow(mut scratch.instruction, mut scratch.targets)
     .Some(Step {
         size: scratch.instruction.length().to_u64()
@@ -128,30 +172,30 @@ priv fn decode_step(
     })
 }
 
-/// Runs the instruction at `at` on what is known. `None` means that there is none.
+/// Runs the instruction at `at` on what `scratch.state` knows. `None` means that there is none.
 priv fn run_step(
     knowledge: Knowledge, mut lens: gutted.model.Lens, mut scratch: Scratch, at: gutted.model.Address, context: gutted.processors.Context,
-    mut state: State,
 ) -> Option<Effects> {
     let .Some(processor) = knowledge.processor else { return .None }
-    if !load_instruction(processor, mut lens, mut scratch.instruction, at, context) { return .None }
+    if !load_instruction(processor, mut lens, mut scratch, at, context) { return .None }
     scratch.code.clear()
     processor.write_pcode(mut scratch.instruction, mut scratch.code)
-    .Some(run_code(processor, mut lens, scratch.code, at, mut state))
+    .Some(run_code(processor, mut lens, scratch.code, at, mut scratch.state))
 }
 
-/// Whether there is an instruction at `at` with all of its bytes.
+/// Whether there is an instruction at `at` with all of its bytes, which is then in `scratch`.
 priv fn load_instruction(
-    processor: gutted.processors.Processor, mut lens: gutted.model.Lens, mut into: gutted.processors.Instruction,
-    at: gutted.model.Address, context: gutted.processors.Context,
+    processor: gutted.processors.Processor, mut lens: gutted.model.Lens, mut scratch: Scratch, at: gutted.model.Address,
+    context: gutted.processors.Context,
 ) -> bool {
     let size = USUAL_BYTES
     while true {
-        let bytes: Vec<u8> = Vec.filled(size, 0)
-        let count = lens.read(at, mut bytes)
-        if (try processor.decode(bytes[0..count], at.offset(), context, mut into)).is_err() { return false }
-        if into.length().to_u64() <= count { return true }
-        if count < size { return false }
+        let from = look_at(mut scratch.window, mut lens, at, size)
+        let there = scratch.window.count - from
+        let bytes = scratch.window.bytes.view_of()[from..from + there]
+        if (try processor.decode(bytes, at.offset(), context, mut scratch.instruction)).is_err() { return false }
+        if scratch.instruction.length().to_u64() <= there { return true }
+        if scratch.window.is_all { return false }
         size *= 8
     }
     false

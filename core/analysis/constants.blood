@@ -8,60 +8,82 @@ pub fn constants_pass() -> Pass {
 priv fn constants_run(mut work: Work) {
     let .Function(entry) = work.unit else { return }
     if work.knowledge.processor.is_none() { return }
-    let reached = reach(mut work, entry, work.knowledge.default_context(entry)) { mut work, move at, move context => work.decode(at, context) }
-    let body = body_of(mut work, entry, reached, other_functions(reached))
-    let joins = joins_of(reached, body, entry)
+    let reached = reach(mut work, entry, work.knowledge.default_context(entry)) { mut work, move at => decode_here(mut work, at) }
+    let body = body_of(mut work, entry, mut reached, callees_of(reached))
+    let joins = joins_of(mut reached, body, entry)
     // The state in which code reaches each place where paths meet. It only ever loses values, so this ends.
-    let known: std.BTreeMap<gutted.model.Address, State> = std.BTreeMap.new()
-    let found: std.BTreeMap<gutted.model.Address, Effects> = std.BTreeMap.new()
-    let waiting: Vec<(gutted.model.Address, State)> = [(entry, entry_state(work.knowledge, entry))]
+    let known: std.BTreeMap<u32, Vec<Held>> = std.BTreeMap.new()
+    let found: Vec<Option<Effects>> = [.None for _ in body]
+    let start = number_at(mut reached.places, entry) ?? return
+    let waiting: Vec<(u32, Vec<Held>)> = [(start, entry_state(work.knowledge, entry).held)]
     while waiting.try_pop() is .Some(next) {
-        let (at, state) = move next
+        let (number, held) = move next
+        work.scratch.state.held = move held
         while work.lens.step() {
-            if joins.contains(at) {
-                if known.get_cloned(at) is .Some(before) {
-                    if !meet(mut before, state) { break }
-                    state = before.clone()
-                }
-                known.insert(at, state.clone())
+            if joins[number] {
+                let before = known.get_cloned(number)
+                if before is .Some(old) && !meet(mut work.scratch.state, old) { break }
+                known.insert(number, work.scratch.state.held.clone())
             }
-            let node = reached.instructions.get_cloned(at) ?? break
-            let effects = run_step(work.knowledge, mut work.lens, mut work.scratch, at, reached.contexts[node.context], mut state) ?? break
-            // A call of the next instruction only finds out where it is.
-            let successors = reached.successors.view_of()[node.first_successor..node.first_successor + node.successor_count]
-            let is_real = !successors.any({ to => effects.callee == .Some(to) })
-            let callee = if effects.callee.is_some() { effects.callee } else { effects.target }
-            if effects.calls && callee is .Some(to) { effects.callbacks = callbacks_of(mut work, state, to) }
-            leave(work.knowledge, mut state, mut effects, is_real)
-            found.insert(at, move effects)
-            let next: Option<gutted.model.Address> = .None
-            for i in node.first_successor..node.first_successor + node.successor_count {
-                let to = reached.successors[i]
-                let is_slot = if reached.instructions.get_cloned(to) is .Some(there) { there.only_in_delay_slot } else { true }
-                if is_slot || !body.contains(to) { continue }
-                if next is .Some(other) { waiting.push((other, state.clone())) }
+            let node = reached.instructions[number]
+            let effects = run_step(work.knowledge, mut work.lens, mut work.scratch, node.at, reached.contexts[node.context]) ?? break
+            let first = node.first_successor.to_u64()
+            let last = first + node.successor_count.to_u64()
+            if effects.calls || effects.returns {
+                // A call of the next instruction only finds out where it is.
+                let is_real = !reached.successors.view_of()[first..last].any({ to => effects.callee == .Some(to) })
+                let callee = if effects.callee.is_some() { effects.callee } else { effects.target }
+                if effects.calls && callee is .Some(to) { effects.callbacks = callbacks_of(mut work, to) }
+                leave(work.knowledge, mut work.scratch.state, mut effects, is_real)
+            }
+            found[number] = .Some(move effects)
+            let next: Option<u32> = .None
+            for i in first..last {
+                let to = number_at(mut reached.places, reached.successors[i]) ?? continue
+                if !body[to] || reached.instructions[to].only_in_delay_slot { continue }
+                if next is .Some(other) { waiting.push((other, work.scratch.state.held.clone())) }
                 next = .Some(to)
             }
-            at = next ?? break
+            number = next ?? break
         }
     }
-    say_references(mut work, found)
+    say_references(mut work, mut reached, found)
 }
 
-priv fn say_references(mut work: Work, found: std.BTreeMap<gutted.model.Address, Effects>) {
-    let counted_on: std.BTreeSet<gutted.model.Address> = std.BTreeSet.new()
-    let taken: std.BTreeSet<gutted.model.Address> = std.BTreeSet.new()
-    found.for_each { _, effects =>
-        for at in effects.counted_on { let _ = counted_on.insert(at) }
-        for at in effects.taken { let _ = taken.insert(at) }
+/// For each instruction, whether more than one path leads to it.
+priv fn joins_of(mut reached: Reached, body: Vec<bool>, entry: gutted.model.Address) -> Vec<bool> {
+    let once: Vec<bool> = Vec.filled(body.len(), false)
+    let joins: Vec<bool> = Vec.filled(body.len(), false)
+    if number_at(mut reached.places, entry) is .Some(start) { once[start] = true }
+    for number in 0..body.len() {
+        if !body[number] { continue }
+        let node = reached.instructions[number]
+        for i in node.first_successor..node.first_successor + node.successor_count {
+            let to = number_at(mut reached.places, reached.successors[i]) ?? continue
+            if once[to] { joins[to] = true }
+            once[to] = true
+        }
+    }
+    joins
+}
+
+priv fn say_references(mut work: Work, mut reached: Reached, found: Vec<Option<Effects>>) {
+    let counted_on: Vec<bool> = Vec.filled(found.len(), false)
+    let taken: Vec<bool> = Vec.filled(found.len(), false)
+    for one in found {
+        let .Some(effects) = one else { continue }
+        for at in effects.counted_on { if number_at(mut reached.places, at) is .Some(number) { counted_on[number] = true } }
+        for at in effects.taken { if number_at(mut reached.places, at) is .Some(number) { taken[number] = true } }
     }
     let has_whole_addresses = if work.knowledge.processor is .Some(processor) { processor.alignment() == 1 } else { false }
-    found.for_each { at, effects =>
+    for number in 0..found.len() {
+        let .Some(effects) = found[number] else { continue }
+        let at = reached.instructions[number].at
         // Processors whose instructions all have the same size build an address in two steps. There, a
         // number is only one when somebody takes it as it is.
-        let is_complete = has_whole_addresses || effects.counted_on.is_empty() && !counted_on.contains(at)
-        if taken.contains(at) || is_complete {
-            for number in effects.made { say_reference(mut work, at, gutted.model.Address.new(number), .Pointer) }
+        let is_complete = has_whole_addresses || effects.counted_on.is_empty() && !counted_on[number]
+        if taken[number] || is_complete {
+            for made in effects.made { say_reference(mut work, at, gutted.model.Address.new(made), .Pointer) }
         }
         for one in effects.uses { say_reference(mut work, at, one.to, one.kind) }
         for (callback, role) in effects.callbacks { say_callback(mut work, callback, role) }
@@ -71,21 +93,6 @@ priv fn say_references(mut work: Work, found: std.BTreeMap<gutted.model.Address,
 
 priv fn say_reference(mut work: Work, from: gutted.model.Address, to: gutted.model.Address, kind: gutted.model.LinkKind) {
     if is_place(mut work.lens, to) { work.draft.say(.Link { link: .{ from, to }, kind }) }
-}
-
-/// The instructions that more than one path leads to.
-priv fn joins_of(reached: Reached, body: std.BTreeSet<gutted.model.Address>, entry: gutted.model.Address) -> std.BTreeSet<gutted.model.Address> {
-    let once: std.BTreeSet<gutted.model.Address> = std.BTreeSet.new()
-    let joins: std.BTreeSet<gutted.model.Address> = std.BTreeSet.new()
-    let _ = once.insert(entry)
-    body.for_each { at =>
-        if reached.instructions.get_cloned(at) is .Some(node) {
-            for i in node.first_successor..node.first_successor + node.successor_count {
-                if !once.insert(reached.successors[i]) { let _ = joins.insert(reached.successors[i]) }
-            }
-        }
-    }
-    joins
 }
 
 /// What a call or a return does to the values. A call takes the registers of its arguments, and a return

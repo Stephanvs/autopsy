@@ -34,11 +34,12 @@ priv struct Held {
 priv const STACK: u32 = std.u32.MAX
 
 /// What is known before an instruction runs. Anything can be in a place that is not here.
-@derive(Eq)
 priv struct State {
     /// Sorted by space and offset, without overlap.
     held: Vec<Held>
 }
+
+priv fn new_state() -> State { State { held: [] } }
 
 /// The first value at or behind a place.
 priv fn position(state: State, space: u32, offset: u64) -> u64 {
@@ -67,16 +68,15 @@ priv fn set_held(mut state: State, space: u32, offset: u64, size: u32, value: Op
     if value is .Some(known) { let _ = try state.held.insert(at, Held { space, offset, size, known }) }
 }
 
-/// Keeps what both states know. It answers whether `state` lost something.
-priv fn meet(mut state: State, other: State) -> bool {
-    let before = state.held.len()
+/// Keeps in `state` what is also in `known`. It answers whether that is less than `known`.
+priv fn meet(mut state: State, known: Vec<Held>) -> bool {
     let next: u64 = 0
     state.held.retain { mine =>
-        while next < other.held.len() && (other.held[next].space < mine.space || other.held[next].space == mine.space && other.held[next].offset < mine.offset) { next += 1 }
-        next < other.held.len() && other.held[next].space == mine.space && other.held[next].offset == mine.offset
-            && other.held[next].size == mine.size && other.held[next].known.value == mine.known.value
+        while next < known.len() && (known[next].space < mine.space || known[next].space == mine.space && known[next].offset < mine.offset) { next += 1 }
+        next < known.len() && known[next].space == mine.space && known[next].offset == mine.offset
+            && known[next].size == mine.size && known[next].known.value == mine.known.value
     }
-    state.held.len() < before
+    state.held.len() < known.len()
 }
 
 /// A place that an instruction uses, and how.
@@ -164,20 +164,26 @@ priv fn run_code(
             }
         }
     }
-    state.held.retain { h => h.space == STACK || !(processor.spaces()[h.space].kind is .Unique) }
-    let address_size = processor.spaces()[processor.code_space().index].pointer_size
+    forget_temporaries(processor, mut state)
     // What a call leaves in a register is where it comes back to.
-    if effects.calls { return effects }
-    for held in state.held {
-        let is_address = held.known.value.base is .Nothing && held.size == address_size && held.known.value.number >= LOWEST_ADDRESS
-        if is_address && held.known.made_at == .Some(at) && held.space != STACK { effects.made.push(held.known.value.number) }
-    }
+    if effects.calls { effects.made.clear() }
     effects
 }
 
-/// Adds the instruction that made a value to `makers`, unless it is the one at `at`.
+priv fn forget_temporaries(processor: gutted.processors.Processor, mut state: State) {
+    for held in state.held {
+        if held.space != STACK && processor.spaces()[held.space].kind is .Unique {
+            state.held.retain { h => h.space != held.space }
+            return
+        }
+    }
+}
+
+priv fn could_be_address(value: Value) -> bool { value.base is .Nothing && value.number >= LOWEST_ADDRESS }
+
+/// Adds the instruction that made an address to `makers`, unless it is the one at `at`.
 priv fn note_maker(known: Known, at: gutted.model.Address, mut makers: Vec<gutted.model.Address>) {
-    if known.made_at is .Some(maker) && maker != at { makers.push(maker) }
+    if could_be_address(known.value) && known.made_at is .Some(maker) && maker != at { makers.push(maker) }
 }
 
 /// A whole value that was stored on the stack.
@@ -265,7 +271,13 @@ priv fn write_value(
             effects.uses.push(Use { to: there, kind: .Write })
             effects.writes_memory = true
         }
-        .Register | .Unique => set_held(mut state, out.space.index, out.offset, out.size, if out.size > LARGEST_NUMBER { .None } else { value }),
+        .Unique => set_held(mut state, out.space.index, out.offset, out.size, if out.size > LARGEST_NUMBER { .None } else { value }),
+        .Register => {
+            set_held(mut state, out.space.index, out.offset, out.size, if out.size > LARGEST_NUMBER { .None } else { value })
+            if value is .Some(known) && out.size == processor.spaces()[processor.code_space().index].pointer_size && could_be_address(known.value) && known.made_at == .Some(at) {
+                effects.made.push(known.value.number)
+            }
+        }
         .Constant => (),
     }
 }
@@ -277,26 +289,28 @@ priv fn result_of(
     processor: gutted.processors.Processor, mut lens: gutted.model.Lens, state: State, at: gutted.model.Address,
     opcode: gutted.pcode.Opcode, inputs: [gutted.pcode.Varnode], size: u32, mut effects: Effects,
 ) -> Option<Known> {
-    let values: Vec<Option<Known>> = [read_value(processor, mut lens, state, at, input, mut effects) for input in inputs]
     // Every register minus itself, or combined with itself, is 0.
-    if opcode is .IntXor | .IntSub && inputs[0] == inputs[1] { return .Some(Known { value: plain(0), made_at: .Some(at) }) }
-    if size == 0 || size > LARGEST_NUMBER { return .None }
-    if values.len() == 1 {
-        let only = values[0]?
+    if inputs.len() == 2 && opcode is .IntXor | .IntSub && inputs[0] == inputs[1] { return .Some(Known { value: plain(0), made_at: .Some(at) }) }
+    if inputs.is_empty() || inputs.len() > 2 || size == 0 || size > LARGEST_NUMBER {
+        for input in inputs { let _ = read_value(processor, mut lens, state, at, input, mut effects) }
+        return .None
+    }
+    let left = read_value(processor, mut lens, state, at, inputs[0], mut effects)
+    if inputs.len() == 1 {
+        let only = left?
         if opcode is .Copy { return .Some(only) }
         if !(only.value.base is .Nothing) { return .None }
         let number = evaluate(opcode, [(only.value.number, inputs[0].size)], size)?
         return .Some(Known { value: plain(number), made_at: if number == only.value.number { only.made_at } else { .Some(at) } })
     }
-    if values.len() != 2 { return .None }
-    let (first, second) = match (values[0], values[1]) {
-        (.Some(first), .Some(second)) => (first, second),
-        (.Some(one), .None) | (.None, .Some(one)) => {
-            if opcode is .IntAdd { note_maker(one, at, mut effects.taken) }
-            return .None
+    let right = read_value(processor, mut lens, state, at, inputs[1], mut effects)
+    if left.is_none() || right.is_none() {
+        if opcode is .IntAdd {
+            for one in [left, right] { if one is .Some(known) { note_maker(known, at, mut effects.taken) } }
         }
-        _ => return .None,
+        return .None
     }
+    let (first, second) = (left?, right?)
     for one in [first, second] { note_maker(one, at, mut effects.counted_on) }
     let value = combined(opcode, first.value, second.value, (inputs[0].size, inputs[1].size), size)?
     .Some(Known { value, made_at: .Some(at) })
@@ -347,7 +361,7 @@ priv const OWN_ADDRESS: [(str, str); 2] = [("MIPS:", "t9"), ("PowerPC:", "r12")]
 
 /// What is known when the function at `entry` starts.
 priv fn entry_state(knowledge: Knowledge, entry: gutted.model.Address) -> State {
-    let state = State { held: [] }
+    let state = new_state()
     let .Some(processor) = knowledge.processor else { return state }
     if knowledge.convention is .Some(known) {
         let place = known.stack_pointer
