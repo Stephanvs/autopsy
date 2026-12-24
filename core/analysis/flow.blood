@@ -7,18 +7,21 @@ pub fn flow_pass() -> Pass {
 priv fn flow_run(mut work: Work) {
     let .Function(entry) = work.unit else { return }
     // Without a processor, every function would be a problem.
-    if work.processor.is_none() { return }
-    let context = work.processor.default_context(entry.offset())
+    if work.knowledge.processor.is_none() { return }
+    let context = work.knowledge.default_context(entry)
     follow(mut work, entry, move context) { mut work, move at, move context => work.decode(at, context) }
 }
 
+/// The code that a walk has found so far.
 priv struct Reached {
-    contexts: Vec<gutted.processor.Context>
+    contexts: Vec<gutted.processors.Context>
     instructions: std.BTreeMap<gutted.model.Address, Node>
     /// Where each instruction leads, one after another.
     successors: Vec<gutted.model.Address>
     links: Vec<(gutted.model.Link, gutted.model.LinkKind)>
-    problems: Vec<gutted.model.Address>
+    problems: Vec<(gutted.model.Address, gutted.model.Problem)>
+    /// Changes of the context at places that the walk did not come to yet.
+    ahead: std.BTreeMap<gutted.model.Address, Vec<gutted.processors.ContextChange>>
 }
 
 @derive(Copy)
@@ -27,48 +30,63 @@ priv struct Node {
     context: u32
     first_successor: u64
     successor_count: u64
-    /// Only a jump with a delay slot ran into it so far.
-    is_slot: bool
+    /// Nothing ran into it yet, except for the jump whose delay slot it is in.
+    only_in_delay_slot: bool
 }
 
 /// Says what the function at `entry` covers, whom it calls and what belongs to it. `decode` answers
 /// what is at an address in a context.
 priv fn follow(
-    mut work: Work, entry: gutted.model.Address, move context: gutted.processor.Context,
-    decode: (mut Work, move gutted.model.Address, move gutted.processor.Context) -> Option<Step>,
+    mut work: Work, entry: gutted.model.Address, move context: gutted.processors.Context,
+    decode: (mut Work, move gutted.model.Address, move gutted.processors.Context) -> Option<Step>,
 ) {
-    let reached = Reached { contexts: [move context], instructions: std.BTreeMap.new(), successors: [], links: [], problems: [] }
+    let reached = Reached {
+        contexts: [move context], instructions: std.BTreeMap.new(), successors: [], links: [], problems: [], ahead: std.BTreeMap.new()
+    }
     let waiting: Vec<(gutted.model.Address, u32)> = [(entry, 0)]
     while waiting.try_pop() is .Some(next) {
-        let (at, number) = next
-        if reached.instructions.get_cloned(at) is .Some(old) && !old.is_slot { continue }
+        let (at, context) = next
+        if reached.instructions.get_cloned(at) is .Some(old) && !old.only_in_delay_slot { continue }
         if !work.lens.step() { break }
         // This does not ask for the functions that this analysis found. They can depend on what this
         // walk finds behind them, and then the two would take turns forever.
         if at != entry && work.lens.given_function_at(at) { continue }
         if is_other_than_code(mut work, at) { continue }
-        let .Some(step) = decode(mut work, at, reached.contexts[number].clone()) else {
+        let .Some(step) = decode(mut work, at, reached.contexts[context].clone()) else {
             // A pointer can lead to a place without bytes, and that is no problem of the code there.
-            if work.lens.region_at(at).is_some() { reached.problems.push(at) }
+            let has_bytes = work.lens.region_at(at).is_some()
+            if has_bytes { reached.problems.push((at, .{ cause: .BadInstruction, subject: "instruction" })) }
             continue
         }
         if step.size == 0 { continue }
-        let delayed: u64 = 0
-        while delayed < step.delay_slot && at.plus(step.size + delayed) is .Some(slot) {
-            let size = (decode(mut work, slot, reached.contexts[number].clone()) ?? break).size
-            if size == 0 { break }
-            if !reached.instructions.contains(slot) {
-                reached.instructions.insert(slot, Node { size, context: number, first_successor: 0, successor_count: 0, is_slot: true })
-            }
-            delayed += size
-        }
         let first_successor = reached.successors.len()
-        for to in successors_of(mut work, at, step, mut reached.links) {
+        match step.delay_slot {
+            .None => (),
+            .Bytes(size) => {
+                let slot = at.plus(step.size)
+                let delayed: u64 = 0
+                while delayed < size.to_u64() && slot is .Some(place) {
+                    let inside = decode(mut work, place, reached.contexts[context].clone()) ?? break
+                    if inside.size == 0 { break }
+                    reached.successors.push(place)
+                    if !reached.instructions.contains(place) {
+                        let node = Node { size: inside.size, context, first_successor: 0, successor_count: 0, only_in_delay_slot: true }
+                        reached.instructions.insert(place, node)
+                    }
+                    delayed += inside.size
+                    slot = place.plus(inside.size)
+                }
+            }
+            .Missing => reached.problems.push((at, .{ cause: .Truncated, subject: "delay slot" })),
+            .Invalid => reached.problems.push((at, .{ cause: .BadInstruction, subject: "delay slot" })),
+        }
+        for change in step.changes { note_change(mut reached, change.0, change.1) }
+        for to in successors_of(mut work, at, step, mut reached) {
             reached.successors.push(to)
-            waiting.push((to, context_for(mut reached.contexts, number, step, to)))
+            waiting.push((to, context_at(work.knowledge, mut reached, context, to)))
         }
         let successor_count = reached.successors.len() - first_successor
-        reached.instructions.insert(at, Node { size: step.size, context: number, first_successor, successor_count, is_slot: false })
+        reached.instructions.insert(at, Node { size: step.size, context, first_successor, successor_count, only_in_delay_slot: false })
     }
     say_reached(mut work, entry, reached)
 }
@@ -79,29 +97,40 @@ priv fn is_other_than_code(mut work: Work, at: gutted.model.Address) -> bool {
     there.strength > .Derived && !(there.value is .Code { .. })
 }
 
-/// The places in the same function that can run after `step`. References go into `links`.
-priv fn successors_of(
-    mut work: Work, at: gutted.model.Address, step: Step, mut links: Vec<(gutted.model.Link, gutted.model.LinkKind)>,
-) -> Vec<gutted.model.Address> {
+/// The places in the same function that can run after `step`.
+priv fn successors_of(mut work: Work, at: gutted.model.Address, step: Step, mut reached: Reached) -> Vec<gutted.model.Address> {
     let out: Vec<gutted.model.Address> = []
     let is_call = step.kind is .Call | .ConditionalCall | .CallThenEnd
     let comes_back = !is_call || step.kind is .ConditionalCall || step.targets.is_empty()
     for to in step.targets {
-        links.push((gutted.model.Link { from: at, to }, if is_call { .Call } else { .Jump }))
+        reached.links.push((gutted.model.Link { from: at, to }, if is_call { .Call } else { .Jump }))
         if !is_call { out.push(to) }
         if is_call && work.lens.returns_at(to) { comes_back = true }
     }
     if step.kind.continues() && comes_back && step.next is .Some(next) { out.push(next) }
+    if step.kind is .ComputedJump | .ConditionalComputedJump {
+        reached.problems.push((at, .{ cause: .Unsupported, subject: "computed jump" }))
+    }
     out
 }
 
-priv fn context_for(mut contexts: Vec<gutted.processor.Context>, number: u32, step: Step, to: gutted.model.Address) -> u32 {
-    if step.changes.is_empty() { return number }
-    let context = contexts[number].clone()
-    for change in step.changes { if change.0 == to { context.apply(change.1) } }
-    for i in 0..contexts.len() { if contexts[i] == context { return i.to_u32() } }
-    contexts.push(move context)
-    (contexts.len() - 1).to_u32()
+priv fn note_change(mut reached: Reached, to: gutted.model.Address, change: gutted.processors.ContextChange) {
+    let changes = reached.ahead.get_cloned(to) ?? []
+    if changes.contains(change) { return }
+    changes.push(change)
+    reached.ahead.insert(to, move changes)
+}
+
+/// The number of the context at `to`, which runs after an instruction with context `before`.
+priv fn context_at(knowledge: Knowledge, mut reached: Reached, before: u32, to: gutted.model.Address) -> u32 {
+    let .Some(processor) = knowledge.processor else { return before }
+    let context = reached.contexts[before].clone()
+    processor.follow_flow(mut context, to.offset())
+    if reached.ahead.get_cloned(to) is .Some(changes) { for change in changes { context.apply(change) } }
+    if context == reached.contexts[before] { return before }
+    for i in 0..reached.contexts.len() { if reached.contexts[i] == context { return i.to_u32() } }
+    reached.contexts.push(move context)
+    (reached.contexts.len() - 1).to_u32()
 }
 
 priv fn say_reached(mut work: Work, entry: gutted.model.Address, reached: Reached) {
@@ -111,7 +140,9 @@ priv fn say_reached(mut work: Work, entry: gutted.model.Address, reached: Reache
     // Another unit describes what lies behind the start of another function.
     let body = body_of(mut work, entry, reached, callees)
     for link in reached.links { if body.contains(link.0.from) { work.draft.say(.Link { link: link.0, kind: link.1 }) } }
-    for at in reached.problems { work.draft.say(.Problem { at, problem: .{ cause: .BadInstruction, subject: "instruction" } }) }
+    for (at, problem) in reached.problems {
+        if body.contains(at) || !reached.instructions.contains(at) { work.draft.say(.Problem { at, problem: problem.clone() }) }
+    }
     say_runs(mut work, entry, reached, body)
 }
 
@@ -127,38 +158,46 @@ priv fn body_of(
         let node = reached.instructions.get_cloned(at) ?? continue
         let _ = body.insert(at)
         for i in node.first_successor..node.first_successor + node.successor_count { waiting.push(reached.successors[i]) }
-        // Instructions in a delay slot have no successors of their own.
-        if at.plus(node.size) is .Some(behind) && reached.instructions.get_cloned(behind) is .Some(slot) && slot.is_slot { waiting.push(behind) }
     }
     body
 }
 
+/// Instructions that follow each other and decode in the same context.
 priv struct Run { at: gutted.model.Address, next: gutted.model.Address, context: u32, sizes: Vec<u8> }
 
 priv fn say_runs(mut work: Work, entry: gutted.model.Address, reached: Reached, body: std.BTreeSet<gutted.model.Address>) {
     let run = Run { at: entry, next: entry, context: 0, sizes: [] }
     reached.instructions.for_each { at, node =>
         if body.contains(at) {
-            if at != run.next || node.context != run.context {
+            // A jump table inside an instruction can be longer than `Draft.code` takes.
+            let is_long = node.size > std.u8.MAX.to_u64()
+            if at != run.next || node.context != run.context || is_long {
                 say_run(mut work, entry, run, reached.contexts)
                 run = Run { at, next: at, context: node.context, sizes: [] }
             }
-            run.sizes.push(node.size.to_u8())
             run.next = at.plus(node.size) ?? at
+            if is_long {
+                let words = context_words(work.knowledge, at, reached.contexts[node.context])
+                work.draft.say(.Cover { at, cover: .Code { size: node.size, context: move words } })
+                if gutted.model.Extent.new(at, node.size) is .Some(extent) { work.draft.body(entry, extent) }
+                run.at = run.next
+            } else {
+                run.sizes.push(node.size.to_u8())
+            }
         }
     }
     say_run(mut work, entry, run, reached.contexts)
 }
 
-priv fn say_run(mut work: Work, entry: gutted.model.Address, run: Run, contexts: Vec<gutted.processor.Context>) {
+priv fn say_run(mut work: Work, entry: gutted.model.Address, run: Run, contexts: Vec<gutted.processors.Context>) {
     let size: u64 = 0
     for one in run.sizes { size += one.to_u64() }
     let .Some(extent) = gutted.model.Extent.new(run.at, size) else { return }
-    let context = contexts[run.context]
-    if context == work.processor.default_context(run.at.offset()) {
-        work.draft.code(run.at, run.sizes, [])
-    } else {
-        work.draft.code(run.at, run.sizes, context.words)
-    }
+    work.draft.code(run.at, run.sizes, context_words(work.knowledge, run.at, contexts[run.context]))
     work.draft.body(entry, extent)
+}
+
+/// The words of a context for a `Cover`, where none stand for the default of the processor.
+priv fn context_words(knowledge: Knowledge, at: gutted.model.Address, context: gutted.processors.Context) -> Vec<u32> {
+    if context == knowledge.default_context(at) { [] } else { context.words().to_vec() }
 }
