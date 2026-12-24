@@ -75,7 +75,8 @@ AI assistants get a journal and a layer of their own. A person sees their sugges
 |---|---|
 | `gutted.model` | Facts, layers, the journal, problems, printed text |
 | `gutted.ir` | One function as operations on values |
-| `gutted.processor` | Processor definitions, decoding, p-code |
+| `gutted.pcode` | Address spaces, values and the operations of p-code |
+| `gutted.processors` | Processor definitions, decoding, and what each instruction does |
 | `gutted.load` | File formats |
 | `gutted.analysis` | The engine and the analyses |
 | `gutted.decompile` | The way from p-code to pseudocode |

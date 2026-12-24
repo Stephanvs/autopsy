@@ -10,7 +10,7 @@ Ghidra 12.2 decoded all of these instructions.
 Most rows in `random` and `facts` are a selection from larger files. This command writes them again:
 
 ```bash
-blood run gutted.tools.oracle.main -- <Ghidra's Processors folder> <folder with the larger files> --sample core/testdata/processors
+blood run gutted.tools.oracle.main -- <Ghidra's Processors folder> <folder with the larger files> --sample core/processors/testdata
 ```
 
 The other rows show something that the selection does not have. The JVM has `tableswitch` and `lookupswitch` with 1 to 63 entries, the 8048 has a default context that depends on the address, and the MSP430 has `SWPB @R9`. The programs are cut from longer runs of random bytes, at places with calls, skips, loops and conditional blocks.
