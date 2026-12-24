@@ -41,7 +41,7 @@ IDA can also print a diff as text. The `git-ida` helper registers itself as a Gi
 
 The two products differ in what they assume. Ghidra treats "same program, new build" as the main problem and builds an evidence model for it. IDA treats "same database, two authors" as the main problem and builds an ordered merge for it.
 
-## What this means for Autopsy
+## What this means for Gutted
 
 The core has to hold these facts:
 

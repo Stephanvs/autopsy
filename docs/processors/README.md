@@ -48,7 +48,7 @@ IDA has more options that affect the listing. A person can pick a target assembl
 
 **The main difference.** Ghidra has one declarative definition with many users. IDA has code that can do anything, but every user of the instruction needs its own code. IDA lists more processor families, especially older microcontrollers and signal processors. Ghidra alone lists LoongArch, eBPF, AVR32, the 8048 and a few others.
 
-## What this means for Autopsy
+## What this means for Gutted
 
 The core has to hold these facts:
 

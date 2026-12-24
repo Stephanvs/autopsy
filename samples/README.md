@@ -1,6 +1,6 @@
 # Sample programs
 
-These programs are small enough to read in a few minutes. Use them to try Autopsy on a file whose source you know, and to test it.
+These programs are small enough to read in a few minutes. Use them to try Gutted on a file whose source you know, and to test it.
 
 ## Programs
 
@@ -26,13 +26,13 @@ The compiled files are in Git because expected results belong to their exact byt
 You need Blood and [Zig](https://ziglang.org/download/). `tools/samples.blood` names the exact Zig version and refuses to run with another one.
 
 ```sh
-blood run autopsy.tools.samples.main
+blood run gutted.tools.samples.main
 ```
 
 To check that the files in `bin/` match `bin/SHA256SUMS` without compiling anything:
 
 ```sh
-blood run autopsy.tools.samples.main -- --check
+blood run gutted.tools.samples.main -- --check
 ```
 
 ## Add a program

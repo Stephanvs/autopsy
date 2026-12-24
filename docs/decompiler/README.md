@@ -54,7 +54,7 @@ IDA relies on the disassembly for function boundaries, stack pointer values and 
 
 IDA does not refresh the pseudocode when something changes elsewhere in the program. It can store finished results in the database and reuse them in later batch runs.
 
-## What this means for Autopsy
+## What this means for Gutted
 
 The core has to hold these facts for each function:
 

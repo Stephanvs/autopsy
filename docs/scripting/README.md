@@ -41,7 +41,7 @@ The two tools differ most in three places:
 - **Depth of hooks.** IDA lets a plugin step into decoding and decompiling. Ghidra expects a new processor definition for the first and offers call replacements, not rewrite rules, for the second.
 - **Distribution.** IDA has an index, dependency installation, and a package checker. Ghidra installs a zip file and compares versions.
 
-## What this means for Autopsy
+## What this means for Gutted
 
 The core library is the scripting interface. If the command-line tool, the MCP server, and the graphical interface all call the same functions, a script can do whatever they can do. That is easier to hold to from the first release than to add later.
 
@@ -59,7 +59,7 @@ These parts are hard:
 
 - **Prompts without a user.** A script asks for an address, and the answer comes from a dialog, an argument, or a file. The request has to be data that the front end answers. It cannot be a direct call to a window.
 - **Compatibility.** Both vendors ship layers that keep old scripts running. A small stable interface beside the full one limits what can break.
-- **Threads.** Both tools make scripts hand interface calls to one thread. IDAPython also checks the thread and reports an error for every function that is not marked as safe. Autopsy needs its rule for reads and writes from other threads before plugins exist.
+- **Threads.** Both tools make scripts hand interface calls to one thread. IDAPython also checks the thread and reports an error for every function that is not marked as safe. Gutted needs its rule for reads and writes from other threads before plugins exist.
 - **Trust.** A script or extension runs with the rights of the user. Neither set of documents describes a sandbox.
 
 A sensible order to build in:
