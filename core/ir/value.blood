@@ -1,0 +1,204 @@
+namespace gutted.ir
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ValueId { pub index: u64 }
+
+pub enum ValueKind {
+    Constant(u64)
+    Input(VarId)
+    Parameter(u64)
+    Pinned
+    Compute { opcode: gutted.pcode.Opcode, inputs: Vec<ValueId> }
+    Extract { source: ValueId, byte: u32 }
+    Insert { previous: ValueId, value: ValueId, byte: u32 }
+}
+
+pub struct Value { pub kind: ValueKind, pub size: u32, pub origin: OriginId }
+
+@derive(Eq, Hash)
+priv struct ValueKey { tag: u8, size: u32, inputs: Vec<ValueId> = [], number: u64 = 0, opcode: str = "" }
+
+pub struct Values { pub nodes: Vec<Value>, pub origins: Origins, priv interned: Map<ValueKey, ValueId> }
+
+pub fn Values.new() -> Values { Values { nodes: [], origins: Origins {}, interned: Map.new() } }
+
+pub fn Values.start_block(mut values: Values) { values.interned.clear() }
+
+priv fn value_key(kind: ValueKind, size: u32) -> ValueKey {
+    match kind {
+        .Constant(n) => ValueKey { tag: 0, size, number: n },
+        .Input(v) => ValueKey { tag: 1, size, number: v.index },
+        .Parameter(n) => ValueKey { tag: 2, size, number: n },
+        .Pinned => ValueKey { tag: 3, size },
+        .Compute { opcode, inputs } => ValueKey { tag: 4, size, inputs: inputs.clone(), opcode: opcode.name().clone() },
+        .Extract { source, byte } => ValueKey { tag: 5, size, inputs: [source], number: byte.to_u64() },
+        .Insert { previous, value, byte } => ValueKey { tag: 6, size, inputs: [previous, value], number: byte.to_u64() },
+    }
+}
+
+pub fn Values.add(mut values: Values, move kind: ValueKind, size: u32, origin: OriginId) -> ValueId {
+    let key = value_key(kind, size)
+    if !(kind is .Pinned) && values.interned.get_view(key) is .Some(previous) {
+        let id = previous.to_owned()
+        return attach(mut values, id, origin)
+    }
+    let id = ValueId { index: values.nodes.len() }
+    values.nodes.push(Value { kind: move kind, size, origin })
+    if key.tag != 3 { values.interned.insert(move key, id) }
+    id
+}
+
+priv fn attach(mut values: Values, id: ValueId, origin: OriginId) -> ValueId {
+    values.nodes[id.index].origin = values.origins.join(values.nodes[id.index].origin, origin)
+    id
+}
+
+pub fn Values.number(values: Values, id: ValueId) -> Option<u64> {
+    if values.nodes[id.index].kind is .Constant(n) { .Some(n) } else { .None }
+}
+
+priv fn bit_mask(size: u32) -> u64 { if size >= 8 { std.u64.MAX } else { (1u64 << (size * 8)) - 1 } }
+
+pub fn Values.constant(mut values: Values, number: u64, size: u32, origin: OriginId) -> ValueId {
+    values.add(.Constant(number & bit_mask(size)), size, origin)
+}
+
+pub fn Values.resize(mut values: Values, id: ValueId, size: u32, origin: OriginId) -> ValueId {
+    if size == values.nodes[id.index].size { return attach(mut values, id, origin) }
+    if size < values.nodes[id.index].size { return values.extract(id, 0, size, origin) }
+    if values.number(id) is .Some(n) { return values.constant(n, size, values.origins.join(origin, values.nodes[id.index].origin)) }
+    if values.nodes[id.index].kind is .Compute { opcode: .IntZeroExtend, inputs } {
+        let inner = inputs[0]
+        if values.nodes[inner.index].size <= size { return values.resize(inner, size, values.origins.join(origin, values.nodes[id.index].origin)) }
+    }
+    values.add(.Compute { opcode: .IntZeroExtend, inputs: [id] }, size, values.origins.join(origin, values.nodes[id.index].origin))
+}
+
+pub fn Values.extract(mut values: Values, id: ValueId, byte: u32, size: u32, origin: OriginId) -> ValueId {
+    let source_size = values.nodes[id.index].size
+    let joined = values.origins.join(origin, values.nodes[id.index].origin)
+    if byte == 0 && size == source_size { return attach(mut values, id, joined) }
+    if values.number(id) is .Some(n) {
+        return values.constant(if byte >= 8 { 0 } else { n >> (byte * 8) }, size, joined)
+    }
+    match values.nodes[id.index].kind {
+        .Insert { previous, value, byte: start } => {
+            let end = start + values.nodes[value.index].size
+            if byte >= start && byte + size <= end { return values.extract(value, byte - start, size, joined) }
+            if byte >= end || byte + size <= start { return values.extract(previous, byte, size, joined) }
+        },
+        .Extract { source, byte: start } => return values.extract(source, start + byte, size, joined),
+        .Compute { opcode: .IntZeroExtend, inputs } => {
+            let inner = inputs[0]
+            let inner_size = values.nodes[inner.index].size
+            if byte >= inner_size { return values.constant(0, size, joined) }
+            if byte + size <= inner_size { return values.extract(inner, byte, size, joined) }
+            if byte == 0 { return values.resize(inner, size, joined) }
+        },
+        .Compute { opcode: .Piece, inputs } => {
+            let high = inputs[0]
+            let low = inputs[1]
+            let low_size = values.nodes[low.index].size
+            if byte >= low_size { return values.extract(high, byte - low_size, size, joined) }
+            if byte + size <= low_size { return values.extract(low, byte, size, joined) }
+        },
+        _ => (),
+    }
+    values.add(.Extract { source: id, byte }, size, joined)
+}
+
+pub fn Values.insert(mut values: Values, previous: ValueId, value: ValueId, byte: u32, origin: OriginId) -> ValueId {
+    let size = values.nodes[previous.index].size
+    let joined = values.origins.join(origin, values.origins.join(values.nodes[previous.index].origin, values.nodes[value.index].origin))
+    if byte == 0 && values.nodes[value.index].size == size { return attach(mut values, value, joined) }
+    if byte == 0 && values.number(previous) == .Some(0) { return values.resize(value, size, joined) }
+    values.add(.Insert { previous, value, byte }, size, joined)
+}
+
+@overflow(wrap)
+priv fn fold(opcode: gutted.pcode.Opcode, a: u64, b: u64, input_size: u32, output_size: u32) -> Option<u64> {
+    let n = input_size * 8
+    let signed_a = if n == 64 { a.to_i64() } else { (a << (64 - n)).to_i64() >> (64 - n).to_i64() }
+    let signed_b = if n == 64 { b.to_i64() } else { (b << (64 - n)).to_i64() >> (64 - n).to_i64() }
+    let answer: u64 = match opcode {
+        .IntAdd => a + b, .IntSub => a - b, .IntMult => a * b,
+        .IntAnd => a & b, .IntOr => a | b, .IntXor => a ^ b,
+        .IntNot => ~a, .IntNegate => 0 - a,
+        .IntEqual => truth(a == b), .IntNotEqual => truth(a != b),
+        .IntLess => truth(a < b), .IntLessEqual => truth(a <= b),
+        .IntSignedLess => truth(signed_a < signed_b), .IntSignedLessEqual => truth(signed_a <= signed_b),
+        .BoolNot => truth(a == 0), .BoolAnd => truth(a != 0 && b != 0),
+        .BoolOr => truth(a != 0 || b != 0), .BoolXor => truth((a != 0) != (b != 0)),
+        .IntLeft => if b >= n { 0 } else { a << b },
+        .IntRight => if b >= n { 0 } else { a >> b },
+        .IntSignedRight => if b >= n { if signed_a < 0 { std.u64.MAX } else { 0 } } else { (signed_a >> b.to_i64()).to_u64() },
+        .IntSignExtend => signed_a.to_u64(),
+        .IntDiv => if b == 0 { return .None } else { a / b },
+        .IntRem => if b == 0 { return .None } else { a % b },
+        .SubPiece => if b >= 8 { 0 } else { a >> (b * 8) },
+        _ => return .None,
+    }
+    .Some(answer & bit_mask(output_size))
+}
+
+priv fn truth(b: bool) -> u64 { if b { 1 } else { 0 } }
+
+pub fn Values.compute(mut values: Values, opcode: gutted.pcode.Opcode, inputs: [ValueId], size: u32, origin: OriginId) -> ValueId {
+    let joined = origin
+    for id in inputs { joined = values.origins.join(joined, values.nodes[id.index].origin) }
+    if inputs.is_empty() { return values.add(.Compute { opcode, inputs: [] }, size, joined) }
+    let a = inputs[0]
+    let b = if inputs.len() > 1 { inputs[1] } else { a }
+    if inputs.len() == 2 && opcode is .BoolXor | .IntNotEqual | .IntEqual {
+        let pair = flag_comparison(values, a, b)
+        if pair.is_none() { pair = flag_comparison(values, b, a) }
+        if pair is .Some((left, right)) {
+            let less = values.compute(.IntSignedLess, [left, right], 1, joined)
+            return if opcode is .IntEqual { values.compute(.BoolNot, [less], 1, joined) } else { less }
+        }
+    }
+    if opcode is .Copy | .Cast | .IntZeroExtend { return values.resize(a, size, joined) }
+    if opcode is .SubPiece && values.number(b) is .Some(byte) && byte < 16 && byte + size.to_u64() <= values.nodes[a.index].size.to_u64() {
+        return values.extract(a, byte.to_u32(), size, joined)
+    }
+    if values.nodes[a.index].size <= 8 && size <= 8 && values.number(a) is .Some(x) {
+        let y: Option<u64> = if inputs.len() < 2 { .Some(0) } else { values.number(b) }
+        if y is .Some(y) && fold(opcode, x, y, values.nodes[a.index].size, size) is .Some(result) {
+            return values.constant(result, size, joined)
+        }
+    }
+    if inputs.len() == 2 {
+        if a == b && opcode is .IntSub | .IntXor | .IntNotEqual { return values.constant(0, size, joined) }
+        if a == b && opcode is .IntAnd | .IntOr { return values.resize(a, size, joined) }
+        if a == b && opcode is .IntLess | .IntSignedLess { return values.constant(0, size, joined) }
+        if a == b && opcode is .IntEqual | .IntLessEqual | .IntSignedLessEqual { return values.constant(1, size, joined) }
+        if values.number(b) == .Some(0) {
+            if opcode is .IntAdd | .IntSub | .IntOr | .IntXor | .IntLeft | .IntRight | .IntSignedRight { return values.resize(a, size, joined) }
+            if opcode is .IntAnd | .IntMult | .BoolAnd { return values.constant(0, size, joined) }
+        }
+        if values.number(a) == .Some(0) {
+            if opcode is .IntAdd | .IntOr | .IntXor { return values.resize(b, size, joined) }
+            if opcode is .IntAnd | .IntMult | .BoolAnd { return values.constant(0, size, joined) }
+        }
+        if values.number(b) == .Some(1) && opcode is .IntMult { return values.resize(a, size, joined) }
+    }
+    values.add(.Compute { opcode, inputs: inputs.to_vec() }, size, joined)
+}
+
+priv fn flag_comparison(values: Values, overflow: ValueId, negative: ValueId) -> Option<(ValueId, ValueId)> {
+    let .Compute { opcode: .IntSignedBorrow, inputs: args } = values.nodes[overflow.index].kind else { return .None }
+    if args.len() != 2 { return .None }
+    let .Compute { opcode: .IntSignedLess, inputs: sign } = values.nodes[negative.index].kind else { return .None }
+    if sign.len() != 2 || values.number(sign[1]) != .Some(0) { return .None }
+    let .Compute { opcode: .IntSub, inputs: difference } = values.nodes[sign[0].index].kind else { return .None }
+    if difference.len() == 2 && difference[0] == args[0] && difference[1] == args[1] { .Some((args[0], args[1])) } else { .None }
+}
+
+pub fn Values.inputs(values: Values, id: ValueId) -> Vec<ValueId> {
+    match values.nodes[id.index].kind {
+        .Compute { inputs, .. } => inputs.clone(),
+        .Extract { source, .. } => [source],
+        .Insert { previous, value, .. } => [previous, value],
+        _ => [],
+    }
+}

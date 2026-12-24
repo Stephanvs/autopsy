@@ -1,0 +1,92 @@
+namespace gutted.decompile
+
+priv fn find_call(own: Callable, calls: [Callable], address: u64) -> Callable fails { gutted.ir.Failure } {
+    if address == own.address { return own.clone() }
+    for call in calls { if call.address == address { return call.clone() } }
+    fail .Outside(address)
+}
+
+priv fn call_arguments(f: gutted.ir.Function, abi: Abi, call: Callable) -> str fails { gutted.ir.Failure } {
+    let out = ""
+    let stack = read_place(abi_place(f, abi.stack_pointer)?)
+    for at in 0..call.prototype.parameters.len() {
+        if at != 0 { out.push(", ") }
+        let t = call.prototype.parameters[at].of
+        let value = if at < abi.arguments.len() {
+            read_place(abi_place(f, abi.arguments[at])?)
+        } else {
+            "ld((uintptr_t)$stack + ${abi.stack_arguments + (at - abi.arguments.len()) * 8}, ${type_size(t)?})"
+        }
+        out.push("(${c_type(t)?})(uintptr_t)($value)")
+    }
+    out
+}
+
+/// Prints an executable bit-vector C witness before cleanup. The caller supplies declarations.
+pub fn c_raw(f: gutted.ir.Function, abi: Abi, own: Callable, calls: [Callable]) -> gutted.model.Text fails { gutted.ir.Failure } {
+    if !f.check() { fail .Malformed }
+    let text = gutted.model.Text {}
+    let out = ""
+    for call in calls { out.push("${declaration(call)?};\n") }
+    out.push("${declaration(own)?}\n{\n    unsigned char frame[16384] = {0};\n")
+    for at in 0..f.storage.len() { out.push("    ${unsigned_type(f.storage[at].size)} v$at = 0;\n") }
+    write_place(f, abi_place(f, abi.stack_pointer)?, "(uintptr_t)(frame + 8192)", mut out)
+    for at in 0..own.prototype.parameters.len() {
+        let param = own.prototype.parameters[at]
+        if at < abi.arguments.len() {
+            write_place(f, abi_place(f, abi.arguments[at])?, "(uintptr_t)${param.name}", mut out)
+        } else {
+            out.push("    st((uintptr_t)${read_place(abi_place(f, abi.stack_pointer)?)} + ${abi.stack_arguments + (at - abi.arguments.len()) * 8}, (u128)(uintptr_t)${param.name}, ${type_size(param.of)?});\n")
+        }
+    }
+    out.push("    goto b0;\n")
+    text.plain(out)
+    for at in 0..f.blocks.len() {
+        text.plain("b$at:;\n")
+        let block = f.blocks[at]
+        for index in block.first..block.end {
+            let op = f.operations[index]
+            let line = ""
+            let args = [read_operand(arg) for arg in op.inputs]
+            let sizes = [operand_size(arg) for arg in op.inputs]
+            if op.opcode is .Store {
+                if args.len() != 3 { fail .Malformed }
+                line.push("    st((uintptr_t)(${args[1]}), ${args[2]}, ${sizes[2]});\n")
+            } else if op.opcode is .Call {
+                if op.inputs.len() != 1 { fail .Malformed }
+                let .Constant { value: address, .. } = op.inputs[0] else { fail .Malformed }
+                let call = find_call(own, calls, address)?
+                let value = "${call.name}(${call_arguments(f, abi, call)?})"
+                if type_size(call.prototype.result)? == 0 { line.push("    $value;\n") } else {
+                    write_place(f, abi_place(f, abi.result)?, "(u128)(uintptr_t)$value", mut line)
+                }
+                if abi.link is .None {
+                    let sp = abi_place(f, abi.stack_pointer)?
+                    write_place(f, sp, "(${read_place(sp)} + 8)", mut line)
+                }
+            } else if op.opcode is .Load {
+                if args.len() != 2 { fail .Malformed }
+                let .Some(to) = op.output else { fail .Malformed }
+                write_place(f, to, "ld((uintptr_t)(${args[1]}), ${to.size})", mut line)
+            } else if op.output is .Some(to) {
+                write_place(f, to, expression(op.opcode, args, sizes, to.size)?, mut line)
+            } else if !op.inputs.is_empty() { fail .Malformed }
+            let begin = text.text.len()
+            text.plain(line)
+            for origin in op.origins {
+                text.spans.push(.{ from: begin, to: text.text.len(), ink: .Text, at: .Some(gutted.model.Address.new(origin.offset)), about: .None })
+            }
+        }
+        match block.exit {
+            .Jump(to) => text.plain("    goto b${to.index};\n"),
+            .If { condition, yes, no } => text.plain("    if (${read_operand(condition)}) goto b${yes.index};\n    goto b${no.index};\n"),
+            .Return => {
+                if own.prototype.result is .Void { text.plain("    return;\n") } else {
+                    text.plain("    return (${c_type(own.prototype.result)?})(uintptr_t)(${read_place(abi_place(f, abi.result)?)});\n")
+                }
+            },
+        }
+    }
+    text.plain("}\n")
+    text
+}

@@ -1,0 +1,134 @@
+namespace gutted.tools.decompiler
+
+@derive(std.Json)
+priv struct Parameter { name: str, of: str }
+
+@derive(std.Json)
+priv struct Call { address: u64, name: str, result: str, parameters: Vec<Parameter> }
+
+@derive(std.Json)
+priv struct Case { arguments: Vec<u64>, data: Vec<u8> = [] }
+
+@derive(std.Json)
+priv struct Job {
+    language: str
+    entry: u64
+    bytes: str
+    name: str
+    result: str
+    parameters: Vec<Parameter>
+    calls: Vec<Call> = []
+    cases: Vec<Case> = []
+}
+
+@derive(std.Json)
+priv struct Answer { value: Option<u64>, data: Vec<u8>, stop: str }
+
+@derive(cli.Command)
+@cli.Command(name: "decompiler")
+priv struct Args {
+    @cli.Command(positional: true)
+    job: str
+    answers: str = ""
+    raw: bool
+}
+
+priv fn of_type(name: str) -> gutted.model.Type fails { gutted.ir.Failure } {
+    match name {
+        "void" => .Void,
+        "bool" => .Bool,
+        "u8" => .Integer { size: 1, signed: false },
+        "i8" => .Integer { size: 1, signed: true },
+        "u16" => .Integer { size: 2, signed: false },
+        "i16" => .Integer { size: 2, signed: true },
+        "u32" => .Integer { size: 4, signed: false },
+        "i32" => .Integer { size: 4, signed: true },
+        "u64" => .Integer { size: 8, signed: false },
+        "i64" => .Integer { size: 8, signed: true },
+        "ptr" => .Pointer(.Void),
+        "i32*" => .Pointer(.Integer { size: 4, signed: true }),
+        "u8*" => .Pointer(.Integer { size: 1, signed: false }),
+        _ => fail .Malformed,
+    }
+}
+
+priv fn callable(address: u64, name: str, result: str, parameters: [Parameter]) -> gutted.decompile.Callable fails { gutted.ir.Failure } {
+    gutted.decompile.Callable { address, name: name.clone(), prototype: .{
+        result: of_type(result)?, parameters: [gutted.model.Parameter { name: p.name.clone(), of: of_type(p.of)? } for p in parameters]
+    } }
+}
+
+priv fn processor(id: str) -> gutted.processors.Processor needs { std.sys.Fs } fails { std.sys.IoError, gutted.processors.LoadError, NotFound } {
+    let languages = gutted.tools.oracle.find_languages("third_party/ghidra/Processors")?
+    for language in languages { if language.variant.id == id { return gutted.tools.oracle.load(language)? } }
+    fail NotFound {}
+}
+
+priv fn answers(p: gutted.processors.Processor, f: gutted.ir.Function, code: [u8], cases: [Case]) -> Vec<Answer> fails { gutted.emulate.MemoryFull } {
+    let .Some(abi) = gutted.emulate.Convention.of(p) else { return [] }
+    let e = gutted.emulate.Emulator.new(p, .{})
+    e.state.write(.{ space: p.code_space(), offset: f.entry, size: code.len().to_u32() }, code)?
+    for s in f.storage {
+        if s.scope.is_none() && p.spaces()[s.space.index].kind is .Register {
+            let zeros: Vec<u8> = Vec.filled(s.size.to_u64(), 0)
+            e.state.write(.{ space: s.space, offset: s.offset, size: s.size }, zeros)?
+        }
+    }
+    let start = e.checkpoint()
+    let results: Vec<Answer> = []
+    for c in cases {
+        let _ = e.go_back(p, start)
+        if !c.data.is_empty() { e.state.write(.{ space: p.code_space(), offset: 0x6000_0000, size: c.data.len().to_u32() }, c.data)? }
+        e.call(p, abi, f.entry, c.arguments, 0x7000_0000, 0x5000_0000)?
+        let stop = e.run(p, 1_000_000)
+        let data = if c.data.is_empty() { [] } else {
+            e.state.read(.{ space: p.code_space(), offset: 0x6000_0000, size: c.data.len().to_u32() }) ?? []
+        }
+        results.push(Answer { value: e.state.get(abi.result), data: move data, stop: "$stop" })
+    }
+    results
+}
+
+priv fn run(args: Args) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails {
+    std.sys.IoError, std.Malformed, std.json.Bad, gutted.ir.Failure, gutted.processors.LoadError, NotFound, gutted.emulate.MemoryFull,
+} {
+    let job = std.json.decode<Job>(std.sys.Fs.read_text(args.job)?)?
+    if job.bytes.len() > 131_072 || job.cases.len() > 4096 { fail gutted.ir.Failure.Limit }
+    for c in job.cases { if c.data.len() > 4096 || c.arguments.len() > 32 { fail gutted.ir.Failure.Limit } }
+    let bytes = std.text.from_hex(job.bytes)?
+    let p = processor(job.language)?
+    let .Some(convention) = gutted.emulate.Convention.of(p) else { fail NotFound {} }
+    let abi = gutted.decompile.Abi {
+        arguments: convention.arguments.clone(), result: convention.result, stack_pointer: convention.stack_pointer
+        link: convention.link, stack_arguments: convention.stack_arguments
+    }
+    let own = callable(job.entry, job.name, job.result, job.parameters)?
+    let calls = [callable(c.address, c.name, c.result, c.parameters)? for c in job.calls]
+    let start = std.perf.now_ns()
+    let f = gutted.ir.lift(p, bytes, job.entry, abi.storage(), .{})?
+    let lifted = std.perf.now_ns()
+    let result = if args.raw { gutted.decompile.c_raw(f, abi, own, calls)? } else { gutted.decompile.c_clean(f, abi, own, calls)? }
+    let emitted = std.perf.now_ns()
+    std.sys.Stdio.write_out(gutted.decompile.c_support())?
+    std.sys.Stdio.write_out(result.text)?
+    std.sys.Stdio.eprintln("${f.instruction_count} instructions, ${f.operations.len()} ops, ${f.blocks.len()} blocks, ${f.storage.len()} storage, ${result.text.len()} C bytes; lift ${(lifted - start) / 1000} us, emit ${(emitted - lifted) / 1000} us")
+    if !args.answers.is_empty() { std.sys.write_text(args.answers, std.json.encode(answers(p, f, bytes, job.cases)?))? }
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    try { run(cli.parse<Args>(std.os.args())?)? } catch {
+        gutted.ir.Failure.Limit => { std.sys.Stdio.eprintln("decompiler: effort limit"); 1 },
+        gutted.ir.Failure.Decode(address) => { std.sys.Stdio.eprintln("decompiler: decode at $address"); 1 },
+        gutted.ir.Failure.Outside(address) => { std.sys.Stdio.eprintln("decompiler: missing target $address"); 1 },
+        gutted.ir.Failure.Unsupported { address, opcode } => { std.sys.Stdio.eprintln("decompiler: $opcode at $address"); 1 },
+        gutted.ir.Failure.Malformed => { std.sys.Stdio.eprintln("decompiler: malformed representation or declaration"); 1 },
+        std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("decompiler: $path: $kind"); 1 },
+        gutted.processors.LoadError { defect, offset } => { std.sys.Stdio.eprintln("processor: $defect at $offset"); 1 },
+        NotFound { .. } => { std.sys.Stdio.eprintln("decompiler: language or convention unavailable"); 1 },
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("decompiler: invalid text or hex bytes"); 1 },
+        std.json.Bad { .. } => { std.sys.Stdio.eprintln("decompiler: invalid job JSON"); 1 },
+        gutted.emulate.MemoryFull { .. } => { std.sys.Stdio.eprintln("decompiler: emulator memory budget exhausted"); 1 },
+        usage => cli.report(usage),
+    }
+}

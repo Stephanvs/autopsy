@@ -1,0 +1,168 @@
+namespace gutted.ir
+
+priv struct Decoded { address: u64, first: u64, end: u64, next: u64 }
+
+priv fn overlaps(a: Storage, b: Storage) -> bool {
+    a.space == b.space && a.scope == b.scope && a.offset < b.offset + b.size.to_u64() && b.offset < a.offset + a.size.to_u64()
+}
+
+priv fn include_storage(mut all: Vec<Storage>, move incoming: Storage, limits: Limits) fails { Failure } {
+    if incoming.size == 0 || incoming.size > 16 || incoming.offset > std.u64.MAX - incoming.size.to_u64() { fail .Malformed }
+    let s = incoming
+    let at: u64 = 0
+    while at < all.len() {
+        if overlaps(s, all[at]) {
+            let first = std.num.min(s.offset, all[at].offset)
+            let end = std.num.max(s.offset + s.size.to_u64(), all[at].offset + all[at].size.to_u64())
+            if end - first > 16 { fail .Malformed }
+            s.offset = first
+            s.size = (end - first).to_u32()
+            let _ = all.swap_remove(at) catch { NotFound => fail Failure.Malformed }
+            at = 0
+        } else { at += 1 }
+    }
+    if all.len() >= limits.storage { fail .Limit }
+    all.push(s)
+}
+
+priv fn scope_of(p: gutted.processors.Processor, node: gutted.pcode.Varnode, address: u64) -> Option<u64> {
+    if p.spaces()[node.space.index].kind is .Unique { .Some(address) } else { .None }
+}
+
+priv fn operand(f: Function, p: gutted.processors.Processor, n: gutted.pcode.Varnode, address: u64) -> Operand fails { Failure } {
+    if n.space == gutted.pcode.CONSTANT { return .Constant { value: n.offset, size: n.size } }
+    let .Some(place) = f.place(n, scope_of(p, n, address)) else { fail .Malformed }
+    .Read(place)
+}
+
+priv fn is_control(op: gutted.pcode.Opcode) -> bool { op is .Branch | .BranchIf | .Return }
+
+priv fn target(code: gutted.pcode.Code, decoded: Decoded, index: u64, entries: Map<u64, u64>) -> u64 fails { Failure } {
+    let op = code.ops[index]
+    let args = code.inputs(op)
+    if args.is_empty() { fail .Malformed }
+    let n = args[0]
+    if n.space == gutted.pcode.CONSTANT {
+        let to = index.wrapping_add(n.offset)
+        if to >= decoded.first && to < decoded.end { return to }
+        if to == decoded.end { return entries.get(decoded.next) catch { NotFound => fail Failure.Outside(decoded.next) } }
+        fail .Malformed
+    }
+    entries.get(n.offset) catch { NotFound => fail Failure.Outside(n.offset) }
+}
+
+/// Lifts reachable instructions in a bounded contiguous byte range. Extra storage is ABI storage.
+/// Only stateless, little-endian 64-bit x86 and AArch64 modes are accepted by this slice.
+pub fn lift(p: gutted.processors.Processor, bytes: [u8], entry: u64, extra: [gutted.pcode.Varnode], limits: Limits) -> Function fails { Failure } {
+    if bytes.is_empty() || bytes.len() > limits.bytes || entry > std.u64.MAX - bytes.len() { fail .Limit }
+    if !(p.id.starts_with("x86:LE:64:") || p.id.starts_with("AARCH64:LE:64:")) { fail .Malformed }
+    let code = gutted.pcode.Code.new()
+    let instructions: Vec<Decoded> = []
+    let entries: Map<u64, u64> = []
+    let queued: Set<u64> = []
+    let pending: Vec<u64> = [entry]
+    let cursor: u64 = 0
+    let i = gutted.processors.Instruction.new()
+    while cursor < pending.len() {
+        let address = pending[cursor]
+        cursor += 1
+        if entries.contains(address) { continue }
+        if address < entry || address - entry >= bytes.len() { fail .Outside(address) }
+        if instructions.len() >= limits.instructions || code.ops.len() >= limits.operations { fail .Limit }
+        let offset = address - entry
+        p.decode(bytes[offset..], address, p.default_context(address), mut i) catch { _ => fail Failure.Decode(address) }
+        let size = i.length().to_u64()
+        if size == 0 || size > bytes.len() - offset { fail .Decode(address) }
+        let first = code.ops.len()
+        p.write_pcode(mut i, mut code)
+        if code.ops.len() == first { code.push(.Copy, .{ space: p.code_space(), offset: address }, 0, .None, []) }
+        if code.ops.len() > limits.operations { fail .Limit }
+        let targets: Vec<gutted.pcode.Address> = []
+        let flow = p.flow(mut i, mut targets)
+        if !(flow.delay_slot is .None) { fail .Malformed }
+        entries.insert(address, first)
+        instructions.push(Decoded { address, first, end: code.ops.len(), next: address + size })
+        let calls = flow.kind is .Call | .ComputedCall | .ConditionalCall | .ConditionalComputedCall
+        if !calls {
+            for to in targets {
+                if to.space != p.code_space() { fail .Outside(to.offset) }
+                if queued.insert(to.offset) { pending.push(to.offset) }
+            }
+        }
+        if flow.kind.continues() {
+            if queued.insert(address + size) { pending.push(address + size) }
+        }
+        if pending.len() > limits.instructions * 2 { fail .Limit }
+    }
+    let f = Function { entry, storage: [], operations: [], blocks: [], instruction_count: instructions.len() }
+    for node in extra { include_storage(mut f.storage, Storage { space: node.space, offset: node.offset, size: node.size, scope: .None }, limits)? }
+    for op in code.ops {
+        if op.output is .Some(n) {
+            include_storage(mut f.storage, Storage { space: n.space, offset: n.offset, size: n.size, scope: scope_of(p, n, op.address.offset) }, limits)?
+        }
+        for n in code.inputs(op) {
+            if n.space == gutted.pcode.CONSTANT || (is_control(op.opcode) && n == code.inputs(op)[0]) || op.opcode is .Call { continue }
+            include_storage(mut f.storage, Storage { space: n.space, offset: n.offset, size: n.size, scope: scope_of(p, n, op.address.offset) }, limits)?
+        }
+    }
+    let next: Vec<Option<u64>> = Vec.filled(code.ops.len(), .None)
+    let branches: Vec<Option<u64>> = Vec.filled(code.ops.len(), .None)
+    let leaders = Vec.filled(code.ops.len(), false)
+    leaders[0] = true
+    for d in instructions {
+        for at in d.first..d.end {
+            let op = code.ops[at]
+            if op.opcode is .Unimplemented | .BranchIndirect | .CallIndirect | .CallOther { fail .Unsupported { address: d.address, opcode: op.opcode } }
+            if !(op.opcode is .Return | .Branch) {
+                let to = if at + 1 < d.end { at + 1 } else { entries.get(d.next) catch { NotFound => fail Failure.Outside(d.next) } }
+                next[at] = .Some(to)
+                if to != at + 1 {
+                    leaders[to] = true
+                    if at + 1 < code.ops.len() { leaders[at + 1] = true }
+                }
+            }
+            if op.opcode is .Branch | .BranchIf {
+                let to = target(code, d, at, entries)?
+                branches[at] = .Some(to)
+                leaders[to] = true
+            }
+            if is_control(op.opcode) && at + 1 < code.ops.len() { leaders[at + 1] = true }
+        }
+    }
+    let owners: Vec<BlockId> = Vec.filled(code.ops.len(), BlockId { index: 0 })
+    let starts: Vec<u64> = []
+    for at in 0..code.ops.len() {
+        if leaders[at] { starts.push(at) }
+        owners[at] = BlockId { index: starts.len() - 1 }
+    }
+    for b in 0..starts.len() {
+        let start = starts[b]
+        let end = if b + 1 < starts.len() { starts[b + 1] } else { code.ops.len() }
+        let last = end - 1
+        let op = code.ops[last]
+        let exit: Exit = match op.opcode {
+            .Return => .Return,
+            .Branch => .Jump(owners[branches[last] ?? fail Failure.Malformed]),
+            .BranchIf => {
+                let args = code.inputs(op)
+                if args.len() < 2 { fail .Malformed }
+                .If { condition: operand(f, p, args[1], op.address.offset)?, yes: owners[branches[last] ?? fail Failure.Malformed], no: owners[next[last] ?? fail Failure.Malformed] }
+            },
+            _ => .Jump(owners[next[last] ?? fail Failure.Malformed]),
+        }
+        let first = f.operations.len()
+        for at in start..end {
+            let raw = code.ops[at]
+            if is_control(raw.opcode) { continue }
+            let args: Vec<Operand> = []
+            for n in code.inputs(raw) {
+                if raw.opcode is .Call { args.push(.Constant { value: n.offset, size: 8 }) } else { args.push(operand(f, p, n, raw.address.offset)?) }
+            }
+            let output: Option<Place> = if raw.output is .Some(n) { f.place(n, scope_of(p, n, raw.address.offset)) } else { .None }
+            f.operations.push(Operation { opcode: raw.opcode, output, inputs: move args, origins: [raw.address] })
+        }
+        f.blocks.push(Block { first, end: f.operations.len(), exit: move exit, origins: [op.address] })
+    }
+    if !f.check() { fail .Malformed }
+    f
+}

@@ -1,0 +1,174 @@
+namespace gutted.decompile
+
+priv enum Effect {
+    Load { result: gutted.ir.ValueId, address: gutted.ir.ValueId, size: u32 }
+    Store { address: gutted.ir.ValueId, value: gutted.ir.ValueId, size: u32 }
+    Call { result: Option<gutted.ir.ValueId>, call: u64, arguments: Vec<gutted.ir.ValueId> }
+}
+
+priv enum End {
+    Jump(gutted.ir.BlockId)
+    If { condition: gutted.ir.ValueId, yes: gutted.ir.BlockId, no: gutted.ir.BlockId }
+    Return(Option<gutted.ir.ValueId>)
+}
+
+priv struct ValuesBlock {
+    first: u64
+    end: u64
+    inputs: Vec<gutted.ir.ValueId>
+    outputs: Vec<gutted.ir.ValueId>
+    effects: Vec<Effect>
+    exit: End
+    origin: gutted.ir.OriginId
+}
+
+priv struct Plan { values: gutted.ir.Values, blocks: Vec<ValuesBlock> }
+
+priv fn value_of(mut values: gutted.ir.Values, state: [gutted.ir.ValueId], a: gutted.ir.Operand, origin: gutted.ir.OriginId) -> gutted.ir.ValueId {
+    match a {
+        .Constant { value, size } => values.constant(value, size, origin),
+        .Read(p) => values.extract(state[p.variable.index], p.byte, p.size, origin),
+    }
+}
+
+priv fn value_at(mut values: gutted.ir.Values, state: [gutted.ir.ValueId], p: gutted.ir.Place, origin: gutted.ir.OriginId) -> gutted.ir.ValueId {
+    values.extract(state[p.variable.index], p.byte, p.size, origin)
+}
+
+priv fn set_value(mut values: gutted.ir.Values, mut state: Vec<gutted.ir.ValueId>, p: gutted.ir.Place, value: gutted.ir.ValueId, origin: gutted.ir.OriginId) {
+    let narrowed = values.resize(value, p.size, origin)
+    state[p.variable.index] = values.insert(state[p.variable.index], narrowed, p.byte, origin)
+}
+
+priv fn lower_values(f: gutted.ir.Function, abi: Abi, own: Callable, calls: [Callable]) -> Plan fails { gutted.ir.Failure } {
+    let plan = Plan { values: gutted.ir.Values.new(), blocks: [] }
+    for b in f.blocks {
+        plan.values.start_block()
+        let origin = plan.values.origins.direct(b.origins)
+        let first = plan.values.nodes.len()
+        let inputs = [plan.values.add(.Input(.{ index: at }), f.storage[at].size, origin) for at in 0..f.storage.len()]
+        let state = inputs.clone()
+        let effects: Vec<Effect> = []
+        for at in b.first..b.end {
+            let op = f.operations[at]
+            let from = plan.values.origins.direct(op.origins)
+            let args = [value_of(mut plan.values, state, a, from) for a in op.inputs]
+            if op.opcode is .Load {
+                let .Some(to) = op.output else { fail .Malformed }
+                let value = plan.values.add(.Pinned, to.size, from)
+                effects.push(.Load { result: value, address: args[1], size: to.size })
+                set_value(mut plan.values, mut state, to, value, from)
+            } else if op.opcode is .Store {
+                effects.push(.Store { address: args[1], value: args[2], size: operand_size(op.inputs[2]) })
+            } else if op.opcode is .Call {
+                let .Constant { value: address, .. } = op.inputs[0] else { fail .Malformed }
+                let call = find_call(own, calls, address)?
+                let arguments: Vec<gutted.ir.ValueId> = []
+                for i in 0..call.prototype.parameters.len() {
+                    if i < abi.arguments.len() {
+                        arguments.push(value_at(mut plan.values, state, abi_place(f, abi.arguments[i])?, from))
+                    } else {
+                        let sp = value_at(mut plan.values, state, abi_place(f, abi.stack_pointer)?, from)
+                        let offset = plan.values.constant(abi.stack_arguments + (i - abi.arguments.len()) * 8, 8, from)
+                        let pointer = plan.values.compute(.IntAdd, [sp, offset], 8, from)
+                        let size = type_size(call.prototype.parameters[i].of)?
+                        let value = plan.values.add(.Pinned, size, from)
+                        effects.push(.Load { result: value, address: pointer, size })
+                        arguments.push(value)
+                    }
+                }
+                let size = type_size(call.prototype.result)?
+                let result: Option<gutted.ir.ValueId> = if size == 0 { .None } else { .Some(plan.values.add(.Pinned, size, from)) }
+                effects.push(.Call { result, call: address, arguments: move arguments })
+                if result is .Some(value) { set_value(mut plan.values, mut state, abi_place(f, abi.result)?, value, from) }
+                if abi.link.is_none() {
+                    let p = abi_place(f, abi.stack_pointer)?
+                    let sp = value_at(mut plan.values, state, p, from)
+                    let eight = plan.values.constant(8, 8, from)
+                    let restored = plan.values.compute(.IntAdd, [sp, eight], 8, from)
+                    set_value(mut plan.values, mut state, p, restored, from)
+                }
+            } else if op.output is .Some(to) {
+                let value = plan.values.compute(op.opcode, args, to.size, from)
+                set_value(mut plan.values, mut state, to, value, from)
+            }
+            if plan.values.nodes.len() > 262_144 { fail .Limit }
+        }
+        let exit: End = match b.exit {
+            .Jump(to) => .Jump(to),
+            .If { condition, yes, no } => {
+                let value = value_of(mut plan.values, state, condition, origin)
+                if plan.values.number(value) is .Some(n) { .Jump(if n != 0 { yes } else { no }) } else { .If { condition: value, yes, no } }
+            },
+            .Return => {
+                if own.prototype.result is .Void { .Return(.None) } else {
+                    let p = abi_place(f, abi.result)?
+                    let result = value_at(mut plan.values, state, p, origin)
+                    let value = plan.values.resize(result, type_size(own.prototype.result)?, origin)
+                    .Return(.Some(value))
+                }
+            },
+        }
+        plan.blocks.push(ValuesBlock { first, end: plan.values.nodes.len(), inputs: move inputs, outputs: move state, effects: move effects, exit: move exit, origin })
+    }
+    plan
+}
+
+priv fn end_successors(exit: End) -> Vec<gutted.ir.BlockId> {
+    match exit { .Jump(to) => [to], .If { yes, no, .. } => [yes, no], .Return(_) => [] }
+}
+
+priv fn roots(b: ValuesBlock, live: [Vec<bool>]) -> Vec<gutted.ir.ValueId> {
+    let pending: Vec<gutted.ir.ValueId> = []
+    for to in end_successors(b.exit) {
+        for i in 0..b.outputs.len() { if live[to.index][i] { pending.push(b.outputs[i]) } }
+    }
+    for effect in b.effects {
+        match effect {
+            .Load { result, address, .. } => { pending.push(result); pending.push(address) },
+            .Store { address, value, .. } => { pending.push(address); pending.push(value) },
+            .Call { arguments, .. } => for a in arguments { pending.push(a) },
+        }
+    }
+    match b.exit {
+        .If { condition, .. } => pending.push(condition),
+        .Return(.Some(value)) => pending.push(value),
+        _ => (),
+    }
+    pending
+}
+
+priv fn mark_values(plan: Plan, b: ValuesBlock, live: [Vec<bool>]) -> Vec<bool> {
+    let pending = roots(b, live)
+    let seen = Vec.filled(b.end - b.first, false)
+    while (try pending.pop()).ok() is .Some(id) {
+        let at = id.index - b.first
+        if seen[at] { continue }
+        seen[at] = true
+        for child in plan.values.inputs(id) { pending.push(child) }
+    }
+    seen
+}
+
+priv fn live_variables(plan: Plan, count: u64) -> Vec<Vec<bool>> fails { gutted.ir.Failure } {
+    let live = [Vec.filled(count, false) for _ in plan.blocks]
+    let steps: u64 = 0
+    loop {
+        let changed = false
+        for reverse in 0..plan.blocks.len() {
+            let bi = plan.blocks.len() - reverse - 1
+            let b = plan.blocks[bi]
+            steps += b.end - b.first
+            if steps > 8_000_000 { fail .Limit }
+            let seen = mark_values(plan, b, live)
+            for i in b.first..b.end {
+                if seen[i - b.first] && plan.values.nodes[i].kind is .Input(variable) && !live[bi][variable.index] {
+                    live[bi][variable.index] = true
+                    changed = true
+                }
+            }
+        }
+        if !changed { break }
+    }
+    live
+}

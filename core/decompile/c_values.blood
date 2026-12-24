@@ -1,0 +1,193 @@
+namespace gutted.decompile
+
+priv fn scalar_type(size: u32) -> str {
+    match size { 1 => "uint8_t", 2 => "uint16_t", 4 => "uint32_t", 8 => "uint64_t", _ => "u128" }
+}
+
+priv fn signed_type(size: u32) -> str {
+    match size { 1 => "int8_t", 2 => "int16_t", 4 => "int32_t", 8 => "int64_t", _ => "i128" }
+}
+
+priv fn variable_name(f: gutted.ir.Function, index: u64) -> str {
+    if f.storage[index].stack is .Some(offset) {
+        if offset < 0 { "local_${-offset}" } else { "stack_$offset" }
+    } else { "v$index" }
+}
+
+priv fn source_expression(op: gutted.pcode.Opcode, args: [str], sizes: [u32], size: u32) -> str fails { gutted.ir.Failure } {
+    let a = if args.len() > 0 { args[0].clone() } else { "0" }
+    let b = if args.len() > 1 { args[1].clone() } else { "0" }
+    let input_size = if sizes.len() > 0 { sizes[0] } else { size }
+    let cast = scalar_type(size)
+    let value = match op {
+        .Copy | .Cast | .IntZeroExtend => "($cast)($a)",
+        .IntSignExtend => "($cast)(${signed_type(input_size)})($a)",
+        .IntEqual => "($a == $b)", .IntNotEqual => "($a != $b)",
+        .IntLess => "($a < $b)", .IntLessEqual => "($a <= $b)",
+        .IntSignedLess => "((${signed_type(input_size)})($a) < (${signed_type(input_size)})($b))",
+        .IntSignedLessEqual => "((${signed_type(input_size)})($a) <= (${signed_type(input_size)})($b))",
+        .IntAdd => "($cast)($a + $b)", .IntSub => "($cast)($a - $b)",
+        .IntMult => "($cast)((u128)($a) * ($b))",
+        .IntAnd => "($a & $b)", .IntOr => "($a | $b)", .IntXor => "($a ^ $b)",
+        .IntNot => "($cast)(~($a))", .IntNegate => "($cast)((u128)0 - ($a))",
+        .BoolNot => "!($a)", .BoolAnd => "($a && $b)", .BoolOr => "($a || $b)",
+        .BoolXor => "(($a != 0) != ($b != 0))",
+        .IntCarry => "(($cast)($a + $b) < $a)",
+        .SubPiece => {
+            if args.len() > 1 { "($cast)subpiece($a, $b)" } else { fail .Malformed }
+        },
+        _ => expression(op, args, sizes, size)?,
+    }
+    value
+}
+
+priv struct Printer { cache: Vec<str>, text: gutted.model.Text, spent: u64 = 0 }
+
+priv fn add_linked(mut p: Printer, values: gutted.ir.Values, origin: gutted.ir.OriginId, text: str, about: Option<gutted.model.Slot>) fails { gutted.ir.Failure } {
+    if p.text.text.len() > 1_048_576 - std.num.min(text.len(), 1_048_576) { fail .Limit }
+    let from = p.text.text.len()
+    p.text.plain(text)
+    for address in values.origins.addresses(origin) {
+        if p.text.spans.len() >= 262_144 { fail .Limit }
+        p.text.spans.push(.{ from, to: p.text.text.len(), ink: .Text, at: .Some(gutted.model.Address.new(address.offset)), about })
+    }
+}
+
+priv fn render_value(mut p: Printer, f: gutted.ir.Function, plan: Plan, id: gutted.ir.ValueId, depth: u64) -> str fails { gutted.ir.Failure } {
+    if depth > 96 || p.spent > 1_000_000 { fail .Limit }
+    p.spent += 1
+    if !p.cache[id.index].is_empty() { return p.cache[id.index].clone() }
+    let node = plan.values.nodes[id.index]
+    let result = match node.kind {
+        .Constant(n) => if n <= 0x7FFF_FFFF { "$n" } else { "UINT64_C($n)" },
+        .Input(variable) => variable_name(f, variable.index),
+        .Parameter(_) => fail gutted.ir.Failure.Malformed,
+        .Pinned => "t${id.index}",
+        .Extract { source, byte } => {
+            let a = render_value(mut p, f, plan, source, depth + 1)?
+            if byte == 0 { "(${scalar_type(node.size)})($a)" } else { "(${scalar_type(node.size)})($a >> ${byte * 8})" }
+        },
+        .Insert { previous, value, byte } => {
+            let a = render_value(mut p, f, plan, previous, depth + 1)?
+            let b = render_value(mut p, f, plan, value, depth + 1)?
+            let part_size = plan.values.nodes[value.index].size
+            "(($a & ~((${scalar_type(node.size)})${mask(part_size)} << ${byte * 8})) | ((${scalar_type(node.size)})($b) << ${byte * 8}))"
+        },
+        .Compute { opcode, inputs } => {
+            let args = [render_value(mut p, f, plan, input, depth + 1)? for input in inputs]
+            let sizes = [plan.values.nodes[input.index].size for input in inputs]
+            source_expression(opcode, args, sizes, node.size)?
+        },
+    }
+    if result.len() > 180 {
+        add_linked(mut p, plan.values, node.origin, "    ${scalar_type(node.size)} t${id.index} = $result;\n", .None)?
+        p.cache[id.index] = "t${id.index}"
+    } else { p.cache[id.index] = result }
+    p.cache[id.index].clone()
+}
+
+priv fn local_slot(f: gutted.ir.Function, variable: u64, origin: gutted.model.Address) -> gutted.model.Slot {
+    let s = f.storage[variable]
+    let space = if s.stack.is_some() { gutted.model.Space.of("stack") } else { gutted.model.Space.of("register") }
+    let offset = if s.stack is .Some(n) { n.to_u64() } else { s.offset }
+    .LocalName(.{ function: gutted.model.Address.new(f.entry), storage: .{ at: space.at(offset), size: s.size }, set_at: origin })
+}
+
+priv fn emit_effects(mut p: Printer, f: gutted.ir.Function, plan: Plan, b: ValuesBlock, own: Callable, calls: [Callable]) fails { gutted.ir.Failure } {
+    for effect in b.effects {
+        match effect {
+            .Load { result, address, size } => {
+                let a = render_value(mut p, f, plan, address, 0)?
+                add_linked(mut p, plan.values, plan.values.nodes[result.index].origin,
+                    "    ${scalar_type(size)} t${result.index} = ld((uintptr_t)($a), $size);\n", .None)?
+            },
+            .Store { address, value, size } => {
+                let a = render_value(mut p, f, plan, address, 0)?
+                let v = render_value(mut p, f, plan, value, 0)?
+                add_linked(mut p, plan.values, plan.values.nodes[value.index].origin, "    st((uintptr_t)($a), $v, $size);\n", .None)?
+            },
+            .Call { result, call, arguments } => {
+                let target = find_call(own, calls, call)?
+                let args: Vec<str> = []
+                for at in 0..arguments.len() {
+                    let a = render_value(mut p, f, plan, arguments[at], 0)?
+                    args.push("(${c_type(target.prototype.parameters[at].of)?})(uintptr_t)($a)")
+                }
+                let expression = "${target.name}(${std.text.join(args, ", ")})"
+                let text = if result is .Some(id) { "    ${scalar_type(plan.values.nodes[id.index].size)} t${id.index} = (uintptr_t)$expression;\n" } else { "    $expression;\n" }
+                add_linked(mut p, plan.values, b.origin, text, .None)?
+            },
+        }
+    }
+}
+
+priv fn emit_block(mut p: Printer, f: gutted.ir.Function, plan: Plan, bi: u64, live: [Vec<bool>], own: Callable, calls: [Callable]) fails { gutted.ir.Failure } {
+    let b = plan.blocks[bi]
+    emit_effects(mut p, f, plan, b, own, calls)?
+    let live_out = Vec.filled(f.storage.len(), false)
+    for to in end_successors(b.exit) { for i in 0..live_out.len() { live_out[i] = live_out[i] || live[to.index][i] } }
+    let changed: Vec<u64> = []
+    for i in 0..live_out.len() {
+        if !live_out[i] || b.inputs[i] == b.outputs[i] { continue }
+        let value = b.outputs[i]
+        let a = render_value(mut p, f, plan, value, 0)?
+        if a == variable_name(f, i) { continue }
+        add_linked(mut p, plan.values, plan.values.nodes[value.index].origin, "    ${scalar_type(f.storage[i].size)} next_${bi}_$i = $a;\n", .None)?
+        changed.push(i)
+    }
+    if b.exit is .If { condition, .. } {
+        let a = render_value(mut p, f, plan, condition, 0)?
+        add_linked(mut p, plan.values, plan.values.nodes[condition.index].origin, "    int condition_$bi = $a;\n", .None)?
+    }
+    for i in changed {
+        let value = b.outputs[i]
+        let origins = plan.values.origins.addresses(plan.values.nodes[value.index].origin)
+        let at = if origins.is_empty() { gutted.model.Address.new(f.entry) } else { gutted.model.Address.new(origins[0].offset) }
+        add_linked(mut p, plan.values, plan.values.nodes[value.index].origin,
+            "    ${variable_name(f, i)} = next_${bi}_$i;\n", .Some(local_slot(f, i, at)))?
+    }
+}
+
+priv fn emit_header(mut p: Printer, f: gutted.ir.Function, plan: Plan, abi: Abi, own: Callable, calls: [Callable], live: [Vec<bool>]) fails { gutted.ir.Failure } {
+    for call in calls { p.text.plain("${declaration(call)?};\n") }
+    p.text.plain("${declaration(own)?}\n{\n")
+    let visible = Vec.filled(f.storage.len(), false)
+    for row in live { for i in 0..row.len() { visible[i] = visible[i] || row[i] } }
+    let sp = abi_place(f, abi.stack_pointer)?
+    if visible[sp.variable.index] { p.text.plain("    unsigned char frame[16384] = {0};\n") }
+    for i in 0..f.storage.len() { if visible[i] { p.text.plain("    ${scalar_type(f.storage[i].size)} ${variable_name(f, i)} = 0;\n") } }
+    if visible[sp.variable.index] { p.text.plain("    ${variable_name(f, sp.variable.index)} = (uintptr_t)(frame + 8192);\n") }
+    for at in 0..own.prototype.parameters.len() {
+        if at >= abi.arguments.len() { fail .Malformed }
+        let param = own.prototype.parameters[at]
+        let place = abi_place(f, abi.arguments[at])?
+        if visible[place.variable.index] { p.text.plain("    ${variable_name(f, place.variable.index)} = (uintptr_t)${param.name};\n") }
+    }
+}
+
+/// Cleans a function through frame promotion, block-local values and graph liveness.
+pub fn c_clean(raw: gutted.ir.Function, abi: Abi, own: Callable, calls: [Callable]) -> gutted.model.Text fails { gutted.ir.Failure } {
+    let f = promote_stack(raw, abi, own, calls)?
+    let plan = lower_values(f, abi, own, calls)?
+    let live = live_variables(plan, f.storage.len())?
+    let p = Printer { cache: Vec.filled(plan.values.nodes.len(), ""), text: gutted.model.Text {} }
+    emit_header(mut p, f, plan, abi, own, calls, live)?
+    p.text.plain("    goto b0;\n")
+    for bi in 0..plan.blocks.len() {
+        p.text.plain("b$bi:;\n")
+        emit_block(mut p, f, plan, bi, live, own, calls)?
+        let b = plan.blocks[bi]
+        match b.exit {
+            .Jump(to) => p.text.plain("    goto b${to.index};\n"),
+            .If { yes, no, .. } => p.text.plain("    if (condition_$bi) goto b${yes.index};\n    goto b${no.index};\n"),
+            .Return(value) => {
+                if value is .Some(id) {
+                    let a = render_value(mut p, f, plan, id, 0)?
+                    add_linked(mut p, plan.values, plan.values.nodes[id.index].origin, "    return (${c_type(own.prototype.result)?})(uintptr_t)($a);\n", .None)?
+                } else { p.text.plain("    return;\n") }
+            },
+        }
+    }
+    p.text.plain("}\n")
+    p.text
+}
