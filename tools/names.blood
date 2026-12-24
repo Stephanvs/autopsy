@@ -48,11 +48,6 @@ pub fn Comparison.agrees(c: Comparison) -> bool {
     true
 }
 
-priv fn scheme_index(scheme: gutted.demangle.Scheme) -> u64 {
-    for i in 0..gutted.demangle.SCHEMES.len() { if gutted.demangle.SCHEMES[i] == scheme { return i } }
-    gutted.demangle.SCHEMES.len()
-}
-
 /// Compares the names in one text with the results in the other, line by line. A result that repeats
 /// the name says that it should not decode. At most `limit` differences are kept. Without a `scheme`,
 /// each name gets the one that it follows.
@@ -74,7 +69,7 @@ pub fn compare(names: [u8], expected: [u8], limit: u64, scheme: Option<gutted.de
         let actual = std.text.from_utf8_lossy(name)
         let decoded = if scheme is .Some(chosen) { gutted.demangle.decode_as(name, chosen) } else { gutted.demangle.decode(name) }
         if decoded is .Some(tree) {
-            index = scheme_index(tree.scheme)
+            index = gutted.demangle.order_of(tree.scheme)
             actual = tree.declaration()
         }
         c.scores[index].names += 1
@@ -87,32 +82,122 @@ pub fn compare(names: [u8], expected: [u8], limit: u64, scheme: Option<gutted.de
     c
 }
 
-/// Everything that a caller can ask about a name. The number keeps the work from being left out, and
-/// a result beyond a limit of the package is a failure.
-priv fn exercise(name: [u8]) -> u64 fails { std.Malformed } {
+/// What a caller can ask about a name, in the order of `Work.times`.
+priv const QUESTIONS: [str; 10] = [
+    "decode", "declaration", "short", "kind", "scopes", "own_name of each scope", "signature", "describe each parameter", "other facts", "parts"
+]
+
+/// The time that each question about one name takes, in nanoseconds. A name that does not decode has
+/// only the first one.
+priv struct Work { times: Vec<u64>, last: u64, characters: u64 }
+
+priv fn start_work() -> Work { Work { times: Vec.with_capacity(QUESTIONS.len()), last: std.perf.now_ns(), characters: 0 } }
+
+priv fn finish_question(mut w: Work) {
+    let now = std.perf.now_ns()
+    w.times.push(now - w.last)
+    w.last = now
+}
+
+/// Counts a text, which has to stay within the limit for a name with `length` bytes.
+priv fn count_text(mut w: Work, text: str, length: u64) fails { std.Malformed } {
+    if text.len() > gutted.demangle.most_text(length) { fail std.Malformed { at: text.len() } }
+    w.characters += text.len()
+}
+
+priv fn count_parts(tree: gutted.demangle.Tree, id: gutted.demangle.NodeId) -> u64 {
+    let parts: Vec<gutted.demangle.NodeId> = []
+    tree.parts(id, mut parts)
+    let count: u64 = 1
+    for part in parts { count += count_parts(tree, part) }
+    count
+}
+
+/// Asks everything about a name.
+priv fn ask(name: [u8], scheme: Option<gutted.demangle.Scheme>) -> Work fails { std.Malformed } {
+    let w = start_work()
+    let decoded = if scheme is .Some(chosen) { gutted.demangle.decode_as(name, chosen) } else { gutted.demangle.decode(name) }
+    finish_question(mut w)
+    let .Some(tree) = decoded else { return w }
+    count_text(mut w, tree.declaration(), name.len())?
+    finish_question(mut w)
+    count_text(mut w, tree.short(), name.len())?
+    finish_question(mut w)
+    if tree.kind() is .Hashed { w.characters += 1 }
+    finish_question(mut w)
+    let scopes = tree.scopes()
+    finish_question(mut w)
+    for scope in scopes { count_text(mut w, tree.own_name(scope.node), name.len())? }
+    finish_question(mut w)
+    let signature = tree.signature()
+    finish_question(mut w)
+    if signature is .Some(found) { for parameter in tree.list(found.parameters) { count_text(mut w, tree.describe(parameter), name.len())? } }
+    finish_question(mut w)
+    if tree.variable_type() is .Some(of) { count_text(mut w, tree.describe(of), name.len())? }
+    count_text(mut w, tree.addition(), name.len())?
+    if tree.access().is_some() || tree.storage() is .Static { w.characters += 1 }
+    finish_question(mut w)
+    w.characters += count_parts(tree, tree.root)
+    finish_question(mut w)
+    w
+}
+
+/// The slowest name for one question.
+priv struct Slowest { time: u64, name: std.bytes.Bytes }
+
+/// Nanoseconds for each started kilobyte of a name.
+priv fn rate(time: u64, length: u64) -> u64 { time * 1024 / std.num.max(length, 1024) }
+
+/// The slowest names of a run: one for all questions together, and one for each of them.
+priv struct Record { slowest: Vec<Slowest>, decoded: u64, characters: u64 }
+
+priv fn new_record() -> Record {
+    let slowest: Vec<Slowest> = []
+    for _ in 0..QUESTIONS.len() + 1 { slowest.push(Slowest { time: 0, name: std.bytes.Bytes.new() }) }
+    Record { slowest: move slowest, decoded: 0, characters: 0 }
+}
+
+priv fn time_of(w: Work, question: u64) -> u64 {
+    if question < QUESTIONS.len() { return if question < w.times.len() { w.times[question] } else { 0 } }
     let total: u64 = 0
-    if gutted.demangle.decode(name) is .Some(tree) { total += exercise_tree(tree)? }
-    // `decode` leaves these to the caller.
-    for scheme in [gutted.demangle.Scheme.Ada, gutted.demangle.Scheme.GnuV2] {
-        if gutted.demangle.decode_as(name, scheme) is .Some(tree) { total += exercise_tree(tree)? }
-    }
+    for time in w.times { total += time }
     total
 }
 
-priv fn exercise_tree(tree: gutted.demangle.Tree) -> u64 fails { std.Malformed } {
-    let texts: Vec<str> = [tree.declaration(), tree.short(), tree.addition()]
-    for scope in tree.scopes() { texts.push(tree.own_name(scope.node)) }
-    if tree.signature() is .Some(signature) { for parameter in tree.list(signature.parameters) { texts.push(tree.describe(parameter)) } }
-    if tree.variable_type() is .Some(of) { texts.push(tree.describe(of)) }
-    let total: u64 = 1
-    for text in texts {
-        // A text that was cut has four more characters.
-        if text.len() > gutted.demangle.MOST_TEXT + 4 { fail std.Malformed { at: text.len() } }
-        total += text.len()
+/// Asks everything about a name and keeps its times where they are the slowest.
+priv fn record_name(mut r: Record, name: [u8], scheme: Option<gutted.demangle.Scheme>) fails { std.Malformed } {
+    let work = ask(name, scheme)?
+    if work.times.len() > 1 { r.decoded += 1 }
+    r.characters += work.characters
+    let again: Vec<Work> = []
+    for i in 0..r.slowest.len() {
+        let time = time_of(work, i)
+        if rate(time, name.len()) <= rate(r.slowest[i].time, r.slowest[i].name.len()) { continue }
+        // Other programs can hold up one run, but hardly several.
+        while again.len() < 4 { again.push(ask(name, scheme)?) }
+        for other in again { time = std.num.min(time, time_of(other, i)) }
+        if rate(time, name.len()) <= rate(r.slowest[i].time, r.slowest[i].name.len()) { continue }
+        r.slowest[i].time = time
+        r.slowest[i].name.clear()
+        r.slowest[i].name.push_bytes(name)
     }
-    if tree.nodes.len() > gutted.demangle.MOST_NODES { fail std.Malformed { at: tree.nodes.len() } }
-    if tree.kind() is .Hashed { total += 1 }
-    total
+}
+
+/// `decode` leaves names of these schemes to the caller.
+priv const ON_REQUEST: [gutted.demangle.Scheme; 2] = [.Ada, .GnuV2]
+
+priv fn record_schemes(mut r: Record, name: [u8]) fails { std.Malformed } {
+    record_name(mut r, name, .None)?
+    for scheme in ON_REQUEST { record_name(mut r, name, .Some(scheme))? }
+}
+
+priv fn print_record(r: Record) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    for i in 0..r.slowest.len() {
+        let name = r.slowest[i].name
+        let question = if i < QUESTIONS.len() { QUESTIONS[i] } else { "all together" }
+        let shown = std.text.from_utf8_lossy(name.view_range(0, std.num.min(name.len(), 100)))
+        std.sys.Stdio.write_out("$question: ${rate(r.slowest[i].time, name.len()) / 1000} us for each started KB, ${r.slowest[i].time / 1000} us for ${name.len()} bytes: $shown\n")?
+    }
 }
 
 /// Puts a damaged copy of one of the names into `out`: cut, with other bytes, with a part of another
@@ -128,7 +213,7 @@ priv fn damage(names: Vec<Vec<u8>>, mut random: std.rand.Rng, mut out: std.bytes
         match random.below(6) {
             0 => out.truncate(at),
             1 => if !other.is_empty() { out.set(at, other[random.below(other.len())]) },
-            2 => out.set(at, (0x21 + random.below(0x5E)).to_u8()),
+            2 => out.set(at, random.below(256).to_u8()),
             3 => {
                 let tail = out.view_range(at, out.len()).to_vec()
                 out.truncate(at)
@@ -167,6 +252,8 @@ priv struct Args {
     seed: u64
     @cli.Command(help: "Instead of comparing, measure how many names a second takes")
     speed: bool
+    @cli.Command(help: "Instead of comparing, ask everything about each name and print the slowest ones")
+    slowest: bool
     @cli.Command(positional: true, help: "A file with one encoded name on each line")
     names: str
     @cli.Command(positional: true, help: "A file with the decoded form of each name, or the name again if it should not decode")
@@ -183,33 +270,30 @@ priv fn print_comparison(c: Comparison) needs { std.sys.Stdio } fails { std.sys.
     for d in c.differences { std.sys.Stdio.write_out("${d.name}\n  got  ${d.actual}\n  want ${d.expected}\n")? }
 }
 
+priv fn beyond_limit(size: u64, name: [u8]) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("a text of $size bytes is beyond the limit: ${std.text.from_utf8_lossy(name)}\n")?
+    1
+}
+
 priv fn fuzz(names: Vec<Vec<u8>>, count: u64, seed: u64) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let random = std.rand.seeded(seed)
     let name = std.bytes.Bytes.new()
-    let decoded: u64 = 0
-    let slowest: u64 = 0
-    let slowest_name = std.bytes.Bytes.new()
+    let record = new_record()
     for i in 0..count {
         damage(names, mut random, mut name)
-        let start = std.perf.now_ns()
-        let length = if gutted.demangle.decode(name) is .Some(tree) { tree.declaration().len() } else { 0 }
-        let time = std.perf.now_ns() - start
-        let size = exercise(name) catch {
-            std.Malformed { at } => {
-                std.sys.Stdio.write_out("a result of $at is beyond the limit: ${std.text.from_utf8_lossy(name)}\n")?
-                return 1
-            },
-        }
-        if size > length { decoded += 1 }
-        if time > slowest {
-            slowest = time
-            slowest_name.clear()
-            slowest_name.push_bytes(name)
-        }
+        record_schemes(mut record, name) catch { std.Malformed { at } => return beyond_limit(at, name)? }
         if i % 100_000 == 0 { std.sys.Stdio.eprintln("seed $seed: $i") }
     }
-    let shown = std.num.min(slowest_name.len(), 200)
-    std.sys.Stdio.write_out("$count damaged names, $decoded decoded, slowest ${slowest / 1000} us for ${slowest_name.len()} bytes: ${std.text.from_utf8_lossy(slowest_name.view_range(0, shown))}\n")?
+    std.sys.Stdio.write_out("$count damaged names, ${record.decoded} decoded\n")?
+    print_record(record)?
+    0
+}
+
+priv fn time_names(names: Vec<Vec<u8>>) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let record = new_record()
+    for name in names { record_schemes(mut record, name) catch { std.Malformed { at } => return beyond_limit(at, name)? } }
+    std.sys.Stdio.write_out("${names.len()} names, ${record.decoded} decoded\n")?
+    print_record(record)?
     0
 }
 
@@ -249,11 +333,12 @@ priv fn run(args: Args) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sy
     }
     if names.is_empty() { return 0 }
     if args.fuzz is .Some(count) { return fuzz(names, count, args.seed)? }
+    if args.slowest { return time_names(names)? }
     if args.speed {
         measure(names)?
         return 0
     }
-    std.sys.Stdio.eprintln("names: give a file with expected results, --fuzz or --speed")
+    std.sys.Stdio.eprintln("names: give a file with expected results, --fuzz, --slowest or --speed")
     2
 }
 

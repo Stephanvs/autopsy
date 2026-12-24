@@ -4,31 +4,41 @@ priv struct Dlang {
     s: Scan
     /// Where the names and types that a `Q` repeats lie. It counts back from the `Q`.
     furthest: u64
-    /// How often the reader tried one of several ways to read a part. Each try can read the same text
-    /// again, at every level of nesting.
-    attempts: u32
+    /// The end of the innermost template that gives its length.
+    enclosing_end: u64
+    /// For each place, whether an attempt found that no parameters of an enclosing function stand there.
+    /// Without this, attempts inside attempts would take twice as long at every level.
+    no_scope: Vec<bool>
+    /// What the last attempt read when no name followed. It is then the start of a function type.
+    parameters: Option<DlangParameters>
     is_postblit: bool
 }
 
-priv const MOST_ATTEMPTS: u32 = 500
+/// A function type up to its result.
+@derive(Copy)
+priv struct DlangParameters { from: u64, to: u64, function: NodeId }
 
 /// What an attempt changes in the reader, to go back to when it fails.
 @derive(Copy)
-priv struct DlangPlace { at: u64, levels: u32, pending: u64, nodes: u64, furthest: u64, is_postblit: bool }
+priv struct DlangPlace { at: u64, levels: u32, pending: u64, nodes: u64, furthest: u64, enclosing_end: u64, is_postblit: bool }
 
 priv fn d_place(p: Dlang) -> DlangPlace {
     DlangPlace {
-        at: p.s.at, levels: p.s.levels, pending: p.s.pending.len(), nodes: p.s.tree.nodes.len(), furthest: p.furthest, is_postblit: p.is_postblit
+        at: p.s.at, levels: p.s.levels, pending: p.s.pending.len(), nodes: p.s.tree.nodes.len()
+        furthest: p.furthest, enclosing_end: p.enclosing_end, is_postblit: p.is_postblit
     }
 }
 
-priv fn d_go_back(mut p: Dlang, to: DlangPlace) {
-    p.s.at = to.at
+priv fn d_go_back(mut p: Dlang, to: DlangPlace) fails { Refused } {
+    go_to(mut p.s, to.at)?
     p.s.levels = to.levels
     p.s.pending.truncate(to.pending)
     p.s.tree.nodes.truncate(to.nodes)
     p.furthest = to.furthest
+    p.enclosing_end = to.enclosing_end
     p.is_postblit = to.is_postblit
+    // The nodes of these parameters are gone.
+    p.parameters = .None
 }
 
 priv fn d_builtin(code: u8) -> str {
@@ -62,7 +72,7 @@ priv fn d_builtin(code: u8) -> str {
 
 priv fn decode_d(name: [u8]) -> Option<Tree> {
     if !name.starts_with(b"_D") { return .None }
-    let p = Dlang { s: new_scan(.D, name), furthest: name.len(), attempts: 0, is_postblit: false }
+    let p = Dlang { s: new_scan(.D, name), furthest: name.len(), enclosing_end: name.len(), no_scope: [], parameters: .None, is_postblit: false }
     let .Ok(root) = try d_symbol(mut p) else { return .None }
     p.s.tree.root = root
     .Some(p.s.tree)
@@ -181,15 +191,7 @@ priv fn d_qualified(mut p: Dlang) -> NodeId fails { Refused } {
             continue
         }
         name = .Some(if name is .Some(scope) { add(mut p.s, .Nested { scope, name: own })? } else { own })
-        // The parameters of a function whose local names follow.
-        let start = d_place(p)
-        if (try_d_scope_parameters(mut p)?) is .Some((of, object)) && d_starts_name(p) {
-            let function = add(mut p.s, .Declaration { name: name ?? own, of: .Some(of), access: .None, storage: .Normal })?
-            if object is .Some(words) { function = add(mut p.s, .ObjectWords { declaration: function, words })? }
-            name = .Some(function)
-        } else {
-            d_go_back(mut p, start)
-        }
+        if d_enclosing_function(mut p, name ?? own)? is .Some(function) { name = .Some(function) }
         if !d_starts_name(p) || is_d_special(p.s) { break }
     }
     let .Some(whole) = name else { fail Refused {} }
@@ -212,19 +214,38 @@ priv fn is_d_special(s: Scan) -> bool {
     false
 }
 
-/// The function type without a result that stands behind the name of an enclosing function. The
-/// caller goes back when there is none.
-priv fn try_d_scope_parameters(mut p: Dlang) -> Option<(NodeId, Option<Text>)> fails { Refused } {
+/// The declaration of `name` if it is a function that declares what the next name stands for. The
+/// parameters of such a function come behind its name, without a result.
+priv fn d_enclosing_function(mut p: Dlang, name: NodeId) -> Option<NodeId> fails { Refused } {
     if peek(p.s) != 'M' && !is_d_linkage(peek(p.s)) { return .None }
-    p.attempts += 1
-    if p.attempts > MOST_ATTEMPTS { fail Refused {} }
+    let start = d_place(p)
+    if !p.no_scope.is_empty() && p.no_scope[start.at] { return .None }
     let read = try {
         let object: Option<Text> = .None
         if eat(mut p.s, 'M') { object = d_object(mut p)? }
+        let from = p.s.at
         let signature = d_signature(mut p)?
-        (add(mut p.s, .Function(signature))?, object)
+        let function = add(mut p.s, .Function(signature))?
+        (DlangParameters { from, to: p.s.at, function }, object)
     }
-    if read is .Ok(found) { .Some(found) } else { .None }
+    if read is .Ok((parameters, object)) {
+        if d_starts_name(p) {
+            let of = parameters.function
+            let function = add(mut p.s, .Declaration { name, of: .Some(of), access: .None, storage: .Normal })?
+            return .Some(if object is .Some(words) { add(mut p.s, .ObjectWords { declaration: function, words })? } else { function })
+        }
+        go_to(mut p.s, start.at)?
+        p.is_postblit = start.is_postblit
+        p.parameters = .Some(parameters)
+    } else {
+        d_go_back(mut p, start)?
+    }
+    // Inside a repeated part, fewer names can be repeated, so that the answer can be another one.
+    if p.furthest == p.s.name.len() {
+        if p.no_scope.is_empty() { p.no_scope = Vec.filled(p.s.name.len(), false) }
+        p.no_scope[start.at] = true
+    }
+    .None
 }
 
 priv fn d_name(mut p: Dlang) -> NodeId fails { Refused } {
@@ -232,10 +253,10 @@ priv fn d_name(mut p: Dlang) -> NodeId fails { Refused } {
         let after = p.s.at
         let target = d_target(p, mut after)?
         let furthest = std.mem.replace(mut p.furthest, p.s.at)
-        p.s.at = target
+        go_to(mut p.s, target)?
         if !is_digit(peek(p.s)) { fail Refused {} }
         let name = d_name(mut p)?
-        p.s.at = after
+        go_to(mut p.s, after)?
         p.furthest = furthest
         return name
     }
@@ -270,6 +291,7 @@ priv fn is_d_name(text: [u8]) -> bool {
 priv fn d_template(mut p: Dlang, end: Option<u64>) -> NodeId fails { Refused } {
     enter(mut p.s)?
     if !eat_all(mut p.s, b"__T") && !eat_all(mut p.s, b"__U") { fail Refused {} }
+    let outer_end = std.mem.replace(mut p.enclosing_end, end ?? p.enclosing_end)
     let name = d_name(mut p)?
     let mark = start_list(p.s)
     while !eat(mut p.s, 'Z') {
@@ -290,10 +312,11 @@ priv fn d_template(mut p: Dlang, end: Option<u64>) -> NodeId fails { Refused } {
             },
             _ => fail Refused {},
         }
-        push_member(mut p.s, argument)
+        push_member(mut p.s, argument)?
     }
     let arguments = finish_list(mut p.s, mark)?
     if end is .Some(place) { if p.s.at != place { fail Refused {} } }
+    p.enclosing_end = outer_end
     leave(mut p.s)
     add(mut p.s, .Template { name, arguments })?
 }
@@ -306,13 +329,11 @@ priv fn d_symbol_argument(mut p: Dlang) -> NodeId fails { Refused } {
     let _ = read_digits(mut p.s)
     let split = p.s.at
     while split > start.at {
-        d_go_back(mut p, start)
+        d_go_back(mut p, start)?
         let length = d_number_up_to(p.s, split)
         let end = split + length
-        if length > 0 && end <= p.s.name.len() {
-            p.attempts += 1
-            if p.attempts > MOST_ATTEMPTS { fail Refused {} }
-            p.s.at = split
+        if length > 0 && end <= start.enclosing_end {
+            go_to(mut p.s, split)?
             let read = try {
                 if eat_all(mut p.s, b"_D") { d_mangled(mut p)? } else { d_qualified(mut p)? }
             }
@@ -320,7 +341,7 @@ priv fn d_symbol_argument(mut p: Dlang) -> NodeId fails { Refused } {
         }
         split -= 1
     }
-    d_go_back(mut p, start)
+    d_go_back(mut p, start)?
     d_qualified(mut p)?
 }
 
@@ -378,7 +399,7 @@ priv fn d_value(mut p: Dlang, of: NodeId, kind: u8) -> NodeId fails { Refused } 
                         let inner = d_value(mut p, of, 0)?
                         member = add(mut p.s, .TypedValue { of: member, value: inner })?
                     }
-                    push_member(mut p.s, member)
+                    push_member(mut p.s, member)?
                 }
                 let members = finish_list(mut p.s, mark)?
                 add(mut p.s, .Bindings(members))?
@@ -388,7 +409,7 @@ priv fn d_value(mut p: Dlang, of: NodeId, kind: u8) -> NodeId fails { Refused } 
                 let mark = start_list(p.s)
                 for _ in 0..count {
                     let member = d_value(mut p, of, 0)?
-                    push_member(mut p.s, member)
+                    push_member(mut p.s, member)?
                 }
                 let values = finish_list(mut p.s, mark)?
                 add(mut p.s, .Call { callee: of, arguments: values, enclosed: false })?
@@ -540,13 +561,15 @@ priv fn d_type(mut p: Dlang) -> NodeId fails { Refused } {
             // The function type can be a repeated one.
             let start = p.s.at
             let after = start
-            if peek(p.s) == 'Q' { p.s.at = d_target(p, mut after)? }
             let furthest = p.furthest
-            if after != start { p.furthest = start }
+            if peek(p.s) == 'Q' {
+                go_to(mut p.s, d_target(p, mut after)?)?
+                p.furthest = start
+            }
             let linkage = peek(p.s)
             if !is_d_linkage(linkage) { fail Refused {} }
             let to = d_function(mut p)?
-            if after != start { p.s.at = after }
+            if after != start { go_to(mut p.s, after)? }
             p.furthest = furthest
             let delegate = add(mut p.s, .Delegate(to))?
             let whole = d_with_linkage(mut p, linkage, delegate)?
@@ -569,7 +592,7 @@ priv fn d_type(mut p: Dlang) -> NodeId fails { Refused } {
             let mark = start_list(p.s)
             for _ in 0..count {
                 let member = d_type(mut p)?
-                push_member(mut p.s, member)
+                push_member(mut p.s, member)?
             }
             let arguments = finish_list(mut p.s, mark)?
             add(mut p.s, .Template { name, arguments })?
@@ -584,9 +607,9 @@ priv fn d_type(mut p: Dlang) -> NodeId fails { Refused } {
             let after = p.s.at
             let target = d_target(p, mut after)?
             let furthest = std.mem.replace(mut p.furthest, p.s.at)
-            p.s.at = target
+            go_to(mut p.s, target)?
             let of = d_type(mut p)?
-            p.s.at = after
+            go_to(mut p.s, after)?
             p.furthest = furthest
             of
         },
@@ -677,13 +700,20 @@ priv fn d_attributes(p: Dlang) -> str {
 
 /// Reads the linkage, the attributes and the parameters of a function, up to its result.
 priv fn d_signature(mut p: Dlang) -> Signature fails { Refused } {
+    if p.parameters is .Some(known) {
+        if known.from == p.s.at && p.s.tree.at(known.function) is .Function(signature) {
+            go_to(mut p.s, known.to)?
+            p.is_postblit = false
+            return signature
+        }
+    }
     if !is_d_linkage(next_byte(mut p.s)?) { fail Refused {} }
     while peek(p.s) == 'N' && !d_attribute(peek_at(p.s, 1)).is_empty() { p.s.at += 2 }
     let mark = start_list(p.s)
     if std.mem.replace(mut p.is_postblit, false) {
         expect(mut p.s, 'Z')?
         let itself = add(mut p.s, .This)?
-        push_member(mut p.s, itself)
+        push_member(mut p.s, itself)?
         return Signature { parameters: finish_list(mut p.s, mark)? }
     }
     loop {
@@ -694,16 +724,16 @@ priv fn d_signature(mut p: Dlang) -> Signature fails { Refused } {
             let last = p.s.pending[p.s.pending.len() - 1]
             p.s.pending.truncate(p.s.pending.len() - 1)
             let many = add(mut p.s, .Expansion(last))?
-            push_member(mut p.s, many)
+            push_member(mut p.s, many)?
             break
         }
         if eat(mut p.s, 'Y') {
             let rest = add(mut p.s, .Builtin(.Ellipsis))?
-            push_member(mut p.s, rest)
+            push_member(mut p.s, rest)?
             break
         }
         let parameter = d_parameter(mut p)?
-        push_member(mut p.s, parameter)
+        push_member(mut p.s, parameter)?
     }
     let parameters = finish_list(mut p.s, mark)?
     Signature { parameters }
