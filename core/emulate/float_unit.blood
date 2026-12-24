@@ -1,0 +1,202 @@
+namespace gutted.emulate
+
+priv const QUIET_DOUBLE: u64 = 0x7FF8_0000_0000_0000
+priv const QUIET_SINGLE: u64 = 0x7FC0_0000
+
+/// Does the operation of a step on floating point numbers. The processor that runs this program does
+/// the arithmetic for the two formats that it has, and it rounds the same way.
+priv fn run_float(mut file: Vec<u8>, step: Step) -> Verdict {
+    let opcode = step.opcode
+    let size = step.a_size.to_u32()
+    let out_size = step.out_size.to_u32()
+    let is_small = size <= 8 && out_size <= 8 && step.b_size <= 8
+    if is_small && opcode is .FloatFromInt && out_size >= 4 {
+        let whole = signed(load_number(file, step.a.to_u64(), size), size)
+        let bits = match out_size {
+            8 => whole.to_f64().to_bits(),
+            4 => whole.to_f32().to_bits().to_u64(),
+            _ => return .Unsupported,
+        }
+        store_number(mut file, step.out.to_u64(), out_size, bits)
+        return .Done
+    }
+    if is_small && opcode is .FloatFromFloat && size >= 4 && out_size >= 4 {
+        let .Some(bits) = convert_native(load_number(file, step.a.to_u64(), size), size, out_size) else { return .Unsupported }
+        store_number(mut file, step.out.to_u64(), out_size, bits)
+        return .Done
+    }
+    if is_small && (size == 4 || size == 8) && !(opcode is .FloatFromInt | .FloatFromFloat) {
+        let a = load_number(file, step.a.to_u64(), size)
+        let b = if step.b_size > 0 { load_number(file, step.b.to_u64(), step.b_size.to_u32()) } else { 0 }
+        store_number(mut file, step.out.to_u64(), out_size, if size == 8 { run_double(opcode, a, b) } else { run_single(opcode, a, b) })
+        return .Done
+    }
+    run_software_float(mut file, step)
+}
+
+priv fn convert_native(bits: u64, size: u32, out_size: u32) -> Option<u64> {
+    match (size, out_size) {
+        (4, 8) => {
+            let value = std.f32.from_bits(bits.to_u32())
+            .Some(if value.is_nan() { QUIET_DOUBLE } else { value.to_f64().to_bits() })
+        },
+        (8, 4) => {
+            let value = std.f64.from_bits(bits)
+            .Some(if value.is_nan() { QUIET_SINGLE | bits >> 63 << 31 } else { value.to_f32().to_bits().to_u64() })
+        },
+        (4, 4) => .Some(if std.f32.from_bits(bits.to_u32()).is_nan() { QUIET_SINGLE } else { bits }),
+        (8, 8) => .Some(if std.f64.from_bits(bits).is_nan() { QUIET_DOUBLE | bits >> 63 << 63 } else { bits }),
+        _ => .None,
+    }
+}
+
+/// The encoding of a result. A NaN loses its payload, and it has the sign of the operand that it comes
+/// from, or of `a` if both are NaN. An invalid operation gives a negative NaN, as on x86.
+priv fn double_bits(result: f64, a: f64, b: f64) -> u64 {
+    if !result.is_nan() { return result.to_bits() }
+    let source = if a.is_nan() { a.to_bits() } else if b.is_nan() { b.to_bits() } else { TOP_BIT }
+    QUIET_DOUBLE | source >> 63 << 63
+}
+
+priv fn single_bits(result: f32, a: f32, b: f32) -> u64 {
+    if !result.is_nan() { return result.to_bits().to_u64() }
+    if a.is_nan() || b.is_nan() { QUIET_SINGLE } else { QUIET_SINGLE | 1 << 31 }
+}
+
+priv fn run_double(opcode: gutted.pcode.Opcode, left: u64, right: u64) -> u64 {
+    let a = std.f64.from_bits(left)
+    let b = std.f64.from_bits(right)
+    match opcode {
+        .FloatEqual => bit(a == b),
+        .FloatNotEqual => bit(a != b),
+        .FloatLess => bit(a < b),
+        .FloatLessEqual => bit(a <= b),
+        .FloatIsNan => bit(a.is_nan()),
+        // Ghidra keeps the second NaN of these two, and the first one of the others.
+        .FloatAdd => double_bits(a + b, b, a),
+        .FloatMult => double_bits(a * b, b, a),
+        .FloatSub => double_bits(a - b, a, b),
+        .FloatDiv => double_bits(a / b, a, b),
+        .FloatNegate => double_bits(a, a, a) ^ TOP_BIT,
+        .FloatAbs => double_bits(a, a, a) & ~TOP_BIT,
+        .FloatSqrt => double_bits(a.sqrt(), a, a),
+        .FloatCeil => double_bits(a.ceil(), a, a),
+        .FloatFloor => double_bits(a.floor(), a, a),
+        .FloatRound => {
+            let below = a.floor()
+            double_bits(below + if a - below >= 0.5 { 1.0 } else { 0.0 }, a, a)
+        },
+        _ => a.to_i64().to_u64(),
+    }
+}
+
+priv fn run_single(opcode: gutted.pcode.Opcode, left: u64, right: u64) -> u64 {
+    let a = std.f32.from_bits(left.to_u32())
+    let b = std.f32.from_bits(right.to_u32())
+    match opcode {
+        .FloatEqual => bit(a == b),
+        .FloatNotEqual => bit(a != b),
+        .FloatLess => bit(a < b),
+        .FloatLessEqual => bit(a <= b),
+        .FloatIsNan => bit(a.is_nan()),
+        .FloatAdd => single_bits(a + b, a, b),
+        .FloatSub => single_bits(a - b, a, b),
+        .FloatMult => single_bits(a * b, a, b),
+        .FloatDiv => single_bits(a / b, a, b),
+        .FloatNegate => single_bits(a, a, a) ^ 0x8000_0000,
+        .FloatAbs => single_bits(a, a, a) & 0x7FFF_FFFF,
+        .FloatSqrt => single_bits(a.sqrt(), a, a),
+        .FloatCeil => single_bits(a.ceil(), a, a),
+        .FloatFloor => single_bits(a.floor(), a, a),
+        .FloatRound => {
+            let below = a.floor()
+            single_bits(below + if a - below >= 0.5 { 1.0 } else { 0.0 }, a, a)
+        },
+        _ => a.to_i64().to_u64(),
+    }
+}
+
+priv fn load_pair(file: Vec<u8>, at: u64, size: u32) -> Pair {
+    Pair {
+        low: load_number(file, at, std.num.min(size, 8))
+        high: if size > 8 { load_number(file, at + 8, std.num.min(size - 8, 8)) } else { 0 }
+    }
+}
+
+priv fn store_pair(mut file: Vec<u8>, at: u64, size: u32, value: Pair) {
+    store_number(mut file, at, std.num.min(size, 8), value.low)
+    if size > 8 { store_number(mut file, at + 8, size - 8, value.high) }
+}
+
+/// The formats without native arithmetic, and every conversion from or to them.
+priv fn run_software_float(mut file: Vec<u8>, step: Step) -> Verdict {
+    let size = step.a_size.to_u32()
+    let out_size = step.out_size.to_u32()
+    let result = if step.opcode is .FloatFromInt {
+        if size > 16 { return .Unsupported }
+        let value = load_pair(file, step.a.to_u64(), size)
+        let negative = is_negative_pair(value, size)
+        if negative { value = negate_pair(value) }
+        float_from_whole(negative, clip(value, size))
+    } else {
+        let .Some(format) = float_format(size) else { return .Unsupported }
+        let a = decode_float(format, load_pair(file, step.a.to_u64(), size))
+        let b = if step.b_size > 0 {
+            if step.b_size != step.a_size { return .Unsupported }
+            decode_float(format, load_pair(file, step.b.to_u64(), size))
+        } else {
+            a
+        }
+        let verdict: Option<u64> = match step.opcode {
+            .FloatIsNan => .Some(bit(a is .Nan(_))),
+            .FloatEqual => .Some(bit(compare_floats(a, b) == .Some(.Equal))),
+            .FloatNotEqual => .Some(bit(compare_floats(a, b) != .Some(.Equal))),
+            .FloatLess => .Some(bit(compare_floats(a, b) == .Some(.Less))),
+            .FloatLessEqual => .Some(bit(compare_floats(a, b) is .Some(order) && !(order is .Greater))),
+            _ => .None,
+        }
+        if verdict is .Some(value) {
+            store_number(mut file, step.out.to_u64(), std.num.min(out_size, 8), value)
+            return .Done
+        }
+        match step.opcode {
+            .FloatTruncate => {
+                store_whole(mut file, step, a)
+                return .Done
+            },
+            .FloatAdd => add_floats(a, b),
+            .FloatSub => subtract_floats(a, b),
+            .FloatMult => multiply_floats(a, b),
+            .FloatDiv => divide_floats(a, b),
+            .FloatNegate => negate_float(a),
+            .FloatAbs => absolute_float(a),
+            .FloatSqrt => root_float(a),
+            .FloatCeil => round_to_whole(a, .Up),
+            .FloatFloor => round_to_whole(a, .Down),
+            .FloatRound => round_float(a),
+            _ => a,
+        }
+    }
+    let .Some(format) = float_format(out_size) else { return .Unsupported }
+    store_pair(mut file, step.out.to_u64(), out_size, encode_float(format, result))
+    .Done
+}
+
+priv fn store_whole(mut file: Vec<u8>, step: Step, value: Real) {
+    let out_size = step.out_size.to_u32()
+    let count = limbs_for(out_size)
+    let limbs = whole_limbs(value, count)
+    for at in 0..count {
+        store_number(mut file, step.out.to_u64() + 8 * at, std.num.min(out_size - (8 * at).to_u32(), 8), limbs[at])
+    }
+}
+
+priv fn is_negative_pair(a: Pair, size: u32) -> bool { if size > 8 { sign_bit(a.high, size - 8) == 1 } else { sign_bit(a.low, size) == 1 } }
+
+@overflow(wrap)
+priv fn negate_pair(a: Pair) -> Pair { Pair { high: ~a.high + bit(a.low == 0), low: 0 - a.low } }
+
+/// The lowest `size` bytes.
+priv fn clip(a: Pair, size: u32) -> Pair {
+    if size > 8 { Pair { high: a.high & ones(size - 8), low: a.low } } else { Pair { high: 0, low: a.low & ones(size) } }
+}

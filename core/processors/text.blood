@@ -1,0 +1,319 @@
+namespace gutted.processors
+
+/// What has been printed of an operand. Constructors can still change how a value is shown while
+/// the text of the operands inside them is known, so values stay handles until the end.
+priv struct PrintState {
+    items: Vec<PrintItem>
+    /// The handles of the instruction, with the changes that printing makes.
+    handles: Vec<Handle>
+    /// Whether a constructor may still change the space of a handle.
+    adjustable: Vec<bool>
+}
+
+@derive(Copy)
+priv enum PrintItem {
+    Text { name: u32 }
+    Handle { node: u32 }
+}
+
+/// Appends the instruction as text, as in "MOV EAX,0x1". An empty instruction has no text.
+pub fn Processor.write_text(p: Processor, mut i: Instruction, mut out: std.bytes.Bytes) {
+    if !owns(p, i) { return }
+    let work = MOST_WORK
+    let resolved = (try resolve_handles(p.d, mut i, mut work)).is_ok()
+    let shown = display_node(p.d, i)
+    let node = i.nodes[shown]
+    let constructor = p.d.constructors[node.constructor]
+    let start = out.len()
+    let named = resolved && (try print_range(p.d, i, node, mnemonic_of(constructor), mut out, mut work)).is_ok()
+    if !named {
+        out.truncate(start)
+        out.push_str("UNKNOWN")
+    }
+
+    let state = std.mem.replace(mut i.printed, new_print_state())
+    state.handles.clear()
+    state.adjustable.clear()
+    if resolved {
+        state.handles.append_copy(i.handles)
+        for _ in 0..i.handles.len() { state.adjustable.push(true) }
+    }
+    let separator = first_separator(p.d, constructor)
+    let end = constructor.prints.first + constructor.prints.count
+    let operand = if constructor.mnemonic_end == NONE { end } else { constructor.prints.first + constructor.mnemonic_end + 1 }
+    // The space belongs to the text after the mnemonic, so it only appears when there is any.
+    let after_mnemonic = out.len()
+    out.push_byte(' ')
+    let has_operand = false
+    let before = write_separator(p.d, constructor, 0, separator, mut out, mut work)
+    let count: u32 = 0
+    while operand < end {
+        if p.d.prints[operand] is .Operand { index } {
+            has_operand = true
+            state.items.clear()
+            // What was collected before a failure is still shown.
+            let _ = (try collect_operand(p.d, i, node, index, mut state, mut work)).is_ok()
+            for item in state.items { write_item(p, state.handles, item, mut out, mut work) }
+            count += 1
+            let _ = write_separator(p.d, constructor, count, separator, mut out, mut work)
+        }
+        operand += 1
+    }
+    if !before && !has_operand { out.truncate(after_mnemonic) }
+    i.printed = move state
+}
+
+priv fn new_print_state() -> PrintState { PrintState { items: [], handles: [], adjustable: [] } }
+
+/// The node whose constructor has the mnemonic. The ones around it only pass its text on.
+priv fn display_node(d: Definition, i: Instruction) -> u32 {
+    let at: u32 = 0
+    loop {
+        let node = i.nodes[at]
+        let alias = d.constructors[node.constructor].alias
+        if alias == NONE { return at }
+        at = node.first_child + alias
+    }
+}
+
+/// The prints up to the first space.
+priv fn mnemonic_of(constructor: Constructor) -> Range {
+    let count = constructor.prints.count
+    Range { first: constructor.prints.first, count: std.num.min(count, constructor.mnemonic_end) }
+}
+
+/// The print after the space that ends the mnemonic, where separators start.
+priv fn first_separator(d: Definition, constructor: Constructor) -> u32 {
+    let end = constructor.prints.first + constructor.prints.count
+    for at in constructor.prints.first..end {
+        if d.prints[at] is .Text { name } && d.names[name].starts_with(" ") { return at + 1 }
+    }
+    end
+}
+
+/// Appends the text between two operands, without the spaces after commas. It returns whether there was any.
+priv fn write_separator(d: Definition, constructor: Constructor, index: u32, first: u32, mut out: std.bytes.Bytes, mut work: u64) -> bool {
+    if index > constructor.operands.count { return false }
+    let seen: u32 = 0
+    let after_comma = false
+    let start = out.len()
+    for at in first..constructor.prints.first + constructor.prints.count {
+        if !can_print(d, d.prints[at], mut work) { break }
+        match d.prints[at] {
+            .Operand => {
+                if seen == index { break }
+                seen += 1
+            },
+            .Text { name } => {
+                if seen == index {
+                    let text: view str = d.names[name]
+                    for position in 0..text.len() {
+                        let c = text.byte(position)
+                        let is_space = c == ' ' || (c >= '\t' && c <= '\r')
+                        if after_comma && is_space { continue }
+                        out.push_byte(c)
+                        after_comma = c == ','
+                    }
+                }
+            },
+        }
+    }
+    out.len() > start
+}
+
+/// Takes the steps for a print, which are as many as it has bytes.
+priv fn can_print(d: Definition, print: Print, mut work: u64) -> bool {
+    let bytes: u64 = if print is .Text { name } { d.names[name].len() } else { 0 }
+    (try spend_many(mut work, 1 + bytes)).is_ok()
+}
+
+/// Appends some prints of a constructor the plain way, which mnemonics use.
+priv fn print_range(
+    d: Definition, i: Instruction, node: Node, prints: Range, mut out: std.bytes.Bytes, mut work: u64
+) fails { Refusal } {
+    for at in prints.first..prints.first + prints.count {
+        if !can_print(d, d.prints[at], mut work) { fail .TooComplex }
+        match d.prints[at] {
+            .Text { name } => out.push_str(d.names[name]),
+            .Operand { index } => {
+                let child = i.nodes[node.first_child + index]
+                if child.constructor == NONE {
+                    let start = out.len()
+                    print_operand(d, i, d.operands[child.operand].meaning, node.first_child + index, mut out, mut work)?
+                    spend_many(mut work, out.len() - start)?
+                } else {
+                    print_range(d, i, child, d.constructors[child.constructor].prints, mut out, mut work)?
+                }
+            },
+        }
+    }
+}
+
+priv fn print_operand(d: Definition, i: Instruction, meaning: Meaning, at: u32, mut out: std.bytes.Bytes, mut work: u64) fails { Refusal } {
+    match meaning {
+        .Named { formula, entries } => {
+            let label = d.labels[entry_at(d, i, formula, entries, at, mut work)?]
+            if label == NONE { fail .Unknown }
+            out.push_str(d.names[label])
+        },
+        .Selected { formula, entries } => {
+            let place = d.choices[entry_at(d, i, formula, entries, at, mut work)?]
+            if place == NONE { fail .Unknown }
+            out.push_str(d.places[place].name)
+        },
+        .Fixed { place } => out.push_str(d.places[place].name),
+        .Epsilon => out.push_byte('0'),
+        .Start | .Next | .Next2 => write_hex(i.handles[at].offset, mut out),
+        _ => write_signed(i.handles[at].offset.to_i64(), mut out),
+    }
+}
+
+priv fn write_hex(value: u64, mut out: std.bytes.Bytes) {
+    out.push_str("0x")
+    out.push_hex(value, 1, .Lower)
+}
+
+priv fn write_signed(value: i64, mut out: std.bytes.Bytes) {
+    if value < 0 {
+        out.push_byte('-')
+        write_hex(value.wrapping_neg().to_u64(), mut out)
+    } else {
+        write_hex(value.to_u64(), mut out)
+    }
+}
+
+priv fn collect_operand(
+    d: Definition, i: Instruction, node: Node, index: u32, mut state: PrintState, mut work: u64
+) fails { Refusal } {
+    let at = node.first_child + index
+    let child = i.nodes[at]
+    if at >= state.handles.len() { fail .Unknown }
+    if child.constructor != NONE { return collect_constructor(d, i, child, mut state, mut work)? }
+    match d.operands[child.operand].meaning {
+        .Named { formula, entries } => {
+            let label = d.labels[entry_at(d, i, formula, entries, at, mut work)?]
+            if label == NONE { fail .Unknown }
+            if !d.names[label].is_empty() { state.items.push(.Text { name: label }) }
+        },
+        .Computed => {
+            if state.handles[at].pointer_size == 0 { state.handles[at].pointer_size = child.length }
+            state.items.push(.Handle { node: at })
+        },
+        _ => state.items.push(.Handle { node: at }),
+    }
+}
+
+priv fn collect_constructor(
+    d: Definition, i: Instruction, node: Node, mut state: PrintState, mut work: u64
+) fails { Refusal } {
+    let constructor = d.constructors[node.constructor]
+    let operands_shown: u32 = 0
+    // The only value that the first operand printed, and that operand.
+    let only: Option<(u32, u32)> = .None
+    spend_many(mut work, 1 + constructor.prints.count.to_u64())?
+    for at in constructor.prints.first..constructor.prints.first + constructor.prints.count {
+        match d.prints[at] {
+            .Text { name } => if !d.names[name].is_empty() { state.items.push(.Text { name }) },
+            .Operand { index } => {
+                let before = state.items.len()
+                collect_operand(d, i, node, index, mut state, mut work)?
+                if state.items.len() == before { continue }
+                operands_shown += 1
+                if operands_shown == 1 { only = single_handle(state.items, before, index) }
+            },
+        }
+    }
+    if operands_shown == 1 && only is .Some(found) && state.adjustable[found.0] && constructor.template != NONE {
+        let result = d.templates[constructor.template].result
+        if result != NONE { adjust_handle(d, i, node, d.exports[result], found.0, found.1, mut state, mut work)? }
+    }
+}
+
+/// The handle among the items from `first` on, if there is exactly one.
+priv fn single_handle(items: Vec<PrintItem>, first: u64, operand: u32) -> Option<(u32, u32)> {
+    let found: Option<(u32, u32)> = .None
+    for at in first..items.len() {
+        if items[at] is .Handle { node } {
+            if found.is_some() { return .None }
+            found = .Some((node, operand))
+        }
+    }
+    found
+}
+
+/// A constructor that turns a constant into an address makes the constant print as that address.
+priv fn adjust_handle(
+    d: Definition, i: Instruction, node: Node, export: HandleTemplate, at: u32, operand: u32, mut state: PrintState, mut work: u64,
+) fails { Refusal } {
+    let handle = state.handles[at]
+    if handle.space == NONE { fail .Unknown }
+    let to_temporary = export.space is .Space(id) && d.spaces[id.index].kind is .Unique
+    if !(d.spaces[handle.space].kind is .Constant) || to_temporary || operand_in(export.pointer_offset) != operand {
+        state.adjustable[at] = false
+        return
+    }
+    let space = space_of_part(d, i, export.space, node)?
+    state.handles[at].space = space
+    state.handles[at].offset = handle.offset.wrapping_mul(d.spaces[space].word_size.to_u64())
+    state.handles[at].size = value_of_part(d, i, export.size, node, here_of(d, i), mut work)?.to_u32()
+}
+
+priv fn write_item(p: Processor, handles: Vec<Handle>, item: PrintItem, mut out: std.bytes.Bytes, mut work: u64) {
+    match item {
+        .Text { name } => if can_print(p.d, .Text { name }, mut work) { out.push_str(p.d.names[name]) },
+        .Handle { node } => {
+            if work == 0 { return }
+            let start = out.len()
+            write_handle(p, handles[node], mut out)
+            work -= std.num.min(work, out.len() - start)
+        },
+    }
+}
+
+priv fn write_handle(p: Processor, handle: Handle, mut out: std.bytes.Bytes) {
+    if handle.space == NONE { return }
+    let space: view gutted.pcode.Space = p.d.spaces[handle.space]
+    match space.kind {
+        .Register => write_register(p, handle.space, handle.offset, handle.size, mut out),
+        .Constant => {
+            let size = if handle.size != 0 { handle.size } else { handle.pointer_size }
+            write_constant(handle.offset, if size != 0 { size } else { code_space(p.d).pointer_size }, mut out)
+        },
+        .Memory => {
+            if handle.pointer_space != NONE {
+                if p.d.spaces[handle.pointer_space].kind is .Register {
+                    write_register(p, handle.pointer_space, handle.offset, handle.pointer_size, mut out)
+                }
+                return
+            }
+            let offset = space.wrap(handle.offset)
+            if p.has_registers[handle.space] {
+                let at = find_register(p.registers, handle.space, offset, handle.size)
+                if at != NONE { return out.push_str(p.registers.registers[at].name) }
+            }
+            out.push_str("0x")
+            space.write_address(offset, mut out)
+        },
+        .Unique => {},
+    }
+}
+
+/// Appends a constant of `size` bytes. A negative one prints with a sign.
+priv fn write_constant(value: u64, size: u32, mut out: std.bytes.Bytes) {
+    let unused: u32 = if size >= 8 { 0 } else { 64 - 8 * size }
+    if value.to_i64() < 0 {
+        write_signed((value << unused).to_i64() >> unused.to_i64(), mut out)
+    } else {
+        write_hex(value << unused >> unused, mut out)
+    }
+}
+
+priv fn write_register(p: Processor, space: u32, offset: u64, size: u32, mut out: std.bytes.Bytes) {
+    let at = find_register(p.registers, space, offset, size)
+    if at != NONE { return out.push_str(p.registers.registers[at].name) }
+    out.push_str("<BAD_register_")
+    out.push_i64(offset.to_i64())
+    out.push_byte(':')
+    out.push_u64(size.to_u64())
+    out.push_byte('>')
+}

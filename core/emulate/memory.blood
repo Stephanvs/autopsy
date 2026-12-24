@@ -1,0 +1,378 @@
+namespace gutted.emulate
+
+priv const PAGE_BITS: u64 = 12
+priv const PAGE_SIZE: u64 = 0x1000
+priv const LOW: u64 = 0xFFF
+/// Words of a mask with one bit for each byte of a page.
+priv const MASK_WORDS: u64 = 64
+/// The memory that a page takes with its masks.
+priv const PAGE_COST: u64 = 0x1000 + 2 * 512
+/// Keys have the space above the number of the page, which leaves room for this many spaces.
+priv const SPACE_SHIFT: u64 = 52
+priv const MOST_SPACES: u64 = 0xFFF
+
+/// Slots for the pages that the program used last, by the lowest bits of the page number.
+priv const RECENT: u64 = 256
+priv const NO_KEY: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// Marks the absence of an index into a table.
+priv const NOWHERE: u32 = 0xFFFF_FFFF
+
+/// Why memory does not answer.
+@derive(Copy, Eq, Show)
+priv enum Fault {
+    /// A byte has no value.
+    Unset
+    /// The state would need more memory than its limit.
+    Full
+}
+
+@derive(Copy)
+priv struct Page {
+    key: u64
+    has_code: bool
+    /// Grows whenever a byte changes that an instruction was decoded from.
+    code_version: u32
+    /// The checkpoint number when the page was saved last.
+    saved_at: u64
+}
+
+/// A page as it was at a checkpoint. `None` in `contents` means that it did not exist.
+@derive(Copy)
+priv struct SavedPage { key: u64, contents: Option<u64> }
+
+@derive(Copy, Eq, Show)
+pub enum Access { Read, Write }
+
+/// The bytes of all address spaces outside the registers, in pages that exist once something writes to them.
+priv struct Memory {
+    big_endian: bool
+    /// Bytes in each space, or 0 when all 64 bits of an offset are in use.
+    extents: Vec<u64>
+    bytes: Vec<u8>
+    known: Vec<u64>
+    code: Vec<u64>
+    pages: Vec<Page>
+    unused: Vec<u32>
+    /// The key and the index of each page, sorted. An attacker chooses the addresses, and unlike a hash
+    /// table this has no bad case.
+    order: Vec<(u64, u32)>
+    readable_keys: Vec<u64>
+    readable: Vec<u32>
+    writable_keys: Vec<u64>
+    writable: Vec<u32>
+    /// Bytes that pages and saved pages may take.
+    limit: u64
+    /// The number of the last checkpoint, or 0 when there is none to go back to.
+    checkpoint: u64
+    saved: Vec<SavedPage>
+    saved_bytes: Vec<u8>
+    saved_known: Vec<u64>
+}
+
+priv fn new_memory(spaces: [gutted.pcode.Space], big_endian: bool, limit: u64) -> Memory {
+    Memory {
+        big_endian, extents: [space.extent for space in spaces]
+        bytes: [], known: [], code: [], pages: [], unused: [], order: []
+        readable_keys: Vec.filled(RECENT, NO_KEY), readable: Vec.filled(RECENT, 0)
+        writable_keys: Vec.filled(RECENT, NO_KEY), writable: Vec.filled(RECENT, 0)
+        limit, checkpoint: 0, saved: [], saved_bytes: [], saved_known: []
+    }
+}
+
+@inline
+priv fn key_of(space: u32, offset: u64) -> u64 { space.to_u64() << SPACE_SHIFT | offset >> PAGE_BITS }
+
+@inline
+priv fn slot_of(key: u64) -> u64 { (key ^ key >> SPACE_SHIFT) & (RECENT - 1) }
+
+/// Makes the next access to every page look at its state again.
+priv fn forget_recent(mut m: Memory) {
+    for at in 0..RECENT {
+        m.readable_keys[at] = NO_KEY
+        m.writable_keys[at] = NO_KEY
+    }
+}
+
+priv fn Memory.forget_page(mut m: Memory, key: u64) {
+    let slot = slot_of(key)
+    if m.readable_keys[slot] == key { m.readable_keys[slot] = NO_KEY }
+    if m.writable_keys[slot] == key { m.writable_keys[slot] = NO_KEY }
+}
+
+priv fn Memory.find(m: Memory, key: u64) -> u32 {
+    let at = m.order.view_of().partition_point { entry => entry.0 < key }
+    if at < m.order.len() && m.order[at].0 == key { m.order[at].1 } else { NOWHERE }
+}
+
+priv fn Memory.used(m: Memory) -> u64 {
+    m.order.len() * PAGE_COST + m.saved_bytes.len() + 8 * m.saved_known.len()
+}
+
+/// `offset` in a space, the way that addresses wrap at its end.
+@inline
+priv fn wrap_offset(m: Memory, space: u32, offset: u64) -> u64 {
+    let extent = m.extents[space]
+    if extent == 0 || offset < extent { offset } else { offset % extent }
+}
+
+/// The last page of a space can end early, so accesses to it must not go by the page alone.
+priv fn Memory.is_whole(m: Memory, key: u64) -> bool {
+    let extent = m.extents[key >> SPACE_SHIFT]
+    let number = key & ((1u64 << SPACE_SHIFT) - 1)
+    extent == 0 || (number + 1) << PAGE_BITS <= extent
+}
+
+/// Finds a page or makes an empty one, and saves its contents if a checkpoint needs them.
+priv fn Memory.prepare_write(mut m: Memory, key: u64) -> u32 fails { Fault } {
+    let page = m.find(key)
+    if page == NOWHERE {
+        if m.used() + PAGE_COST > m.limit { fail .Full }
+        page = m.add_page(key)
+        if m.checkpoint > 0 { m.saved.push(SavedPage { key, contents: .None }) }
+    } else if m.checkpoint > 0 && m.pages[page].saved_at != m.checkpoint {
+        if m.used() + PAGE_COST > m.limit { fail .Full }
+        m.saved.push(SavedPage { key, contents: .Some(m.saved_bytes.len() / PAGE_SIZE) })
+        let first = page.to_u64() * PAGE_SIZE
+        m.saved_bytes.push_bytes(m.bytes.view_of()[first..first + PAGE_SIZE])
+        let word = page.to_u64() * MASK_WORDS
+        for at in word..word + MASK_WORDS { m.saved_known.push(m.known[at]) }
+    }
+    m.pages[page].saved_at = m.checkpoint
+    page
+}
+
+priv fn Memory.add_page(mut m: Memory, key: u64) -> u32 {
+    let page = if (try m.unused.pop()).ok() is .Some(old) {
+        old
+    } else {
+        m.bytes.resize_u8(m.bytes.len() + PAGE_SIZE, 0)
+        for _ in 0..MASK_WORDS {
+            m.known.push(0)
+            m.code.push(0)
+        }
+        m.pages.push(Page { key, has_code: false, code_version: 0, saved_at: 0 })
+        (m.pages.len() - 1).to_u32()
+    }
+    m.pages[page].key = key
+    let at = m.order.view_of().partition_point { entry => entry.0 < key }
+    m.order.insert(at, (key, page)) catch { NotFound {} => m.order.push((key, page)) }
+    page
+}
+
+/// Remembers where the page is for the accesses that need no other check.
+priv fn Memory.remember(mut m: Memory, key: u64, page: u32, access: Access) {
+    if !m.is_whole(key) { return }
+    let slot = slot_of(key)
+    match access {
+        .Read => {
+            m.readable_keys[slot] = key
+            m.readable[slot] = page
+        },
+        .Write => if !m.pages[page].has_code {
+            m.writable_keys[slot] = key
+            m.writable[slot] = page
+        },
+    }
+}
+
+/// The bits of a mask word for `size` bytes at the start of it.
+@inline
+priv fn byte_bits(size: u32) -> u64 { (1u64 << size) - 1 }
+
+/// Up to eight bytes as a number in the order of the processor. `offset` is inside the space.
+@inline
+priv fn load_memory(mut m: Memory, space: u32, offset: u64, size: u32) -> u64 fails { Fault } {
+    let key = key_of(space, offset)
+    let slot = slot_of(key)
+    let low = offset & LOW
+    let bits = low & 63
+    // The bytes are in one page if one word of the mask covers them.
+    if m.readable_keys[slot] != key || bits + size.to_u64() > 64 { return m.load_slowly(space, offset, size)? }
+    let page = m.readable[slot].to_u64()
+    let wanted = byte_bits(size)
+    if m.known[page * MASK_WORDS + low / 64] >> bits & wanted != wanted { return m.load_slowly(space, offset, size)? }
+    let value = load_number(m.bytes, page << PAGE_BITS | low, size)
+    if m.big_endian { value.swap_bytes() >> (64 - 8 * size) } else { value }
+}
+
+@cold
+priv fn Memory.load_slowly(mut m: Memory, space: u32, offset: u64, size: u32) -> u64 fails { Fault } {
+    let value: u64 = 0
+    for at in 0..size {
+        let byte = m.byte(space, wrap_offset(m, space, offset.wrapping_add(at.to_u64())))?.to_u64()
+        value = if m.big_endian { value << 8 | byte } else { value | byte << (8 * at) }
+    }
+    let key = key_of(space, offset)
+    m.remember(key, m.find(key), .Read)
+    value
+}
+
+@inline
+priv fn store_memory(mut m: Memory, space: u32, offset: u64, size: u32, value: u64) fails { Fault } {
+    let key = key_of(space, offset)
+    let slot = slot_of(key)
+    let low = offset & LOW
+    let bits = low & 63
+    if m.writable_keys[slot] != key || bits + size.to_u64() > 64 { return m.store_slowly(space, offset, size, value)? }
+    let page = m.writable[slot].to_u64()
+    let word = page * MASK_WORDS + low / 64
+    m.known[word] = m.known[word] | byte_bits(size) << bits
+    let ordered = if m.big_endian { value.swap_bytes() >> (64 - 8 * size) } else { value }
+    store_number(mut m.bytes, page << PAGE_BITS | low, size, ordered)
+}
+
+@cold
+priv fn Memory.store_slowly(mut m: Memory, space: u32, offset: u64, size: u32, value: u64) fails { Fault } {
+    let bytes: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    for at in 0..size {
+        let from = if m.big_endian { size - 1 - at } else { at }
+        bytes[at] = (value >> (8 * from)).to_u8()
+    }
+    write_memory(mut m, space, offset, bytes[0..size.to_u64()])?
+    let key = key_of(space, offset)
+    m.remember(key, m.find(key), .Write)
+}
+
+/// One byte. `offset` is inside the space.
+priv fn Memory.byte(m: Memory, space: u32, offset: u64) -> u8 fails { Fault } {
+    let page = m.find(key_of(space, offset))
+    let low = offset & LOW
+    if page == NOWHERE || m.known[page.to_u64() * MASK_WORDS + low / 64] >> (low % 64) & 1 == 0 { fail .Unset }
+    m.bytes[page.to_u64() << PAGE_BITS | low]
+}
+
+/// Writes bytes in the order of their addresses. Nothing changes when there is no room for all of them.
+priv fn write_memory(mut m: Memory, space: u32, offset: u64, bytes: [u8]) fails { Fault } {
+    let done: u64 = 0
+    while done < bytes.len() {
+        let part = m.part_at(space, offset, done, bytes.len())
+        let _ = m.prepare_write(key_of(space, part.0))?
+        done += part.1
+    }
+    done = 0
+    while done < bytes.len() {
+        let (at, count) = m.part_at(space, offset, done, bytes.len())
+        let page = m.find(key_of(space, at))
+        m.replace_bytes(page, at & LOW, bytes[done..done + count])
+        done += count
+    }
+}
+
+/// Where the byte number `done` of an access is, and how many bytes follow it in the same page.
+priv fn Memory.part_at(m: Memory, space: u32, offset: u64, done: u64, length: u64) -> (u64, u64) {
+    let at = wrap_offset(m, space, offset.wrapping_add(done))
+    let count = std.num.min(length - done, PAGE_SIZE - (at & LOW))
+    let extent = m.extents[space]
+    (at, if extent == 0 { count } else { std.num.min(count, extent - at) })
+}
+
+priv fn Memory.replace_bytes(mut m: Memory, page: u32, low: u64, bytes: [u8]) {
+    let first = page.to_u64() << PAGE_BITS | low
+    let _ = std.slice.copy_bytes(mut m.bytes.items.slice_mut(first, first + bytes.len()), bytes)
+    set_bits(mut m.known, page.to_u64() * MASK_WORDS, low, bytes.len())
+    if m.pages[page].has_code && has_bits(m.code, page.to_u64() * MASK_WORDS, low, bytes.len()) { m.drop_code(page) }
+}
+
+/// Makes every instruction that came from this page invalid.
+priv fn Memory.drop_code(mut m: Memory, page: u32) {
+    let words = page.to_u64() * MASK_WORDS
+    for at in words..words + MASK_WORDS { m.code[at] = 0 }
+    m.pages[page].has_code = false
+    m.pages[page].code_version = m.pages[page].code_version.wrapping_add(1)
+}
+
+/// Takes the value of bytes away.
+priv fn unset_memory(mut m: Memory, space: u32, offset: u64, length: u64) fails { Fault } {
+    let done: u64 = 0
+    while done < length {
+        let (at, count) = m.part_at(space, offset, done, length)
+        let key = key_of(space, at)
+        if m.find(key) != NOWHERE {
+            let page = m.prepare_write(key)?
+            clear_bits(mut m.known, page.to_u64() * MASK_WORDS, at & LOW, count)
+            m.drop_code(page)
+        }
+        done += count
+    }
+}
+
+/// Appends up to `most` bytes from `offset` on, and stops before the first one without a value.
+priv fn copy_known(m: Memory, space: u32, offset: u64, most: u64, mut out: Vec<u8>) {
+    let end = out.len() + most
+    let at = offset
+    while out.len() < end {
+        let key = key_of(space, at)
+        let page = m.find(key)
+        if page == NOWHERE { return }
+        let low = at & LOW
+        let extent = m.extents[space]
+        let room = if extent == 0 { PAGE_SIZE - low } else { std.num.min(PAGE_SIZE - low, extent - at) }
+        let count = std.num.min(end - out.len(), room)
+        let known = run_of_bits(m.known, page.to_u64() * MASK_WORDS, low, count)
+        let first = page.to_u64() << PAGE_BITS | low
+        out.push_bytes(m.bytes.view_of()[first..first + known])
+        if known < count { return }
+        at = wrap_offset(m, space, at.wrapping_add(count))
+    }
+}
+
+/// Notes that an instruction depends on these bytes, and returns the pages with the first and the last of them.
+priv fn mark_code(mut m: Memory, space: u32, offset: u64, length: u64) -> (u32, u32) {
+    let first = NOWHERE
+    let last = NOWHERE
+    let done: u64 = 0
+    while done < length {
+        let (at, count) = m.part_at(space, offset, done, length)
+        let key = key_of(space, at)
+        let page = m.find(key)
+        if page != NOWHERE {
+            set_bits(mut m.code, page.to_u64() * MASK_WORDS, at & LOW, count)
+            m.pages[page].has_code = true
+            m.forget_page(key)
+            if first == NOWHERE { first = page }
+            last = page
+        }
+        done += count
+    }
+    (first, last)
+}
+
+/// Starts a checkpoint. Pages are copied when something writes to them.
+priv fn start_saving(mut m: Memory, number: u64) {
+    m.checkpoint = number
+    forget_recent(mut m)
+}
+
+/// Undoes the changes since `count` pages were saved.
+priv fn undo_pages(mut m: Memory, count: u64, number: u64) {
+    while m.saved.len() > count {
+        let entry = m.saved[m.saved.len() - 1]
+        m.saved.truncate(m.saved.len() - 1)
+        let page = m.find(entry.key)
+        m.drop_code(page)
+        let first = page.to_u64() * PAGE_SIZE
+        let word = page.to_u64() * MASK_WORDS
+        match entry.contents {
+            .Some(copy) => {
+                let _ = std.slice.copy_bytes(mut m.bytes.items.slice_mut(first, first + PAGE_SIZE), m.saved_bytes.view_of()[copy * PAGE_SIZE..(copy + 1) * PAGE_SIZE])
+                for at in 0..MASK_WORDS { m.known[word + at] = m.saved_known[copy * MASK_WORDS + at] }
+                m.saved_bytes.truncate(copy * PAGE_SIZE)
+                m.saved_known.truncate(copy * MASK_WORDS)
+            },
+            .None => m.remove_page(entry.key, page),
+        }
+    }
+    start_saving(mut m, number)
+}
+
+priv fn Memory.remove_page(mut m: Memory, key: u64, page: u32) {
+    let word = page.to_u64() * MASK_WORDS
+    for at in word..word + MASK_WORDS { m.known[at] = 0 }
+    let first = page.to_u64() * PAGE_SIZE
+    for at in first..first + PAGE_SIZE { m.bytes[at] = 0 }
+    m.pages[page].saved_at = 0
+    m.unused.push(page)
+    let at = m.order.view_of().partition_point { entry => entry.0 < key }
+    let _ = m.order.try_remove(at)
+}
