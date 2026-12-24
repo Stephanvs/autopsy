@@ -18,6 +18,10 @@ priv fn source_expression(op: gutted.pcode.Opcode, args: [str], sizes: [u32], si
     let a = if args.len() > 0 { args[0].clone() } else { "0" }
     let b = if args.len() > 1 { args[1].clone() } else { "0" }
     let input_size = if sizes.len() > 0 { sizes[0] } else { size }
+    if !(size == 1 || size == 2 || size == 4 || size == 8 || size == 16) ||
+        (!(input_size == 1 || input_size == 2 || input_size == 4 || input_size == 8 || input_size == 16) && op is .IntSignExtend | .IntSignedLess | .IntSignedLessEqual) {
+        return expression(op, args, sizes, size)?
+    }
     let cast = scalar_type(size)
     let value = match op {
         .Copy | .Cast | .IntZeroExtend => "($cast)($a)",
@@ -41,12 +45,22 @@ priv fn source_expression(op: gutted.pcode.Opcode, args: [str], sizes: [u32], si
     value
 }
 
-priv struct Printer { cache: Vec<str>, text: gutted.model.Text, spent: u64 = 0 }
+priv struct Printer {
+    cache: Vec<str>
+    names: Vec<str>
+    aliases: Vec<Option<str>>
+    conditions: Vec<str>
+    text: gutted.model.Text
+    spent: u64 = 0
+    indent: u64 = 1
+}
 
 priv fn add_linked(mut p: Printer, values: gutted.ir.Values, origin: gutted.ir.OriginId, text: str, about: Option<gutted.model.Slot>) fails { gutted.ir.Failure } {
     if p.text.text.len() > 1_048_576 - std.num.min(text.len(), 1_048_576) { fail .Limit }
     let from = p.text.text.len()
-    p.text.plain(text)
+    let pad = "    ".repeat(p.indent)
+    let part = text.strip_prefix("    ") ?? text
+    p.text.plain("$pad$part")
     for address in values.origins.addresses(origin) {
         if p.text.spans.len() >= 262_144 { fail .Limit }
         p.text.spans.push(.{ from, to: p.text.text.len(), ink: .Text, at: .Some(gutted.model.Address.new(address.offset)), about })
@@ -60,10 +74,13 @@ priv fn render_value(mut p: Printer, f: gutted.ir.Function, plan: Plan, id: gutt
     let node = plan.values.nodes[id.index]
     let result = match node.kind {
         .Constant(n) => if n <= 0x7FFF_FFFF { "$n" } else { "UINT64_C($n)" },
-        .Input(variable) => variable_name(f, variable.index),
+        .Input(variable) => p.names[variable.index].clone(),
         .Parameter(_) => fail gutted.ir.Failure.Malformed,
         .Pinned => "t${id.index}",
         .Extract { source, byte } => {
+            if byte == 0 && plan.values.nodes[source.index].kind is .Input(v) && p.aliases[v.index] is .Some(name) {
+                return "(${scalar_type(node.size)})$name"
+            }
             let a = render_value(mut p, f, plan, source, depth + 1)?
             if byte == 0 { "(${scalar_type(node.size)})($a)" } else { "(${scalar_type(node.size)})($a >> ${byte * 8})" }
         },
@@ -129,23 +146,57 @@ priv fn emit_block(mut p: Printer, f: gutted.ir.Function, plan: Plan, bi: u64, l
     let changed: Vec<u64> = []
     for i in 0..live_out.len() {
         if !live_out[i] || b.inputs[i] == b.outputs[i] { continue }
-        let value = b.outputs[i]
-        let a = render_value(mut p, f, plan, value, 0)?
-        if a == variable_name(f, i) { continue }
-        add_linked(mut p, plan.values, plan.values.nodes[value.index].origin, "    ${scalar_type(f.storage[i].size)} next_${bi}_$i = $a;\n", .None)?
         changed.push(i)
     }
     if b.exit is .If { condition, .. } {
         let a = render_value(mut p, f, plan, condition, 0)?
-        add_linked(mut p, plan.values, plan.values.nodes[condition.index].origin, "    int condition_$bi = $a;\n", .None)?
+        let dependencies = input_dependencies(plan, condition)
+        let conflict = false
+        for i in changed { if dependencies.contains(i) { conflict = true } }
+        if conflict {
+            add_linked(mut p, plan.values, plan.values.nodes[condition.index].origin, "    int condition_$bi = $a;\n", .None)?
+            p.conditions[bi] = "condition_$bi"
+        } else { p.conditions[bi] = a }
     }
-    for i in changed {
+    let pending = changed
+    while !pending.is_empty() {
+        let ready: Option<u64> = .None
+        for candidate in pending {
+            let needed = false
+            for other in pending { if other != candidate && input_dependencies(plan, b.outputs[other]).contains(candidate) { needed = true } }
+            if !needed { ready = .Some(candidate); break }
+        }
+        let .Some(i) = ready else { break }
         let value = b.outputs[i]
+        let a = render_value(mut p, f, plan, value, 0)?
         let origins = plan.values.origins.addresses(plan.values.nodes[value.index].origin)
         let at = if origins.is_empty() { gutted.model.Address.new(f.entry) } else { gutted.model.Address.new(origins[0].offset) }
         add_linked(mut p, plan.values, plan.values.nodes[value.index].origin,
-            "    ${variable_name(f, i)} = next_${bi}_$i;\n", .Some(local_slot(f, i, at)))?
+            "    ${variable_name(f, i)} = $a;\n", .Some(local_slot(f, i, at)))?
+        let position = pending.find_index({ n => n == i }) ?? fail gutted.ir.Failure.Malformed
+        let _ = pending.swap_remove(position) catch { NotFound => fail gutted.ir.Failure.Malformed }
     }
+    for i in pending {
+        let value = b.outputs[i]
+        let a = render_value(mut p, f, plan, value, 0)?
+        add_linked(mut p, plan.values, plan.values.nodes[value.index].origin, "    ${scalar_type(f.storage[i].size)} next_${bi}_$i = $a;\n", .None)?
+    }
+    for i in pending {
+        let value = b.outputs[i]
+        add_linked(mut p, plan.values, plan.values.nodes[value.index].origin, "    ${variable_name(f, i)} = next_${bi}_$i;\n", .None)?
+    }
+}
+
+priv fn input_dependencies(plan: Plan, root: gutted.ir.ValueId) -> Set<u64> {
+    let pending: Vec<gutted.ir.ValueId> = [root]
+    let seen: Set<gutted.ir.ValueId> = []
+    let result: Set<u64> = []
+    while (try pending.pop()).ok() is .Some(id) {
+        if !seen.insert(id) { continue }
+        if plan.values.nodes[id.index].kind is .Input(v) { let _ = result.insert(v.index) }
+        for child in plan.values.inputs(id) { pending.push(child) }
+    }
+    result
 }
 
 priv fn emit_header(mut p: Printer, f: gutted.ir.Function, plan: Plan, abi: Abi, own: Callable, calls: [Callable], live: [Vec<bool>]) fails { gutted.ir.Failure } {
@@ -153,10 +204,25 @@ priv fn emit_header(mut p: Printer, f: gutted.ir.Function, plan: Plan, abi: Abi,
     p.text.plain("${declaration(own)?}\n{\n")
     let visible = Vec.filled(f.storage.len(), false)
     for row in live { for i in 0..row.len() { visible[i] = visible[i] || row[i] } }
+    for at in 0..std.num.min(own.prototype.parameters.len(), abi.arguments.len()) {
+        let variable = abi_place(f, abi.arguments[at])?.variable.index
+        let assigned = false
+        for op in f.operations {
+            if op.output is .Some(to) && to.variable.index == variable { assigned = true }
+            if op.opcode is .Call && abi_place(f, abi.result)?.variable.index == variable { assigned = true }
+        }
+        if !assigned {
+            let param = own.prototype.parameters[at]
+            p.aliases[variable] = .Some(param.name.clone())
+            p.names[variable] = "(${scalar_type(f.storage[variable].size)})(uintptr_t)${param.name}"
+            visible[variable] = false
+        }
+    }
     let sp = abi_place(f, abi.stack_pointer)?
-    if visible[sp.variable.index] { p.text.plain("    unsigned char frame[16384] = {0};\n") }
+    if visible[sp.variable.index] { p.text.plain("    _Alignas(16) unsigned char frame[16400] = {0};\n") }
     for i in 0..f.storage.len() { if visible[i] { p.text.plain("    ${scalar_type(f.storage[i].size)} ${variable_name(f, i)} = 0;\n") } }
-    if visible[sp.variable.index] { p.text.plain("    ${variable_name(f, sp.variable.index)} = (uintptr_t)(frame + 8192);\n") }
+    let stack_start: u64 = if abi.link.is_none() { 8200 } else { 8192 }
+    if visible[sp.variable.index] { p.text.plain("    ${variable_name(f, sp.variable.index)} = (uintptr_t)(frame + $stack_start);\n") }
     for at in 0..own.prototype.parameters.len() {
         if at >= abi.arguments.len() { fail .Malformed }
         let param = own.prototype.parameters[at]
@@ -166,28 +232,66 @@ priv fn emit_header(mut p: Printer, f: gutted.ir.Function, plan: Plan, abi: Abi,
 }
 
 /// Cleans a function through frame promotion, block-local values and graph liveness.
-pub fn c_clean(raw: gutted.ir.Function, abi: Abi, own: Callable, calls: [Callable]) -> gutted.model.Text fails { gutted.ir.Failure } {
-    let f = promote_stack(raw, abi, own, calls)?
+pub fn c_clean(raw: gutted.ir.Function, abi: Abi, own: Callable, calls: [Callable], structured: bool = true) -> gutted.model.Text fails { gutted.ir.Failure } {
+    if !raw.check() { fail .Malformed }
+    let compact = compact_flow(lower_tail_calls(raw))
+    let f = promote_stack(compact, abi, own, calls)?
     let plan = lower_values(f, abi, own, calls)?
     let live = live_variables(plan, f.storage.len())?
-    let p = Printer { cache: Vec.filled(plan.values.nodes.len(), ""), text: gutted.model.Text {} }
+    let p = Printer { cache: Vec.filled(plan.values.nodes.len(), ""), conditions: Vec.filled(plan.blocks.len(), ""),
+        names: [variable_name(f, i) for i in 0..f.storage.len()], aliases: Vec.filled(f.storage.len(), .None), text: gutted.model.Text {} }
     emit_header(mut p, f, plan, abi, own, calls, live)?
-    p.text.plain("    goto b0;\n")
-    for bi in 0..plan.blocks.len() {
-        p.text.plain("b$bi:;\n")
-        emit_block(mut p, f, plan, bi, live, own, calls)?
-        let b = plan.blocks[bi]
-        match b.exit {
-            .Jump(to) => p.text.plain("    goto b${to.index};\n"),
-            .If { yes, no, .. } => p.text.plain("    if (condition_$bi) goto b${yes.index};\n    goto b${no.index};\n"),
-            .Return(value) => {
-                if value is .Some(id) {
-                    let a = render_value(mut p, f, plan, id, 0)?
-                    add_linked(mut p, plan.values, plan.values.nodes[id.index].origin, "    return (${c_type(own.prototype.result)?})(uintptr_t)($a);\n", .None)?
-                } else { p.text.plain("    return;\n") }
+    let graph = shape_graph(plan)?
+    let tree = if structured { structure(plan, graph) } else { unstructured_tree(plan, graph) }
+    if !check_tree(plan, tree) {
+        tree = unstructured_tree(plan, graph)
+        if !check_tree(plan, tree) { fail .Malformed }
+    }
+    let targets: Set<u64> = []
+    goto_targets(tree, mut targets)
+    emit_tree(mut p, f, plan, tree, targets, own, calls, live)?
+    p.text.plain("}\n")
+    p.text
+}
+
+priv fn emit_tree(mut p: Printer, f: gutted.ir.Function, plan: Plan, tree: [Statement], targets: Set<u64>, own: Callable, calls: [Callable], live: [Vec<bool>]) fails { gutted.ir.Failure } {
+    for node in tree {
+        let pad = "    ".repeat(p.indent)
+        match node {
+            .Block(bi) => {
+                if targets.contains(bi) { p.text.plain("${pad}b$bi:;\n") }
+                emit_block(mut p, f, plan, bi, live, own, calls)?
+            },
+            .Goto(to) => p.text.plain("${pad}goto b$to;\n"),
+            .Break => p.text.plain("${pad}break;\n"),
+            .Continue => p.text.plain("${pad}continue;\n"),
+            .Forever(body) => {
+                p.text.plain("${pad}for (;;) {\n")
+                p.indent += 1
+                emit_tree(mut p, f, plan, body, targets, own, calls, live)?
+                p.indent -= 1
+                p.text.plain("$pad}\n")
+            },
+            .If { block, positive, yes, no } => {
+                let condition = p.conditions[block]
+                p.text.plain("${pad}if (${if positive { condition.clone() } else { "!($condition)" }}) {\n")
+                p.indent += 1
+                emit_tree(mut p, f, plan, yes, targets, own, calls, live)?
+                p.indent -= 1
+                if !no.is_empty() {
+                    p.text.plain("$pad} else {\n")
+                    p.indent += 1
+                    emit_tree(mut p, f, plan, no, targets, own, calls, live)?
+                    p.indent -= 1
+                }
+                p.text.plain("$pad}\n")
+            },
+            .Return(block) => {
+                if plan.blocks[block].exit is .Return(.Some(value)) {
+                    let a = render_value(mut p, f, plan, value, 0)?
+                    add_linked(mut p, plan.values, plan.values.nodes[value.index].origin, "    return (${c_type(own.prototype.result)?})(uintptr_t)($a);\n", .None)?
+                } else { p.text.plain("${pad}return;\n") }
             },
         }
     }
-    p.text.plain("}\n")
-    p.text
 }

@@ -1,0 +1,229 @@
+namespace gutted.decompile
+
+priv fn compact_flow(f: gutted.ir.Function) -> gutted.ir.Function {
+    let incoming = Vec.filled(f.blocks.len(), 0u64)
+    for b in f.blocks { for to in successors(b.exit) { incoming[to.index] += 1 } }
+    let parent: Vec<Option<u64>> = Vec.filled(f.blocks.len(), .None)
+    for bi in 0..f.blocks.len() {
+        if f.blocks[bi].exit is .Jump(to) && to.index != 0 && incoming[to.index] == 1 { parent[to.index] = .Some(bi) }
+    }
+    let order: Vec<u64> = [i for i in 0..f.blocks.len() if parent[i].is_none()]
+    for i in 0..f.blocks.len() { order.push(i) }
+    let map: Vec<Option<gutted.ir.BlockId>> = Vec.filled(f.blocks.len(), .None)
+    let result = gutted.ir.Function { entry: f.entry, storage: f.storage.clone(), operations: [], blocks: [], instruction_count: f.instruction_count }
+    for start in order {
+        if map[start].is_some() { continue }
+        let id = gutted.ir.BlockId { index: result.blocks.len() }
+        let first = result.operations.len()
+        let at = start
+        let origins: Vec<gutted.pcode.Address> = []
+        loop {
+            map[at] = .Some(id)
+            let b = f.blocks[at]
+            for o in b.origins { if !origins.contains(o) { origins.push(o) } }
+            for op in f.operations[b.first..b.end] { result.operations.push(op.clone()) }
+            if b.exit is .Jump(to) && to.index != 0 && incoming[to.index] == 1 && map[to.index].is_none() {
+                at = to.index
+                continue
+            }
+            result.blocks.push(.{ first, end: result.operations.len(), exit: b.exit.clone(), origins: move origins })
+            break
+        }
+    }
+    for b in mut result.blocks {
+        b.exit = match b.exit {
+            .Jump(to) => .Jump(map[to.index] ?? gutted.ir.BlockId { index: 0 }),
+            .If { condition, yes, no } => .If { condition, yes: map[yes.index] ?? gutted.ir.BlockId { index: 0 }, no: map[no.index] ?? gutted.ir.BlockId { index: 0 } },
+            .Return => .Return,
+            .TailCall(address) => .TailCall(address),
+        }
+    }
+    result
+}
+
+priv fn lower_tail_calls(f: gutted.ir.Function) -> gutted.ir.Function {
+    let result = gutted.ir.Function { entry: f.entry, storage: f.storage.clone(), operations: [], blocks: [], instruction_count: f.instruction_count }
+    for b in f.blocks {
+        let first = result.operations.len()
+        for op in f.operations[b.first..b.end] { result.operations.push(op.clone()) }
+        let exit = if b.exit is .TailCall(address) {
+            result.operations.push(.{ opcode: .Call, output: .None, inputs: [.Constant { value: address, size: 8 }], origins: b.origins.clone() })
+            gutted.ir.Exit.Return
+        } else { b.exit.clone() }
+        result.blocks.push(.{ first, end: result.operations.len(), exit: move exit, origins: b.origins.clone() })
+    }
+    result
+}
+
+priv enum Statement {
+    Block(u64)
+    If { block: u64, positive: bool, yes: Vec<Statement>, no: Vec<Statement> }
+    Forever(Vec<Statement>)
+    Goto(u64)
+    Break
+    Continue
+    Return(u64)
+}
+
+priv struct RegionLoop { head: u64, exit: Option<u64>, members: Vec<u64> }
+
+priv struct Structurer {
+    seen: Vec<bool>
+    loops: Vec<RegionLoop>
+    joins: Vec<Option<u64>>
+    spent: u64 = 0
+}
+
+priv fn shape_graph(plan: Plan) -> gutted.graph.Graph fails { gutted.ir.Failure } {
+    let graph = gutted.graph.Graph.new("")
+    for _ in plan.blocks { let _ = graph.add_node(.{}) }
+    graph.add_entry(.{ index: 0 }) catch { _ => fail gutted.ir.Failure.Malformed }
+    for bi in 0..plan.blocks.len() {
+        for to in end_successors(plan.blocks[bi].exit) {
+            let _ = graph.connect(.{ index: bi }, .{ index: to.index }, .Other) catch { _ => fail gutted.ir.Failure.Malformed }
+        }
+    }
+    graph
+}
+
+priv fn new_structurer(plan: Plan, graph: gutted.graph.Graph) -> Structurer {
+    let links = graph.links()
+    let dom = links.dominators(graph.entries)
+    let post = links.post_dominators(links.exits())
+    let loops = links.loops(graph.entries)
+    let regions: Vec<RegionLoop> = []
+    for i in 0..loops.len() {
+        let id = gutted.graph.LoopId { index: i }
+        let entries = loops.entries(id)
+        if entries.len() != 1 { continue }
+        let header = entries[0]
+        let members = [n.index for n in loops.nodes(id)]
+        if members.len() > 4096 { continue }
+        let natural = true
+        for node in members { if !dom.dominates(header, .{ index: node }) { natural = false } }
+        if !natural { continue }
+        let exits: Vec<u64> = []
+        for node in members {
+            for to in links.nodes(.{ index: node }, .Forward) { if !members.contains(to.index) { exits.push(to.index) } }
+        }
+        let best: Option<u64> = .None
+        let score: u64 = 0
+        for candidate in exits {
+            let count: u64 = if plan.blocks[candidate].exit is .Return(_) { 0 } else { 4096 }
+            for other in exits { if candidate == other { count += 1 } }
+            if best.is_none() || count > score { score = count; best = .Some(candidate) }
+        }
+        regions.push(RegionLoop { head: header.index, exit: best, members: move members })
+    }
+    Structurer { seen: Vec.filled(plan.blocks.len(), false), loops: move regions,
+        joins: [if post.immediate(.{ index: i }) is .Some(node) { .Some(node.index) } else { .None } for i in 0..plan.blocks.len()] }
+}
+
+priv fn build_region(mut shape: Structurer, plan: Plan, start: u64, stop: Option<u64>, active: Option<u64>, enter_head: bool, depth: u64) -> Vec<Statement> {
+    if depth > 64 || shape.spent > 100_000 { return [.Goto(start)] }
+    let result: Vec<Statement> = []
+    let at = start
+    let first = enter_head
+    loop {
+        shape.spent += 1
+        if active is .Some(li) {
+            let l = shape.loops[li]
+            if l.exit == .Some(at) { result.push(.Break); return result }
+            if l.head == at && !first { result.push(.Continue); return result }
+            if !l.members.contains(at) && !(plan.blocks[at].exit is .Return(_)) { result.push(.Goto(at)); return result }
+        }
+        first = false
+        if stop == .Some(at) { return result }
+        if shape.seen[at] { result.push(.Goto(at)); return result }
+        let inner: Option<u64> = .None
+        for li in 0..shape.loops.len() { if shape.loops[li].head == at && active != .Some(li) { inner = .Some(li); break } }
+        if inner is .Some(li) {
+            let exit = shape.loops[li].exit
+            let body = build_region(mut shape, plan, at, .None, .Some(li), true, depth + 1)
+            result.push(.Forever(move body))
+            if exit is .Some(next) { at = next; continue }
+            return result
+        }
+        shape.seen[at] = true
+        result.push(.Block(at))
+        match plan.blocks[at].exit {
+            .Return(_) => { result.push(.Return(at)); return result },
+            .Jump(to) => at = to.index,
+            .If { yes, no, .. } => {
+                let join = shape.joins[at]
+                if yes.index == no.index { at = yes.index; continue }
+                if join == .Some(yes.index) {
+                    let body = build_region(mut shape, plan, no.index, join, active, false, depth + 1)
+                    result.push(.If { block: at, positive: false, yes: move body, no: [] })
+                } else if join == .Some(no.index) {
+                    let body = build_region(mut shape, plan, yes.index, join, active, false, depth + 1)
+                    result.push(.If { block: at, positive: true, yes: move body, no: [] })
+                } else {
+                    let when_true = build_region(mut shape, plan, yes.index, join, active, false, depth + 1)
+                    let when_false = build_region(mut shape, plan, no.index, join, active, false, depth + 1)
+                    result.push(.If { block: at, positive: true, yes: move when_true, no: move when_false })
+                }
+                if tree_stops(result) { return result }
+                if join is .Some(next) { at = next } else { return result }
+            },
+        }
+    }
+}
+
+priv fn structure(plan: Plan, graph: gutted.graph.Graph) -> Vec<Statement> {
+    let shape = new_structurer(plan, graph)
+    let result = build_region(mut shape, plan, 0, .None, .None, false, 0)
+    let walk = graph.links().walk(graph.entries, .Forward)
+    for node in walk.preorder {
+        if shape.seen[node.index] { continue }
+        result.push(.Block(node.index))
+        match plan.blocks[node.index].exit {
+            .Return(_) => result.push(.Return(node.index)),
+            .Jump(to) => result.push(.Goto(to.index)),
+            .If { yes, no, .. } => result.push(.If { block: node.index, positive: true, yes: [.Goto(yes.index)], no: [.Goto(no.index)] }),
+        }
+    }
+    readable_tree(result)
+}
+
+priv fn tree_stops(tree: [Statement]) -> bool {
+    if tree.is_empty() { return false }
+    match tree[tree.len() - 1] {
+        .Goto(_) | .Return(_) | .Break | .Continue => true,
+        .If { yes, no, .. } => tree_stops(yes) && tree_stops(no),
+        _ => false,
+    }
+}
+
+priv fn readable_tree(tree: [Statement]) -> Vec<Statement> {
+    let result: Vec<Statement> = []
+    for node in tree {
+        match node {
+            .If { block, positive, yes, no } => {
+                let a = readable_tree(yes)
+                let b = readable_tree(no)
+                if tree_stops(a) {
+                    result.push(.If { block, positive, yes: move a, no: [] })
+                    result.append_move(move b)
+                } else if tree_stops(b) {
+                    result.push(.If { block, positive: !positive, yes: move b, no: [] })
+                    result.append_move(move a)
+                } else { result.push(.If { block, positive, yes: move a, no: move b }) }
+            },
+            .Forever(body) => result.push(.Forever(readable_tree(body))),
+            _ => result.push(node.clone()),
+        }
+    }
+    result
+}
+
+priv fn goto_targets(tree: [Statement], mut targets: Set<u64>) {
+    for node in tree {
+        match node {
+            .Goto(to) => { let _ = targets.insert(to) },
+            .If { yes, no, .. } => { goto_targets(yes, mut targets); goto_targets(no, mut targets) },
+            .Forever(body) => goto_targets(body, mut targets),
+            _ => (),
+        }
+    }
+}

@@ -54,6 +54,7 @@ priv fn target(code: gutted.pcode.Code, decoded: Decoded, index: u64, entries: M
 /// Lifts reachable instructions in a bounded contiguous byte range. Extra storage is ABI storage.
 /// Only stateless, little-endian 64-bit x86 and AArch64 modes are accepted by this slice.
 pub fn lift(p: gutted.processors.Processor, bytes: [u8], entry: u64, extra: [gutted.pcode.Varnode], limits: Limits) -> Function fails { Failure } {
+    if limits.bytes > 1_048_576 || limits.instructions > 65_536 || limits.operations > 1_048_576 || limits.storage > 8192 { fail .Limit }
     if bytes.is_empty() || bytes.len() > limits.bytes || entry > std.u64.MAX - bytes.len() { fail .Limit }
     if !(p.id.starts_with("x86:LE:64:") || p.id.starts_with("AARCH64:LE:64:")) { fail .Malformed }
     let code = gutted.pcode.Code.new()
@@ -86,6 +87,7 @@ pub fn lift(p: gutted.processors.Processor, bytes: [u8], entry: u64, extra: [gut
         if !calls {
             for to in targets {
                 if to.space != p.code_space() { fail .Outside(to.offset) }
+                if flow.kind is .Jump && (to.offset < entry || to.offset - entry >= bytes.len()) { continue }
                 if queued.insert(to.offset) { pending.push(to.offset) }
             }
         }
@@ -98,15 +100,18 @@ pub fn lift(p: gutted.processors.Processor, bytes: [u8], entry: u64, extra: [gut
     for node in extra { include_storage(mut f.storage, Storage { space: node.space, offset: node.offset, size: node.size, scope: .None }, limits)? }
     for op in code.ops {
         if op.output is .Some(n) {
+            if p.spaces()[n.space.index].kind is .Memory { fail .Unsupported { address: op.address.offset, opcode: op.opcode } }
             include_storage(mut f.storage, Storage { space: n.space, offset: n.offset, size: n.size, scope: scope_of(p, n, op.address.offset) }, limits)?
         }
         for n in code.inputs(op) {
             if n.space == gutted.pcode.CONSTANT || (is_control(op.opcode) && n == code.inputs(op)[0]) || op.opcode is .Call { continue }
+            if p.spaces()[n.space.index].kind is .Memory { fail .Unsupported { address: op.address.offset, opcode: op.opcode } }
             include_storage(mut f.storage, Storage { space: n.space, offset: n.offset, size: n.size, scope: scope_of(p, n, op.address.offset) }, limits)?
         }
     }
     let next: Vec<Option<u64>> = Vec.filled(code.ops.len(), .None)
     let branches: Vec<Option<u64>> = Vec.filled(code.ops.len(), .None)
+    let external: Vec<Option<u64>> = Vec.filled(code.ops.len(), .None)
     let leaders = Vec.filled(code.ops.len(), false)
     leaders[0] = true
     for d in instructions {
@@ -122,6 +127,12 @@ pub fn lift(p: gutted.processors.Processor, bytes: [u8], entry: u64, extra: [gut
                 }
             }
             if op.opcode is .Branch | .BranchIf {
+                let arg = code.inputs(op)[0]
+                if op.opcode is .Branch && arg.space != gutted.pcode.CONSTANT && !entries.contains(arg.offset) {
+                    external[at] = .Some(arg.offset)
+                    if at + 1 < code.ops.len() { leaders[at + 1] = true }
+                    continue
+                }
                 let to = target(code, d, at, entries)?
                 branches[at] = .Some(to)
                 leaders[to] = true
@@ -142,7 +153,7 @@ pub fn lift(p: gutted.processors.Processor, bytes: [u8], entry: u64, extra: [gut
         let op = code.ops[last]
         let exit: Exit = match op.opcode {
             .Return => .Return,
-            .Branch => .Jump(owners[branches[last] ?? fail Failure.Malformed]),
+            .Branch => if external[last] is .Some(address) { .TailCall(address) } else { .Jump(owners[branches[last] ?? fail Failure.Malformed]) },
             .BranchIf => {
                 let args = code.inputs(op)
                 if args.len() < 2 { fail .Malformed }

@@ -3,6 +3,7 @@
 import argparse
 import json
 import random
+import re
 import struct
 import subprocess
 from pathlib import Path
@@ -18,6 +19,14 @@ FUNCTIONS = {
     "in_box": ("i32", [("x", "i32"), ("y", "i32"), ("size", "i32")]),
     "fibonacci": ("u32", [("n", "u32")]),
     "checksum": ("u32", [("text", "u8*"), ("length", "u64")]),
+}
+EXTRA = {
+    "mix_store": ("u32", [("p", "i32*"), ("count", "u32"), ("salt", "u32")]),
+    "signed_quotient": ("i32", [("value", "i32"), ("divisor", "i32")]),
+    "partial_wide": ("u64", [("a", "u64"), ("b", "u32")]),
+    "alias_update": ("i32", [("a", "i32*"), ("b", "i32*"), ("n", "i32")]),
+    "stack_escape": ("i32", [("n", "i32")]),
+    "tail_alter": ("i32", [("p", "i32*")]),
 }
 POINTER = 0x60000000
 
@@ -62,6 +71,21 @@ def cases(name, count):
         elif name == "checksum":
             data = bytes(rng.getrandbits(8) for _ in range(64))
             args = [POINTER, i % 65]
+        elif name == "mix_store":
+            data = bytes(rng.getrandbits(8) for _ in range(64))
+            args = [POINTER, i % 17, b]
+        elif name == "signed_quotient":
+            args = [rng.randrange(-100000, 100000) & 0xFFFFFFFF, rng.choice([-97, -3, -1, 1, 2, 19, 65536]) & 0xFFFFFFFF]
+        elif name == "partial_wide":
+            args = [rng.getrandbits(64), b]
+        elif name == "alias_update":
+            data = struct.pack("<ii", rng.randrange(-1000, 1000), rng.randrange(-1000, 1000))
+            args = [POINTER, POINTER + 4 * (i % 2), rng.randrange(-1000, 1000) & 0xFFFFFFFF]
+        elif name == "stack_escape":
+            args = [rng.randrange(-1000, 1000) & 0xFFFFFFFF]
+        elif name == "tail_alter":
+            data = struct.pack("<i", rng.randrange(-1000, 1000))
+            args = [POINTER]
         else:
             raise ValueError(name)
         result.append({"arguments": args, "data": list(data)})
@@ -107,49 +131,165 @@ def reference(name, args, data):
         for value in data[:args[1]]:
             h = ((h ^ value) * 0x01000193) & 0xFFFFFFFF
         return h
+    if name == "mix_store":
+        return sum(struct.unpack("<16I", expected_data(name, args, data))[:args[1]]) & 0xFFFFFFFF
+    if name == "signed_quotient":
+        value, divisor = map(signed, args)
+        quotient = abs(value) // abs(divisor) * (-1 if (value < 0) != (divisor < 0) else 1)
+        return quotient + value - quotient * divisor
+    if name == "partial_wide":
+        return (args[0] & ~0xFF00) | ((args[1] & 255) << 8)
+    if name == "alias_update":
+        return struct.unpack_from("<i", expected_data(name, args, data), 0)[0]
+    if name == "stack_escape":
+        return signed(args[0]) * 7 + 1
+    if name == "tail_alter":
+        return 17
     raise ValueError(name)
+
+
+def expected_data(name, args, data):
+    data = bytearray(data)
+    if name == "mix_store":
+        for i in range(args[1]):
+            value = struct.unpack_from("<I", data, 4 * i)[0]
+            struct.pack_into("<I", data, 4 * i, ((value + args[2]) ^ (value >> 3)) & 0xFFFFFFFF)
+    elif name == "alias_update":
+        struct.pack_into("<I", data, 0, args[2])
+        at = args[1] - POINTER
+        struct.pack_into("<i", data, at, struct.unpack_from("<i", data, at)[0] + 3)
+    elif name == "tail_alter":
+        struct.pack_into("<i", data, 0, struct.unpack_from("<i", data, 0)[0] * 7 + 1)
+    return bytes(data)
 
 
 def driver(job):
     name = job["name"]
-    out = ["\n#include <stdio.h>\nint main(void) { unsigned char data[4096];"]
+    external = "void alter(int32_t *p) { *p = *p * 7 + 1; }" if name in {"stack_escape", "tail_alter"} else ""
+    out = ["\n#include <stdio.h>\n" + external + "\nint main(void) { unsigned char data[4096];"]
     for c in job["cases"]:
         out.append("{")
         for i, byte in enumerate(c["data"]):
             out.append(f"data[{i}] = {byte};")
         arguments = []
         for p, arg in zip(job["parameters"], c["arguments"]):
-            arguments.append("(void *)data" if p["of"].endswith("*") or p["of"] == "ptr" else f"UINT64_C({arg})")
-        out.append(f'printf("%u\\n", (unsigned){name}({", ".join(arguments)}));')
+            arguments.append(f"(void *)(data + {arg - POINTER})" if p["of"].endswith("*") or p["of"] == "ptr" else f"UINT64_C({arg})")
+        width = 64 if job["result"] in {"u64", "i64"} else 32
+        out.append(f'printf("%llu", (unsigned long long)(uint{width}_t){name}({", ".join(arguments)}));')
+        out.append(f'for (unsigned k = 0; k < {len(c["data"])}; ++k) printf(" %02x", data[k]); puts("");')
         out.append("}")
     out.append("return 0; }\n")
     return "\n".join(out)
 
 
-def verify(job, exe, clang):
-    stem = f'{job["language"].split(":")[0]}-{job["name"]}-{job["entry"]:x}'
+def verify(job, exe, clang, stage="source"):
+    stem = f'{job.get("build", job["language"].split(":")[0])}-{job["name"]}-{job["entry"]:x}{"-" + stage if stage != "source" else ""}'
     job_file = OUT / f"{stem}.json"
     c_file = OUT / f"{stem}.c"
     answers_file = OUT / f"{stem}-answers.json"
     job_file.write_text(json.dumps(job))
     with c_file.open("w") as output:
-        process = run([str(exe), str(job_file), "--answers", str(answers_file)], stdout=output, stderr=subprocess.PIPE, text=True)
+        process = run([str(exe), str(job_file), "--answers", str(answers_file), "--stage", stage], stdout=output, stderr=subprocess.PIPE, text=True)
     metrics = process.stderr.strip()
     witness = c_file.read_text()
     c_file.write_text(witness + driver(job))
     executable = OUT / f"{stem}.exe"
     run([clang, "-w", "-O1", str(c_file), "-o", str(executable)], capture_output=True, text=True)
-    got = [int(x) for x in run([str(executable)], capture_output=True, text=True).stdout.splitlines()]
+    got = [(int(parts[0]), bytes(int(x, 16) for x in parts[1:]))
+           for line in run([str(executable)], capture_output=True, text=True).stdout.splitlines() if (parts := line.split())]
     oracle = json.loads(answers_file.read_text())
     wrong = []
-    for i, (c, emitted, original) in enumerate(zip(job["cases"], got, oracle, strict=True)):
-        expected = reference(job["name"], c["arguments"], c["data"]) & 0xFFFFFFFF
+    for i, (c, (emitted, memory), original) in enumerate(zip(job["cases"], got, oracle, strict=True)):
+        mask = 0xFFFFFFFFFFFFFFFF if job["result"] in {"u64", "i64"} else 0xFFFFFFFF
+        expected = reference(job["name"], c["arguments"], c["data"]) & mask
+        expected_memory = expected_data(job["name"], c["arguments"], c["data"])
         value = original["value"]
         if isinstance(value, dict):
             value = value.get("Some", value.get("value"))
-        if emitted != expected or value is None or value & 0xFFFFFFFF != expected or original["stop"] != "Stop.Finished" or original["data"] != c["data"]:
+        if emitted != expected or value is None or value & mask != expected or original["stop"] != "Stop.Finished" or bytes(original["data"]) != expected_memory or memory != expected_memory:
             wrong.append({"case": i, "C": emitted, "machine": value, "expected": expected, "stop": original["stop"]})
     return {"function": stem, "inputs": len(got), "failures": wrong[:5], "failed_count": len(wrong), "metrics": metrics}
+
+
+def job_for(path, build, language, name, entry, size, count):
+    result, params = (FUNCTIONS | EXTRA)[name]
+    return {"build": build, "language": language, "entry": entry, "bytes": elf_bytes(path, entry, size).hex(),
+            "name": name, "result": result, "parameters": [{"name": p, "of": t} for p, t in params],
+            "cases": cases(name, count)}
+
+
+def existing_jobs(count):
+    builds = [
+        ("linux-x86_64/control_flow-O2", "x86:LE:64:default", {
+            "classify": (0x1001960, 0x22), "gcd": (0x1001AD0, 0x30), "digits": (0x1001B00, 0x30),
+            "first_pair_with_sum": (0x1001B30, 0x80), "in_box": (0x1001BB0, 0x30), "fibonacci": (0x1001BE0, 0x40)}),
+        ("linux-x86_64/control_flow-O0", "x86:LE:64:default", {
+            "classify": (0x1001D00, 0x50), "gcd": (0x1001F40, 0x30), "digits": (0x1001F70, 0x40),
+            "first_pair_with_sum": (0x1001FB0, 0xA0), "in_box": (0x1002050, 0x50), "fibonacci": (0x10020A0, 0x60)}),
+        ("linux-aarch64/control_flow-O2", "AARCH64:LE:64:v8A", {
+            "classify": (0x10108D0, 0x24), "gcd": (0x1010A64, 0x20), "digits": (0x1010A84, 0x28),
+            "first_pair_with_sum": (0x1010AAC, 0x84), "in_box": (0x1010B30, 0x2C), "fibonacci": (0x1010B5C, 0x4C)}),
+    ]
+    return [job_for(ROOT / "samples/bin" / build, build.replace("/", "-"), language, name, entry, size, count)
+            for build, language, functions in builds for name, (entry, size) in functions.items()]
+
+
+def elf_symbols(path):
+    data = path.read_bytes()
+    offset = struct.unpack_from("<Q", data, 40)[0]
+    stride, count = struct.unpack_from("<HH", data, 58)
+    sections = [struct.unpack_from("<IIQQQQIIQQ", data, offset + i * stride) for i in range(count)]
+    found = {}
+    for section in sections:
+        if section[1] != 2:
+            continue
+        strings = sections[section[6]]
+        names = data[strings[4]:strings[4] + strings[5]]
+        for at in range(section[4], section[4] + section[5], section[9]):
+            name, info, _, _, value, size = struct.unpack_from("<IBBHQQ", data, at)
+            if info & 15 == 2 and size:
+                name = names[name:names.index(b"\0", name)].decode()
+                found[name] = (value, size)
+    return found
+
+
+def retained_source():
+    out = ["typedef unsigned int uint32_t; typedef unsigned char uint8_t; typedef unsigned long size_t;"]
+    for name in FUNCTIONS:
+        source = (ROOT / "samples/src" / ("crackme.c" if name == "checksum" else "control_flow.c")).read_text()
+        match = re.search(r"(?m)^((?:static )?(?:int|unsigned|uint32_t) " + name + r"\([^\n]*\)\s*\{)", source)
+        if not match:
+            raise ValueError(f"missing source for {name}")
+        end = match.end()
+        depth = 1
+        while depth:
+            depth += (source[end] == "{") - (source[end] == "}")
+            end += 1
+        out.append("__attribute__((noinline, used)) " + source[match.start():end].removeprefix("static "))
+    return "\n".join(out)
+
+
+def retained_jobs(count, clang, extra=False):
+    source = OUT / "retained.c"
+    source.write_text((ROOT / "tools/decompiler_cases.c").read_text() if extra else retained_source())
+    jobs = []
+    for arch, language in [("x86_64", "x86:LE:64:default"), ("aarch64", "AARCH64:LE:64:v8A")]:
+        for level in ["O0", "O2"]:
+            build = f'{"extra" if extra else "retained"}-{arch}-{level}'
+            image = OUT / build
+            run([clang, "--target=" + arch + "-unknown-linux-gnu", "-" + level, "-nostdlib", "-static", "-fuse-ld=lld",
+                 "-fno-inline", "-fno-stack-protector", "-fno-builtin", "-fno-vectorize", "-fno-slp-vectorize", "-g0", "-Wl,-Ttext=0x400000", "-Wl,-e," + ("mix_store" if extra else "classify"),
+                 str(source), "-o", str(image)], capture_output=True, text=True)
+            symbols = elf_symbols(image)
+            for name in EXTRA if extra else FUNCTIONS:
+                entry, size = symbols[name]
+                job = job_for(image, build, language, name, entry, size, count)
+                if name in {"stack_escape", "tail_alter"}:
+                    address, size = symbols["alter"]
+                    job["calls"] = [{"address": address, "name": "alter", "result": "void", "parameters": [{"name": "p", "of": "i32*"}],
+                                     "bytes": elf_bytes(image, address, size).hex()}]
+                jobs.append(job)
+    return jobs
 
 
 def main():
@@ -158,27 +298,31 @@ def main():
     parser.add_argument("--exe", type=Path, default=ROOT / "build" / "decompiler.exe")
     parser.add_argument("--clang", default="clang")
     parser.add_argument("--count", type=int, default=64)
+    parser.add_argument("--retained", action="store_true")
+    parser.add_argument("--extra", action="store_true")
+    parser.add_argument("--raw", action="store_true")
+    parser.add_argument("--stage", choices=["lifted", "frame", "values", "source"], default="source")
+    parser.add_argument("--filter", default="")
     options = parser.parse_args()
+    if options.raw:
+        options.stage = "lifted"
     OUT.mkdir(parents=True, exist_ok=True)
     jobs = [json.loads(p.read_text()) for p in options.job]
     if not jobs:
-        names = {"classify": (0x1001960, 0x22), "gcd": (0x1001AD0, 0x30), "digits": (0x1001B00, 0x30),
-                 "first_pair_with_sum": (0x1001B30, 0x80), "in_box": (0x1001BB0, 0x30), "fibonacci": (0x1001BE0, 0x40)}
-        for name, (entry, size) in names.items():
-            result, params = FUNCTIONS[name]
-            jobs.append({"language": "x86:LE:64:default", "entry": entry,
-                         "bytes": elf_bytes(ROOT / "samples/bin/linux-x86_64/control_flow-O2", entry, size).hex(),
-                         "name": name, "result": result, "parameters": [{"name": p, "of": t} for p, t in params],
-                         "cases": cases(name, options.count)})
+        jobs = retained_jobs(options.count, options.clang, options.extra) if options.retained or options.extra else existing_jobs(options.count)
+    jobs = [job for job in jobs if options.filter in job.get("build", "") + job["name"]]
+    if not jobs:
+        raise ValueError("no functions selected")
     reports = []
     for job in jobs:
         try:
-            report = verify(job, options.exe, options.clang)
+            report = verify(job, options.exe, options.clang, options.stage)
         except subprocess.CalledProcessError as error:
             report = {"name": job["name"], "failed": str(error), "stderr": error.stderr}
         reports.append(report)
         print(json.dumps(report), flush=True)
-    (OUT / "report.json").write_text(json.dumps(reports, indent=2))
+    suite = "extra" if options.extra else "retained" if options.retained else "samples"
+    (OUT / f'report-{suite}-{options.stage}.json').write_text(json.dumps(reports, indent=2))
     return int(any(r.get("failed") or r.get("failed_count") for r in reports))
 
 
