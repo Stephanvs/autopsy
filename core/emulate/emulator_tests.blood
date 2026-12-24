@@ -82,25 +82,23 @@ test "code that changes itself runs as it is now" {
     }
 }
 
-test "a write into code counts after a write next to it" {
+test "a write into code counts after writes next to it" {
     provide { std.sys.Host } {
         let p = load_x86()?
-        // loop: mov eax, 1; add ebx, eax; mov [rdi], cl; add rdi, rdx; dec ecx; jnz loop
-        let e = start(p, "b80100000001c3880f4801d7ffc975f0", "RBX", Options {})?
+        // loop: mov eax, 1; add ebx, eax; mov [rdi], cl; dec ecx; jnz loop
+        let e = start(p, "b80100000001c3880fffc975f3", "RBX", Options {})?
         e.state.set(named(p, "RCX")?, 4)?
-        // The first write goes 32 bytes behind the code, and the others go to its second byte.
         e.state.set(named(p, "RDI")?, CODE + 0x21)?
-        e.state.set(named(p, "RDX")?, 0u64.wrapping_sub(0x20))?
-        e.finish_at(CODE + 16)
-        assert e.run(p, 6) == .Limit
-        e.state.set(named(p, "RDX")?, 0)?
+        e.finish_at(CODE + 13)
+        assert e.run(p, 10) == .Limit
+        e.state.set(named(p, "RDI")?, CODE + 1)?
         assert e.run(p, 100) == .Finished
-        // 1 + 1, and then what the third and the second round from the end wrote.
-        assert number(e, p, "EBX") == .Some(1 + 1 + 3 + 2)
+        // The third round writes 2 into the first instruction.
+        assert number(e, p, "EBX") == .Some(1 + 1 + 1 + 2)
     }
 }
 
-test "code that changes the first part of an instruction in two pages runs as it is now" {
+test "code that changes either part of an instruction in two pages runs as it is now" {
     provide { std.sys.Host } {
         let p = load_x86()?
         // At 0x1FFE: loop: mov eax, 1; add ebx, eax; mov [rdi], cl; dec ecx; jnz loop
@@ -110,8 +108,13 @@ test "code that changes the first part of an instruction in two pages runs as it
         e.state.set(named(p, "RDI")?, 0x1FFF)?
         e.finish_at(0x200B)
         e.jump(p, 0x1FFE)
+        let begin = e.checkpoint()
         assert e.run(p, 100) == .Finished
         assert number(e, p, "EBX") == .Some(1 + 4 + 3 + 2)
+        assert e.go_back(p, begin)
+        e.state.set(named(p, "RDI")?, 0x2000)?
+        assert e.run(p, 100) == .Finished
+        assert number(e, p, "EBX") == .Some(1 + 0x401 + 0x301 + 0x201)
     }
 }
 
@@ -125,6 +128,41 @@ test "an access across the end of a space goes on at its start" {
         assert e.run(p, 2) == .Limit
         assert e.state.read(memory_at(p, 0, 2)) == .Some([0x33, 0x44])
         assert number(e, p, "r2") == .Some(0x4433_2211)
+    }
+}
+
+test "the last page of a space ends where the space does" {
+    provide { std.sys.Host } {
+        let p = load_processor("x86", "x86.ldefs", "x86:LE:16:Real Mode")?
+        let e = start(p, "90", "", Options {})?
+        let ram = p.spaces()[p.code_space().index]
+        assert ram.extent == 0x10_FFF0
+        let at = gutted.pcode.Address { space: p.code_space(), offset: CODE }
+        for value in [gutted.pcode.Varnode { space: gutted.pcode.CONSTANT, size: 1, offset: 9 }, gutted.pcode.Varnode { space: gutted.pcode.CONSTANT, size: 2, offset: 0x1234 }] {
+            let code = gutted.pcode.Code.new()
+            code.push(.Store, at, 0, .None, [
+                gutted.pcode.Varnode { space: gutted.pcode.CONSTANT, size: 4, offset: ram.code }
+                gutted.pcode.Varnode { space: gutted.pcode.CONSTANT, size: 4, offset: 0x10_FFEF }, value
+            ])
+            assert e.run_code(p, code) == .None
+        }
+        assert e.state.read(memory_at(p, 0x10_FFEF, 1)) == .Some([0x34])
+        assert e.state.read(memory_at(p, 0, 1)) == .Some([0x12])
+    }
+}
+
+test "a value that is missing on another path stops the run later" {
+    provide { std.sys.Host } {
+        let p = load_processor("ARM", "ARM.ldefs", "ARM:LE:32:v8")?
+        // movne r0, r1
+        let e = start(p, "0100a011", "r0", Options {})?
+        e.state.set(named(p, "ZR")?, 1)?
+        for _ in 0..3 {
+            assert e.run(p, 1) == .Limit
+            e.jump(p, CODE)
+        }
+        e.state.set(named(p, "ZR")?, 0)?
+        assert e.run(p, 1) == .Unset(named(p, "r1")?)
     }
 }
 
@@ -414,6 +452,9 @@ test "going back works in the middle of an instruction" {
         assert e.run(p, 1) == .Limit
         let expected = fingerprint(e, p)
         assert e.state.get(memory_at(p, 0x5000, 4)) == .Some(42)
+        // The same instruction with another number leaves other temporaries.
+        e.jump(p, CODE)
+        assert e.run(p, 1) == .Limit
         assert e.go_back(p, middle)
         assert e.is_inside_instruction()
         assert e.state.get(memory_at(p, 0x5000, 4)) == .Some(37)
@@ -447,7 +488,14 @@ test "two states that ran differently show where" {
         let before = e.state.clone()
         assert e.state.differences(before, 10) == []
         assert e.run(p, 1) == .Limit
-        assert e.state.differences(before, 10) == [Difference { space: p.code_space(), offset: 0x5000, length: 4 }]
+        let eax = named(p, "EAX")?
+        e.state.set(eax, 0x0100_0001)?
+        assert e.state.differences(before, 10) == [
+            Difference { space: p.code_space(), offset: 0x5000, length: 4 }
+            Difference { space: eax.space, offset: eax.offset, length: 1 }
+            Difference { space: eax.space, offset: eax.offset + 3, length: 1 }
+        ]
+        assert e.state.differences(before, 1).len() == 1
     }
 }
 
@@ -497,19 +545,20 @@ test "a temporary that nothing wrote is 0, also behind a branch that skips the w
         let e = start(p, "90", "RAX RBX", Options {})?
         let at = gutted.pcode.Address { space: p.code_space(), offset: CODE }
         let (eax, ebx) = (named(p, "EAX")?, named(p, "EBX")?)
-        let (first, second) = (temporary(p, 0x100, 4)?, temporary(p, 0x200, 4)?)
+        let first = temporary(p, 0x100, 4)?
         let ones = gutted.pcode.Varnode { space: gutted.pcode.CONSTANT, size: 4, offset: 0xFFFF_FFFF }
         let two = gutted.pcode.Varnode { space: gutted.pcode.CONSTANT, size: 4, offset: 2 }
         let yes = gutted.pcode.Varnode { space: gutted.pcode.CONSTANT, size: 1, offset: 1 }
         let code = gutted.pcode.Code.new()
         code.push(.Copy, at, 0, .Some(first), [ones])
-        code.push(.Copy, at, 1, .Some(second), [ones])
         assert e.run_code(p, code) == .None
         code.clear()
         code.push(.Copy, at, 0, .Some(eax), [first])
-        code.push(.BranchIf, at, 1, .None, [two, yes])
-        code.push(.Copy, at, 2, .Some(second), [ones])
-        code.push(.Copy, at, 3, .Some(ebx), [second])
+        assert e.run_code(p, code) == .None
+        code.clear()
+        code.push(.BranchIf, at, 0, .None, [two, yes])
+        code.push(.Copy, at, 1, .Some(first), [ones])
+        code.push(.Copy, at, 2, .Some(ebx), [first])
         assert e.run_code(p, code) == .None
         assert e.state.get(eax) == .Some(0)
         assert e.state.get(ebx) == .Some(0)
@@ -554,6 +603,24 @@ test "numbers with 128 bits carry, borrow and divide" {
         assert wide_result(mut e, p, .IntSignedRight, (TOP_BIT, 0), (0, 65))? == (most, 0xC000_0000_0000_0000)
         assert wide_result(mut e, p, .IntLeft, (0, 3), (0, 127))? == (TOP_BIT, 0)
         assert wide_result(mut e, p, .IntLeft, (0, 3), (1, 0))? == (0, 0)
+    }
+}
+
+test "a table gives bytes by their number, and leaves those past its end" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        let e = start(p, "90", "", Options {})?
+        let registers = [named(p, "XMM0")?, named(p, "XMM1")?, named(p, "XMM2")?]
+        let old: Vec<u8> = [0xEE for _ in 0..16]
+        e.state.write(registers[0], old)?
+        e.state.write(registers[1], [at + 100 for at in 0u8..16])?
+        e.state.write(registers[2], [0, 15, 16, 17, 255, 3, 2, 1, 14, 13, 12, 11, 10, 9, 8, 7])?
+        e.set_model(0, .LookUpBytes)
+        let which = gutted.pcode.Varnode { space: gutted.pcode.CONSTANT, size: 4, offset: 0 }
+        let code = gutted.pcode.Code.new()
+        code.push(.CallOther, gutted.pcode.Address { space: p.code_space(), offset: CODE }, 0, .Some(registers[0]), [which, registers[0], registers[1], registers[2]])
+        assert e.run_code(p, code) == .None
+        assert e.state.read(registers[0]) == .Some([100, 115, 0xEE, 0xEE, 0xEE, 103, 102, 101, 114, 113, 112, 111, 110, 109, 108, 107])
     }
 }
 
@@ -608,6 +675,20 @@ test "a jump to Thumb code changes how the processor decodes" {
         e.state.set(named(p, "ZR")?, 0)?
         assert e.run(p, 1) == .Limit
         assert e.program_counter() == CODE + 8
+    }
+}
+
+test "context for one instruction ends after it" {
+    provide { std.sys.Host } {
+        let p = load_processor("ARM", "ARM.ldefs", "ARM:LE:32:v8")?
+        // mov lr, pc; mov r0, r0; mov r0, r0. The first one makes a jump that follows it a call.
+        let e = start(p, "0fe0a0e10000a0e10000a0e1", "r0 NG ZR CY OV tmpNG tmpZR tmpCY tmpOV shift_carry", Options {})?
+        let usual = p.default_context(CODE)
+        assert e.context() == usual
+        assert e.run(p, 1) == .Limit
+        assert e.context() != usual
+        assert e.run(p, 1) == .Limit
+        assert e.context() == usual
     }
 }
 
