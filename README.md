@@ -14,6 +14,7 @@ You need [Blood](https://github.com/anomalyco/blood#get-started) 0.0.22, which n
 ```sh
 git clone https://github.com/Stephanvs/gutted
 cd gutted
+blood pkg fetch
 blood build gutted.cli.main -o gut
 ./gut identify samples/bin/linux-x86_64/crackme-O2 samples/bin/windows-x86_64/crackme-O2.exe
 ```
