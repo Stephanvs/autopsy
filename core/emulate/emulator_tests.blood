@@ -82,6 +82,52 @@ test "code that changes itself runs as it is now" {
     }
 }
 
+test "a write into code counts after a write next to it" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        // loop: mov eax, 1; add ebx, eax; mov [rdi], cl; add rdi, rdx; dec ecx; jnz loop
+        let e = start(p, "b80100000001c3880f4801d7ffc975f0", "RBX", Options {})?
+        e.state.set(named(p, "RCX")?, 4)?
+        // The first write goes 32 bytes behind the code, and the others go to its second byte.
+        e.state.set(named(p, "RDI")?, CODE + 0x21)?
+        e.state.set(named(p, "RDX")?, 0u64.wrapping_sub(0x20))?
+        e.finish_at(CODE + 16)
+        assert e.run(p, 6) == .Limit
+        e.state.set(named(p, "RDX")?, 0)?
+        assert e.run(p, 100) == .Finished
+        // 1 + 1, and then what the third and the second round from the end wrote.
+        assert number(e, p, "EBX") == .Some(1 + 1 + 3 + 2)
+    }
+}
+
+test "code that changes the first part of an instruction in two pages runs as it is now" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        // At 0x1FFE: loop: mov eax, 1; add ebx, eax; mov [rdi], cl; dec ecx; jnz loop
+        let e = start(p, "90", "RBX", Options {})?
+        e.state.write(memory_at(p, 0x1FFE, 0), [0xB8, 1, 0, 0, 0, 0x01, 0xC3, 0x88, 0x0F, 0xFF, 0xC9, 0x75, 0xF3])?
+        e.state.set(named(p, "RCX")?, 4)?
+        e.state.set(named(p, "RDI")?, 0x1FFF)?
+        e.finish_at(0x200B)
+        e.jump(p, 0x1FFE)
+        assert e.run(p, 100) == .Finished
+        assert number(e, p, "EBX") == .Some(1 + 4 + 3 + 2)
+    }
+}
+
+test "an access across the end of a space goes on at its start" {
+    provide { std.sys.Host } {
+        let p = load_processor("ARM", "ARM.ldefs", "ARM:LE:32:v8")?
+        // str r0, [r1]; ldr r2, [r1]
+        let e = start(p, "000081e5002091e5", "", Options {})?
+        e.state.set(named(p, "r0")?, 0x4433_2211)?
+        e.state.set(named(p, "r1")?, 0xFFFF_FFFE)?
+        assert e.run(p, 2) == .Limit
+        assert e.state.read(memory_at(p, 0, 2)) == .Some([0x33, 0x44])
+        assert number(e, p, "r2") == .Some(0x4433_2211)
+    }
+}
+
 test "a value that nothing set stops the run until the caller gives one" {
     provide { std.sys.Host } {
         let p = load_x86()?
@@ -100,6 +146,52 @@ test "a value that nothing set stops the run until the caller gives one" {
         e.state.unset(rdi)?
         e.jump(p, CODE)
         assert e.run(p, 1) == .Unset(rdi)
+    }
+}
+
+test "a load that finds only a part of its bytes changes nothing" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        // movups xmm0, [rdi]
+        let e = start(p, "0f1007", "", Options {})?
+        e.state.set(named(p, "RDI")?, 0x5000)?
+        let xmm = named(p, "XMM0")?
+        let before: Vec<u8> = [7 for _ in 0..16]
+        e.state.write(xmm, before)?
+        e.state.write(memory_at(p, 0x5000, 0), [1, 2, 3, 4, 5, 6, 7, 8])?
+        assert e.run(p, 1) == .Unset(memory_at(p, 0x5000, 16))
+        assert e.state.read(xmm) == .Some(before)
+        e.state.write(memory_at(p, 0x5008, 0), [9, 10, 11, 12, 13, 14, 15, 16])?
+        assert e.run(p, 1) == .Limit
+        assert e.state.read(xmm) == .Some([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])
+    }
+}
+
+test "another state can take the place of the current one" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        // mov eax, 0x12345678; mov ebx, 0x23456789
+        let e = start(p, "b878563412bb89674523", "", Options {})?
+        let early = e.state.clone()
+        assert e.run(p, 2) == .Limit
+        e.state = early.clone()
+        e.jump(p, CODE)
+        assert number(e, p, "EAX") == .None
+        assert e.run(p, 2) == .Limit
+        assert number(e, p, "EAX") == .Some(0x1234_5678)
+        assert number(e, p, "EBX") == .Some(0x2345_6789)
+        // A state in which the code is different.
+        early.write(memory_at(p, CODE + 1, 0), [1, 0, 0, 0])?
+        e.state = move early
+        e.jump(p, CODE)
+        assert e.run(p, 1) == .Limit
+        assert number(e, p, "EAX") == .Some(1)
+        // One that never belonged to an emulator.
+        e.state = State.new(p, 0x10_0000)
+        e.state.write(memory_at(p, CODE, 0), [0xB8, 2, 0, 0, 0])?
+        e.jump(p, CODE)
+        assert e.run(p, 1) == .Limit
+        assert number(e, p, "EAX") == .Some(2)
     }
 }
 
@@ -378,6 +470,126 @@ test "operations that a caller made run on the state" {
         assert e.answer([9])
         assert e.run(p, 1) == .Limit
         assert e.state.get(eax) == .Some(9)
+    }
+}
+
+/// The varnode of a temporary.
+priv fn temporary(p: gutted.processors.Processor, offset: u64, size: u32) -> gutted.pcode.Varnode fails { NotFound } {
+    let .Some(space) = p.spaces().find_index({ space => space.kind is .Unique }) else { fail NotFound {} }
+    gutted.pcode.Varnode { space: gutted.pcode.SpaceId { index: space.to_u32() }, size, offset }
+}
+
+test "operations that jump back forever stop at a limit" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        let e = start(p, "90", "", Options {})?
+        let code = gutted.pcode.Code.new()
+        code.push(.Branch, gutted.pcode.Address { space: p.code_space(), offset: CODE }, 0, .None, [gutted.pcode.Varnode { space: gutted.pcode.CONSTANT, size: 4, offset: 0 }])
+        assert e.run_code(p, code) == .Some(.Limit)
+        assert e.run(p, 1000) == .Limit
+        assert e.is_inside_instruction()
+    }
+}
+
+test "a temporary that nothing wrote is 0, also behind a branch that skips the write" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        let e = start(p, "90", "RAX RBX", Options {})?
+        let at = gutted.pcode.Address { space: p.code_space(), offset: CODE }
+        let (eax, ebx) = (named(p, "EAX")?, named(p, "EBX")?)
+        let (first, second) = (temporary(p, 0x100, 4)?, temporary(p, 0x200, 4)?)
+        let ones = gutted.pcode.Varnode { space: gutted.pcode.CONSTANT, size: 4, offset: 0xFFFF_FFFF }
+        let two = gutted.pcode.Varnode { space: gutted.pcode.CONSTANT, size: 4, offset: 2 }
+        let yes = gutted.pcode.Varnode { space: gutted.pcode.CONSTANT, size: 1, offset: 1 }
+        let code = gutted.pcode.Code.new()
+        code.push(.Copy, at, 0, .Some(first), [ones])
+        code.push(.Copy, at, 1, .Some(second), [ones])
+        assert e.run_code(p, code) == .None
+        code.clear()
+        code.push(.Copy, at, 0, .Some(eax), [first])
+        code.push(.BranchIf, at, 1, .None, [two, yes])
+        code.push(.Copy, at, 2, .Some(second), [ones])
+        code.push(.Copy, at, 3, .Some(ebx), [second])
+        assert e.run_code(p, code) == .None
+        assert e.state.get(eax) == .Some(0)
+        assert e.state.get(ebx) == .Some(0)
+    }
+}
+
+priv fn half_of(register: gutted.pcode.Varnode, from: u64) -> gutted.pcode.Varnode {
+    gutted.pcode.Varnode { space: register.space, size: 8, offset: register.offset + from }
+}
+
+/// Runs one operation on two numbers of 16 bytes. Each number is its high and its low half.
+priv fn wide_result(mut e: Emulator, p: gutted.processors.Processor, opcode: gutted.pcode.Opcode, a: (u64, u64), b: (u64, u64)) -> (u64, u64) fails { NotFound, MemoryFull } {
+    let (left, right) = (named(p, "XMM0")?, named(p, "XMM1")?)
+    e.state.set(half_of(left, 8), a.0)?
+    e.state.set(half_of(left, 0), a.1)?
+    e.state.set(half_of(right, 8), b.0)?
+    e.state.set(half_of(right, 0), b.1)?
+    let code = gutted.pcode.Code.new()
+    code.push(opcode, gutted.pcode.Address { space: p.code_space(), offset: CODE }, 0, .Some(left), [left, right])
+    if e.run_code(p, code) is .Some(_) { fail NotFound {} }
+    (e.state.get(half_of(left, 8)) ?? 0, e.state.get(half_of(left, 0)) ?? 0)
+}
+
+test "numbers with 128 bits carry, borrow and divide" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        let e = start(p, "90", "", Options {})?
+        let most = std.u64.MAX
+        assert wide_result(mut e, p, .IntAdd, (0, most), (0, 1))? == (1, 0)
+        assert wide_result(mut e, p, .IntAdd, (most, most), (0, 1))? == (0, 0)
+        assert wide_result(mut e, p, .IntSub, (1, 0), (0, 1))? == (0, most)
+        assert wide_result(mut e, p, .IntMult, (0, most), (0, most))? == (most - 1, 1)
+        assert wide_result(mut e, p, .IntMult, (3, 0x8000_0000_0000_0001), (5, most))? == (2, 0x7FFF_FFFF_FFFF_FFFF)
+        assert wide_result(mut e, p, .IntDiv, (7, 5), (0, 16))? == (0, 0x7000_0000_0000_0000)
+        assert wide_result(mut e, p, .IntRem, (7, 5), (0, 16))? == (0, 5)
+        // -(2^64) / 3 rounds toward zero, and the remainder has the sign of the first number.
+        assert wide_result(mut e, p, .IntSignedDiv, (most, 0), (0, 3))? == (most, 0xAAAA_AAAA_AAAA_AAAB)
+        assert wide_result(mut e, p, .IntSignedDiv, (1, 0), (most, most - 2))? == (most, 0xAAAA_AAAA_AAAA_AAAB)
+        assert wide_result(mut e, p, .IntSignedRem, (most, 0), (0, 3))? == (most, most)
+        assert wide_result(mut e, p, .IntSignedRem, (1, 0), (most, most - 2))? == (0, 1)
+        assert wide_result(mut e, p, .IntSignedRight, (TOP_BIT, 0), (0, 200))? == (most, most)
+        assert wide_result(mut e, p, .IntSignedRight, (TOP_BIT, 0), (0, 65))? == (most, 0xC000_0000_0000_0000)
+        assert wide_result(mut e, p, .IntLeft, (0, 3), (0, 127))? == (TOP_BIT, 0)
+        assert wide_result(mut e, p, .IntLeft, (0, 3), (1, 0))? == (0, 0)
+    }
+}
+
+test "a permutation counts bytes from the highest one" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        let e = start(p, "90", "", Options {})?
+        let registers = [named(p, "XMM0")?, named(p, "XMM1")?, named(p, "XMM2")?]
+        e.state.write(registers[0], [at for at in 0u8..16])?
+        e.state.write(registers[1], [at + 100 for at in 0u8..16])?
+        e.state.write(registers[2], [at * 2 for at in 0u8..16])?
+        e.set_model(0, .PermuteBytes)
+        let which = gutted.pcode.Varnode { space: gutted.pcode.CONSTANT, size: 4, offset: 0 }
+        let code = gutted.pcode.Code.new()
+        code.push(.CallOther, gutted.pcode.Address { space: p.code_space(), offset: CODE }, 0, .Some(registers[0]), [which, registers[0], registers[1], registers[2]])
+        assert e.run_code(p, code) == .None
+        assert e.state.read(registers[0]) == .Some([15, 13, 11, 9, 7, 5, 3, 1, 115, 113, 111, 109, 107, 105, 103, 101])
+    }
+}
+
+test "a big-endian processor keeps the highest byte of a wide number first" {
+    provide { std.sys.Host } {
+        let p = load_processor("MIPS", "mips.ldefs", "MIPS:BE:32:default")?
+        let e = start(p, "00000000", "", Options {})?
+        let at = gutted.pcode.Address { space: p.code_space(), offset: CODE }
+        let ram = gutted.pcode.Varnode { space: gutted.pcode.CONSTANT, size: 4, offset: p.spaces()[p.code_space().index].code }
+        let where = gutted.pcode.Varnode { space: gutted.pcode.CONSTANT, size: 4, offset: 0x5000 }
+        let wide = temporary(p, 0x100, 12)?
+        let code = gutted.pcode.Code.new()
+        code.push(.IntZeroExtend, at, 0, .Some(wide), [gutted.pcode.Varnode { space: gutted.pcode.CONSTANT, size: 8, offset: 0x0102_0304_0506_0708 }])
+        code.push(.Store, at, 1, .None, [ram, where, wide])
+        code.push(.Load, at, 2, .Some(named(p, "a0")?), [ram, gutted.pcode.Varnode { offset: 0x5008, ..where }])
+        assert e.run_code(p, code) == .None
+        assert e.state.read(memory_at(p, 0x5000, 12)) == .Some([0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8])
+        assert number(e, p, "a0") == .Some(0x0506_0708)
+        assert e.state.read(named(p, "a0")?) == .Some([5, 6, 7, 8])
     }
 }
 

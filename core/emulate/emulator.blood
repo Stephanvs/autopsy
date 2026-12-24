@@ -49,7 +49,10 @@ pub struct Options {
 
 /// Runs machine code on a state of its own.
 pub struct Emulator {
+    /// The caller can change this between runs, and put another state of the same processor here, such as
+    /// an earlier clone. An unfinished instruction then starts again.
     pub state: State
+    seal: u64
     /// Instructions that ran to their end.
     pub finished_instructions: u64
     pc: u64
@@ -60,7 +63,7 @@ pub struct Emulator {
     /// Steps that are left in this run. An instruction counts as one, and so does every jump back inside one.
     budget: u64
     finish: Option<u64>
-    /// The address of the breakpoint or the replaced call that the last run stopped at.
+    /// The address of the breakpoint that the last run stopped at.
     passed: Option<u64>
     watches: Vec<Watch>
     /// The step whose access the last run stopped at.
@@ -90,13 +93,15 @@ pub fn Emulator.new(p: gutted.processors.Processor, options: Options) -> Emulato
     let contexts = new_contexts(p)
     let context = context_at(mut contexts, p, 0)
     reset_constants(mut state)
+    // A state without constants has another seal.
+    state.seal = 1
     let context_registers: Vec<(str, gutted.pcode.Varnode)> = []
     if models.contains(.SaveContext) {
         if find_register(p, "FCX") is .Some(register) { context_registers.push(("FCX", register)) }
         for name in CONTEXT_AREA { if find_register(p, name) is .Some(register) { context_registers.push((name.clone(), register)) } }
     }
     Emulator {
-        state: move state, finished_instructions: 0, pc: 0, context, step: NOWHERE, plan: NOWHERE, budget: 0
+        state: move state, seal: 1, finished_instructions: 0, pc: 0, context, step: NOWHERE, plan: NOWHERE, budget: 0
         finish: .None, passed: .None, watches: [], passed_access: NOWHERE, breakpoints: [], replaced: []
         models: move models, contexts: move contexts, cache: new_code_cache(), wide: new_wide_unit(), target: 0, stop: .Limit
         code_space: p.code_space().index, code_word: p.spaces()[p.code_space().index].word_size.to_u64()
@@ -192,7 +197,7 @@ pub fn Emulator.answer(mut e: Emulator, value: [u8]) -> bool {
 }
 
 priv fn Emulator.waiting_step(e: Emulator) -> Option<Step> {
-    if e.step == NOWHERE || e.plan == NOWHERE || e.step >= e.cache.plans[e.plan].end { return .None }
+    if e.state.seal != e.seal || e.step == NOWHERE || e.step >= e.cache.plans[e.plan].end { return .None }
     .Some(e.cache.t.steps[e.step])
 }
 
@@ -200,8 +205,9 @@ priv fn Emulator.waiting_step(e: Emulator) -> Option<Step> {
 /// the rest of an instruction that a run stopped in and every jump back inside an instruction.
 pub fn Emulator.run(mut e: Emulator, p: gutted.processors.Processor, limit: u64) -> Stop {
     e.budget = limit
+    e.recognize_state()
     let stop = e.run_plans(p)
-    e.show_program_counter(p) catch { MemoryFull {} => return .MemoryFull }
+    e.end_run(p) catch { MemoryFull {} => return .MemoryFull }
     stop
 }
 
@@ -218,6 +224,7 @@ pub fn Emulator.run_until(mut e: Emulator, p: gutted.processors.Processor, limit
 /// Runs one p-code operation, and answers `None` when nothing stopped it.
 pub fn Emulator.run_operation(mut e: Emulator, p: gutted.processors.Processor) -> Option<Stop> {
     e.budget = 2
+    e.recognize_state()
     if e.step == NOWHERE {
         let plan = e.find_plan(p) catch { Halt { stop } => return .Some(stop) }
         e.plan = plan
@@ -232,7 +239,7 @@ pub fn Emulator.run_operation(mut e: Emulator, p: gutted.processors.Processor) -
     let outcome = run_steps(mut e, p, e.step, end, true)
     if outcome is .Ended && end < last { e.step = end }
     let stop = e.finish_steps(p, outcome, end == last)
-    e.show_program_counter(p) catch { MemoryFull {} => return .Some(.MemoryFull) }
+    e.end_run(p) catch { MemoryFull {} => return .Some(.MemoryFull) }
     stop
 }
 
@@ -240,6 +247,7 @@ pub fn Emulator.run_operation(mut e: Emulator, p: gutted.processors.Processor) -
 /// answers `None` when they ran to their end or jumped. They count as one instruction at the current
 /// address, which stays the same unless they jump. What was left of an unfinished instruction is dropped.
 pub fn Emulator.run_code(mut e: Emulator, p: gutted.processors.Processor, code: gutted.pcode.Code) -> Option<Stop> {
+    e.recognize_state()
     e.make_room()
     let first_touched = e.cache.t.touched.len().to_u32()
     let first = translate(mut e.cache.t, mut e.state, p, code)
@@ -249,12 +257,12 @@ pub fn Emulator.run_code(mut e: Emulator, p: gutted.processors.Processor, code: 
     e.cache.plans.push(Plan {
         address: e.pc, context: e.context, first, end, next: e.pc, next_plan: NOWHERE, jump_target: 0, jump_context: 0, jump_plan: NOWHERE
         approved_at: 0, first_page: NOWHERE, last_page: NOWHERE, first_version: 0, last_version: 0
-        first_touched, end_touched: e.cache.t.touched.len().to_u32(), first_change: change, end_change: change, is_guarded: true, scratch: e.cache.t.scratch
+        first_touched, end_touched: e.cache.t.touched.len().to_u32(), first_change: change, end_change: change, scratch: e.cache.t.scratch
     })
     e.budget = CODE_BUDGET
     let outcome = run_steps(mut e, p, first, end, true)
     let stop = e.finish_steps(p, outcome, true)
-    e.show_program_counter(p) catch { MemoryFull {} => return .Some(.MemoryFull) }
+    e.end_run(p) catch { MemoryFull {} => return .Some(.MemoryFull) }
     stop
 }
 
@@ -282,25 +290,38 @@ pub fn Emulator.checkpoint(mut e: Emulator) -> Moment {
     Moment { state: e.state.checkpoint(), pc: e.pc, context: e.context(), finished_instructions: e.finished_instructions, inside: move inside }
 }
 
-/// Returns to a moment, which stays valid. The answer is `false`, and nothing changes, when it has ended.
+/// Returns to a moment, which stays valid. The answer is `false` when it has ended. It is also `false` for
+/// a moment inside an instruction that had overwritten its own bytes, and then the instruction starts again.
 pub fn Emulator.go_back(mut e: Emulator, p: gutted.processors.Processor, to: Moment) -> bool {
     if !e.state.go_back(to.state) { return false }
     let context = intern_context(mut e.contexts, p, to.context)
     e.enter(to.pc, context)
     e.finished_instructions = to.finished_instructions
     if to.inside is .Some(inside) {
-        // The run was past a breakpoint here already.
-        e.passed = .Some(to.pc)
-        e.plan = e.find_plan(p) catch { Halt { .. } => return false }
+        e.plan = e.prepare_plan(p) catch { Halt { .. } => return false }
         e.step = e.cache.plans[e.plan].first + inside.0
         for at in 0..inside.1.len() { e.state.file[e.state.map.size.to_u64() + at] = inside.1[at] }
     }
     true
 }
 
-/// Gives the program counter register the address of the current instruction. Inside an instruction it
-/// belongs to the operations.
-priv fn Emulator.show_program_counter(mut e: Emulator, p: gutted.processors.Processor) fails { MemoryFull } {
+/// Drops what belongs to another state than the one that is here now. Plans refer to constants in the
+/// state and to the versions of its pages.
+priv fn Emulator.recognize_state(mut e: Emulator) {
+    if e.state.seal == e.seal { return }
+    e.seal = e.state.seal
+    e.cache.is_stale = true
+    e.step = NOWHERE
+    e.plan = NOWHERE
+}
+
+/// Seals the state, and gives the program counter register the address of the current instruction. Inside
+/// an instruction, that register belongs to the operations.
+@overflow(wrap)
+priv fn Emulator.end_run(mut e: Emulator, p: gutted.processors.Processor) fails { MemoryFull } {
+    // States with the same history are equal, so the seal does not have to tell them apart.
+    e.seal = ((e.seal ^ e.pc) * 0x9E37_79B9_7F4A_7C15 ^ e.finished_instructions) * 0xBF58_476D_1CE4_E5B9 + 1
+    e.state.seal = e.seal
     if e.step != NOWHERE { return }
     let .Some(register) = e.state.map.program_counter else { return }
     e.state.set(register, p.spaces()[p.code_space().index].word_of(e.pc))?
@@ -405,16 +426,19 @@ priv fn Emulator.make_room(mut e: Emulator) {
     e.context = keep_context(mut e.contexts, e.context)
 }
 
-/// The plan for the current instruction, which is decoded if there is none yet.
+/// The plan for the current instruction, unless the run has to stop before it.
 priv fn Emulator.find_plan(mut e: Emulator, p: gutted.processors.Processor) -> u32 fails { Halt } {
     if e.finish == .Some(e.pc) { fail Halt { stop: .Finished } }
-    let is_breakpoint = e.breakpoints.contains(e.pc)
-    if is_breakpoint && e.passed != .Some(e.pc) {
+    if e.breakpoints.contains(e.pc) && e.passed != .Some(e.pc) {
         e.passed = .Some(e.pc)
         fail Halt { stop: .Breakpoint(e.pc) }
     }
     e.passed = .None
+    e.prepare_plan(p)?
+}
+
+priv fn Emulator.prepare_plan(mut e: Emulator, p: gutted.processors.Processor) -> u32 fails { Halt } {
     e.make_room()
     if cached_plan(e.cache, e.state.memory, e.pc, e.context) is .Some(plan) { return plan }
-    build_plan(mut e.cache, mut e.state, p, e.pc, e.contexts.list[e.context], e.context, is_breakpoint)?
+    build_plan(mut e.cache, mut e.state, p, e.pc, e.contexts.list[e.context], e.context)?
 }
