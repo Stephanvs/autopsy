@@ -175,13 +175,20 @@ priv fn skip_stored_conditions(mut b: gutted.ir.Builder) {
         if b.f.op(condition) is .Phi && condition != phi || !is_only_for(b.f, phi, condition) { continue }
         let before = b.f.blocks[block.index].before.clone()
         let fits = true
-        for from in before { if place[from.index] >= place[block.index] || !(b.f.blocks[from.index].end is .Jump(_)) { fits = false } }
+        for from in before { if place[from.index] >= place[block.index] { fits = false } }
         if !fits { continue }
         for at in 0..before.len() {
             let arg = b.f.settled(b.f.arg(phi, at.to_u32()))
             let .Some(own) = substitute(mut b, condition, [phi], [arg], [], [], 0) else { continue }
+            // A way that comes from a branch gets a block of its own for the new one.
             let from = before[at]
-            b.f.blocks[from.index].end = .Branch { condition: own, yes, no }
+            if b.f.blocks[from.index].end is .Jump(_) {
+                b.f.blocks[from.index].end = .Branch { condition: own, yes, no }
+            } else {
+                from = gutted.ir.BlockId { index: b.f.blocks.len().to_u32() }
+                b.f.blocks.push(gutted.ir.Block { end: .Branch { condition: own, yes, no }, before: [before[at]] })
+                b.f.retarget(before[at], block, from)
+            }
             for to in [yes, no] {
                 let edge = edge_of(b.f, to, block)
                 for other in b.f.blocks[to.index].phis.clone() {
@@ -620,10 +627,15 @@ priv fn rising_counters(f: gutted.ir.Function) -> Set<gutted.ir.ValueId> {
     let rising: Set<gutted.ir.ValueId> = Set.new()
     for l in simple_loops(f) {
         let .Branch { condition, yes, no } = f.blocks[l.head.index].end else { continue }
-        if yes == no || !(f.op(condition) is .SignedLess) { continue }
-        let phi = f.arg(condition, 0)
-        // The loop goes on when the test holds, because only then can control come back to it.
-        if !f.blocks[l.head.index].phis.contains(phi) || !counts_by_one(f, phi, l) || !leads_back(f, yes, l) || leads_back(f, no, l) { continue }
+        if yes == no || !(f.op(condition) is .SignedLess | .SignedLessEqual) { continue }
+        // The loop goes on while the counter is below something, or until something is below the counter.
+        let goes_on = leads_back(f, yes, l)
+        let phi = f.arg(condition, if goes_on { 0 } else { 1 })
+        if goes_on == leads_back(f, no, l) || !f.blocks[l.head.index].phis.contains(phi) || !counts_by_one(f, phi, l) { continue }
+        // A counter that may be equal to the limit could still go over the top.
+        let limit = f.arg(condition, if goes_on { 1 } else { 0 })
+        if (f.op(condition) is .SignedLess) != goes_on && f.constant(limit).is_none() { continue }
+        if f.constant(limit) == .Some(gutted.ir.mask_of(f.width(phi)) >> 1) { continue }
         let start = f.arg(phi, l.in_edge)
         let is_above = f.bits(start) < 8 * f.width(start).to_u32() || (f.op(start) is .Add && rising.contains(f.arg(start, 0)) && f.constant(f.arg(start, 1)) == .Some(1))
         if is_above { let _ = rising.insert(phi) }
@@ -882,14 +894,52 @@ priv fn share_edges(mut f: gutted.ir.Function) {
     }
 }
 
+/// Leads the exits of a loop that return the same value through one block, which becomes what `break` leads to.
+/// The answer is the blocks that are such a place already.
+priv fn share_exits(mut f: gutted.ir.Function) -> Set<gutted.ir.BlockId> {
+    let shared: Set<gutted.ir.BlockId> = Set.new()
+    let order = f.order()
+    let place = Vec.filled(f.blocks.len(), gutted.ir.NOT_THERE)
+    for at in 0..order.len() { place[order[at].index] = at.to_u32() }
+    let parents = f.dominators(order)
+    for head in order {
+        let members = loop_members(f, place, parents, head)
+        if members.is_empty() { continue }
+        for block in order {
+            if !(f.blocks[block.index].end is .Return { .. }) || members.contains(block.index) || !f.blocks[block.index].effects.is_empty() { continue }
+            let first: Option<gutted.ir.BlockId> = .None
+            let same: Vec<gutted.ir.BlockId> = []
+            for from in f.blocks[block.index].before {
+                if !members.contains(from.index) { continue }
+                if first is .Some(other) && !has_same_values(f, block, other, from) { continue }
+                if first.is_none() { first = .Some(from) }
+                same.push(from)
+            }
+            if same.len() < 2 { continue }
+            if same.len() == f.blocks[block.index].before.len() {
+                let _ = shared.insert(block)
+                continue
+            }
+            let between = gutted.ir.BlockId { index: f.blocks.len().to_u32() }
+            for from in same { f.retarget(from, block, between) }
+            f.blocks.push(gutted.ir.Block { end: .Jump(block), before: same.clone() })
+            let edge = edge_of(f, block, same[0])
+            f.blocks[block.index].before[edge] = between
+            for from in same[1..] { f.drop_edge(from, block) }
+        }
+    }
+    shared
+}
+
 /// Lets every way into a block that only returns a value return it itself.
 priv fn split_returns(mut f: gutted.ir.Function) {
+    let shared = share_exits(mut f)
     let order = f.order()
     // A block that now returns can be such a block itself, and it comes earlier.
     order.reverse()
     for block in order {
         let .Return { value } = f.blocks[block.index].end else { continue }
-        if !f.blocks[block.index].effects.is_empty() || f.blocks[block.index].before.len() < 2 || f.blocks[block.index].before.len() > 12 { continue }
+        if shared.contains(block) || !f.blocks[block.index].effects.is_empty() || f.blocks[block.index].before.len() < 2 || f.blocks[block.index].before.len() > 12 { continue }
         let before = f.blocks[block.index].before.clone()
         let phi_at = if value is .Some(id) { f.blocks[block.index].phis.find_index({ p => p == id }) } else { Option<u64>.None }
         if phi_at.is_none() && !f.blocks[block.index].phis.is_empty() { continue }
