@@ -1,0 +1,243 @@
+/// The engine and the flow analysis on a toy machine. Its programs are random bytes, so jumps land
+/// inside instructions, functions share code and calls go nowhere, as in a hostile file.
+namespace autopsy.analysis
+
+priv fn at(offset: u64) -> autopsy.model.Address { autopsy.model.Address.new(offset) }
+
+/// The instruction at `place`. The low five bits of the first byte select the operation. Jumps are
+/// relative, calls go to one of 16 places, and one kind of jump reads its target from a table that is
+/// far away from the code.
+priv fn toy_decode(mut work: Work, place: autopsy.model.Address) -> Option<Step> {
+    let bytes: Vec<u8> = [0, 0]
+    let count = work.lens.read(place, mut bytes)
+    let op = bytes[0] % 32
+    let size: u64 = if op < 16 || op == 30 { 1 } else { 2 }
+    if op == 31 || count < size { return .None }
+    let operand = bytes[1].to_u64()
+    let near = at((place.offset() + operand) % CODE)
+    let step = Step { size, kind: .Next, next: place.plus(size), delay_slot: 0, targets: [], changes: [] }
+    if op == 30 {
+        step.kind = .End
+    } else if op >= 25 {
+        step.kind = .Call
+        step.targets = [at(operand % 16 * 16)]
+    } else if op >= 19 {
+        step.kind = .ConditionalJump
+        step.targets = [near]
+    } else if op >= 17 {
+        step.kind = .Jump
+        step.targets = [near]
+    } else if op == 16 {
+        let entry: Vec<u8> = [0]
+        if work.lens.read(at(TABLE + operand), mut entry) == 0 { return .None }
+        step.kind = .Jump
+        step.targets = [at(entry[0].to_u64())]
+    }
+    .Some(move step)
+}
+
+priv const CODE: u64 = 256
+priv const TABLE: u64 = 0x10_0000
+
+/// The real flow analysis with the decoder of the toy machine.
+priv fn toy_flow(mut work: Work) {
+    let .Function(entry) = work.unit else { return }
+    follow(mut work, entry, .{ words: [] }) { mut work, move place, move _context => toy_decode(mut work, place) }
+}
+
+/// Names a function after what it calls first and after the comment there, which a person can write
+/// at any time.
+priv fn toy_names(mut work: Work) {
+    let .Function(entry) = work.unit else { return }
+    let place = entry
+    while work.lens.step() {
+        for link in move work.lens.links_from(place) {
+            if !(link.1 is .Call) { continue }
+            let comment = work.lens.comment_at(.{ at: link.0.to, place: .Before }) ?? "nothing"
+            let ending = if work.lens.returns_at(link.0.to) { "" } else { "_forever" }
+            work.draft.say(.Name { at: entry, name: .{ text: "calls_${link.0.to.offset()}_$comment$ending" } })
+            return
+        }
+        let covered = work.lens.cover_at(place) ?? return
+        place = place.plus(1) ?? return
+        if !covered.extent.contains(place) && work.lens.cover_at(place).is_none() { return }
+    }
+}
+
+@derive(Copy)
+priv struct Toys {}
+
+impl Roster for Toys {
+    fn passes() -> Vec<Pass> {
+        [
+            Pass { name: "flow", about: "", strength: .Derived, phase: .Flow, wakes: each_function, run: toy_flow },
+            Pass { name: "names", about: "", strength: .Derived, phase: .Shape, wakes: each_function, run: toy_names },
+        ]
+    }
+}
+
+/// A program with its engine, as a session holds them.
+priv struct Bench { program: autopsy.model.Program, engine: Engine, processor: autopsy.processor.Processor }
+
+priv fn tell(mut bench: Bench, author: str, move draft: autopsy.model.Draft) {
+    let .Some(by) = bench.program.layer_of(author) else { return }
+    bench.engine.notice(bench.program.absorb(by, .Whole, move draft))
+}
+
+@overflow(wrap)
+priv fn next_random(mut state: u64) -> u64 {
+    state = (state * 6_364_136_223_846_793_005 + 1_442_695_040_888_963_407) ^ (state >> 29)
+    state >> 7
+}
+
+/// Random code with three known functions and a random table, not analyzed yet.
+priv fn bench(seed: u64) -> Bench {
+    let state = seed * 7919 + 1
+    let file: Vec<u8> = []
+    for _ in 0..2 * CODE { file.push(next_random(mut state).to_u8()) }
+    let engine = Engine.new<Toys>()
+    let authors = engine.authors()
+    authors.push(("toy", .Loaded))
+    authors.push(("person", .Stated))
+    let out = Bench { program: autopsy.model.Program.new(move file, move authors), engine: move engine, processor: autopsy.processor.Processor.none() }
+    let draft = autopsy.model.Draft.new()
+    draft.say(.Region { at: at(0), mapped: .{ name: "code", size: CODE, access: .{}, file_offset: 0, file_size: CODE } })
+    draft.say(.Region { at: at(TABLE), mapped: .{ name: "table", size: 256, access: .{}, file_offset: CODE, file_size: 256 } })
+    for i in 0..3 { draft.say(.Function(at(i * 64))) }
+    tell(mut out, "toy", move draft)
+    out
+}
+
+/// Every word of a pass, with the unit that said it.
+priv fn dump(program: autopsy.model.Program, author: str) -> str {
+    let out = ""
+    let .Some(by) = program.layer_of(author) else { return out }
+    let facts = program.layer(by).facts
+    facts.cover.for_each { at, unit, cover => out.push("c${at.offset()}/${unit_text(unit)}:${cover.size()} ") }
+    facts.functions.for_each { at, unit, _ => out.push("f${at.offset()}/${unit_text(unit)} ") }
+    facts.bodies.for_each { part, unit, size => out.push("b${part.at.offset()}/${unit_text(unit)}:$size ") }
+    facts.links.for_each { link, unit, _ => out.push("l${link.from.offset()}>${link.to.offset()}/${unit_text(unit)} ") }
+    facts.names.for_each { at, unit, name => out.push("n${at.offset()}/${unit_text(unit)}=${name.text} ") }
+    facts.problems.for_each { item, unit, _ => out.push("p${item.at.offset()}/${unit_text(unit)} ") }
+    out
+}
+
+priv fn unit_text(unit: autopsy.model.Unit) -> str {
+    match unit {
+        .Whole => "all",
+        .Function(at) | .Place(at) => "${at.offset()}",
+    }
+}
+
+/// A random thing that a person could say.
+priv fn random_edit(mut state: u64, mut draft: autopsy.model.Draft) {
+    let place = at(next_random(mut state) % CODE)
+    let entry = at(next_random(mut state) % 16 * 16)
+    match next_random(mut state) % 9 {
+        0 => draft.say(.Cover { at: place, cover: .Data { size: 1 + next_random(mut state) % 24, of: .Unknown { size: 1 } } }),
+        1 => draft.say(.Byte { at: place, value: next_random(mut state).to_u8() }),
+        2 => draft.say(.Byte { at: at(TABLE + next_random(mut state) % 256), value: next_random(mut state).to_u8() }),
+        3 | 4 => draft.deny(.Function(entry)),
+        5 => draft.say(.Function(entry)),
+        6 | 7 => draft.say(.Returns { at: entry, returns: false }),
+        _ => draft.say(.Comment { remark: .{ at: entry, place: .Before }, text: "note_${next_random(mut state) % 100}" }),
+    }
+}
+
+/// Analyzes a random program, changes it many times, and compares each state with an analysis from
+/// the start.
+priv fn agrees_with_fresh(seed: u64) -> bool needs { std.tasks.Tasks, Monitor } {
+    let state = seed + 100
+    let live = bench(seed)
+    let agrees = live.engine.run<Toys>(mut live.program, live.processor) == .Finished
+    for _ in 0..8 {
+        // Every round replaces all that the person said, so words are also taken back.
+        let words = autopsy.model.Draft.new()
+        for _ in 0..next_random(mut state) % 8 { random_edit(mut state, mut words) }
+        let fresh = bench(seed)
+        tell(mut fresh, "person", words.clone())
+        tell(mut live, "person", move words)
+        agrees = agrees && fresh.engine.run<Toys>(mut fresh.program, fresh.processor) == .Finished
+        agrees = agrees && live.engine.run<Toys>(mut live.program, live.processor) == .Finished
+        for author in ["flow", "names"] { agrees = agrees && dump(live.program, author) == dump(fresh.program, author) }
+    }
+    agrees
+}
+
+test "a rerun after edits gives the same facts as a fresh analysis" (seed: u64) {
+    let agreed: u64 = 0
+    provide { std.tasks.PoolTasks, Monitor.Silent } { for i in 0..3 { if agrees_with_fresh(seed * 3 + i) { agreed += 1 } } }
+    assert agreed == 3
+}
+
+test "the result does not depend on the number of threads" (seed: u64) {
+    let wide = bench(seed)
+    let narrow = bench(seed)
+    provide { std.tasks.PoolTasks, Monitor.Silent } { assert wide.engine.run<Toys>(mut wide.program, wide.processor) == .Finished }
+    provide { std.tasks.Tasks.Deterministic, Monitor.Silent } { assert narrow.engine.run<Toys>(mut narrow.program, narrow.processor) == .Finished }
+    // Enough facts to mean something.
+    assert dump(wide.program, "flow").len() > 500 && dump(wide.program, "names").len() > 50
+    for author in ["flow", "names"] { assert dump(wide.program, author) == dump(narrow.program, author) }
+}
+
+/// Cancels every second time that the engine asks.
+layer Monitor.Impatient: Monitor {
+    let asked: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    fn progress(report: Progress) {}
+    fn cancelled() -> bool { asked.fetch_add(1, .Relaxed) % 2 == 1 }
+}
+
+test "a cancelled analysis goes on where it stopped" {
+    let whole = bench(3)
+    let parts = bench(3)
+    provide { std.tasks.PoolTasks, Monitor.Silent } { let _ = whole.engine.run<Toys>(mut whole.program, whole.processor) }
+    let stops: u64 = 0
+    provide { std.tasks.PoolTasks, Monitor.Impatient } {
+        while parts.engine.run<Toys>(mut parts.program, parts.processor) == .Cancelled { stops += 1 }
+    }
+    assert stops > 2
+    for author in ["flow", "names"] { assert dump(whole.program, author) == dump(parts.program, author) }
+}
+
+/// A pass that never agrees with itself: two units each say the opposite of the other.
+priv fn quarrel(mut work: Work) {
+    let .Place(place) = work.unit else { return }
+    let other = at(1 - place.offset() % 2)
+    let opposite = if work.lens.name_at(other) is .Some(name) { name.text == "yes" } else { false }
+    work.draft.say(.Name { at: place, name: .{ text: if opposite == (place.offset() == 0) { "yes" } else { "no" } } })
+}
+
+priv fn quarrel_wakes(slot: autopsy.model.Slot, mut units: Vec<autopsy.model.Unit>) {
+    if slot is .Region(_) { for offset in 0..2 { units.push(.Place { at: at(offset) }) } }
+}
+
+/// A pass that never stops by itself.
+priv fn endless(mut work: Work) { while work.lens.step() {} }
+
+@derive(Copy)
+priv struct Troubled {}
+
+impl Roster for Troubled {
+    fn passes() -> Vec<Pass> {
+        [
+            Pass { name: "flow", about: "", strength: .Derived, phase: .Flow, wakes: quarrel_wakes, run: quarrel },
+            Pass { name: "names", about: "", strength: .Derived, phase: .Shape, wakes: each_function, run: endless },
+        ]
+    }
+}
+
+test "a pass that cannot settle or stop ends with a problem" {
+    let bench = bench(1)
+    let engine = Engine.new<Troubled>()
+    engine.notice(bench.program.absorb(bench.program.layer_of("toy") ?? fail NotFound {}, .Whole, autopsy.model.Draft.new()))
+    let draft = autopsy.model.Draft.new()
+    draft.say(.Function(at(0)))
+    engine.notice(bench.program.absorb(bench.program.layer_of("toy") ?? fail NotFound {}, .Whole, move draft))
+    let outcome: Outcome = .Cancelled
+    provide { std.tasks.PoolTasks, Monitor.Silent } { outcome = engine.run<Troubled>(mut bench.program, bench.processor) }
+    assert outcome == .Finished
+    let problems: Vec<str> = []
+    bench.program.for_each_problem { _, place, problem => problems.push("$place ${problem.cause.name()} ${problem.subject}") }
+    problems.sort()
+    assert std.text.join(problems, ", ") == "0x0 gave up names, 0x1 unstable flow"
+}

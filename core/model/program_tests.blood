@@ -1,0 +1,221 @@
+namespace autopsy.model
+
+priv fn authors() -> Vec<(str, Strength)> {
+    [("scan", .Guess), ("elf", .Loaded), ("flow", .Derived), ("strings", .Derived), ("person", .Stated)]
+}
+
+priv fn layer(program: Program, author: str) -> LayerId { program.layer_of(author) ?? LayerId { index: std.u64.MAX } }
+
+priv fn name(text: str) -> Name { Name { text: text.clone() } }
+
+/// Makes a list of facts all that a unit says.
+priv fn says(mut program: Program, author: str, unit: Unit, move facts: Vec<Fact>) -> Vec<Slot> {
+    let draft = Draft {}
+    for fact in move facts { draft.say(move fact) }
+    let by = layer(program, author)
+    [change.slot for change in program.absorb(by, unit, move draft).changes]
+}
+
+priv fn denies(mut program: Program, author: str, slots: Vec<Slot>) {
+    let draft = Draft {}
+    for slot in slots { draft.deny(slot) }
+    let by = layer(program, author)
+    let _ = program.absorb(by, .Whole, move draft)
+}
+
+priv fn name_text(program: Program, offset: u64) -> str {
+    if program.name_at(at(offset)) is .Some(known) { known.value.text.clone() } else { "-" }
+}
+
+test "the strongest author wins, and a weaker one speaks again when the stronger falls silent" {
+    let program = Program.new([], authors())
+    let _ = says(mut program, "elf", .Whole, [.Name { at: at(16), name: name("_start") }])
+    let _ = says(mut program, "scan", .Whole, [.Name { at: at(16), name: name("guess") }, .Name { at: at(32), name: name("maybe") }])
+    assert name_text(program, 16) == "_start"
+    assert name_text(program, 32) == "maybe"
+    assert says(mut program, "person", .Whole, [.Name { at: at(16), name: name("entry") }]) == [Slot.Name(at(16))]
+    assert name_text(program, 16) == "entry"
+    let _ = says(mut program, "person", .Whole, [])
+    assert name_text(program, 16) == "_start"
+}
+
+test "a new analysis cannot bring back what a person denied" {
+    let program = Program.new([], authors())
+    let _ = says(mut program, "flow", .Whole, [.Function(at(64)), .Function(at(80))])
+    denies(mut program, "person", [.Function(at(64))])
+    assert program.function_at(at(64)).is_none()
+    assert program.function_from(at(0)) == .Some(at(80))
+    let _ = says(mut program, "flow", unit(1), [.Function(at(64)), .Function(at(80))])
+    assert program.function_at(at(64)).is_none()
+}
+
+priv fn code(offset: u64, size: u64) -> Fact { .Cover { at: at(offset), cover: .Code { size, context: [] } } }
+
+priv fn data(offset: u64, size: u64) -> Fact { .Cover { at: at(offset), cover: .Data { size, of: .Unknown { size: 1 } } } }
+
+priv fn seen(program: Program, offset: u64) -> str {
+    if program.cover_at(at(offset)) is .Some(visible) {
+        let what = match visible.value { .Code { .. } => "code", .Data { .. } => "data", .Nothing(_) => "nothing" }
+        "$what ${visible.extent.start.offset()}..=${visible.extent.last().offset()}"
+    } else { "-" }
+}
+
+test "a stronger extent cuts a weaker one, and the rest of the weaker one is not shown" {
+    let program = Program.new([], authors())
+    let _ = says(mut program, "flow", unit(16), [code(16, 64)])
+    assert seen(program, 79) == "code 16..=79"
+    assert seen(program, 80) == "-"
+    let _ = says(mut program, "person", .Whole, [data(32, 4)])
+    assert seen(program, 20) == "code 16..=31"
+    assert seen(program, 35) == "data 32..=35"
+    assert seen(program, 40) == "-"
+    // Two units of one layer disagree for a moment while an analysis runs.
+    let _ = says(mut program, "flow", unit(24), [code(24, 56)])
+    assert seen(program, 20) == "code 16..=23"
+    assert seen(program, 25) == "code 24..=31"
+    // A denied extent is not there, so it cuts nothing.
+    denies(mut program, "person", [.Cover(at(24))])
+    assert seen(program, 25) == "code 16..=79"
+}
+
+test "extents at the end of the address space do not trap" {
+    let program = Program.new([], authors())
+    let _ = says(mut program, "elf", .Whole, [code(std.u64.MAX - 3, std.u64.MAX), .Region { at: at(0), mapped: .{ name: "all", size: std.u64.MAX, access: .{}, file_offset: std.u64.MAX, file_size: std.u64.MAX } }])
+    assert seen(program, std.u64.MAX) == "code 18446744073709551612..=18446744073709551615"
+    assert program.byte_at(at(std.u64.MAX - 1)) == .Some(0)
+    assert program.byte_at(at(std.u64.MAX)) == .None
+}
+
+test "every function that shares an address is found, whatever its body looks like" {
+    let program = Program.new([], authors())
+    let bodies: Vec<(u64, u64)> = [(100, 5000), (2000, 10)]
+    for body in bodies {
+        let draft = Draft {}
+        if Extent.new(at(body.0), body.1) is .Some(extent) { draft.body(at(body.0), extent) }
+        let _ = program.absorb(layer(program, "flow"), .Function(at(body.0)), move draft)
+    }
+    let owners: Vec<Vec<Address>> = []
+    let ranges: Vec<(u64, u64)> = [(2005, 1), (2010, 1), (5100, 3900)]
+    for range in ranges {
+        if Extent.new(at(range.0), range.1) is .Some(extent) { owners.push(program.functions_in(extent)) }
+    }
+    assert owners == [[at(100), at(2000)], [at(100)], []]
+}
+
+priv fn link(from: u64, to: u64, kind: LinkKind) -> Fact { .Link { link: Link { from: at(from), to: at(to) }, kind } }
+
+test "references are found from their target, and a link that two layers report counts once" {
+    let program = Program.new([], authors())
+    let _ = says(mut program, "flow", unit(16), [link(20, 64, .Call), link(28, 96, .Jump)])
+    let _ = says(mut program, "strings", unit(16), [link(20, 64, .Pointer), link(8, 64, .Read)])
+    let links = program.links_to(at(64))
+    assert links.len() == 2
+    assert links[0].0.from == at(20) && links[0].1 == .Call
+    assert links[1].0.from == at(8) && links[1].1 == .Read
+    let _ = says(mut program, "flow", unit(16), [])
+    assert program.links_to(at(64)).len() == 2
+    assert program.links_to(at(96)).is_empty()
+    denies(mut program, "person", [.Link(Link { from: at(8), to: at(64) })])
+    assert program.links_to(at(64)).len() == 1 && program.links_from(at(8)).is_empty()
+}
+
+test "one instruction can refer to several places through several operands" {
+    let program = Program.new([], authors())
+    let from = at(20)
+    let _ = says(mut program, "flow", unit(16), [
+        .Link { link: Link { from, operand: 1, to: at(64) }, kind: .Read }, .Link { link: Link { from, operand: 1, to: at(96) }, kind: .Read }
+        .Link { link: Link { from, operand: 0, to: at(64) }, kind: .Write },
+    ])
+    assert [found.0.operand for found in program.links_from(from)] == [0, 1, 1]
+    assert program.links_to(at(64)).len() == 2
+}
+
+test "an address can have several names, one counts, and all of them can be found" {
+    let program = Program.new([], authors())
+    let _ = says(mut program, "elf", .Whole, [
+        .Name { at: at(16), name: name("memcpy") }, .Alias { at: at(16), name: name("__memcpy_avx") }, .Name { at: at(32), name: name("main") },
+    ])
+    let _ = says(mut program, "person", .Whole, [.Name { at: at(16), name: name("copy") }])
+    assert [known.text.clone() for known in program.names_at(at(16))] == ["copy", "memcpy", "__memcpy_avx"]
+    for text in ["copy", "memcpy", "__memcpy_avx"] { assert [known.at for known in program.find_names(text)] == [at(16)] }
+    assert program.find_names("copy")[0].counts && !program.find_names("memcpy")[0].counts
+    denies(mut program, "person", [.Name(at(16)), .Alias(Item { at: at(16), id: digest("__memcpy_avx") })])
+    assert program.names_at(at(16)).is_empty() && program.find_names("memcpy").is_empty()
+}
+
+test "bytes come from the file, then zeros, and patches lie over both" {
+    let program = Program.new([10, 11, 12, 13], authors())
+    let _ = says(mut program, "elf", .Whole, [.Region { at: at(100), mapped: .{ name: "data", size: 6, access: .{}, file_offset: 1, file_size: 3 } }])
+    let _ = says(mut program, "person", .Whole, [.Byte { at: at(101), value: 99 }, .Byte { at: at(105), value: 98 }])
+    let out: Vec<u8> = Vec.filled(10, 7)
+    assert program.read(at(100), mut out) == 6
+    assert out == [11, 99, 13, 0, 0, 98, 7, 7, 7, 7]
+    assert program.read(at(99), mut out) == 0
+    assert program.read(Space.file().at(2), mut out) == 2 && out[0] == 12
+}
+
+test "an overlay hides the memory below it only where it has bytes" {
+    let program = Program.new([1, 2, 3, 4], authors())
+    let overlay = Space.of("bank2")
+    let mapped = Region { name: "code", size: 2, access: .{}, file_offset: 0, file_size: 2 }
+    let _ = says(mut program, "elf", .Whole, [
+        .Space(Memory { name: "bank2", covers: .Some(Space.main()) }), .Region { at: at(0), mapped: mapped.clone() }
+        .Region { at: at(2), mapped: mapped.clone() }, .Region { at: overlay.at(0), mapped: Region { file_offset: 2, ..mapped } },
+    ])
+    assert program.byte_at(at(0)) == .Some(1) && program.byte_at(overlay.at(0)) == .Some(3)
+    assert program.resolve(overlay.at(1)) == overlay.at(1) && program.resolve(overlay.at(2)) == at(2)
+    assert program.byte_at(overlay.at(2)) == .Some(1)
+}
+
+test "an address says which space it is in, and reads back what it writes" {
+    let named = Space.of("code").at(0x10)
+    assert "${at(0x401000)}" == "0x401000" && "${Space.external().at(3)}" == "external:0x3"
+    for address in [at(std.u64.MAX), Space.file().at(0), named] { assert Address.parse("$address") == .Some(address) }
+    for text in ["", "0x", "401000", "0x11112222333344445", "nowhere:0x1", "#zz:0x1", ":0x1"] { assert Address.parse(text) == .None }
+    assert at(16) < Space.external().at(0) && at(0xFFFF_FFFF) < at(0x1_0000_0000)
+    assert at(8).since(Space.file().at(0)) == .None && at(std.u64.MAX).plus(1) == .None
+}
+
+test "code is cut at fixed lines, where the next instruction starts" {
+    let draft = Draft {}
+    draft.code(at(250), [4, 4, 4], [])
+    assert draft.facts.len() == 2 && draft.facts[0] == code(250, 8) && draft.facts[1] == code(258, 4)
+}
+
+// ── Failures that a reviewer of the design produced ──────────────────────────────────────────────
+
+test "denying cover hides weaker cover" {
+    let program = Program.new([], authors())
+    let _ = says(mut program, "flow", unit(1), [code(0x1000, 4)])
+    denies(mut program, "person", [.Cover(at(0x1000))])
+    assert program.cover_at(at(0x1000)).is_none()
+}
+
+test "a new name for a variable keeps the type that an analysis found" {
+    let program = Program.new([], authors())
+    let local = Local { function: at(0x1000), storage: Storage { at: Space.of("register").at(0), size: 8 }, set_at: at(0x1000) }
+    let _ = says(mut program, "flow", unit(1), [.LocalType { local, of: .Integer { size: 8, signed: false } }])
+    let _ = says(mut program, "person", .Whole, [.LocalName { local, name: "renamed" }])
+    assert (if program.local_type(local) is .Some(known) { known.value.to_owned() } else { Type.Void }) == .Integer { size: 8, signed: false }
+    assert (if program.local_name(local) is .Some(known) { known.value.to_owned() } else { "" }) == "renamed"
+}
+
+test "one unit can say that two functions own the same tail" {
+    let program = Program.new([], authors())
+    let .Some(extent) = Extent.new(at(0x3000), 4) else { fail NotFound {} }
+    let draft = Draft {}
+    draft.body(at(0x1000), extent)
+    draft.body(at(0x2000), extent)
+    let _ = program.absorb(layer(program, "elf"), .Whole, move draft)
+    assert program.functions_in(extent) == [at(0x1000), at(0x2000)]
+}
+
+test "two people who describe some of the same bytes are in conflict" {
+    let mine = Journal.new()
+    let theirs = Journal.new()
+    let _ = mine.record(stamp("a"), "data", [.Say(data(0x1000, 16))])
+    let _ = theirs.record(stamp("b"), "data", [.Say(data(0x1008, 16))])
+    let merge = mine.merge(theirs)
+    assert merge.edits.is_empty()
+    assert merge.conflicts == [Conflict { slot: .Cover(at(0x1008)), mine: .Some(.Say(data(0x1000, 16))), theirs: .Some(.Say(data(0x1008, 16))) }]
+}

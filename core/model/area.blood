@@ -1,0 +1,128 @@
+/// What readers asked about, what changed, and who has to look again.
+///
+/// Both sides use one type. A question and a change are each an `Area`, and a change matters to
+/// everybody whose area it touches. That can wake a reader for nothing, and never leaves one asleep.
+namespace autopsy.model
+
+/// The addresses in one space that a question or a change is about.
+@derive(Copy, Eq, Ord)
+pub struct Area {
+    pub topic: Topic
+    pub start: Address
+    /// The offset of the last address.
+    pub last: u64
+}
+
+pub fn Area.one(topic: Topic, at: Address) -> Area { Area { topic, start: at, last: at.offset() } }
+
+/// Whether two areas share an address, or have at most `gap` addresses between them.
+priv fn touches(a: Area, b: Area, gap: u64) -> bool {
+    a.topic == b.topic && a.start.space == b.start.space && reaches(a.last, b.start.offset(), gap) && reaches(b.last, a.start.offset(), gap)
+}
+
+priv fn reaches(last: u64, start: u64, gap: u64) -> bool { start <= last || start - last <= gap }
+
+/// The smallest area around two of the same topic and space.
+priv fn join(a: Area, b: Area) -> Area {
+    Area { topic: a.topic, start: if a.start < b.start { a.start } else { b.start }, last: std.num.max(a.last, b.last) }
+}
+
+/// A slot that has a different answer now.
+@derive(Copy, Eq)
+pub struct Change {
+    pub slot: Slot
+    /// The last offset for which the answer can differ.
+    priv last: u64
+}
+
+pub fn Change.at(slot: Slot) -> Change { Change { slot, last: slot.area().last } }
+
+/// Visits every area where a reader could have seen this slot.
+pub fn Change.for_each_area(change: Change, visit: Area -> ()) {
+    visit(Area { last: change.last, ..change.slot.area() })
+    if change.slot is .Link(link) { visit(Area.one(.LinkTo, link.to)) }
+}
+
+/// Questions about places this close to each other become one.
+priv const GAP: u64 = 32
+
+/// Sorts areas and joins those that lie next to each other.
+priv fn melted(move areas: Vec<Area>) -> Vec<Area> {
+    areas.sort()
+    let out: Vec<Area> = []
+    for area in areas {
+        let last = out.len()
+        if last > 0 && touches(out[last - 1], area, GAP) { out[last - 1] = join(out[last - 1], area) } else { out.push(area) }
+    }
+    out
+}
+
+// ── Who asked ────────────────────────────────────────────────────────────────────────────────────
+
+/// What the units of one analysis asked about, so that a change finds them without a search.
+///
+/// Areas are cut at fixed lines, as the bodies of functions are. A line has 1024 cells. On the
+/// lowest level a cell is one address, and on each further level it is 64 times as large. A long
+/// area goes to a level where it takes a few rows, and a lookup asks each level that is in use.
+pub struct Reads {
+    priv rows: Table<Reading, u16>
+    /// A bit for each level that ever had a row.
+    priv levels: u32
+}
+
+/// A piece of an area on one line. The value is the number of cells behind the first one.
+@derive(Copy, Eq, Ord)
+priv struct Reading { topic: Topic, level: u8, start: Address }
+
+impl Near for Reading {
+    fn near(a: Reading, b: Reading) -> bool { a.topic == b.topic && a.level == b.level && Near.near(a.start, b.start) }
+}
+
+priv const LEVELS: u8 = 10
+
+/// How many lines an area may touch before it goes to the next level.
+priv const FEW: u64 = 4
+
+/// The number of address bits below a line, and below a cell.
+priv fn line_bits(level: u8) -> u8 { 10 + 6 * level }
+
+priv fn line_of(offset: u64, level: u8) -> u64 { if level + 1 == LEVELS { 0 } else { offset >> line_bits(level) } }
+
+pub fn Reads.new() -> Reads { Reads { rows: Table.new(), levels: 0 } }
+
+/// How many rows the areas of all units take.
+pub fn Reads.len(reads: Reads) -> u64 { reads.rows.len() }
+
+/// Makes `areas` everything that `unit` asked about. A `Lens` answers them from `finish`.
+pub fn Reads.write(mut reads: Reads, unit: Unit, areas: Vec<Area>) {
+    let rows: Vec<(Reading, u16)> = []
+    for area in areas {
+        let first = area.start.offset()
+        let level: u8 = 0
+        while line_of(area.last, level) - line_of(first, level) >= FEW { level += 1 }
+        reads.levels |= 1u32 << level.to_u32()
+        while true {
+            let line = line_of(first, level)
+            let last = if line == line_of(area.last, level) { area.last } else { ((line + 1) << line_bits(level)) - 1 }
+            rows.push((Reading { topic: area.topic, level, start: area.start.space.at(first) }, ((last - first) >> (6 * level)).to_u16()))
+            if last == area.last { break }
+            first = last + 1
+        }
+    }
+    let _ = reads.rows.write(unit, sorted(move rows)) { _, _ => {} }
+}
+
+/// Adds every unit that asked about a part of `area`.
+pub fn Reads.collect(reads: Reads, area: Area, mut units: Vec<Unit>) {
+    let first = area.start.offset()
+    for level in 0..LEVELS {
+        if reads.levels >> level.to_u32() & 1 == 0 { continue }
+        let line = if level + 1 == LEVELS { 0 } else { line_of(first, level) << line_bits(level) }
+        let from = Reading { topic: area.topic, level, start: area.start.space.at(line) }
+        let to = Reading { topic: area.topic, level, start: area.start.space.at(area.last) }
+        reads.rows.for_each_in(from, to) { reading, unit, cells =>
+            let start = reading.start.offset()
+            if start >= first || (first - start) >> (6 * level) <= cells.to_u64() { units.push(unit) }
+        }
+    }
+}
