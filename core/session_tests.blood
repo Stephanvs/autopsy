@@ -1,0 +1,125 @@
+namespace gutted
+
+priv fn asker(id: str) -> Asker { Asker { role: .Person, stamp: .{ id: id.clone(), author: "ada", time: 0 } } }
+
+priv fn assistant(id: str) -> Asker { Asker { role: .Assistant, ..asker(id) } }
+
+/// The smallest file that the ELF loader takes: a header with an entry and nothing else.
+priv fn tiny() -> Vec<u8> {
+    let file: Vec<u8> = Vec.filled(64, 0)
+    for i in 0..6 { file[i] = b"\x7FELF\x02\x01"[i] }
+    file[18] = 62
+    file[25] = 0x10
+    file
+}
+
+priv fn refusal_of(mut session: Session, request: Request) -> str needs { gutted.analysis.Monitor, std.tasks.Tasks } {
+    if (try session.ask(request, asker("refused"))).err() is .Some(refusal) { refusal.message.clone() } else { "" }
+}
+
+test "work lives on in another session, and the words of a refusal come from the library" {
+    provide { gutted.model.Library.Empty, gutted.analysis.Monitor.Silent, std.tasks.PoolTasks } {
+        let first = Session.open(tiny(), Saved {})?
+        // A request that comes as a message is the same value as one that comes from the command line.
+        let request = std.json.decode<Request>(r#"{"Rename":{"place":"0x1000","name":"main"}}"#)?
+        let reply = first.ask(request, asker("1"))?
+        assert reply.answer == .Done("Renamed entry to main.")
+        assert reply.additions.suggestions.is_empty()
+        let journal = reply.additions.journal.clone()
+        let second = Session.open(tiny(), Saved { journal: journal.clone() })?
+        assert second.name_of(second.place("main")?) == "main"
+        journal.push(second.ask(.Undo, asker("2"))?.additions.journal)
+        let third = Session.open(tiny(), Saved { journal: move journal })?
+        assert third.name_of(gutted.model.Address.new(0x1000)) == "entry"
+        assert refusal_of(mut third, .Undo) == "There is nothing to undo."
+        assert refusal_of(mut third, .Show("nowhere")) == "There is no 'nowhere' in this program."
+        assert third.ask(.Redo, asker("3"))?.answer == .Done("Renamed entry to main.")
+    }
+}
+
+test "a missing processor definition is a problem and not a failure" {
+    provide { gutted.model.Library.Empty, gutted.analysis.Monitor.Silent, std.tasks.PoolTasks } {
+        let session = Session.open(tiny(), Saved { journal: "nonsense\n" })?
+        let text = session.ask(.List { kind: .Problems, after: .None }, asker("1"))?.answer.to_text()
+        // Both problems belong to the project, and neither hides the other.
+        assert text.contains("languages.tsv") && text.contains("journal line 1")
+        assert session.analyze() == .Finished
+    }
+}
+
+test "a request that arrives twice counts once and gets the same answer" {
+    provide { gutted.model.Library.Empty, gutted.analysis.Monitor.Silent, std.tasks.PoolTasks } {
+        let session = Session.open(tiny(), Saved {})?
+        let rename = Request.Rename { place: "entry", name: "main" }
+        let first = session.ask(rename, asker("7"))?
+        // The name that the request asks for is gone by now, and the answer is still the same.
+        let second = session.ask(rename, asker("7"))?
+        assert second.answer == first.answer && second.additions == Saved {}
+        let _ = session.ask(.Undo, asker("8"))?
+        let again = session.ask(.Undo, asker("8"))?
+        assert again.answer == .Done("Took back: Renamed entry to main.") && again.additions == Saved {}
+        assert session.journal.entries().len() == 2
+    }
+}
+
+test "the words of an assistant are suggestions until a person accepts them" {
+    provide { gutted.model.Library.Empty, gutted.analysis.Monitor.Silent, std.tasks.PoolTasks } {
+        let session = Session.open(tiny(), Saved {})?
+        let suggested = session.ask(.Rename { place: "entry", name: "start" }, assistant("1"))?
+        assert suggested.additions.journal.is_empty() && !suggested.additions.suggestions.is_empty()
+        assert session.name_of(gutted.model.Address.new(0x1000)) == "start"
+        // A person undoes their own work and not that of an assistant.
+        assert refusal_of(mut session, .Undo) == "There is nothing to undo."
+        let _ = session.ask(.Rename { place: "0x1000", name: "main" }, asker("2"))?
+        let _ = session.ask(.Undo, asker("3"))?
+        let accepted = session.ask(.Accept("start"), asker("4"))?
+        assert accepted.answer == .Done("Accepted 1 suggestions for start.")
+        let _ = session.ask(.Undo, assistant("5"))?
+        assert session.name_of(gutted.model.Address.new(0x1000)) == "start"
+        assert (try session.ask(.Accept("start"), assistant("6"))).is_err()
+    }
+}
+
+test "removing a function, a name and a comment" {
+    provide { gutted.model.Library.Empty, gutted.analysis.Monitor.Silent, std.tasks.PoolTasks } {
+        let session = Session.open(tiny(), Saved {})?
+        let _ = session.ask(.Comment { place: "entry", text: "starts the program" }, asker("1"))?
+        assert session.ask(.Show("entry"), asker("2"))?.answer.to_text().contains("starts the program  person")
+        for kind in [Removed.Comment, .Function, .Name] {
+            let number: u64 = match kind { .Comment => 3, .Function => 4, .Name => 5 }
+            let _ = session.ask(.Remove { kind, place: "0x1000" }, asker("$number"))?
+        }
+        assert session.ask(.Show("0x1000"), asker("6"))?.answer.to_text() == "address  0x1000\n"
+        assert session.ask(.List { kind: .Functions, after: .None }, asker("7"))?.answer.to_text() == ""
+        assert refusal_of(mut session, .Remove { kind: .Function, place: "0x1000" }) == "There is no function at 0x1000."
+        assert session.name_of(session.place("place_1000")?) == "place_1000"
+    }
+}
+
+test "a name that two places have is a question back" {
+    provide { gutted.model.Library.Empty, gutted.analysis.Monitor.Silent, std.tasks.PoolTasks } {
+        let session = Session.open(tiny(), Saved {})?
+        let _ = session.ask(.Rename { place: "0x10", name: "copy" }, asker("1"))?
+        let _ = session.ask(.Rename { place: "0x20", name: "copy" }, asker("2"))?
+        assert refusal_of(mut session, .Show("copy")) == "2 places have the name 'copy'."
+        assert refusal_of(mut session, .Rename { place: "0x10", name: "0x20" }) == "'0x20' reads as an address, so it cannot be a name."
+    }
+}
+
+test "a long list stops and says how to go on" {
+    provide { gutted.model.Library.Empty, gutted.analysis.Monitor.Silent, std.tasks.PoolTasks } {
+        let session = Session.open(tiny(), Saved {})?
+        for i in 0..5 { let _ = session.ask(.Rename { place: "0x1000", name: "name_$i" }, asker("$i"))? }
+        let first = session.ask(.List { kind: .Changes, limit: 2, after: .None }, asker("a"))?.answer
+        let .Table(table) = first else { fail NotFound {} }
+        assert table.rows.len() == 2 && table.more == .Some("2")
+        let rest = session.ask(.List { kind: .Changes, after: table.more.clone() }, asker("b"))?.answer
+        assert rest.to_text() == "3  ada  Renamed name_1 to name_2.\n4  ada  Renamed name_2 to name_3.\n5  ada  Renamed name_3 to name_4.\n"
+        let matching = session.ask(.List { kind: .Changes, matching: "to name_3", after: .None }, asker("c"))?.answer
+        assert matching.to_text() == "4  ada  Renamed name_2 to name_3.\n"
+    }
+}
+
+test "control characters from a file do not reach the terminal" {
+    assert Answer.Done("a\x1b[2Jb\u{9b}c").to_text() == "a\\x1b[2Jb\\x9bc\n"
+}
