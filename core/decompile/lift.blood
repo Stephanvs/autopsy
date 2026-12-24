@@ -9,6 +9,8 @@ priv struct Listing {
     code: gutted.pcode.Code
     instructions: Vec<Decoded>
     by_address: Map<u64, u32>
+    /// Where indirect jumps go, by the address of the jump.
+    jumps: Map<u64, Vec<u64>>
     troubles: Vec<Trouble>
 }
 
@@ -22,8 +24,8 @@ priv struct Point { instruction: u32, operation: u32 }
 priv const MOST_INSTRUCTIONS: u64 = 200_000
 
 /// Decodes everything that control can reach from `address`, without the functions that it calls.
-priv fn list_code(mut lens: gutted.model.Lens, p: gutted.processors.Processor, address: u64) -> Listing {
-    let listing = Listing { code: gutted.pcode.Code.new(), instructions: [], by_address: Map.new(), troubles: [] }
+priv fn list_code(mut lens: gutted.model.Lens, p: gutted.processors.Processor, address: u64, jumps: Map<u64, Vec<u64>>) -> Listing {
+    let listing = Listing { code: gutted.pcode.Code.new(), instructions: [], by_address: Map.new(), jumps: jumps.clone(), troubles: [] }
     let open: Vec<u64> = [address]
     let instruction = gutted.processors.Instruction.new()
     let targets: Vec<gutted.pcode.Address> = []
@@ -47,6 +49,7 @@ priv fn list_code(mut lens: gutted.model.Lens, p: gutted.processors.Processor, a
         for target in targets {
             if flow.kind is .Jump | .ConditionalJump && !is_elsewhere(mut lens, address, target.offset) { open.push(target.offset) }
         }
+        if jumps.get_view(at) is .Some(known) { for to in known.view_of() { open.push(to) } }
         if flow.next is .Some(next) { open.push(next) }
     }
     listing
@@ -69,8 +72,8 @@ priv struct Lifter {
 }
 
 /// The function at `address` with registers as values, and memory still as loads and stores.
-priv fn lift(mut lens: gutted.model.Lens, p: gutted.processors.Processor, convention: Convention, address: u64, mut troubles: Vec<Trouble>) -> gutted.ir.Function {
-    let listing = list_code(mut lens, p, address)
+priv fn lift(mut lens: gutted.model.Lens, p: gutted.processors.Processor, convention: Convention, address: u64, jumps: Map<u64, Vec<u64>>, mut troubles: Vec<Trouble>) -> gutted.ir.Function {
+    let listing = list_code(mut lens, p, address, jumps)
     let l = Lifter {
         f: gutted.ir.Function.new(address), places: new_places([], false, 0), listing: move listing, blocks: Map.new(), points: []
         convention: convention.clone(), spaces: p.spaces().to_vec()
@@ -138,11 +141,21 @@ priv fn Lifter.find_blocks(mut l: Lifter) {
         let decoded = l.listing.instructions[at]
         for index in decoded.first..decoded.end {
             let op = l.listing.code.ops[index]
+            if op.opcode is .BranchIndirect { for way in l.jump_points(at) { let _ = l.block_at(way.1) } }
             if !(op.opcode is .Branch | .BranchIf) { continue }
             if l.target(at, op) is .Some(point) { let _ = l.block_at(point) }
             if op.opcode is .BranchIf && l.after(at, index - decoded.first) is .Some(point) { let _ = l.block_at(point) }
         }
     }
+}
+
+/// The points that an indirect jump can go to, with their addresses, if they are known.
+priv fn Lifter.jump_points(l: Lifter, instruction: u32) -> Vec<(u64, Point)> {
+    let found: Vec<(u64, Point)> = []
+    if l.listing.jumps.get_view(l.listing.instructions[instruction].address) is .Some(targets) {
+        for to in targets.view_of() { if l.listing.by_address.lookup(to) is .Some(at) && !found.contains((to, Point { instruction: at, operation: 0 })) { found.push((to, Point { instruction: at, operation: 0 })) } }
+    }
+    found
 }
 
 /// The point after an operation.
@@ -152,7 +165,7 @@ priv fn Lifter.after(l: Lifter, instruction: u32, operation: u32) -> Option<Poin
 }
 
 /// What the walk over the operations of a block meets at its end.
-priv enum Way { Goes(Point), Branches { yes: Option<Point>, no: Option<Point> }, Leaves { op: u32 }, Returns, Stops }
+priv enum Way { Goes(Point), Branches { yes: Option<Point>, no: Option<Point> }, Switches { instruction: u32, op: u32 }, Leaves { op: u32 }, Returns, Stops }
 
 /// Visits the operations of a block in order, and says how it ends. The visit gets the instruction and the
 /// index of the operation.
@@ -171,7 +184,7 @@ priv fn Lifter.walk(l: Lifter, block: gutted.ir.BlockId, mut ops: Vec<(u32, u32)
                     return .Branches { yes: l.target(at.instruction, op), no: l.after(at.instruction, at.operation) }
                 },
                 .Return => return .Returns,
-                .BranchIndirect => return .Leaves { op: index },
+                .BranchIndirect => return if l.jump_points(at.instruction).is_empty() { .Leaves { op: index } } else { .Switches { instruction: at.instruction, op: index } },
                 _ => ops.push((at.instruction, index)),
             }
             if op.opcode is .Call && !lens.returns_at(gutted.model.Address.new(l.listing.code.inputs(op)[0].offset)) { return .Stops }
@@ -201,12 +214,22 @@ priv fn Lifter.find_ends(mut l: Lifter, mut lens: gutted.model.Lens) {
                     yes: if yes is .Some(point) { l.block_at(point) } else { nowhere }, no: if no is .Some(point) { l.block_at(point) } else { nowhere }
                 }
             },
+            .Switches { instruction, .. } => {
+                let ways = l.jump_points(instruction)
+                let targets = [l.block_at(way.1) for way in ways]
+                l.f.tables.push(gutted.ir.Table { values: [way.0 for way in ways], targets: move targets })
+                if stop.is_none() {
+                    stop = .Some(gutted.ir.BlockId { index: l.f.blocks.len().to_u32() })
+                    l.f.blocks.push(gutted.ir.Block {})
+                }
+                .Switch { index: unknown, table: (l.f.tables.len() - 1).to_u32(), other: stop ?? gutted.ir.ENTRY }
+            },
             .Leaves { .. } | .Returns => .Return { value: .None },
             .Stops => .Stop,
         }
     }
     for at in 0..l.f.blocks.len() {
-        for to in l.f.blocks[at].end.targets() { l.f.blocks[to.index].before.push(gutted.ir.BlockId { index: at.to_u32() }) }
+        for to in l.f.targets(gutted.ir.BlockId { index: at.to_u32() }) { l.f.blocks[to.index].before.push(gutted.ir.BlockId { index: at.to_u32() }) }
     }
 }
 
@@ -224,6 +247,13 @@ priv fn Lifter.fill(mut l: Lifter, mut lens: gutted.model.Lens, block: gutted.ir
         } else {
             l.lift_op(mut lens, block, op, origin)
         }
+    }
+    if way is .Switches { op: index, .. } {
+        let op = l.listing.code.ops[index]
+        let origin = l.f.one_origin(op.address.offset)
+        let pointer = l.read(block, l.listing.code.inputs(op)[0], origin)
+        if l.f.blocks[block.index].end is .Switch { table, other, .. } { l.f.blocks[block.index].end = .Switch { index: pointer, table, other } }
+        l.f.blocks[block.index].end_origin = origin
     }
     let last = if way is .Leaves { op } { Option.Some(op) } else { Option<u32>.None }
     if last is .Some(index) {
@@ -388,7 +418,7 @@ priv fn Lifter.call(
             args.push(read_place(mut l.places, mut l.f, block, registers, register.to_i64(), place.size, origin))
         }
     }
-    l.f.calls.push(gutted.ir.CallSite { target, instruction })
+    l.f.calls.push(gutted.ir.CallSite { target, instruction, is_jump: is_last })
     let call = l.effect(block, .Call, result, args, l.f.calls.len() - 1, origin)
     l.places.called[block.index] = true
     for index in 0..l.places.ranges.len().to_u32() { if l.places.ranges[index].lost { let _ = l.places.ends.remove((block.index, index)) } }

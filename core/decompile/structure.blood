@@ -116,7 +116,7 @@ priv fn Shaper.choose_follow(s: Shaper, head: u32, behind: [u32]) -> u32 {
     for block in behind { if s.entries[block] > 1 { return block } }
     // Exits to what comes after the loop anyway are the ones that `break` is for.
     for member in s.loops[head] {
-        for to in s.e.plan.f.blocks[member].end.targets() {
+        for to in s.e.plan.f.targets(gutted.ir.BlockId { index: member }) {
             if !s.loops[head].contains(to.index) && behind.find_index({ b => b == to.index }).is_none() { return NOWHERE_ELSE }
         }
     }
@@ -127,7 +127,7 @@ priv fn Shaper.choose_follow(s: Shaper, head: u32, behind: [u32]) -> u32 {
         if s.loops[head].contains(at) && s.e.plan.f.blocks[at].end is .Jump(_) && s.e.plan.blocks[at].is_empty() && s.e.plan.f.blocks[at].before.len() == 1 { at = s.e.plan.f.blocks[at].before[0].index }
         if s.loops[head].contains(at) { order.push(at) }
     }
-    for from in order { for to in s.e.plan.f.blocks[from].end.targets() { if behind.find_index({ b => b == to.index }).is_some() { return to.index } } }
+    for from in order { for to in s.e.plan.f.targets(gutted.ir.BlockId { index: from }) { if behind.find_index({ b => b == to.index }).is_some() { return to.index } } }
     for block in behind { if !(s.e.plan.f.blocks[block].end is .Return { .. } | .Stop) { return block } }
     if behind.is_empty() { NOWHERE_ELSE } else { behind[behind.len() - 1] }
 }
@@ -137,9 +137,10 @@ priv fn Shaper.place_rest(mut s: Shaper, block: u32, around: Around) -> Vec<Stat
     s.level += 1
     let out = s.own_statements(block)
     let joins: Vec<u32> = []
+    let arms = s.switch_arms(block)
     for child in s.children[block].clone() {
         // What is outside of the loop comes behind the loop.
-        if s.postponed[child] || s.entries[child] < 2 { continue }
+        if s.postponed[child] || s.entries[child] < 2 || arms.contains(child) { continue }
         joins.push(child)
         s.postponed[child] = true
     }
@@ -155,6 +156,7 @@ priv fn Shaper.place_rest(mut s: Shaper, block: u32, around: Around) -> Vec<Stat
             let second = s.go_to(no.index, next)
             out.append_copy(s.branch(check, move first, move second))
         },
+        .Switch { index, table, other } => out.push(s.switch_statement(block, index, table, other.index, arms, next)),
         .Return { value } => {
             let result = if value is .Some(id) {
                 let read = s.e.read(id)
@@ -173,6 +175,58 @@ priv fn Shaper.place_rest(mut s: Shaper, block: u32, around: Around) -> Vec<Stat
     }
     s.level -= 1
     s.tidy(move out)
+}
+
+/// The blocks that become cases of a switch, in the order of the code. One that several cases lead to is a case
+/// that others fall into, unless everything comes together there.
+priv fn Shaper.switch_arms(s: Shaper, block: u32) -> Vec<u32> {
+    let .Switch { other, .. } = s.e.plan.f.blocks[block].end else { return [] }
+    let arms: Vec<u32> = []
+    for to in s.e.plan.f.targets(gutted.ir.BlockId { index: block }) {
+        let at = to.index
+        if s.postponed[at] || s.e.plan.parents[at] != block || !s.loops[at].is_empty() { continue }
+        if s.entries[at] > 1 && (to == other || s.entries[at] > 2) { continue }
+        arms.push(at)
+    }
+    s.sort_blocks(mut arms)
+    arms
+}
+
+priv fn Shaper.switch_statement(mut s: Shaper, block: u32, index: gutted.ir.ValueId, table: u32, other: u32, arms: [u32], around: Around) -> StatementId {
+    let f = s.e.plan.f
+    // `switch (x - 1)` with a case 0 is `switch (x)` with a case 1.
+    let is_shifted = !s.e.plan.is_named[index.index] && f.op(index) is .Add && f.constant(f.arg(index, 1)).is_some()
+    let shift = if is_shifted { f.constant(f.arg(index, 1)) ?? 0 } else { 0 }
+    let width = f.width(index)
+    let values = f.tables[table].values.clone()
+    let targets = f.tables[table].targets.clone()
+    let on = s.e.read(if is_shifted { f.arg(index, 0) } else { index })
+    for arm in arms { s.postponed[arm] = true }
+    let order: Vec<u32> = arms.to_vec()
+    for to in targets { if to.index != other && !order.contains(to.index) { order.push(to.index) } }
+    if !order.contains(other) { order.push(other) }
+    let cases: Vec<Case> = []
+    for at in 0..order.len() {
+        let arm = order[at]
+        let labels = [values[i].wrapping_sub(shift) & gutted.ir.mask_of(width) for i in 0..values.len() if targets[i].index == arm && arm != other]
+        let next = if at + 1 < order.len() { order[at + 1] } else { around.after }
+        // Inside, `break` leaves the switch, so a loop around it can only be left with a `goto`.
+        let inner = Around { after: next, break_to: around.after, continue_to: around.continue_to }
+        let body: Vec<StatementId> = if arms.find_index({ a => a == arm }).is_some() {
+            let list = [s.e.tree.state(.Label(arm))]
+            list.append_copy(s.place_block(arm, inner))
+            list
+        } else {
+            s.go_to(arm, Around { after: around.after, ..inner })
+        }
+        // Control never gets to a default when the cases are all there is.
+        if arm == other && f.blocks[arm].end is .Stop && s.e.plan.blocks[arm].is_empty() { continue }
+        // A default that does nothing at the end is not worth a line.
+        if arm == other && body.is_empty() && at + 1 == order.len() { continue }
+        if body.is_empty() && at + 1 < order.len() { body.push(s.e.tree.state(.Break)) }
+        cases.push(Case { values: move labels, body: move body })
+    }
+    s.e.tree.state(.Switch { on, cases: move cases })
 }
 
 /// What a jump becomes.
@@ -322,6 +376,9 @@ priv fn Shaper.contains(s: Shaper, list: [StatementId], is_break: bool) -> bool 
             .Break => is_break,
             .Continue => !is_break,
             .If { yes, no, .. } => s.contains(yes, is_break) || s.contains(no, is_break),
+            .Switch { cases, .. } if !is_break => {
+                for case in cases { if s.contains(case.body, false) { return true } } else { false }
+            },
             _ => false,
         }
         if found { return true }
@@ -336,6 +393,7 @@ priv fn Shaper.weight(s: Shaper, list: [StatementId]) -> u64 {
         total += 1 + match s.e.tree.statements[id.index] {
             .If { yes, no, .. } => s.weight(yes) + s.weight(no),
             .While { body, .. } | .DoWhile { body, .. } | .For { body, .. } => s.weight(body),
+            .Switch { .. } => 10,
             _ => 0,
         }
     }
@@ -519,6 +577,11 @@ priv fn Shaper.without_labels(mut s: Shaper, used: Set<u32>, list: Vec<Statement
                 let a = s.without_labels(used, first)
                 let b = s.without_labels(used, second)
                 s.e.tree.statements[id.index] = .If { condition, yes: move a, no: move b }
+            },
+            .Switch { on, cases } => {
+                let clean: Vec<Case> = []
+                for case in cases.clone() { clean.push(Case { values: case.values.clone(), body: s.without_labels(used, case.body) }) }
+                s.e.tree.statements[id.index] = .Switch { on, cases: move clean }
             },
             .While { condition, body } => {
                 let inner = s.without_labels(used, body.clone())

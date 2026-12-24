@@ -56,6 +56,11 @@ pub fn Function.normalize(move f: Function, rules: Rules) -> Function {
                 condition: map[f.settled(condition).index]
                 yes: BlockId { index: new_index(new_block, yes).to_u32() }, no: BlockId { index: new_index(new_block, no).to_u32() }
             },
+            .Switch { index, table, other } => {
+                let targets = [BlockId { index: new_index(new_block, to).to_u32() } for to in f.tables[table].targets]
+                b.f.tables.push(Table { values: f.tables[table].values.clone(), targets: move targets })
+                .Switch { index: map[f.settled(index).index], table: (b.f.tables.len() - 1).to_u32(), other: BlockId { index: new_index(new_block, other).to_u32() } }
+            },
             .Return { value } => .Return { value: if value is .Some(id) { .Some(map[f.settled(id).index]) } else { .None } },
             .Stop => .Stop,
         }
@@ -93,20 +98,25 @@ priv fn new_index(map: Vec<Option<BlockId>>, block: BlockId) -> u64 { if map[blo
 /// Turns branches whose way is known into jumps.
 priv fn Function.settle_ends(mut f: Function) {
     for at in 0..f.blocks.len() {
+        if f.blocks[at].end is .Switch { index, table, other } && f.constant(f.settled(index)) is .Some(number) {
+            let way = f.tables[table].values.find_index({ v => v == number })
+            let to = if way is .Some(i) { f.tables[table].targets[i] } else { other }
+            for gone in f.targets(BlockId { index: at.to_u32() }) { if gone != to { f.drop_edge(BlockId { index: at.to_u32() }, gone) } }
+            f.blocks[at].end = .Jump(to)
+        }
         let .Branch { condition, yes, no } = f.blocks[at].end else { continue }
         let known = f.constant(f.settled(condition))
         if yes != no && known.is_none() { continue }
         let to = if known == .Some(0) { no } else { yes }
-        let other = if to == yes { no } else { yes }
         f.blocks[at].end = .Jump(to)
-        f.drop_edge(BlockId { index: at.to_u32() }, other)
+        if yes != no { f.drop_edge(BlockId { index: at.to_u32() }, if to == yes { no } else { yes }) }
     }
     // A block that nothing reaches is no longer a predecessor.
     let reached = Vec.filled(f.blocks.len(), false)
     for block in f.order() { reached[block.index] = true }
     for at in 0..f.blocks.len() {
         if reached[at] { continue }
-        for to in f.blocks[at].end.targets() { if reached[to.index] { f.drop_edge(BlockId { index: at.to_u32() }, to) } }
+        for to in f.targets(BlockId { index: at.to_u32() }) { if reached[to.index] { f.drop_edge(BlockId { index: at.to_u32() }, to) } }
         f.blocks[at] = Block {}
     }
 }
@@ -131,16 +141,33 @@ priv fn Function.skip_empty_blocks(mut f: Function) {
         if block == ENTRY || !b.phis.is_empty() || !b.effects.is_empty() || b.before.len() != 1 { continue }
         let .Jump(to) = b.end else { continue }
         let from = b.before[0]
-        // Two edges between the same blocks could not have different arguments.
-        if to == block || f.blocks[to.index].before.contains(from) { continue }
-        f.blocks[from.index].end = match f.blocks[from.index].end {
-            .Jump(_) => .Jump(to),
-            .Branch { condition, yes, no } => .Branch { condition, yes: if yes == block { to } else { yes }, no: if no == block { to } else { no } },
-            end => end,
+        if to == block { continue }
+        // Two edges between the same blocks have to bring the same arguments, and then one is enough. The other
+        // edge can also go through a block like this one.
+        let twin: Option<BlockId> = .None
+        for other in f.blocks[to.index].before {
+            let is_like = other == from || other != block && f.blocks[other.index].before.len() == 1 && f.blocks[other.index].before[0] == from
+                && f.blocks[other.index].phis.is_empty() && f.blocks[other.index].effects.is_empty() && f.blocks[other.index].end == .Jump(to)
+            if is_like && f.brings_same(to, block, other) { twin = .Some(if other == from { to } else { other }) }
         }
+        if twin is .Some(instead) {
+            f.drop_edge(block, to)
+            f.retarget(from, block, instead)
+            f.blocks[block.index] = Block {}
+            continue
+        }
+        if f.blocks[to.index].before.contains(from) { continue }
+        f.retarget(from, block, to)
         for before in mut f.blocks[to.index].before { if before == block { before = from } }
         f.blocks[block.index] = Block {}
     }
+}
+
+/// Whether two ways into a block give its phis the same values.
+priv fn Function.brings_same(f: Function, to: BlockId, a: BlockId, b: BlockId) -> bool {
+    let before = f.blocks[to.index].before.view_of()
+    let (i, j) = (before.find_index({ x => x == a }) ?? 0, before.find_index({ x => x == b }) ?? 0)
+    for phi in f.blocks[to.index].phis { if f.settled(f.arg(phi, i.to_u32())) != f.settled(f.arg(phi, j.to_u32())) { return false } } else { true }
 }
 
 /// Makes one join of two, when the first one only chooses values for the second.
@@ -180,11 +207,7 @@ priv fn Function.fold_joins(mut f: Function) {
         f.blocks[to.index].before[edge] = gone.before[0]
         for at in 1..gone.before.len() { f.blocks[to.index].before.push(gone.before[at]) }
         for before in gone.before {
-            f.blocks[before.index].end = match f.blocks[before.index].end {
-                .Jump(_) => .Jump(to),
-                .Branch { condition, yes, no } => .Branch { condition, yes: if yes == block { to } else { yes }, no: if no == block { to } else { no } },
-                end => end,
-            }
+            f.retarget(before, block, to)
         }
         f.move_divisions(block, to)
     }
@@ -201,7 +224,7 @@ priv fn Function.join_blocks(mut f: Function) {
             f.blocks[at].end = follower.end
             f.blocks[at].end_origin = follower.end_origin
             f.move_divisions(next, block)
-            for to in follower.end.targets() {
+            for to in f.targets(block) {
                 for before in mut f.blocks[to.index].before { if before == next { before = block } }
             }
         }
