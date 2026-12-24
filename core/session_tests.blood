@@ -131,3 +131,93 @@ test "a long list stops and says how to go on" {
 test "control characters from a file do not reach the terminal" {
     assert Answer.Done("a\x1b[2Jb\u{9b}c").to_text() == "a\\x1b[2Jb\\x9bc\n"
 }
+
+priv fn journal_with(edits: Vec<gutted.model.Edit>) -> str {
+    let journal = gutted.model.Journal.new()
+    journal.record(.{ id: "earlier", author: "ada", time: 0 }, "Earlier work.", edits.clone()).line
+}
+
+test "the name that counts comes before another one, whoever says it" {
+    let alias: gutted.model.Edit = .Say(.Alias { at: gutted.model.Address.new(0x1000), name: .{ text: "begin" } })
+    provide { gutted.model.Library.Empty, gutted.analysis.Monitor.Silent, std.tasks.PoolTasks } {
+        let session = Session.open(tiny(), Saved { journal: journal_with([move alias]) })?
+        assert session.ask(.List { kind: .Functions, after: .None }, asker("2"))?.answer.to_text() == "0x1000  entry\n"
+        assert session.ask(.Show("0x1000"), asker("3"))?.answer.to_text() == "address      0x1000\nname         entry        elf\nalso called  begin        person\nfunction     starts here  elf\n"
+    }
+}
+
+test "every visible part of a region is listed, also over several pages" {
+    let mapped = gutted.model.Region { name: "mine", size: 32, access: .{}, file_offset: 0, file_size: 0 }
+    let mine = journal_with([.Say(.Region { at: gutted.model.Address.new(0x1000), mapped: mapped.clone() })])
+    let weak = journal_with([.Say(.Region { at: gutted.model.Address.new(0x1010), mapped: .{ name: "weak", size: 256, ..mapped } })])
+    provide { gutted.model.Library.Empty, gutted.analysis.Monitor.Silent, std.tasks.PoolTasks } {
+        let session = Session.open(tiny(), Saved { journal: move mine, suggestions: move weak })?
+        assert session.ask(.Show("0x1080"), asker("3"))?.answer.to_text().contains("region   weak")
+        let first = session.ask(.List { kind: .Regions, limit: 1, after: .None }, asker("2"))?.answer
+        let .Table(table) = first else { fail NotFound {} }
+        assert first.to_text() == "0x1000  0x101f  r--  mine\nThere is more. Go on with --after 0x101f\n"
+        assert session.ask(.List { kind: .Regions, after: table.more.clone() }, asker("2"))?.answer.to_text() == "0x1020  0x110f  r--  weak\n"
+    }
+}
+
+test "a request with an id that belongs to another request is refused" {
+    provide { gutted.model.Library.Empty, gutted.analysis.Monitor.Silent, std.tasks.PoolTasks } {
+        let session = Session.open(tiny(), Saved {})?
+        let line = session.ask(.Rename { place: "0x1000", name: "one" }, asker("refused"))?.additions.journal
+        for request in [Request.Rename { place: "0x2000", name: "two" }, .Show("0x1000"), .Undo] {
+            assert refusal_of(mut session, request) == "The id 'refused' belongs to another request: Renamed entry to one."
+        }
+        assert session.program.name_at(gutted.model.Address.new(0x2000)).is_none()
+        let later = Session.open(tiny(), Saved { journal: move line })?
+        assert later.ask(.Rename { place: "0x1000", name: "one" }, asker("refused"))?.answer == .Done("Renamed entry to one.")
+        assert refusal_of(mut later, .Undo).starts_with("The id 'refused' belongs")
+        assert (try session.ask(.Undo, asker(""))).is_err()
+    }
+}
+
+test "nothing from a file reaches the terminal as a command" {
+    let hostile = "x\x1b[2J\u{202e}y"
+    let space = gutted.model.Space.of(hostile)
+    let journal = journal_with([
+        .Say(.Space(.{ name: hostile.clone() })), .Say(.Function(space.at(1))), .Say(.Function(space.at(2)))
+        .Deny(.Function(gutted.model.Address.new(0x1000))), .Say(.Name { at: gutted.model.Address.new(0x1000), name: .{ text: hostile.clone() } })
+    ])
+    provide { gutted.model.Library.Empty, gutted.analysis.Monitor.Silent, std.tasks.PoolTasks } {
+        let session = Session.open(tiny(), Saved { journal: move journal })?
+        let clean = "x\\x1b[2J\\u{202e}y"
+        let listed = session.ask(.List { kind: .Functions, limit: 1, after: .None }, asker("2"))?.answer.to_text()
+        assert listed == "$clean:0x1  function_${clean}_1\nThere is more. Go on with --after $clean:0x1\n"
+        let refused = (try session.ask(.Accept("0x1000"), asker("3"))).err()
+        assert (if refused is .Some(refusal) { refusal.to_text() } else { "" }) == "There are no suggestions for $clean."
+    }
+}
+
+test "marks that hide in a name are written out" {
+    let hidden = ["\u{61c}", "\u{200b}", "\u{200f}", "\u{2028}", "\u{2066}", "\u{feff}"]
+    let seen = [escape_control_characters(mark) for mark in hidden]
+    assert seen == ["\\u{061c}", "\\u{200b}", "\\u{200f}", "\\u{2028}", "\\u{2066}", "\\u{feff}"]
+    assert escape_control_characters("naïve_函数_🙂 ‐ ") == "naïve_函数_🙂 ‐ "
+}
+
+test "a place with very many names shows the first of them" {
+    let edits: Vec<gutted.model.Edit> = []
+    for i in 0..150 { edits.push(.Say(.Alias { at: gutted.model.Address.new(0x1000), name: .{ text: "alias_$i" } })) }
+    provide { gutted.model.Library.Empty, gutted.analysis.Monitor.Silent, std.tasks.PoolTasks } {
+        let session = Session.open(tiny(), Saved { journal: journal_with(edits) })?
+        let text = session.ask(.Show("entry"), asker("2"))?.answer.to_text()
+        assert text.split("also called").len() - 1 == 100 && text.contains("also called  51 more\n")
+    }
+}
+
+test "a name that stands for another place is refused, or a question back when the file has it" {
+    let edits: Vec<gutted.model.Edit> = [.Say(.Name { at: gutted.model.Address.new(0x1000), name: .{ text: "place_2000" } })]
+    provide { gutted.model.Library.Empty, gutted.analysis.Monitor.Silent, std.tasks.PoolTasks } {
+        let session = Session.open(tiny(), Saved {})?
+        assert refusal_of(mut session, .Rename { place: "entry", name: "function_2000" }) == "'function_2000' stands for the place at 0x2000, so it cannot be a name for another one."
+        assert session.ask(.Rename { place: "entry", name: "function_1000" }, asker("1"))?.answer == .Done("Renamed entry to function_1000.")
+        let other = Session.open(tiny(), Saved { journal: journal_with(edits) })?
+        assert refusal_of(mut other, .Show("place_2000")) == "2 places have the name 'place_2000'."
+        let _ = other.ask(.Rename { place: "0x2000", name: "second" }, asker("1"))?
+        assert other.place("place_2000")? == gutted.model.Address.new(0x1000)
+    }
+}

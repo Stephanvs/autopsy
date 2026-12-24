@@ -2,39 +2,48 @@ namespace gutted.host
 
 /// A folder with a copy of the file and the journals of people and assistants. Anything else in it
 /// can be deleted, because the library can work it out again.
+///
+/// The folder can come from a stranger in an archive or a repository. A link in it could lead to any
+/// file of the person, who would then read or change that file without knowing. So everything in it is
+/// opened as what it is, and refused when it is not a plain file.
 pub struct Project { pub folder: str }
 
 priv const ENDING: str = ".gut"
-priv const FILE: str = "file"
+priv const PROGRAM: str = "file"
 priv const JOURNAL: str = "journal.jsonl"
 priv const SUGGESTIONS: str = "suggestions.jsonl"
 priv const LOCK: str = "lock"
 
-/// Copies a file into a new project in the current folder.
-pub fn Project.create(file: str) -> Project needs { std.sys.Fs } fails { gutted.Refusal, std.sys.IoError } {
+/// All of a file is in memory, so one that only claims to be large must not fill it.
+priv const MOST_PROGRAM_BYTES: u64 = 4 << 30
+priv const MOST_JOURNAL_BYTES: u64 = 256 << 20
+
+/// Puts `program`, which came from the file at `path`, into a new project in the current folder.
+pub fn Project.create(path: str, program: Vec<u8>) -> Project needs { std.sys.Fs } fails { gutted.Refusal, std.sys.IoError } {
     // Windows takes both kinds of slashes, and `std.path` only knows one.
-    let name = (try std.path.file_name(file.replace("\\", "/"))).ok() ?? "program"
-    let folder = "$name$ENDING"
-    let copy = std.path.join(folder, FILE)
-    if std.sys.Fs.exists(copy)? {
-        fail gutted.Refusal { reason: .ProjectExists, message: "The project $folder exists already.", hint: "Use 'gut --project $folder' with it." }
+    let name = (try std.path.file_name(path.replace("\\", "/"))).ok() ?? "program"
+    let project = Project { folder: "$name$ENDING" }
+    let _ = project.holds_program()?
+    std.sys.Fs.make_dir_all(project.folder)?
+    let lock = project.lock()?
+    defer std.sys.Fs.close_quiet(move lock)
+    if project.holds_program()? {
+        fail gutted.Refusal { reason: .ProjectExists, message: "The project ${project.folder} exists already.", hint: "Use 'gut --project ${project.folder}' with it." }
     }
-    let data = std.sys.Fs.read(file)?
-    std.sys.Fs.make_dir_all(folder)?
-    std.sys.Fs.write(copy, data)?
-    Project { folder: move folder }
+    std.sys.Fs.write(std.path.join(project.folder, PROGRAM), program)?
+    project
 }
 
 /// The project with this name, or the only one in the current folder.
 pub fn Project.find(wanted: Option<str>) -> Project needs { std.sys.Fs } fails { gutted.Refusal, std.sys.IoError } {
     if wanted is .Some(name) {
-        let folder = if name.ends_with(ENDING) { name.clone() } else { "$name$ENDING" }
-        if !std.sys.Fs.exists(std.path.join(folder, FILE))? {
-            fail gutted.Refusal { reason: .NoProject, message: "There is no project $folder.", hint: "Start one with 'gut open FILE'." }
+        let project = Project { folder: if name.ends_with(ENDING) { name.clone() } else { "$name$ENDING" } }
+        if !project.holds_program()? {
+            fail gutted.Refusal { reason: .NoProject, message: "There is no project ${project.folder}.", hint: "Start one with 'gut open FILE'." }
         }
-        return Project { folder: move folder }
+        return project
     }
-    let found = [entry.name.clone() for entry in std.sys.Fs.list(".")? if entry.name.ends_with(ENDING)]
+    let found = [entry.name.clone() for entry in std.sys.Fs.list(".")? if entry.kind == .Dir && entry.name.ends_with(ENDING)]
     if found.is_empty() {
         fail gutted.Refusal { reason: .NoProject, message: "This folder has no project.", hint: "Start one with 'gut open FILE'." }
     }
@@ -48,9 +57,8 @@ pub fn Project.find(wanted: Option<str>) -> Project needs { std.sys.Fs } fails {
 pub fn Project.ask(
     project: Project, request: gutted.Request, asker: gutted.Asker,
 ) -> gutted.Answer needs { std.sys.Fs, gutted.model.Library, gutted.analysis.Monitor, std.tasks.Tasks } fails { gutted.Refusal, std.sys.IoError } {
-    let lock = std.sys.Fs.open(std.path.join(project.folder, LOCK), .ReadWriteCreateNoFollow)?
+    let lock = project.lock()?
     defer std.sys.Fs.close_quiet(move lock)
-    std.sys.Fs.lock(lock, .Exclusive)?
     let session = project.open_session()?
     let _ = session.analyze()
     let reply = session.ask(request, asker)?
@@ -59,22 +67,71 @@ pub fn Project.ask(
     reply.answer.clone()
 }
 
-priv fn Project.open_session(project: Project) -> gutted.Session needs { std.sys.Fs, gutted.model.Library } fails { gutted.Refusal, std.sys.IoError } {
-    let saved = gutted.Saved {
-        journal: read_text(std.path.join(project.folder, JOURNAL))?
-        suggestions: read_text(std.path.join(project.folder, SUGGESTIONS))?
+/// The program at `path`, which the person chose. So a link is fine here.
+pub fn read_program(path: str) -> Vec<u8> needs { std.sys.Fs } fails { gutted.Refusal, std.sys.IoError } {
+    read_file(path, .ReadNonBlock, MOST_PROGRAM_BYTES)?
+}
+
+/// Only one process at a time works on a project. Closing the file ends that.
+priv fn Project.lock(project: Project) -> std.os.Fd from {} needs { std.sys.Fs } fails { gutted.Refusal, std.sys.IoError } {
+    let lock = open_file(std.path.join(project.folder, LOCK), .ReadWriteCreateNoFollow)?
+    errdefer std.sys.Fs.close_quiet(move lock)
+    std.sys.Fs.lock(lock, .Exclusive)?
+    lock
+}
+
+priv fn Project.holds_program(project: Project) -> bool needs { std.sys.Fs } fails { gutted.Refusal, std.sys.IoError } {
+    if !std.sys.Fs.exists(project.folder)? { return false }
+    if std.sys.Fs.stat(project.folder)?.kind != .Dir {
+        fail gutted.Refusal { reason: .NoProject, message: "${project.folder} is a link or a file, and not the folder of a project." }
     }
-    gutted.Session.open(std.sys.Fs.read(std.path.join(project.folder, FILE))?, saved)?
+    std.sys.Fs.exists(std.path.join(project.folder, PROGRAM))?
 }
 
-priv fn read_text(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
-    if std.sys.Fs.exists(path)? { std.text.from_utf8_lossy(std.sys.Fs.read(path)?) } else { "" }
+priv fn Project.open_session(project: Project) -> gutted.Session needs { std.sys.Fs, gutted.model.Library } fails { gutted.Refusal, std.sys.IoError } {
+    let saved = gutted.Saved { journal: project.read_journal(JOURNAL)?, suggestions: project.read_journal(SUGGESTIONS)? }
+    let program = read_file(std.path.join(project.folder, PROGRAM), .ReadNonBlockNoFollow, MOST_PROGRAM_BYTES)?
+    gutted.Session.open(move program, saved)?
 }
 
-priv fn append(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    if text.is_empty() { return }
-    let file = std.sys.Fs.open(path, .Append)?
+/// The text of a journal, which is empty until somebody changes something.
+priv fn Project.read_journal(project: Project, name: str) -> str needs { std.sys.Fs } fails { gutted.Refusal, std.sys.IoError } {
+    let path = std.path.join(project.folder, name)
+    if !std.sys.Fs.exists(path)? { return "" }
+    std.text.from_utf8_lossy(read_file(path, .ReadNonBlockNoFollow, MOST_JOURNAL_BYTES)?)
+}
+
+priv fn read_file(path: str, how: std.sys.OpenHow, most: u64) -> Vec<u8> needs { std.sys.Fs } fails { gutted.Refusal, std.sys.IoError } {
+    let file = open_file(path, how)?
     defer std.sys.Fs.close_quiet(move file)
-    std.sys.Fs.write_all(file, text)?
+    let size = std.sys.Fs.size(file)?
+    if size > most { fail gutted.Refusal { reason: .FileTrouble, message: "$path has more than ${most >> 20} MB." } }
+    let bytes = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(file, 0, size, mut bytes)?
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+priv fn append(path: str, text: str) needs { std.sys.Fs } fails { gutted.Refusal, std.sys.IoError } {
+    if text.is_empty() { return }
+    // `.Append` would follow a link.
+    let file = open_file(path, .ReadWriteCreateNoFollow)?
+    defer std.sys.Fs.close_quiet(move file)
+    let _ = std.sys.Fs.write_at(file, std.sys.Fs.size(file)?, text)?
     std.sys.Fs.sync(file, .Stable)?
+}
+
+/// Opens a plain file. A device or a pipe could wait forever, and a file with a second name can be one
+/// that the person has somewhere else.
+priv fn open_file(path: str, how: std.sys.OpenHow) -> std.os.Fd from {} needs { std.sys.Fs } fails { gutted.Refusal, std.sys.IoError } {
+    let is_own = how != .ReadNonBlock
+    if is_own && std.sys.Fs.exists(path)? && std.sys.Fs.stat(path)?.kind != .File { fail not_plain(path) }
+    let file = std.sys.Fs.open(path, how)?
+    errdefer std.sys.Fs.close_quiet(move file)
+    let found = std.sys.Fs.stat_fd(file)?
+    if found.kind != .File || is_own && found.nlink > 1 { fail not_plain(path) }
+    file
+}
+
+priv fn not_plain(path: str) -> gutted.Refusal {
+    gutted.Refusal { reason: .FileTrouble, message: "$path is a link or no plain file, so it is not used.", hint: "Look at where this project comes from." }
 }
