@@ -1,0 +1,96 @@
+# Interface
+
+The interface area covers everything between the analysis results and the person who reads them: windows, tables, the hex view, overview bars, themes, keyboard control, printing, and help. It answers one question for a person who is studying a binary. How do I see the facts I need, side by side, and act on them without losing my place? Some rows here are pure drawing. Others, such as filters and byte formats, are logic that a command line tool needs as well.
+
+The full list is in [features.tsv](features.tsv).
+
+## What it covers
+
+- **Windows and layouts.** Panels sit beside each other, share a space as tabs, or live in their own window. A person can save an arrangement and load it again.
+- **Linked views.** Address-based views follow each other, so a click in the hex view moves the listing.
+- **Tables and trees.** Functions, names, strings, and search results all appear as lists. Sorting, filters, column choice, copying, and folders work the same way in each of them.
+- **The hex view.** Memory appears as rows of byte values and text, in several number formats and character sets, with editing in place.
+- **Copying and printing.** Selected code or data goes to the clipboard in a chosen format, or to a printer.
+- **Overview and margins.** A colored strip shows the whole address space. Marks beside each line show bookmarks, breakpoints, and changes, and the current line can have its own color.
+- **Themes and fonts.** Colors, icons, and fonts come from a theme that a person can edit and share.
+- **Commands and keyboard.** A palette runs any command by name, and an editor changes every shortcut.
+- **Messages, settings, and help.** This group holds the message log, progress, error details, the settings dialog, switches for new features, and the manual.
+
+Neighboring areas own some things that a person might look for here. Text in the listing, hover windows with code, address colors, and the notepad belong to [disassembly](../disassembly/README.md). Jumps, bookmarks, and highlighting belong to [search](../search/README.md). Consoles, deep links, and byte formats that an extension adds belong to [scripting](../scripting/README.md). The map of randomness that helps to spot packed data belongs to [malware](../malware/README.md).
+
+## How Ghidra does it
+
+Ghidra is a set of windows called tools. A tool is a saved list of plugins with its layout and options. The Project Window holds a Tool Chest with an icon for each saved tool, and the Code Browser is the one most people use. A person can create an empty tool, add plugins to it, and export the result as an XML file. Tools that run at the same time can be connected. One tool then sends events, such as a cursor move or a new selection, and the other one responds. Workspaces group running tools the way virtual desktops do.
+
+Inside a tool, each panel is a dockable component with its own title bar, toolbar, and menu. The main views follow each other. A snapshot is a copy of a view that stays where it is and keeps its own navigation history.
+
+Most tables and trees support the same set of features. The text filter has a strategy, such as contains, starts with, or regular expression, and options for wildcards, inversion, and several terms. A second kind of filter tests typed column values. It knows that a size is a number and a date is a date, so it can express "at least 80" or "between these two days". Column filters can be saved by name. Ghidra also discovers extra columns that any table with a matching row type can show.
+
+The Byte Viewer treats each format as a separate view. Hex, characters, octal, binary, and wider integers can stand next to each other over the same bytes. Two of the views show no values at all. One marks bytes that form a valid address, and the other marks bytes that are still undefined.
+
+Themes work through indirection. Code never names a color. It names an identifier such as `color.bg.listing`, and the theme supplies the value. A value may refer to another identifier, so one edit can change a whole group. When Ghidra builds the active values it starts from the widget library, adds the application defaults, then the dark defaults for a dark theme, and finally the overrides of the theme.
+
+Overview bars sit at the right edge of the listing. One colors each address by what is there, and another colors it by entropy. Several can be visible at once. Navigation markers in the same place repeat the marks of the left margin for the whole view.
+
+## How IDA does it
+
+IDA has one main window for one database. Its panels are called subviews, and they fall into three groups. Listings are generated text, such as the disassembly, the hex view, and pseudocode. Choosers are tables. The rest have a form of their own, such as the graph view.
+
+An arrangement of subviews is a desktop. IDA stores one desktop in the database and loads it when the database opens. Another one, also in the database, loads when the debugger starts. A person loads named desktops by hand.
+
+Any two address-based views can be synchronized from their context menu. Functions, names, imports, types, and several other lists can switch from a flat table to folders.
+
+Typing in a list filters it. The first key goes to the filter bar at the bottom, unless the key is bound to a command. A person can switch the filter to whole words, a regular expression, or fuzzy matching. Separate filter rules can include, exclude, or color rows.
+
+Themes are CSS files. A theme imports the `_base` theme and states what differs. When a person changes a color in the dialog, IDA leaves the theme file alone and writes the change to a `user.css` file in the user's own settings folder. The same CSS can restyle every widget, because the Qt library that draws the interface reads it directly.
+
+The navigation band is one strip for the whole address space. It zooms with the mouse wheel and offers fixed scales between 1 and 16,384 bytes. The function list uses the same colors, so a library function looks the same in both places.
+
+Earlier versions of IDA also had a text interface for terminals. Version 9.2 removed it, so work without a window now goes through batch runs or the idalib library.
+
+The two products make different bets. Ghidra exposes its building blocks and lets a person assemble several cooperating windows. IDA offers one window with fixed blocks and puts its effort into how fast a person can reach them.
+
+## What this means for Gutted
+
+The core has to hold these facts, because every front end needs them:
+
+- A table model with typed columns, stable row identities, and an address for each row that has one.
+- Filters and sort orders as data, so that the same expression works in a command, in an MCP request, and in a window.
+- Byte formats and character decoding as functions from bytes to text.
+- A list of commands with a name, a description, and a test that says when each one applies.
+- Marks and overview colors as address ranges with a kind, not as pixels.
+- Tasks that report progress and stop on request.
+- Settings with a type, a default, and a description.
+
+Only the graphical interface needs panels, themes, fonts, and shortcuts. It should read the lists above and add no analysis logic of its own.
+
+This area depends on most of the others for content. It needs the memory map from loading, items and functions from disassembly, names from symbols, and the undo history from collaboration.
+
+Three parts are hard. Long lists must stay responsive while analysis changes them, so rows have to load in the background and stale lists have to say so. Text views must work with a screen reader, which is difficult to add later because these views draw their own text. Shortcuts need a clear rule for which command wins when two of them apply.
+
+A sensible order to build in:
+
+1. The table model with sorting, filters, and CSV output. The command line can use it at once.
+2. The hex dump with number formats and text encodings, also for the command line.
+3. The command list, tasks with progress, and the message log.
+4. A window with dockable panels, a listing, a hex view, linked positions, and tables.
+5. The command palette and the shortcut editor, which both read the command list.
+6. Themes with named colors. Use the names from the first window on, because replacing fixed colors later means touching every view.
+7. Overview bar, margin marks, saved layouts, and printing.
+
+Start accessibility and keyboard control with the first window. Ghidra had to add both to finished components, and its help still lists known limits.
+
+## Terms
+
+- **Chooser.** IDA's word for a list view with rows that a person can sort, filter, and act on.
+- **Command palette.** A dialog that finds commands by name and runs them.
+- **Desktop.** In IDA, a saved arrangement of windows.
+- **Dock.** To attach a panel to a place inside the main window.
+- **Entropy.** A number that says how evenly byte values are spread. Compressed and encrypted data score high.
+- **Hex dump.** A view of raw memory as rows of hexadecimal byte values with the matching text.
+- **Listing.** The scrollable text of a program, with one line for each instruction or data item.
+- **Look and feel.** In Java programs, the style in which standard controls are drawn.
+- **Overview bar.** A narrow strip that shows the whole program in color. IDA calls it the navigation band.
+- **Snapshot view.** In Ghidra, a copy of a view that does not follow the other views.
+- **Subview.** In IDA, any panel inside the main window.
+- **Tool.** In Ghidra, a window with a chosen set of plugins and its own layout.
