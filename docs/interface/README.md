@@ -50,7 +50,7 @@ Earlier versions of IDA also had a text interface for terminals. Version 9.2 rem
 
 The two products make different bets. Ghidra exposes its building blocks and lets a person assemble several cooperating windows. IDA offers one window with fixed blocks and puts its effort into how fast a person can reach them.
 
-## What this means for Autopsy
+## What this means for Gutted
 
 The core has to hold these facts, because every front end needs them:
 

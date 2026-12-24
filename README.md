@@ -1,11 +1,11 @@
-# Autopsy
+# Gutted
 
-Autopsy is a reverse engineering toolkit written in [Blood](https://github.com/anomalyco/blood). You give it a compiled program, and it shows you what the program does, without the source code.
+Gutted is a reverse engineering toolkit written in [Blood](https://github.com/anomalyco/blood). You give it a compiled program, and it shows you what the program does, without the source code.
 
 The goal is to do everything that Ghidra and IDA Pro do. That means loading any executable, disassembling it, finding its functions and data types, and turning the machine code back into code that a person can read.
 
 > [!NOTE]
-> Autopsy is at the very start. It recognizes a dozen file formats, and nothing more. The [feature scoreboard](docs/features.md) shows what is planned and what is done.
+> Gutted is at the very start. It recognizes a dozen file formats, and nothing more. The [feature scoreboard](docs/features.md) shows what is planned and what is done.
 
 ## Try it
 
@@ -13,8 +13,8 @@ You need [Blood](https://github.com/anomalyco/blood#get-started) 0.0.22, which n
 
 ```sh
 git clone https://github.com/Stephanvs/autopsy
-cd autopsy
-blood run autopsy.cli.main -- identify samples/bin/linux-x86_64/crackme-O2 samples/bin/windows-x86_64/crackme-O2.exe
+cd gut
+blood run gutted.cli.main -- identify samples/bin/linux-x86_64/crackme-O2 samples/bin/windows-x86_64/crackme-O2.exe
 ```
 
 ```text
@@ -51,13 +51,13 @@ One library holds all of the logic. Everything that a person or a program uses i
 | Part | What it is | State |
 |---|---|---|
 | [`core/`](core) | The library. It takes bytes and returns facts about them. | Started |
-| [`cli/`](cli) | The `autopsy` command. | Started |
+| [`cli/`](cli) | The `gut` command. | Started |
 | MCP server | Lets AI agents use the library. | Planned |
 | Graphical interface | For work that needs a screen full of code. | Planned |
 
 The library cannot open files, use the network or start programs. Its package asks for no capabilities, and the Blood compiler rejects code that needs one. That matters because people point tools like this one at files that they do not trust.
 
-## Work on Autopsy
+## Work on Gutted
 
 | Directory | Contents |
 |---|---|
@@ -72,14 +72,14 @@ Before you send a change, run the checks that CI runs:
 blood check
 blood lint
 blood test
-blood run autopsy.tools.index.main
+blood run gutted.tools.index.main
 ```
 
-When a feature works and a test proves it, change its `status` in `docs/<area>/features.tsv` to `done`. Then update the scoreboard with `blood run autopsy.tools.index.main -- --write`.
+When a feature works and a test proves it, change its `status` in `docs/<area>/features.tsv` to `done`. Then update the scoreboard with `blood run gutted.tools.index.main -- --write`.
 
 ## Names
 
-This project has no connection to [Autopsy](https://www.autopsy.com), the digital forensics platform. Ghidra is a project of the National Security Agency, and IDA Pro is a product of Hex-Rays. Neither is connected to this project.
+This project has no connection to [Gutted](https://www.gutted.com), the digital forensics platform. Ghidra is a project of the National Security Agency, and IDA Pro is a product of Hex-Rays. Neither is connected to this project.
 
 ## License
 

@@ -47,7 +47,7 @@ The two tools differ most in three places:
 - IDA puts layout, display format, and argument locations into the declaration text. Ghidra stores them as settings and table columns.
 - IDA parses C++ headers. Ghidra suggests compiling a small program with debug information and importing that.
 
-## What this means for Autopsy
+## What this means for Gutted
 
 The core has to hold these facts for every type: its kind, its name and folder, a stable ID, its size and alignment, its members, the comments on both, and the library it came from. For each function it has to hold the prototype, the convention, the storage of each value, and how certain all of that is. A guess must never replace something that a person entered.
 

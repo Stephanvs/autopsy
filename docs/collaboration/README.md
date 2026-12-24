@@ -54,7 +54,7 @@ The main differences are these:
 | Can segment changes be merged? | No, they need a lock | Yes, as a merge step |
 | Can both sides of a conflict be kept? | Yes, for several kinds of item | The documentation describes no such choice |
 
-## What this means for Autopsy
+## What this means for Gutted
 
 The core has to hold more than the current state of a program. It needs these facts:
 
@@ -82,7 +82,7 @@ A sensible order to build in:
 6. Add the merge window on top of the same merge function.
 7. Add a dedicated server only if Git does not cover a real need, such as file locks or access rules for folders.
 
-The command line comes first in Autopsy, so a merge without a window matters more here than it did for Ghidra.
+The command line comes first in Gutted, so a merge without a window matters more here than it did for Ghidra.
 
 ## Terms
 

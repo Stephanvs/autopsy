@@ -40,7 +40,7 @@ Apple caches get the most care. Opening a dyld shared cache maps only its header
 
 IDA can also change bytes to make code easier to read. The ELF loader has a patch mode that replaces position-independent linkage stubs with direct jumps.
 
-## What this means for Autopsy
+## What this means for Gutted
 
 The core has to hold these facts:
 

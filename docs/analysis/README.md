@@ -46,7 +46,7 @@ IDA records doubt as well. The Problems window lists indirect jumps without targ
 
 The main difference is where the knowledge sits. Ghidra expresses it as independent analyzers over a shared p-code model, which makes them simple to add or switch off. IDA puts it into the processor modules, which allows very specific rules but means more work for each processor. Ghidra also reports the time each analyzer took and can use several threads for value tracking and stack analysis. IDA analyzes one database on a single thread, and its documentation describes no time report.
 
-## What this means for Autopsy
+## What this means for Gutted
 
 The core has to hold these facts:
 
