@@ -1,0 +1,401 @@
+namespace autopsy.graph
+
+// Compares each algorithm with a slow version that follows the definition word by word, on random
+// graphs. Many of them have double edges, loops at a single node, separate parts, and cycles that
+// can be entered at several nodes.
+
+priv fn random_graph(mut random: std.rand.Rng, max_nodes: u64) -> Graph {
+    let graph = Graph.new("random")
+    let count = 1 + random.below(max_nodes)
+    for _ in 0..count { let _ = graph.add_node(Node {}) }
+    // From almost no edges to about three for each node.
+    let edges = random.below(1 + count * (1 + random.below(3)))
+    for _ in 0..edges {
+        graph.edges.push(Edge { from: NodeId { index: random.below(count) }, to: NodeId { index: random.below(count) } })
+    }
+    for _ in 0..1 + random.below(2) {
+        let entry = NodeId { index: random.below(count) }
+        if !graph.entries.contains(entry) { graph.entries.push(entry) }
+    }
+    graph
+}
+
+/// How many edges the shortest route from `starts` needs, found by looking at every edge again and
+/// again. `allowed` says which nodes and edges take part.
+priv fn slow_depths(graph: Graph, starts: [NodeId], allowed: (Edge) -> bool) -> Vec<Option<u64>> {
+    let depths: Vec<Option<u64>> = Vec.filled(graph.nodes.len(), .None)
+    for start in starts { depths[start.index] = .Some(0) }
+    for depth in 0..graph.nodes.len() {
+        for edge in graph.edges {
+            if depths[edge.from.index] == .Some(depth) && depths[edge.to.index].is_none() && allowed(edge) {
+                depths[edge.to.index] = .Some(depth + 1)
+            }
+        }
+    }
+    depths
+}
+
+priv fn slow_reaches(graph: Graph, from: NodeId, to: NodeId, allowed: (Edge) -> bool) -> bool {
+    slow_depths(graph, [from], allowed)[to.index].is_some()
+}
+
+priv fn reversed(graph: Graph) -> Graph {
+    let other = graph.clone()
+    for index in 0..other.edges.len() {
+        other.edges[index].from = graph.edges[index].to
+        other.edges[index].to = graph.edges[index].from
+    }
+    other
+}
+
+/// Checks a dominator tree against the definition: without `a`, no route reaches `b`.
+priv fn check_dominators(graph: Graph, roots: [NodeId], tree: Dominators) {
+    let reached = slow_depths(graph, roots, { _ => true })
+    for a in graph.ids() {
+        let others = [root for root in roots if root != a]
+        let without = slow_depths(graph, others, { edge => edge.from != a && edge.to != a })
+        for b in graph.ids() {
+            let expected = reached[a.index].is_some() && reached[b.index].is_some() && (a == b || without[b.index].is_none())
+            assert tree.dominates(a, b) == expected
+            assert contains_node(tree.dominated(a), b) == expected
+        }
+    }
+    for b in graph.ids() {
+        assert tree.contains(b) == reached[b.index].is_some()
+        let above = [a for a in graph.ids() if a != b && tree.dominates(a, b)]
+        if tree.immediate(b) is .Some(nearest) {
+            // All other dominators of a node dominate the nearest one.
+            assert above.contains(nearest)
+            for a in above { assert tree.dominates(a, nearest) }
+        } else {
+            assert above.is_empty()
+        }
+    }
+}
+
+priv fn Graph.ids(graph: Graph) -> Vec<NodeId> { [NodeId { index } for index in 0..graph.nodes.len()] }
+
+priv fn contains_node(nodes: [NodeId], node: NodeId) -> bool {
+    for other in nodes { if other == node { return true } }
+    false
+}
+
+test "dominators and post-dominators follow their definition" {
+    for seed in 0..3000 {
+        let random = std.rand.seeded(seed)
+        let graph = random_graph(mut random, 11)
+        let links = graph.links()
+        check_dominators(graph, graph.entries, links.dominators(graph.entries))
+        let exits = links.exits()
+        check_dominators(reversed(graph), exits, links.post_dominators(exits))
+    }
+}
+
+test "strong parts are the nodes that reach each other" {
+    for seed in 0..2000 {
+        let random = std.rand.seeded(seed)
+        let graph = random_graph(mut random, 12)
+        let links = graph.links()
+        let parts = links.strong_parts()
+        let total: u64 = 0
+        for part in 0..parts.len() {
+            total += parts.nodes(part).len()
+            for node in parts.nodes(part) { assert parts.part_of(node) == part }
+        }
+        assert total == graph.nodes.len()
+        let reaches = [slow_depths(graph, [node], { _ => true }) for node in graph.ids()]
+        for a in graph.ids() {
+            for b in graph.ids() {
+                let both = reaches[a.index][b.index].is_some() && reaches[b.index][a.index].is_some()
+                assert (parts.part_of(a) == parts.part_of(b)) == both
+                // A part comes before the parts that lead to it.
+                if !both && reaches[a.index][b.index].is_some() { assert parts.part_of(b) < parts.part_of(a) }
+            }
+        }
+    }
+}
+
+test "separate parts have no edge between them and hold together" {
+    for seed in 0..2000 {
+        let random = std.rand.seeded(seed)
+        let graph = random_graph(mut random, 12)
+        let parts = graph.links().separate_parts()
+        let both_ways = graph.clone()
+        for edge in graph.edges { both_ways.edges.push(Edge { from: edge.to, to: edge.from }) }
+        for a in graph.ids() {
+            let reached = slow_depths(both_ways, [a], { _ => true })
+            for b in graph.ids() { assert (parts.part_of(a) == parts.part_of(b)) == reached[b.index].is_some() }
+        }
+    }
+}
+
+/// One loop in a form that two searches can compare: its nodes, its entries and its depth.
+@derive(Eq, Ord, Show)
+priv struct FoundLoop { nodes: Vec<NodeId>, entries: Vec<NodeId>, depth: u64, parent: Vec<NodeId> }
+
+/// Finds loops by the definition: split `inside` into sets of nodes that reach each other without
+/// the edges to `cut`, take the entries of each set out, and look again.
+priv fn slow_loops(graph: Graph, inside: [NodeId], move cut: Vec<NodeId>, depth: u64, parent: [NodeId], mut found: Vec<FoundLoop>) {
+    let allowed = Vec.filled(graph.nodes.len(), false)
+    for node in inside { allowed[node.index] = true }
+    for node in cut { allowed[node.index] = false }
+    let is_seen = Vec.filled(graph.nodes.len(), false)
+    for node in inside {
+        if is_seen[node.index] || contains_node(cut, node) { continue }
+        let set: Vec<NodeId> = []
+        for other in inside {
+            let there = slow_reaches(graph, node, other, { edge => allowed[edge.from.index] && allowed[edge.to.index] })
+            let back = slow_reaches(graph, other, node, { edge => allowed[edge.from.index] && allowed[edge.to.index] })
+            if there && back { set.push(other) }
+        }
+        for member in set { is_seen[member.index] = true }
+        let has_edge = false
+        for edge in graph.edges {
+            if allowed[edge.from.index] && allowed[edge.to.index] && contains_node(set, edge.from) && contains_node(set, edge.to) {
+                has_edge = true
+            }
+        }
+        if !has_edge { continue }
+        let entries: Vec<NodeId> = []
+        for member in set {
+            let is_entered = graph.entries.contains(member)
+            for edge in graph.edges { if edge.to == member && !contains_node(set, edge.from) { is_entered = true } }
+            if is_entered { entries.push(member) }
+        }
+        if entries.is_empty() { entries.push(set[0]) }
+        found.push(FoundLoop { nodes: set.clone(), entries: entries.clone(), depth, parent: parent.to_vec() })
+        let inner_cut = cut.clone()
+        inner_cut.append_copy(entries)
+        slow_loops(graph, set, move inner_cut, depth + 1, set, mut found)
+    }
+}
+
+priv fn sorted(nodes: [NodeId]) -> Vec<NodeId> {
+    let result = nodes.to_vec()
+    result.sort()
+    result
+}
+
+test "loops and their nesting follow the definition" {
+    let several_entries: u64 = 0
+    let deepest: u64 = 0
+    for seed in 0..4000 {
+        let random = std.rand.seeded(seed)
+        let graph = random_graph(mut random, 10)
+        let loops = graph.links().loops(graph.entries)
+        assert loops.stopped.is_none()
+        let found: Vec<FoundLoop> = []
+        for index in 0..loops.len() {
+            let id = LoopId { index }
+            let parent: Vec<NodeId> = if loops.parent(id) is .Some(above) { sorted(loops.nodes(above)) } else { [] }
+            found.push(FoundLoop { nodes: sorted(loops.nodes(id)), entries: sorted(loops.entries(id)), depth: loops.depth(id), parent })
+            deepest = std.num.max(deepest, loops.depth(id))
+            if loops.entries(id).len() > 1 { several_entries += 1 }
+        }
+        let expected: Vec<FoundLoop> = []
+        slow_loops(graph, graph.ids(), [], 0, [], mut expected)
+        found.sort()
+        expected.sort()
+        assert found == expected
+        for node in graph.ids() {
+            let innermost: Option<u64> = .None
+            for one in expected {
+                if one.nodes.contains(node) { innermost = .Some(std.num.max(innermost ?? 0, one.depth)) }
+            }
+            let depth: Option<u64> = if loops.innermost(node) is .Some(id) { .Some(loops.depth(id)) } else { .None }
+            assert depth == innermost
+        }
+    }
+    // The random graphs have to contain the hard cases.
+    assert several_entries > 500
+    assert deepest >= 3
+}
+
+/// A depth-first walk as a textbook writes it.
+priv fn slow_walk(graph: Graph, node: NodeId, mut seen: Vec<bool>, mut preorder: Vec<NodeId>, mut postorder: Vec<NodeId>) {
+    if seen[node.index] { return }
+    seen[node.index] = true
+    preorder.push(node)
+    for edge in graph.edges { if edge.from == node { slow_walk(graph, edge.to, mut seen, mut preorder, mut postorder) } }
+    postorder.push(node)
+}
+
+test "a walk gives the same orders as a recursive one" {
+    for seed in 0..3000 {
+        let random = std.rand.seeded(seed)
+        let graph = random_graph(mut random, 14)
+        for along in [Direction.Forward, Direction.Backward] {
+            let walk = graph.links().walk(graph.entries, along)
+            let other = if along == .Forward { graph.clone() } else { reversed(graph) }
+            let seen = Vec.filled(graph.nodes.len(), false)
+            let preorder: Vec<NodeId> = []
+            let postorder: Vec<NodeId> = []
+            for entry in graph.entries { slow_walk(other, entry, mut seen, mut preorder, mut postorder) }
+            assert walk.preorder == preorder
+            assert walk.postorder == postorder
+            assert walk.missed() == [node for node in graph.ids() if !seen[node.index]]
+        }
+    }
+}
+
+test "complexity counts the cycles once every exit leads back to the entry" {
+    for seed in 0..2000 {
+        let random = std.rand.seeded(seed)
+        let graph = random_graph(mut random, 12)
+        let reached = slow_depths(graph, graph.entries, { _ => true })
+        let nodes = [node for node in graph.ids() if reached[node.index].is_some()]
+        let edges: u64 = 0
+        let exits: u64 = 0
+        for node in nodes {
+            let leaving: u64 = 0
+            for edge in graph.edges { if edge.from == node { leaving += 1 } }
+            edges += leaving
+            if leaving == 0 { exits += 1 }
+        }
+        assert graph.links().complexity(graph.entries) == edges + exits + 1 - nodes.len()
+    }
+}
+
+/// Options that hide some random nodes and limit the depth in some of the cases.
+priv fn random_options(mut random: std.rand.Rng, graph: Graph) -> SearchOptions {
+    let options = SearchOptions {}
+    for _ in 0..random.below(3) { options.avoid.push(NodeId { index: random.below(graph.nodes.len()) }) }
+    if random.below(2) == 0 { options.max_depth = random.below(6) }
+    options
+}
+
+/// Checks that the route is one, and that it obeys the options.
+priv fn check_route(graph: Graph, route: Route, from: NodeId, to: NodeId, options: SearchOptions) {
+    assert route.nodes.len() == route.edges.len() + 1
+    assert route.nodes[0] == from && route.nodes[route.edges.len()] == to
+    for i in 0..route.edges.len() {
+        assert graph.edges[route.edges[i].index].from == route.nodes[i]
+        assert graph.edges[route.edges[i].index].to == route.nodes[i + 1]
+    }
+    for node in route.nodes { assert node == from || node == to || !options.avoid.contains(node) }
+    assert route.edges.len() <= options.max_depth
+}
+
+test "a leg has the shortest route and every node on some route" {
+    let hidden_by_depth: u64 = 0
+    for seed in 0..4000 {
+        let random = std.rand.seeded(seed)
+        let graph = random_graph(mut random, 12)
+        let options = random_options(mut random, graph)
+        let stops = [NodeId { index: random.below(graph.nodes.len()) } for _ in 0..3]
+        let legs = graph.links().legs(stops, options)
+        assert legs.len() == 2
+        for i in 0..2 {
+            let leg = legs[i]
+            let from = stops[i]
+            let to = stops[i + 1]
+            assert leg.from == from && leg.to == to
+            let is_open = [node == from || node == to || !options.avoid.contains(node) for node in graph.ids()]
+            let ahead = slow_depths(graph, [from], { edge => is_open[edge.from.index] && is_open[edge.to.index] })
+            let behind = slow_depths(reversed(graph), [to], { edge => is_open[edge.from.index] && is_open[edge.to.index] })
+            let between: Vec<NodeId> = []
+            let is_hidden = false
+            for node in graph.ids() {
+                if ahead[node.index] is .Some(a) {
+                    if behind[node.index] is .Some(b) {
+                        if a + b <= options.max_depth { between.push(node) } else { is_hidden = true }
+                    }
+                }
+            }
+            assert leg.between == between
+            // The search has to say when a longer route may exist.
+            if is_hidden {
+                hidden_by_depth += 1
+                assert leg.stopped == .Some(.Depth)
+            }
+            let shortest = ahead[to.index] ?? std.u64.MAX
+            if leg.shortest is .Some(route) {
+                assert route.edges.len() == shortest
+                check_route(graph, route, from, to, options)
+            } else {
+                assert shortest > options.max_depth || ahead[to.index].is_none()
+            }
+        }
+    }
+    assert hidden_by_depth > 50
+}
+
+priv fn slow_routes(graph: Graph, to: NodeId, options: SearchOptions, mut route: Route, mut found: Vec<Vec<EdgeId>>) {
+    let node = route.nodes[route.edges.len()]
+    if route.edges.len() == options.max_depth { return }
+    for index in 0..graph.edges.len() {
+        let edge = graph.edges[index]
+        if edge.from != node { continue }
+        route.edges.push(EdgeId { index })
+        if edge.to == to {
+            found.push(route.edges.clone())
+        } else if !route.nodes.contains(edge.to) && !options.avoid.contains(edge.to) {
+            route.nodes.push(edge.to)
+            slow_routes(graph, to, options, mut route, mut found)
+            route.nodes.truncate(route.nodes.len() - 1)
+        }
+        route.edges.truncate(route.edges.len() - 1)
+    }
+}
+
+test "routes lists every way that passes no node twice" {
+    let most: u64 = 0
+    for seed in 0..2000 {
+        let random = std.rand.seeded(seed)
+        let graph = random_graph(mut random, 9)
+        let options = random_options(mut random, graph)
+        let from = NodeId { index: random.below(graph.nodes.len()) }
+        let to = NodeId { index: random.below(graph.nodes.len()) }
+        let found = graph.links().routes(from, to, 100_000, options)
+        assert found.stopped.is_none() || found.stopped == .Some(.Depth)
+        for route in found.routes { check_route(graph, route, from, to, options) }
+        let expected: Vec<Vec<EdgeId>> = []
+        slow_routes(graph, to, options, mut Route { nodes: [from], edges: [] }, mut expected)
+        let actual = [route.edges.clone() for route in found.routes]
+        actual.sort()
+        expected.sort()
+        assert actual == expected
+        most = std.num.max(most, actual.len())
+        if actual.len() > 1 {
+            let some = graph.links().routes(from, to, actual.len() - 1, options)
+            assert some.routes.len() == actual.len() - 1 && some.stopped == .Some(.Routes)
+        }
+    }
+    assert most > 10
+}
+
+test "a search in rings finds the nearest nodes first and names its limit" {
+    for seed in 0..3000 {
+        let random = std.rand.seeded(seed)
+        let graph = random_graph(mut random, 12)
+        let options = random_options(mut random, graph)
+        let start = NodeId { index: random.below(graph.nodes.len()) }
+        let is_open = [node == start || !options.avoid.contains(node) for node in graph.ids()]
+        let expected = slow_depths(graph, [start], { edge => is_open[edge.from.index] && is_open[edge.to.index] })
+        let found = graph.links().reach([start], .Forward, options)
+        let hidden = false
+        for node in graph.ids() {
+            let place = found.nodes.find_index { other => other == node }
+            if expected[node.index] is .Some(depth) {
+                if depth <= options.max_depth {
+                    assert place is .Some(_)
+                    assert found.depths[place ?? 0] == depth
+                } else {
+                    assert place.is_none()
+                    hidden = true
+                }
+            } else {
+                assert place.is_none()
+            }
+        }
+        for i in 1..found.nodes.len() { assert found.depths[i - 1] <= found.depths[i] }
+        assert found.stopped == (if hidden { Option<Limit>.Some(.Depth) } else { .None })
+        // With a limit on the count, the result is the beginning of the full one.
+        let all = found.nodes.len()
+        let few = SearchOptions { max_nodes: 1 + random.below(all), max_depth: options.max_depth, avoid: options.avoid.clone() }
+        let some = graph.links().reach([start], .Forward, few)
+        assert some.nodes.len() == few.max_nodes
+        for i in 0..some.nodes.len() { assert some.nodes[i] == found.nodes[i] }
+        if few.max_nodes < all { assert some.stopped == .Some(.Nodes) }
+    }
+}
