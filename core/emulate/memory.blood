@@ -30,8 +30,6 @@ priv enum Fault {
 @derive(Copy)
 priv struct Page {
     key: u64
-    /// Whether every byte has a value.
-    complete: bool
     has_code: bool
     /// Grows whenever a byte changes that an instruction was decoded from.
     code_version: u32
@@ -153,20 +151,19 @@ priv fn Memory.add_page(mut m: Memory, key: u64) -> u32 {
             m.known.push(0)
             m.code.push(0)
         }
-        m.pages.push(Page { key, complete: false, has_code: false, code_version: 0, saved_at: 0 })
+        m.pages.push(Page { key, has_code: false, code_version: 0, saved_at: 0 })
         (m.pages.len() - 1).to_u32()
     }
     m.pages[page].key = key
-    m.pages[page].complete = false
     let at = m.order.view_of().partition_point { entry => entry.0 < key }
-    let _ = try m.order.insert(at, (key, page))
+    m.order.insert(at, (key, page)) catch { NotFound {} => m.order.push((key, page)) }
     page
 }
 
 /// Remembers where the page is for the accesses that need no other check.
 priv fn Memory.remember(mut m: Memory, key: u64, page: u32, access: Access) {
     let p = m.pages[page]
-    if !p.complete || !m.is_whole(key) { return }
+    if !m.is_whole(key) { return }
     let slot = slot_of(key)
     match access {
         .Read => {
@@ -180,14 +177,23 @@ priv fn Memory.remember(mut m: Memory, key: u64, page: u32, access: Access) {
     }
 }
 
+/// The bits of a mask word for `size` bytes at the start of it.
+@inline
+priv fn byte_bits(size: u32) -> u64 { (1u64 << size) - 1 }
+
 /// Up to eight bytes as a number in the order of the processor. `offset` is inside the space.
 @inline
 priv fn load_memory(mut m: Memory, space: u32, offset: u64, size: u32) -> u64 fails { Fault } {
     let key = key_of(space, offset)
     let slot = slot_of(key)
     let low = offset & LOW
-    if m.readable_keys[slot] != key || low + size.to_u64() > PAGE_SIZE { return m.load_slowly(space, offset, size)? }
-    let value = load_number(m.bytes, m.readable[slot].to_u64() << PAGE_BITS | low, size)
+    let bits = low & 63
+    // The bytes are in one page if one word of the mask covers them.
+    if m.readable_keys[slot] != key || bits + size.to_u64() > 64 { return m.load_slowly(space, offset, size)? }
+    let page = m.readable[slot].to_u64()
+    let wanted = byte_bits(size)
+    if m.known[page * MASK_WORDS + low / 64] >> bits & wanted != wanted { return m.load_slowly(space, offset, size)? }
+    let value = load_number(m.bytes, page << PAGE_BITS | low, size)
     if m.big_endian { value.swap_bytes() >> (64 - 8 * size) } else { value }
 }
 
@@ -208,9 +214,13 @@ priv fn store_memory(mut m: Memory, space: u32, offset: u64, size: u32, value: u
     let key = key_of(space, offset)
     let slot = slot_of(key)
     let low = offset & LOW
-    if m.writable_keys[slot] != key || low + size.to_u64() > PAGE_SIZE { return m.store_slowly(space, offset, size, value)? }
+    let bits = low & 63
+    if m.writable_keys[slot] != key || bits + size.to_u64() > 64 { return m.store_slowly(space, offset, size, value)? }
+    let page = m.writable[slot].to_u64()
+    let word = page * MASK_WORDS + low / 64
+    m.known[word] = m.known[word] | byte_bits(size) << bits
     let ordered = if m.big_endian { value.swap_bytes() >> (64 - 8 * size) } else { value }
-    store_number(mut m.bytes, m.writable[slot].to_u64() << PAGE_BITS | low, size, ordered)
+    store_number(mut m.bytes, page << PAGE_BITS | low, size, ordered)
 }
 
 @cold
@@ -261,11 +271,7 @@ priv fn Memory.part_at(m: Memory, space: u32, offset: u64, done: u64, length: u6
 priv fn Memory.replace_bytes(mut m: Memory, page: u32, low: u64, bytes: [u8]) {
     let first = page.to_u64() << PAGE_BITS | low
     let _ = std.slice.copy_bytes(mut m.bytes.items.slice_mut(first, first + bytes.len()), bytes)
-    if !m.pages[page].complete {
-        let words = page.to_u64() * MASK_WORDS
-        set_bits(mut m.known, words, low, bytes.len())
-        m.pages[page].complete = all_ones(m.known.view_of()[words..words + MASK_WORDS])
-    }
+    set_bits(mut m.known, page.to_u64() * MASK_WORDS, low, bytes.len())
     if m.pages[page].has_code && has_bits(m.code, page.to_u64() * MASK_WORDS, low, bytes.len()) { m.drop_code(page) }
 }
 
@@ -286,9 +292,7 @@ priv fn unset_memory(mut m: Memory, space: u32, offset: u64, length: u64) fails 
         if m.find(key) != NOWHERE {
             let page = m.prepare_write(key)?
             clear_bits(mut m.known, page.to_u64() * MASK_WORDS, at & LOW, count)
-            m.pages[page].complete = false
             m.drop_code(page)
-            m.forget_page(key)
         }
         done += count
     }
@@ -306,7 +310,7 @@ priv fn copy_known(m: Memory, space: u32, offset: u64, most: u64, mut out: Vec<u
         let extent = m.extents[space]
         let room = if extent == 0 { PAGE_SIZE - low } else { std.num.min(PAGE_SIZE - low, extent - at) }
         let count = std.num.min(end - out.len(), room)
-        let known = if m.pages[page].complete { count } else { run_of_bits(m.known, page.to_u64() * MASK_WORDS, low, count) }
+        let known = run_of_bits(m.known, page.to_u64() * MASK_WORDS, low, count)
         let first = page.to_u64() << PAGE_BITS | low
         out.push_bytes(m.bytes.view_of()[first..first + known])
         if known < count { return }
@@ -354,7 +358,6 @@ priv fn undo_pages(mut m: Memory, count: u64, number: u64) {
             .Some(copy) => {
                 let _ = std.slice.copy_bytes(mut m.bytes.items.slice_mut(first, first + PAGE_SIZE), m.saved_bytes.view_of()[copy * PAGE_SIZE..(copy + 1) * PAGE_SIZE])
                 for at in 0..MASK_WORDS { m.known[word + at] = m.saved_known[copy * MASK_WORDS + at] }
-                m.pages[page].complete = all_ones(m.known.view_of()[word..word + MASK_WORDS])
                 m.saved_bytes.truncate(copy * PAGE_SIZE)
                 m.saved_known.truncate(copy * MASK_WORDS)
             },
