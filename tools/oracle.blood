@@ -2,7 +2,8 @@
 ///
 /// `random/<language>.tsv` in the oracle folder holds instructions that Ghidra decoded from random
 /// bytes at address 0x1000: the bytes, the length, the text and the p-code. A length of 0 means that
-/// Ghidra refused the bytes.
+/// Ghidra refused the bytes. `out/<target>/<program>/` holds the instructions of real programs in
+/// `instructions.tsv` and their p-code in `pcode.tsv`.
 namespace autopsy.tools.oracle
 
 /// A language with the folder that its definition files are in.
@@ -16,6 +17,8 @@ pub struct Score {
     pub length: u64 = 0
     pub text: u64 = 0
     pub pcode: u64 = 0
+    /// Matching rows that needed `ANALYZER_VARIABLE`.
+    pub assisted: u64 = 0
 }
 
 /// The memory for one decoder, which every row uses again.
@@ -67,8 +70,8 @@ pub fn compare_random(processor: autopsy.processors.Processor, rows: str, show: 
     let context = processor.default_context(RANDOM_ADDRESS)
     for line in rows.lines() {
         let cells = line.split("\t")
-        score.rows += 1
         if cells.len() != 4 {
+            score.rows += 1
             score.length += 1
             report.push("  not a row: $line\n")
             continue
@@ -76,26 +79,167 @@ pub fn compare_random(processor: autopsy.processors.Processor, rows: str, show: 
         let bytes = hex_bytes(cells[0])?
         let length = w.decode(processor, bytes, RANDOM_ADDRESS, context)
         let expected = std.num.parse_u64(cells[1]) catch { std.Overflow => fail std.Malformed { at: 0 }, _ => ? }
+        let row = Row { place: "0x1000", address: RANDOM_ADDRESS, length: expected, text: cells[2].clone(), pcode: cells[3].clone(), start: 0 }
+        // Of refused bytes, the oracle only has the reason.
         if expected == 0 && length == 0 {
+            score.rows += 1
             score.matched += 1
-            continue
-        }
-        let same_length = length == expected
-        let same_text = w.text.view_of().eq(std.bytes.of_str(cells[2]))
-        let same_pcode = w.pcode.view_of().eq(std.bytes.of_str(cells[3]))
-        if same_length && same_text && same_pcode {
-            score.matched += 1
-            continue
-        }
-        if !same_length { score.length += 1 }
-        if same_length && !same_text { score.text += 1 }
-        if same_length && !same_pcode { score.pcode += 1 }
-        if score.rows - score.matched <= show {
-            report.push("  ${cells[0]}\n    ghidra  $expected ${cells[2]}\n    autopsy $length ${w.text.to_str()?}\n")
-            if same_length && !same_pcode { report.push("    ghidra  ${cells[3]}\n    autopsy ${w.pcode.to_str()?}\n") }
+        } else {
+            let before = report.len()
+            compare_row(row, row.text, length, w, show, mut score, mut report)?
+            if report.len() > before { report.push("    bytes   ${cells[0]}\n") }
         }
     }
     score
+}
+
+/// One instruction of a real program.
+priv struct Row { place: str, address: u64, length: u64, text: str, pcode: str, start: u64 }
+
+/// The instructions of a program in the order of their addresses, with all of their bytes in one list.
+priv struct Listing { rows: Vec<Row>, bytes: Vec<u8> }
+
+/// An address can have the name of its space in front.
+priv fn address_of(cell: str) -> u64 fails { std.Malformed } {
+    let digits = cell.split(":")
+    let bytes = hex_bytes("${"0".repeat(16 - std.num.min(digits[digits.len() - 1].len(), 16))}${digits[digits.len() - 1]}")?
+    if bytes.len() != 8 { fail std.Malformed { at: 0 } }
+    std.bytes.load_u64_be(bytes, 0)
+}
+
+priv fn read_listing(instructions: str, pcode: str) -> Listing fails { std.Malformed } {
+    let listing = Listing { rows: [], bytes: [] }
+    for line in instructions.lines() {
+        let cells = line.split("\t")
+        if cells.len() != 3 { fail std.Malformed { at: 0 } }
+        let start = listing.bytes.len()
+        listing.bytes.append_move(hex_bytes(cells[1])?)
+        listing.rows.push(Row {
+            place: cells[0].clone(), address: address_of(cells[0])?
+            length: listing.bytes.len() - start, text: cells[2].clone(), pcode: "", start
+        })
+    }
+    let at: u64 = 0
+    for line in pcode.lines() {
+        let cells = line.split("\t")
+        if cells.len() < 4 { fail std.Malformed { at: 0 } }
+        let address = address_of(cells[0])?
+        while at < listing.rows.len() && listing.rows[at].address != address { at += 1 }
+        if at == listing.rows.len() { fail std.Malformed { at: 0 } }
+        if !listing.rows[at].pcode.is_empty() { listing.rows[at].pcode.push("; ") }
+        listing.rows[at].pcode.push(std.text.join(cells.slice(2, cells.len()), " "))
+    }
+    listing
+}
+
+/// Context that an analyzer of Ghidra sets and that does not follow from the instructions. It looks
+/// for pairs of `lwl` and `lwr` in MIPS code and marks them, because their p-code is simpler.
+priv const ANALYZER_VARIABLE: str = "PAIR_INSTRUCTION_FLAG"
+
+/// Whether the row matches when the variable that the analyzer sets is 1.
+priv fn matches_with_analyzer(
+    mut w: Workspace, processor: autopsy.processors.Processor, bytes: [u8], row: Row, text: str, context: autopsy.processors.Context,
+) -> bool {
+    for variable in processor.context_variables() {
+        if variable.name != ANALYZER_VARIABLE { continue }
+        let changed = context.clone()
+        changed.set(variable, 1)
+        let length = w.decode(processor, bytes, row.address, changed)
+        if is_match(row, text, length, w) { return true }
+    }
+    false
+}
+
+priv fn is_match(row: Row, text: str, length: u32, w: Workspace) -> bool {
+    length == row.length && w.text.view_of().eq(std.bytes.of_str(text)) && w.pcode.view_of().eq(std.bytes.of_str(row.pcode))
+}
+
+/// How often to go over a program so that every change of the context reaches its address. Changes
+/// flow backwards when an instruction jumps to an earlier one.
+priv const PASSES: u64 = 4
+
+/// Decodes every instruction of a program and compares it. The context starts with the defaults and
+/// then follows the changes that the instructions make.
+pub fn compare_program(
+    processor: autopsy.processors.Processor, instructions: str, pcode: str, show: u64, mut report: str,
+) -> Score fails { std.Malformed } {
+    let listing = read_listing(instructions, pcode)?
+    let w = Workspace.new()
+    let changes: Map<u64, Vec<autopsy.processors.ContextChange>> = Map.new()
+    let score = Score {}
+    for pass in 0..PASSES {
+        score = Score {}
+        report = ""
+        let context = processor.default_context(0)
+        let expected_next: Option<u64> = .None
+        let delay_end: u64 = 0
+        let known = changes.len()
+        for at in 0..listing.rows.len() {
+            let row = listing.rows[at]
+            if expected_next != .Some(row.address) { context = processor.default_context(row.address) }
+            for change in changes.lookup(row.address) ?? [] { context.apply(change) }
+            expected_next = .Some(row.address + row.length)
+            let end = run_end(listing, at)
+            let length = w.decode(processor, listing.bytes.view_of()[row.start..end], row.address, context)
+            if length > 0 {
+                for change in w.instruction.changes { note_change(mut changes, change) }
+                let targets: Vec<autopsy.pcode.Address> = []
+                let flow = processor.flow(mut w.instruction, mut targets)
+                if flow.delay_slot > 0 { delay_end = row.address + row.length + flow.delay_slot.to_u64() }
+            }
+            // Ghidra marks the instructions in a delay slot.
+            let in_delay_slot = row.address < delay_end && row.text.starts_with("_")
+            let expected: view str = if in_delay_slot { row.text[1..] } else { row.text[0..] }
+            let bytes = listing.bytes.view_of()[row.start..end]
+            if !is_match(row, expected, length, w) && matches_with_analyzer(mut w, processor, bytes, row, expected, context) {
+                score.assisted += 1
+                length = row.length.to_u32()
+            } else if !is_match(row, expected, length, w) {
+                length = w.decode(processor, bytes, row.address, context)
+            }
+            compare_row(row, expected, length, w, show, mut score, mut report)?
+        }
+        if pass > 0 && changes.len() == known { break }
+    }
+    score
+}
+
+priv fn note_change(mut changes: Map<u64, Vec<autopsy.processors.ContextChange>>, change: autopsy.processors.ContextChange) {
+    let at = changes.lookup(change.address) ?? []
+    if at.contains(change) { return }
+    at.push(change)
+    changes.insert(change.address, move at)
+}
+
+/// Where the bytes end that follow each other in memory from row `at` on. Eight rows are more than
+/// any instruction looks at.
+priv fn run_end(listing: Listing, at: u64) -> u64 {
+    let end = listing.rows[at].start + listing.rows[at].length
+    let address = listing.rows[at].address + listing.rows[at].length
+    for next in at + 1..std.num.min(at + 8, listing.rows.len()) {
+        let row = listing.rows[next]
+        if row.address != address { return end }
+        end += row.length
+        address += row.length
+    }
+    end
+}
+
+priv fn compare_row(row: Row, text: str, length: u32, w: Workspace, show: u64, mut score: Score, mut report: str) fails { std.Malformed } {
+    score.rows += 1
+    if is_match(row, text, length, w) {
+        score.matched += 1
+        return
+    }
+    let same_length = length == row.length
+    let same_text = w.text.view_of().eq(std.bytes.of_str(text))
+    let same_pcode = w.pcode.view_of().eq(std.bytes.of_str(row.pcode))
+    if !same_length { score.length += 1 }
+    if same_length && !same_text { score.text += 1 }
+    if same_length && !same_pcode { score.pcode += 1 }
+    if score.rows - score.matched > show { return }
+    report.push("  ${row.place}\n    ghidra  ${row.length} $text\n    autopsy $length ${w.text.to_str()?}\n")
+    if same_length && !same_pcode { report.push("    ghidra  ${row.pcode}\n    autopsy ${w.pcode.to_str()?}\n") }
 }
 
 /// Finds the languages of every processor family below `definitions`, which is laid out like
@@ -146,6 +290,53 @@ priv struct Args {
     oracle: str
 }
 
+priv fn print_score(name: str, score: Score, report: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let line = "$name ${score.matched} of ${score.rows}"
+    if score.matched != score.rows {
+        line.push(", wrong length ${score.length}, text ${score.text}, p-code ${score.pcode}")
+    }
+    if score.assisted > 0 { line.push(", ${score.assisted} of them with context from an analyzer") }
+    std.sys.Stdio.write_out("$line\n$report")?
+}
+
+/// The language that Ghidra chose for a program.
+priv fn language_of(program: str) -> str {
+    for line in program.lines() {
+        if line.starts_with("language\t") { return line.split("\t")[1].clone() }
+    }
+    ""
+}
+
+/// Compares every program below `folder`, which has a folder for each target.
+priv fn run_programs(args: Args, languages: Vec<Language>, folder: str) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, autopsy.processors.LoadError } {
+    let total = Score {}
+    let missing: u64 = 0
+    if !std.sys.Fs.exists(folder)? { return true }
+    for target in std.sys.Fs.list(folder)? {
+        if !(target.kind is .Dir) { continue }
+        for program in std.sys.Fs.list(std.path.join(folder, target.name))? {
+            let place = std.path.join(folder, std.path.join(target.name, program.name))
+            let id = language_of(std.sys.Fs.read_text(std.path.join(place, "program.tsv"))?)
+            if args.only is .Some(text) && !id.contains(text) { continue }
+            let name = "${target.name}/${program.name} $id"
+            let .Some(at) = languages.find_index({ l => l.variant.id == id }) else {
+                std.sys.Stdio.write_out("$name has no definition\n")?
+                missing += 1
+                continue
+            }
+            let instructions = std.sys.Fs.read_text(std.path.join(place, "instructions.tsv"))?
+            let pcode = std.sys.Fs.read_text(std.path.join(place, "pcode.tsv"))?
+            let report = ""
+            let score = compare_program(load(languages[at])?, instructions, pcode, args.show, mut report)?
+            print_score(name, score, report)?
+            total.rows += score.rows
+            total.matched += score.matched
+        }
+    }
+    std.sys.Stdio.write_out("programs: ${total.matched} of ${total.rows} instructions match, $missing programs were not compared\n")?
+    total.matched == total.rows && missing == 0
+}
+
 priv fn run(args: Args) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     let languages = find_languages(args.definitions) catch {
         autopsy.processors.LoadError { defect, offset } => {
@@ -173,11 +364,7 @@ priv fn run(args: Args) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sy
         }
         let report = ""
         let score = compare_random(processor, std.sys.Fs.read_text(path)?, args.show, mut report)?
-        std.sys.Stdio.write_out("$id ${score.matched} of ${score.rows}")?
-        if score.matched != score.rows {
-            std.sys.Stdio.write_out(", wrong length ${score.length}, text ${score.text}, p-code ${score.pcode}")?
-        }
-        std.sys.Stdio.write_out("\n$report")?
+        print_score(id, score, report)?
         total.rows += score.rows
         total.matched += score.matched
     }
@@ -189,7 +376,14 @@ priv fn run(args: Args) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sy
         }
     }
     std.sys.Stdio.write_out("random: ${total.matched} of ${total.rows} rows match, $failed languages were not compared\n")?
-    if total.matched == total.rows && failed == 0 { 0 } else { 1 }
+    let programs_match = run_programs(args, languages, std.path.join(args.oracle, "out")) catch {
+        autopsy.processors.LoadError { defect, offset } => {
+            std.sys.Stdio.eprintln("oracle: a definition does not load: $defect at $offset")
+            false
+        },
+        _ => ?,
+    }
+    if total.matched == total.rows && failed == 0 && programs_match { 0 } else { 1 }
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
