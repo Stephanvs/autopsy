@@ -1,0 +1,94 @@
+# Graphs
+
+A graph shows a program as boxes joined by lines. The boxes are pieces of the program, such as blocks of instructions, functions or data items. The lines are the ways one piece leads to another. This area answers one question for a person who is studying a binary: how do these parts connect? Inside one function the answer is a picture of the branches and loops. Across the program it is a picture of who calls whom, or of which code touches which data.
+
+The full list is in [features.tsv](features.tsv), and the evidence for each row is in [sources.tsv](sources.tsv).
+
+## What it covers
+
+- **Blocks and control flow.** Splitting code into basic blocks, joining them into a control flow graph, and labeling each edge with the kind of flow that it stands for.
+- **Subroutine models.** Different rules for where one subroutine ends when several of them share code.
+- **Graph algorithms.** Dominators, reachability, loops, node ordering, and measures of each function such as its complexity.
+- **Call and reference graphs.** The whole program, the neighborhood of one function, or the references to and from one address, with ways to add and remove nodes.
+- **Data, type and class graphs.** Objects in memory joined by their pointers, types joined by the types they use, and classes joined by inheritance.
+- **Intermediate code graphs.** The control flow and the data flow that the decompiler works on.
+- **Path finding.** Every chain of calls between two functions, with required stops, banned functions and limits.
+- **Call trees.** The callers and callees of a function as rows that open and close.
+- **Layouts.** Rules that give each node a position and each edge a route.
+- **Reading a graph.** Zoom, overview map, selection, filters, groups, colors and hints.
+- **Export and scripting.** Graph file formats, graph files written without a window, and the ways a script can add commands, hints and a layout to a graph that it shows.
+- **Flow arrows.** Arrows next to the text listing that show where jumps go.
+
+## How Ghidra does it
+
+Ghidra starts from a block model. A block model is a set of rules that divides code into address ranges. The basic block model starts a block at every label and ends it at every jump, call or return. Four subroutine models build on the same idea and disagree about two things: how many entry points a subroutine may have, and whether two subroutines may share code. All four agree when a function has a single entry and shares nothing.
+
+There are two separate families of graph window.
+
+- **Visual graphs** are built into the tool. The Function Graph, the Function Call Graph and the Data Graph belong to this family. They share a main view, a satellite view, and the same zoom rules. The Function Graph puts a small live listing in each node, so a person can edit code there. The nested code layout asks the decompiler for the structure of the source and indents the blocks to match.
+- **Program graphs** are generated on request from the current selection, then sent to the active graph service. One service shows the graph in a window with many layouts. Another writes it to a file. Extensions can add more services.
+
+A program graph carries a graph type, which is a list of the node kinds and edge kinds it may contain. Colors, shapes and filters are attached to those kinds and not to single nodes.
+
+The Function Graph can also highlight paths. A person picks a mode, such as flow that depends on this block or loops through this block, and the view marks the matching edges on click or on hover. Three separate graphs come from the decompiler: its control flow, its data flow, and the two combined.
+
+## How IDA does it
+
+IDA treats the graph as one of three modes of the disassembly window. Text, graph and proximity view all show the same cursor, and one key switches between text and graph. Graph view shows the current function. Proximity view shows the functions and data around the current address.
+
+A layout that a person edits becomes a custom layout and is stored in the database, as are the node groups. IDA does not discard a custom layout by itself. If comments make a node larger, the nodes can overlap until somebody asks for a new layout.
+
+IDA 9.2 replaced the older external graph viewer with the Xref Graph. Its nodes are code, data and imports, and its edges are read, write, offset and code references. It starts small and grows as a person adds references. The nodes move under a force layout until they settle, or a person aligns them into layers. Named graphs are saved in the database and sorted into folders.
+
+Pathfinder searches the same reference graph. It takes an ordered list of stops and a list of banned functions, then solves each leg on its own. The result appears as a list, a graph and a tree. It works on whole functions, so it says which functions refer to which. It does not prove that a value or an instruction can travel that route.
+
+The two tools differ in three ways that matter here:
+
+- **Calls inside blocks.** Ghidra's blocks end at a call. IDA's flow chart keeps going past a call unless a flag asks for the split. The same function therefore has different block counts in the two tools.
+- **Where the effort goes.** Ghidra has more layouts, more export formats and more ways to highlight flow inside a function. IDA has more ways to explore references, search for paths and keep the results.
+- **What a saved graph is.** Ghidra keeps view changes for each function. IDA keeps those too, and also keeps reference graphs as named objects.
+
+## What this means for Autopsy
+
+The core has to hold these facts:
+
+- Blocks with their address ranges, their role, and their edges with a flow type and a source instruction.
+- Functions, with a rule for shared code, and references with a kind.
+- Saved graph state: groups, colors, node positions, named graphs and path searches. Saved state needs keys that survive a change to the code, such as addresses, because node numbers change on every rebuild.
+
+This area depends on disassembly for instructions, on analysis for function boundaries and switch targets, and on search for cross-references. The intermediate code graphs depend on the decompiler. Breakpoint marks, executed blocks and the branch about to be taken belong to [debugging](../debugging/features.tsv). The programming interface that builds a graph from code belongs to [scripting](../scripting/features.tsv).
+
+One graph type can serve every graph in this area: nodes and edges with a kind and a set of attributes. Layouts, filters, algorithms and exporters then need to be written only once. The command line and the MCP server can use that graph as data long before there is a window to draw it in, so most rows belong to the core.
+
+The hard parts are these:
+
+- **Path search can explode.** The number of routes between two functions grows very fast. Report the set of nodes that lie on some route, and the shortest route, before listing routes one by one. Every search needs a limit and a way to cancel.
+- **Layered layout is a large piece of work.** It has four steps: remove cycles, assign layers, order each layer, and route edges around nodes. Each step has several known methods, and poor edge routing makes a correct graph hard to read.
+- **Large graphs need limits from the start.** Both tools cap the number of nodes and warn when a graph passes the cap.
+- **Graphs go stale.** An edit to the code can change the blocks. The graph has to notice, and it has to keep the groups and colors of the blocks that did not change.
+
+A sensible order to build in:
+
+1. Basic blocks, edges with flow types, and the function control flow graph as data.
+2. DOT and JSON export, so that people can look at results with existing tools.
+3. Reachability, dominators and loops.
+4. The call graph, call trees, and graphs of references to and from an address.
+5. Call path search with stops, exclusions and limits.
+6. Layered layout with edge routing, then the tree and force layouts.
+7. Intermediate code, data and type graphs, once the areas they depend on exist.
+8. The interactive view: zoom, selection, groups, highlighting and saved state.
+
+## Terms
+
+- **Basic block.** A run of instructions that is entered only at the top and left only at the bottom.
+- **Call graph.** A graph with a node for each function and an edge for each call.
+- **Control flow graph.** A graph of the basic blocks in one function and the possible moves between them.
+- **Delay slot.** An instruction placed after a branch that the processor still runs before the branch takes effect.
+- **Dominator.** Block A dominates block B when every path from the entry to B passes through A.
+- **Fall-through.** Flow that continues to the next instruction, for example when a conditional jump is not taken.
+- **Force-directed layout.** A layout that simulates pull along edges and push between nodes until positions settle.
+- **GDL.** Graph description language, the text format for graphs that IDA writes.
+- **Layered layout.** A layout that places nodes in rows so that most edges point the same way.
+- **Proximity view.** IDA's name for a graph of the functions and data near one address.
+- **Thunk.** A small function that does nothing except jump to another function.
+- **Xref.** Short for cross-reference, a recorded link from one address to another.

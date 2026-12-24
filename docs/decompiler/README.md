@@ -1,0 +1,118 @@
+# Decompiler
+
+A decompiler turns machine code back into something that reads like C source. It answers the question "what does this function do?" for a person who has the program but not its source code. The original names, comments and types are usually gone, so the result is a reconstruction. A good one shows the same logic in a fraction of the lines, and it improves each time the person names a variable or corrects a type.
+
+The complete list of features is in [features.tsv](features.tsv).
+
+## What it covers
+
+**Representation and lifting.** The engine first rewrites every instruction as a few simple operations that mean the same thing on every processor. All later work happens on those operations.
+
+**Data flow and cleanup.** Compilers scatter one expression over many instructions. The engine follows each value from the place that writes it to the places that read it, folds constants, removes results that nobody uses, and joins the pieces again.
+
+**Idioms.** A division by ten often becomes a multiplication and a shift. A 64-bit addition on a 32-bit processor becomes two additions with a carry. The engine recognizes such patterns and prints the original operation.
+
+**Variables and types.** Registers and stack slots are reused, so one place can hold several source variables. The engine decides which values belong together, gives each variable a name and a type, and turns offsets into structure fields and array elements.
+
+**Calls.** Arguments are ordinary register and stack writes in machine code. The engine uses the calling convention to work out which writes are arguments and whether the function returns a value.
+
+**Control structure.** Jumps become `if`, loops and `switch`. When no structure fits, the engine prints a `goto`.
+
+**Instructions with no C operator.** Vector, atomic, cryptographic and system instructions appear as named calls. An instruction that the engine cannot model must still show up in some form, because silence would mislead the reader.
+
+**Reading and editing.** A person renames, retypes, comments, follows references, highlights values and exports text. Most edits run the engine again.
+
+**Limits and failures.** Some functions are too large, damaged or hostile. The engine needs time and size limits, a clear reason for each failure, and a way to save a case that reproduces the problem.
+
+## How Ghidra does it
+
+Ghidra's representation is **p-code**. Each processor is described in the SLEIGH language, and that one description drives both the disassembler and the translation to p-code. The decompiler is therefore not tied to a list of processors. Any processor with a SLEIGH description can be decompiled.
+
+A value in p-code is a **varnode**, which is an address space, an offset and a size. Registers, memory, constants and temporaries each have their own space. The decompiler adds a stack space whose offsets are relative to the stack pointer at function entry.
+
+The engine converts the operations to static single assignment form, where every write creates a new varnode. It then repeats a large set of small rewrite rules until nothing changes. Afterwards it merges varnodes into **HighVariables**. Some merges are forced by the control flow. Others are speculative and only reduce the number of variables, and a person can split those again.
+
+The engine runs as a separate process, and the user interface sends it bytes, symbols and types on request. It computes its own idea of the function body from the entry point and does not trust the recorded boundaries.
+
+What a person does is stored as annotations in the program database. A type set by a person is forcing, so the engine never replaces it. Types whose names start with `undefined` fix only the size and leave the rest to the engine. Recovered names and prototypes stay out of the database until somebody commits them.
+
+Fixups cover code that the general rules cannot handle. A call-fixup replaces the calls to one helper with a short piece of p-code. A callother-fixup does the same for a placeholder operation. A person can add either one to a single program.
+
+The window decompiles again after every change, and a lock stops that for functions that take a long time.
+
+## How IDA does it
+
+IDA's representation is **microcode**. IDA documents 15 decompilers, one for each processor and word size that it supports. Each one translates its own instructions, and the later stages are shared. The Dalvik decompiler prints Java instead of C.
+
+Microcode passes through named **maturity levels**, from a direct translation to a fully optimized form with local variables. IDA shows any level in a window. A person can delete an operation there or assert that an operand has a certain value, and the change carries through to the pseudocode. Ghidra's documentation shows no equivalent for steering the middle of the pipeline by hand.
+
+The last stage builds the **ctree**, a syntax tree of statements and expressions. Structuring passes run on microcode and on the ctree. The two levels work together to rebuild a `switch` that a compiler split into a search tree of comparisons.
+
+IDA documents more source-level idioms. It names rotations and byte swaps, prints conditional moves with the ternary operator, turns runtime helpers such as `__divdi3` back into operators, and recognizes inlined string functions. Ghidra's documentation and its engine source show no counterpart for the first three. For inlined strings, Ghidra recovers copies but not lengths or comparisons. For 64-bit Windows programs built with Microsoft C++, IDA also prints `try` and `catch` blocks, which the [languages](../languages/README.md) area lists.
+
+IDA relies on the disassembly for function boundaries, stack pointer values and stack variables. Its troubleshooting page tells the reader to check those three first, because a wrong one can make the decompilation fail. IDA colors guessed types differently from types that a person set.
+
+IDA does not refresh the pseudocode when something changes elsewhere in the program. It can store finished results in the database and reuse them in later batch runs.
+
+## What this means for Autopsy
+
+The core has to hold these facts for each function:
+
+- the operations of the representation, each linked to the address of its instruction
+- the control flow graph, and the structured tree built from it
+- the variables, with their storage, their types and whether a person set each one
+- the prototype of the function and of every function that it calls
+- every manual choice, such as a split variable, a union field or an overridden call
+- a map from each token of the output back to an instruction and a variable
+
+That last map is easy to leave out and expensive to add later. Navigation, highlighting, comments and renaming all depend on it, and so does any client that wants more than plain text.
+
+This area depends on five others.
+
+- [processors](../processors/README.md) supplies the meaning of each instruction, including delay slots and packets.
+- [analysis](../analysis/README.md) supplies function starts, stack pointer values, jump tables, thunks and calls that never return.
+- [types](../types/README.md) supplies structures, pointer attributes and calling conventions.
+- [symbols](../symbols/README.md) supplies names.
+- [disassembly](../disassembly/README.md) supplies comments, number formats and flow overrides.
+
+The [languages](../languages/README.md) area builds on this one for C++ exception blocks and for Swift, Go and Java output.
+
+Four parts are hard.
+
+- **Calls.** A wrong guess about one function's arguments spreads to every caller. Decompiling the callees first reduces the damage.
+- **Stack aliasing.** Once a function passes the address of a stack variable to another function, the engine must decide what that call may change. Too much caution clutters the output, and too little removes live code.
+- **Stopping.** Rules that undo each other can loop forever. Ghidra's change history records several such loops, so the rule engine needs a limit and a test for each rule from the first day.
+- **Structuring.** Many correct outputs exist for one graph, and the choice between them is a matter of taste.
+
+Manual choices need a stable way to name a value, because the numbering inside the engine changes on every run. Tie them to an instruction address and an operand, or to a hash of the surrounding data flow.
+
+A sensible order to build in:
+
+1. Define the representation and lift one processor completely. Check the result by executing both forms and comparing the machine state.
+2. Build the control flow graph, single assignment form, constant and copy propagation, and dead code removal.
+3. Take the stack pointer values from analysis, and recover stack variables, register variables, parameters and return values.
+4. Structure `if` and loops, print C, and keep the map from tokens to instructions.
+5. Add types: propagation, structures, arrays, strings and casts.
+6. Print `switch` statements from recovered jump tables, and recover division by constants and arithmetic on register pairs.
+7. Store manual edits and apply them on every run.
+8. Add batch export, limits, failure reasons and the debug bundle.
+9. Add vector and system instructions, and the remaining processors.
+
+Steps 1 to 4 already give a useful command line tool. The debug bundle comes late in the list but is small, and it pays off as soon as other people report bugs.
+
+## Terms
+
+- **Aliasing**: two ways to reach the same memory, such as a variable and a pointer to it.
+- **Basic block**: a run of operations with one way in and one way out.
+- **Calling convention**: the rules that say where arguments and return values go and which registers a function must preserve.
+- **Constant propagation**: replacing a variable with its value when that value is known.
+- **Dead code**: a computation whose result nothing uses.
+- **Intermediate representation**: the processor-neutral operations that the engine works on. Ghidra calls its version p-code, and IDA calls its version microcode.
+- **Intrinsic**: a named call that stands for one special instruction.
+- **Jump table**: a list of addresses or offsets that a `switch` uses to pick a case.
+- **Lifting**: translating machine instructions into the intermediate representation.
+- **Prototype**: the return type, parameters and calling convention of a function.
+- **Pseudocode**: the C-like text that a decompiler prints. It is meant for reading, not for compiling.
+- **Static single assignment**: a form in which every write creates a new value, so each read has exactly one source.
+- **Structuring**: turning a graph of jumps into nested statements.
+- **Type propagation**: carrying a known type along the data flow to values whose type is unknown.

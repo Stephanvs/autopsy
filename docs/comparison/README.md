@@ -1,0 +1,81 @@
+# Comparison
+
+Comparison answers two questions about a binary that somebody has already studied. The first is what changed between two programs, two saved states of one program, or two functions. The second is how to move finished work, such as names, types and comments, from an old version of a program to a new one. A vendor ships an update, the addresses shift, and the notes from last month no longer line up. This area finds which old function became which new function, shows what differs, and copies the notes across.
+
+The full list is in [features.tsv](features.tsv).
+
+## What it covers
+
+- **Matching two versions.** Algorithms pair the functions and data of two programs. Some need identical bytes. Others compare names, shared references, or the behavior that the decompiler recovered.
+- **Working with matches.** A person accepts, rejects, tags and filters the proposed pairs. An automatic pass can handle the clear cases.
+- **Copying annotations.** Each name, signature, label, comment and data type of a matched item can be copied, skipped or merged on its own.
+- **Comparing two databases.** Two copies of the same program are lined up by address and compared for each kind of information, from bytes to breakpoints.
+- **Comparing functions.** Two functions appear side by side as disassembly, pseudocode or graphs, with the differences marked.
+- **Text output.** Differences can be printed as a unified diff for a terminal, a build job or a script.
+
+## How Ghidra does it
+
+Ghidra has three separate tools for this work.
+
+**Version Tracking** handles programs whose addresses differ. A session joins a source program, which has the annotations, with a destination program, which receives them. Before matching starts, a set of validators checks whether both programs were analyzed well enough. The analysis area owns the checks that make sense for a single program. Program correlators then propose matches. Each match has a similarity score and a confidence score, and the help warns against comparing scores from different correlators.
+
+The correlators build on each other. The exact correlators look for functions or data that occur once in each program and are equal in bytes, masked instructions, mnemonics or name. The reference correlators then use the accepted matches as evidence. They compare which accepted items two functions refer to, and rare items weigh more than common ones. The BSim correlator compares feature vectors that the decompiler derives from control flow and data flow. It starts from high-scoring seed matches and follows the call graph to find more.
+
+Accepting a match accepts the association between two addresses. Every other match that uses one of those addresses becomes blocked. Accepted pairs also imply new ones, because two matched functions usually call matching functions. Ghidra counts these implications as votes, and counts competing associations as conflicts.
+
+Annotations are called markup items. A second kind of correlation maps addresses inside the matched function, so that a comment in the middle of the body lands on the right instruction. Every item keeps its original destination value, which makes a single item reversible.
+
+**Program Diff** compares two programs with the same address spaces, address by address. It is meant for two copies of one program or for an older version of it. A person chooses the kinds of difference to look for, steps through the highlighted blocks, and applies the ones to keep. Each kind has a policy of ignore, replace or, for labels, comments and function tags, merge.
+
+**Function Comparison** shows any two functions, also from different programs. The listing view lines up instructions and can ignore bytes, constants or registers. The decompiler view matches tokens by comparing the data flow of the two functions, so it can copy a variable name to its counterpart.
+
+## How IDA does it
+
+IDA has no built-in counterpart to Version Tracking in its documentation. Nothing there pairs the functions of two different builds inside the product. The closest route is Lumina, a server that stores metadata under an MD5 hash of each function. Pushing from an old database and pulling into a new one carries over names, prototypes and comments, but only for functions whose hash did not change. The signatures area lists that route.
+
+What IDA does have is a thorough comparison of two databases, in the Teams add-on. A diff is a merge with two databases in which neither one is saved. To bring changes from one database into another, a person runs a real merge, which the collaboration area describes. IDA splits the work into a fixed series of steps, such as types, segments, items, functions, frames and cross-references. A person can move freely inside a step but cannot go back to an earlier one, because later steps depend on earlier results. Each step shows the changes in a normal IDA window with an optional details pane.
+
+The list of steps covers more kinds of data than Program Diff. It includes local types, imports, relocations, exception blocks, folders, string encodings, the notepad and the edits that a person made in pseudocode. Plugins and processor modules add their own steps.
+
+IDA can also print a diff as text. The `git-ida` helper registers itself as a Git diff driver, runs IDA without a window on both versions, and returns a unified diff. Each block names the kind of data and the location.
+
+The two products differ in what they assume. Ghidra treats "same program, new build" as the main problem and builds an evidence model for it. IDA treats "same database, two authors" as the main problem and builds an ordered merge for it.
+
+## What this means for Autopsy
+
+The core has to hold these facts:
+
+- A session with two program identities, the settings of each run, and all results.
+- An association between a source address and a destination address, with its status and the matches that support it.
+- For each match, the algorithm, the similarity, the confidence and the lengths.
+- For each annotation, the source value, the current and original destination value, the destination address and the status.
+- For a database comparison, a list of differences, each with a kind, a location and both values.
+
+Comparison depends on most other areas. Function matching needs correct function boundaries from analysis, decoded instructions from processors, and normalized data flow from the decompiler. Copying a signature needs types and calling conventions. Comparing revisions needs the storage and versions that collaboration owns, and collaboration needs the difference list for its merges. The feature vectors for similar functions are shared with signatures.
+
+Three parts are hard. Matching must stay fast on programs with many thousands of functions, so exact hashes should remove the easy pairs first. Duplicate functions need care, because a wrong early match spreads through every algorithm that uses accepted matches as evidence. Copied types can pull in a large tree of other types, and the tree may conflict with types in the destination.
+
+A sensible order to build in:
+
+1. The database comparison as a list of differences with a text output. It is useful from the command line at once and it gives tests a way to compare results.
+2. The exact correlators, the association model, and accept and reject.
+3. Address alignment inside a function, then the copying of names and comments.
+4. Reference correlators, implied matches with votes, and the automatic pass.
+5. Copying signatures and data types.
+6. Comparison of two functions as disassembly and as pseudocode.
+7. Matching by decompiled behavior, which needs a stable intermediate representation.
+
+Read-only results should come before anything that writes to the destination program. A person who can inspect a match list will trust the copy step more.
+
+## Terms
+
+- **Annotation.** Information that a person or an analysis added to a program, such as a name, a type or a comment. Ghidra calls it markup.
+- **Association.** The claim that an item in one program corresponds to an item in the other. Several algorithms can support the same association.
+- **Confidence.** A number for how likely a match is to be right. It usually grows with length and falls with the number of duplicates.
+- **Correlator.** Ghidra's word for an algorithm that proposes matches between two programs.
+- **Destination program.** The program that receives the annotations, normally the newer one.
+- **Implied match.** A match that follows from another one, because two matched functions refer to it at the same position.
+- **Masked instruction.** An instruction with its operands removed, so that a changed address or register does not matter.
+- **Similarity.** A number between 0 and 1 for how alike two items are.
+- **Source program.** The program that already has the annotations, normally the older one.
+- **Unified diff.** The text format in which removed lines start with a minus sign and added lines start with a plus sign.

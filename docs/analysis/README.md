@@ -1,0 +1,89 @@
+# Analysis
+
+A loader puts the bytes of a program into memory. Analysis works out what those bytes mean. It finds the code and the functions, follows values through registers and the stack, recovers switch statements, and links instructions to the data they use. For a person who is studying a binary, it answers the question "what is in here, and how do the parts connect?" before that person has typed a single command. Every later view depends on it. A missed function is missing from the call graph, and a wrong stack offset spoils the pseudocode.
+
+## What it covers
+
+The full list is in [features.tsv](features.tsv). The rows fall into these groups:
+
+- **The framework.** It decides which analysis runs, in what order, over which addresses, and with which settings. It also reports progress, caps the work spent on hostile functions, and keeps an analysis from overwriting what a person entered.
+- **Code and function discovery.** The sources of evidence are entry points, call targets, pointers, byte patterns, tables in the file format, and, as a last resort, guesses about undefined bytes. This group also covers thunks, tail calls, import stubs, and function bodies in several pieces.
+- **Functions that do not return.** One missed `exit` makes the engine decode whatever follows the call as code. This group finds such functions and repairs the damage.
+- **Switch recovery.** An indirect jump hides its targets in a table. This group finds the table, its size, and the value behind each case.
+- **Stack analysis.** It tracks the stack pointer, solves for calls with an unknown effect, and turns stack slots into variables and parameters.
+- **Value tracking.** It follows constants through registers and memory, resolves addresses that several instructions build together, and finds global pointer values.
+- **Arguments.** It connects the parameters of a called function to the instructions that supply them in the caller.
+- **References, strings, and embedded files.** It decides which numbers are addresses, and which bytes are text, pointer tables, images, or audio.
+- **Checks.** It lists the places where analysis failed or guessed, and it can test the finished program for signs of a bad run, such as references into the middle of instructions.
+
+## How Ghidra does it
+
+Ghidra calls each analysis an analyzer. An analyzer declares three things: the kind of change that starts it, a priority, and a test for the programs it supports. The kinds of change are new bytes, instructions, data, functions, function modifiers, and function signatures. `AutoAnalysisManager` listens for changes to the program, hands each analyzer the set of addresses that changed, and runs one analyzer at a time in priority order. The results of one analyzer are changes too, so they start the next round.
+
+The named priorities start with format, block, disassembly, code, function, reference, and data. Certain facts come first and speculative ones come last. An analyzer can ask the manager to run the more urgent work that it has just caused, wait for that work, and then continue.
+
+Most value tracking uses one class, `SymbolicPropogator`. It executes the p-code of each instruction with values that are constant, relative to a register, or unknown. P-code is the intermediate representation that every Ghidra processor definition produces, so the same engine serves all processors. Subclasses add the rules that only one processor needs, such as the global pointer on MIPS. The stack analyzer uses the same engine with the stack pointer as its starting symbol.
+
+Ghidra splits switch recovery in two. A few processor analyzers match known instruction sequences. The general solution runs the decompiler on the function, reads the recovered jump table, and writes the targets and case labels back to the listing.
+
+For functions that do not return, Ghidra combines a list of names with evidence. It looks at what follows each call. Data, a new function, or a reference from elsewhere each count as one hint, and three hints are enough by default. It then clears the code after the calls and decodes the area again.
+
+Settings live in the program itself. A person can save a set of settings under a name and apply it to the next program. Helper functions with odd effects, such as `__chkstk`, get a call fixup, a short piece of p-code that replaces the call.
+
+## How IDA does it
+
+IDA has one background queue that holds address ranges for a fixed set of passes. The analysis indicator shows the active pass: tracing flow, creating functions, attaching function tails, tracing the stack pointer, applying types, matching signatures, or making the final pass. A command from a person takes precedence over the queue.
+
+The passes are part of the kernel and the processor modules, not a list of plugins. A person controls them with three pages of kernel options and with parameters in `ida.cfg`. Plugins add further analyses for a language or a file format.
+
+Several processor modules share one register tracker. IDA uses the values it finds to resolve indirect calls, to recognize switches, and to add references. IDA 9.5 extended the tracker to registers that a loop advances by a fixed step, which reveals calls through arrays of function pointers. Settings limit how many references, instructions, and values it may examine in a complex binary.
+
+Processor modules recognize switches by their instruction patterns, and a person can describe a switch by hand. Since version 9.5 the decompiler also finds jump tables with its own data-flow analysis and no longer relies on the result of the disassembler.
+
+When several calls in a function have an unknown stack effect, IDA treats them as a system of linear equations and solves it with the simplex method. This works for x86 only. If the stack pointer still does not balance at a return instruction, IDA records a problem.
+
+IDA records doubt as well. The Problems window lists indirect jumps without targets, failed stack traces, code that IDA created without a reference, and guesses that it later undid.
+
+The main difference is where the knowledge sits. Ghidra expresses it as independent analyzers over a shared p-code model, which makes them simple to add or switch off. IDA puts it into the processor modules, which allows very specific rules but means more work for each processor. Ghidra also reports the time each analyzer took and can use several threads for value tracking and stack analysis. IDA analyzes one database on a single thread, and its documentation describes no time report.
+
+## What this means for Autopsy
+
+The core has to hold these facts:
+
+- Every instruction, data item, function, and reference, each with a record of who supplied it. A person outranks imported symbols, and imported symbols outrank analysis. Without this record, a second run destroys manual work.
+- For each function: its body as a set of ranges, whether it returns, how many bytes it removes from the stack, and whether it is a thunk.
+- Assumed register values over address ranges, for processor modes and global pointers.
+- A list of problems, each with an address and a kind.
+
+This area depends on **loading** for memory, permissions, and relocations, and on **processors** for decoding and instruction semantics. It works closely with **disassembly**, which owns the act of creating code and data. The data-flow approach to switches needs the intermediate representation from **decompiler**.
+
+The hard parts are these:
+
+- **Order.** Finding a non-returning function late means that wrong code, wrong references, and wrong functions already exist. The engine must be able to undo what depended on a wrong fact.
+- **Termination.** Analyses start each other. Two that disagree about one address can loop forever, so results must settle or a limit must stop them.
+- **Precision against coverage.** Each speculative analysis finds real code and creates false code. Every guess needs a mark, and guesses must run last.
+- **Repeatable results.** The same input should give the same output, including when several threads do the work.
+
+A sensible order to build in:
+
+1. The queue, change events, and ordered phases, with settings for each analysis.
+2. Code from entry points, functions from calls, thunks, and the list of known non-returning functions.
+3. Constant tracking and the references it yields, then stack pointer tracking and stack variables.
+4. Switch recovery from patterns, then evidence for non-returning functions together with flow repair.
+5. Strings, pointers, and address tables.
+6. Byte patterns and speculative discovery, followed by the checks.
+7. Switch recovery by data-flow analysis, once the intermediate representation exists.
+
+## Terms
+
+- **Basic block.** A run of instructions with one entry at the top and one exit at the bottom.
+- **Call fixup.** A replacement effect for a helper function that does not behave like a normal call.
+- **Cross-reference.** A record that one address uses another, for example by a call, a jump, a read, or a write.
+- **Fall-through.** The instruction that runs next when no branch is taken.
+- **Global pointer.** A register that holds one fixed data address for the whole program.
+- **Jump table.** An array of addresses or offsets that an indirect jump uses to select a case.
+- **Prolog and epilog.** The instructions that set up a stack frame at the start of a function and remove it at the end.
+- **Purge.** The number of argument bytes that a function removes from the stack when it returns.
+- **Relocation.** A note in the file that says which bytes hold an address that the loader must adjust.
+- **Tail call.** A jump to another function in the last step of a function, in place of a call and a return.
+- **Thunk.** A small function that only passes control to another function.
