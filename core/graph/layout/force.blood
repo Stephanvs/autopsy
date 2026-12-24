@@ -1,0 +1,174 @@
+namespace autopsy.graph
+
+priv const MAX_ROUNDS: u64 = 300
+/// A node looks at this many others in its neighborhood at most, so that a crowded place cannot
+/// make a round slow.
+priv const MAX_NEIGHBORS: u64 = 400
+/// Two nodes farther apart than this many ideal distances do not push each other.
+priv const REACH: f64 = 4.0
+priv const GOLDEN_ANGLE: f64 = 2.399963229728653
+
+@derive(Copy)
+priv struct Vector { x: f64, y: f64 }
+
+/// Lays out each connected part by itself with the method of Fruchterman and Reingold: edges pull,
+/// nodes push, and the steps become shorter with every round.
+priv fn force_layout(graph: Graph, sizes: [Size], options: LayoutOptions) -> Layout {
+    let links = graph.links()
+    let parts = links.separate_parts()
+    let canvas = new_canvas(graph, options)
+    let local: Vec<u64> = Vec.filled(sizes.len(), 0)
+    let steps: u64 = 0
+    for part in 0..parts.len() {
+        let nodes = parts.nodes(part)
+        for i in 0..nodes.len() { local[nodes[i].index] = i }
+        let ends: Vec<Ends> = []
+        for node in nodes {
+            for target in links.nodes(node, .Forward) {
+                if target != node { ends.push(Ends { from: local[node.index], to: local[target.index] }) }
+            }
+        }
+        let own_sizes = [sizes[node.index] for node in nodes]
+        let is_finished = true
+        let places = settle(own_sizes, ends, options, mut steps, mut is_finished)
+        let is_apart = push_apart(own_sizes, options, mut places, mut steps)
+        add_boxes(mut canvas, nodes, own_sizes, places, is_finished && is_apart)
+    }
+    let layout = finish_canvas(move canvas)
+    let stopped = layout.stopped
+    connect_boxes(graph, layout.boxes, stopped)
+}
+
+priv fn settle(sizes: [Size], ends: [Ends], options: LayoutOptions, mut steps: u64, mut is_finished: bool) -> Vec<Vector> {
+    let count = sizes.len()
+    let sum: f64 = 0.0
+    for size in sizes { sum += needed_room(size, options) }
+    let ideal = sum / count.to_u32().to_f64()
+    // The nodes start on a spiral. They came in the order of a search in rings, so neighbors start
+    // close to each other.
+    let places: Vec<Vector> = []
+    for i in 0..count {
+        let angle = GOLDEN_ANGLE * i.to_u32().to_f64()
+        let radius = ideal * i.to_u32().to_f64().sqrt()
+        places.push(Vector { x: radius * angle.cos(), y: radius * angle.sin() })
+    }
+    if count < 2 { return places }
+    let longest = ideal * count.to_u32().to_f64().sqrt()
+    let moves: Vec<Vector> = Vec.filled(count, Vector { x: 0.0, y: 0.0 })
+    for round in 0..MAX_ROUNDS {
+        if steps > options.max_steps {
+            is_finished = false
+            break
+        }
+        for move_ in mut moves { move_ = Vector { x: 0.0, y: 0.0 } }
+        steps += push_neighbors(places, ideal, mut moves)
+        for one in ends {
+            let dx = places[one.to].x - places[one.from].x
+            let dy = places[one.to].y - places[one.from].y
+            let pull = (dx * dx + dy * dy).sqrt() / ideal
+            moves[one.from].x += dx * pull
+            moves[one.from].y += dy * pull
+            moves[one.to].x -= dx * pull
+            moves[one.to].y -= dy * pull
+        }
+        let left = 1.0 - round.to_u32().to_f64() / MAX_ROUNDS.to_u32().to_f64()
+        let limit = std.f64.max(longest * 0.2 * left * left, 1.0)
+        for i in 0..count {
+            let length = (moves[i].x * moves[i].x + moves[i].y * moves[i].y).sqrt()
+            if length < 0.001 { continue }
+            let step = std.f64.min(length, limit) / length
+            places[i].x += moves[i].x * step
+            places[i].y += moves[i].y * step
+        }
+        steps += count + ends.len()
+    }
+    places
+}
+
+/// Adds the push between nodes that are near each other, found with a grid. It returns the effort.
+priv fn push_neighbors(places: [Vector], ideal: f64, mut moves: Vec<Vector>) -> u64 {
+    let cell = ideal * REACH
+    let cells: Vec<(i64, i64, u64)> = []
+    for i in 0..places.len() { cells.push(((places[i].y / cell).floor().to_i64(), (places[i].x / cell).floor().to_i64(), i)) }
+    cells.sort_unstable()
+    let steps: u64 = 0
+    // The three rows of cells around a cell are three runs in the sorted list.
+    let starts: [u64; 3] = [0, 0, 0]
+    for one in cells {
+        let (row, column, i) = one
+        let seen: u64 = 0
+        for k in 0..3 {
+            let other_row = row + k.to_i64() - 1
+            while starts[k] < cells.len() && (cells[starts[k]].0 < other_row || (cells[starts[k]].0 == other_row && cells[starts[k]].1 < column - 1)) {
+                starts[k] += 1
+            }
+            let at = starts[k]
+            while at < cells.len() && cells[at].0 == other_row && cells[at].1 <= column + 1 && seen < MAX_NEIGHBORS {
+                let j = cells[at].2
+                at += 1
+                seen += 1
+                if i == j { continue }
+                let dx = places[i].x - places[j].x
+                let dy = places[i].y - places[j].y
+                let square = dx * dx + dy * dy
+                if square > cell * cell { continue }
+                // Two nodes at the same place go apart in a direction that depends on their numbers.
+                if square < 0.01 {
+                    moves[i].x += if i < j { ideal } else { -ideal }
+                    continue
+                }
+                moves[i].x += dx * ideal * ideal / square
+                moves[i].y += dy * ideal * ideal / square
+            }
+        }
+        steps += seen + 4
+    }
+    steps
+}
+
+/// Moves boxes that overlap away from each other. It returns whether none overlap at the end.
+priv fn push_apart(sizes: [Size], options: LayoutOptions, mut places: Vec<Vector>, mut steps: u64) -> bool {
+    let gap = options.node_gap.to_f64()
+    let widest: f64 = 0.0
+    for size in sizes { widest = std.f64.max(widest, size.width.to_f64() + gap) }
+    let order = [i for i in 0..places.len()]
+    loop (round: u64 = 0) {
+        order.sort_unstable_by { a, b =>
+            if places[a].x < places[b].x { .Less } else if places[a].x > places[b].x { .Greater } else { a.cmp(b) }
+        }
+        let is_apart = true
+        for at in 0..order.len() {
+            let i = order[at]
+            for next in at + 1..order.len() {
+                let j = order[next]
+                let dx = places[j].x - places[i].x
+                if dx >= widest { break }
+                steps += 1
+                let dy = places[j].y - places[i].y
+                let across = (sizes[i].width + sizes[j].width).to_f64() / 2.0 + gap - dx.abs()
+                let down = (sizes[i].height + sizes[j].height).to_f64() / 2.0 + gap - dy.abs()
+                if across <= 0.5 || down <= 0.5 { continue }
+                is_apart = false
+                if across < down {
+                    let half = across / 2.0 + 0.5
+                    places[i].x -= if dx < 0.0 { -half } else { half }
+                    places[j].x += if dx < 0.0 { -half } else { half }
+                } else {
+                    let half = down / 2.0 + 0.5
+                    places[i].y -= if dy < 0.0 { -half } else { half }
+                    places[j].y += if dy < 0.0 { -half } else { half }
+                }
+            }
+            if steps > options.max_steps + options.max_steps / 4 { return false }
+        }
+        if is_apart { return true }
+        // Pushing can go around in circles in a crowd, so the whole picture grows now and then.
+        if round % 8 == 7 {
+            for place in mut places {
+                place.x *= 1.15
+                place.y *= 1.15
+            }
+        }
+        continue(round + 1)
+    }
+}
