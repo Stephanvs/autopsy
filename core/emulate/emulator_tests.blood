@@ -305,6 +305,20 @@ test "an operation without a model stops with its name, and the caller answers" 
     }
 }
 
+test "the caller sees the inputs of an operation without a model" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        // cpuid
+        let e = start(p, "0fa2", "", Options {})?
+        e.state.set(named(p, "RAX")?, 1)?
+        let .NoModel(operation) = e.run(p, 10) else { fail NotFound {} }
+        assert p.user_operation(operation.to_u64()) == .Some("cpuid_Version_info")
+        assert e.input(0) == .Some([1, 0, 0, 0])
+        assert e.input(1) == .None
+        assert e.run(p, 10) == .NoModel(operation)
+    }
+}
+
 test "a division by zero stops, and the caller can give the result" {
     provide { std.sys.Host } {
         let p = load_x86()?
@@ -336,6 +350,46 @@ test "code outside memory and bytes that are no instruction have their own reaso
         let bad = start(p, "9006060606060606060606060606060606060606", "", Options {})?
         assert bad.run(p, 10) == .UnknownInstruction(.Unknown)
         assert bad.program_counter() == CODE + 1
+    }
+}
+
+test "an address past the end of the code space counts on from its start" {
+    provide { std.sys.Host } {
+        let p = load_processor("ARM", "ARM.ldefs", "ARM:LE:32:v8")?
+        // mvn r0, #0
+        let e = start(p, "0000e0e3", "NG ZR CY OV tmpNG tmpZR tmpCY tmpOV shift_carry", Options {})?
+        e.jump(p, 0x1_0000_0000 + CODE)
+        assert e.program_counter() == CODE
+        assert e.run(p, 1) == .Limit
+        assert number(e, p, "r0") == .Some(0xFFFF_FFFF)
+        let code = gutted.pcode.Code.new()
+        let at = gutted.pcode.Address { space: p.code_space(), offset: CODE }
+        code.push(.Branch, at, 0, .None, [memory_at(p, 0x7_0000_2000, 4)])
+        assert e.run_code(p, code) == .None
+        assert e.program_counter() == 0x2000
+        assert e.run(p, 1) == .NoCode(0x2000)
+    }
+}
+
+test "operations on nothing are refused" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        let e = start(p, "90", "RAX", Options {})?
+        let at = gutted.pcode.Address { space: p.code_space(), offset: CODE }
+        let one = gutted.pcode.Varnode { space: gutted.pcode.CONSTANT, size: 4, offset: 1 }
+        let code = gutted.pcode.Code.new()
+        code.push(.Copy, at, 0, .Some(temporary(p, 0x200, 4)?), [one])
+        code.push(.Copy, at, 1, .Some(temporary(p, 0x100, 0)?), [one])
+        assert e.run_code(p, code) == .Some(.Unsupported(.Copy))
+        code.clear()
+        code.push(.IntAdd, at, 0, .Some(named(p, "EAX")?), [])
+        assert e.run_code(p, code) == .Some(.Unsupported(.IntAdd))
+        code.clear()
+        code.push(.Copy, at, 0, .Some(temporary(p, 0, 0x1_0000)?), [one])
+        assert e.run_code(p, code) is .Some(.Unsupported(_))
+        code.clear()
+        code.push(.Load, at, 0, .Some(named(p, "EAX")?), [gutted.pcode.Varnode { offset: 0xBAD, ..one }, one])
+        assert e.run_code(p, code) == .Some(.Unsupported(.Load))
     }
 }
 
@@ -460,6 +514,31 @@ test "going back works in the middle of an instruction" {
         assert e.state.get(memory_at(p, 0x5000, 4)) == .Some(37)
         assert e.run(p, 1) == .Limit
         assert fingerprint(e, p) == expected
+    }
+}
+
+test "forgetting checkpoints keeps the state and frees the copies" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        // push rax
+        let e = start(p, "50", "RAX", Options {})?
+        e.state.set(named(p, "RSP")?, STACK)?
+        e.state.set(memory_at(p, STACK, 8), 1)?
+        e.state.set(memory_at(p, STACK - 8, 8), 1)?
+        let used = e.state.memory_used()
+        let begin = e.checkpoint()
+        assert e.run(p, 1) == .Limit
+        assert e.state.memory_used() > used
+        e.state.forget_checkpoints()
+        assert e.state.memory_used() == used
+        assert !e.go_back(p, begin)
+        assert e.state.get(memory_at(p, STACK - 8, 8)) == .Some(0)
+        let again = e.checkpoint()
+        e.jump(p, CODE)
+        assert e.run(p, 1) == .Limit
+        assert e.state.get(named(p, "RSP")?) == .Some(STACK - 16)
+        assert e.go_back(p, again)
+        assert e.state.get(named(p, "RSP")?) == .Some(STACK - 8)
     }
 }
 
@@ -606,6 +685,40 @@ test "numbers with 128 bits carry, borrow and divide" {
     }
 }
 
+test "a product with 256 bits passes every carry on" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        let e = start(p, "90", "", Options {})?
+        let (left, right) = (named(p, "YMM0")?, named(p, "YMM1")?)
+        // The lowest 64 bits come first. Exact arithmetic in another language gave the product.
+        let a: [u64; 4] = [0x97B750923CEB3FFD, 0x216363698B529B4A, 0xEA7B5BF55EB561A4, 0x795B929E9A9A80FD]
+        let b: [u64; 4] = [0x94B2B8FDA02F34A6, 0x9B08923D10C67FD9, 0xE8A8529F035EFA25, 0x781F9C58D6645FA9]
+        let product: [u64; 4] = [0xDA8E3F6B28FDE20E, 0x15A6DD2F29701F87, 0x37578C56F1C455D0, 0x30589BA9F3A72172]
+        for at in 0u64..4 {
+            e.state.set(half_of(left, 8 * at), a[at])?
+            e.state.set(half_of(right, 8 * at), b[at])?
+        }
+        let code = gutted.pcode.Code.new()
+        code.push(.IntMult, gutted.pcode.Address { space: p.code_space(), offset: CODE }, 0, .Some(left), [left, right])
+        assert e.run_code(p, code) == .None
+        for at in 0u64..4 { assert e.state.get(half_of(left, 8 * at)) == .Some(product[at]) }
+    }
+}
+
+test "a constant with more than 64 bits is signed" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        let e = start(p, "90", "", Options {})?
+        let register = named(p, "XMM0")?
+        let code = gutted.pcode.Code.new()
+        let minus_two = gutted.pcode.Varnode { space: gutted.pcode.CONSTANT, size: 16, offset: std.u64.MAX - 1 }
+        code.push(.Copy, gutted.pcode.Address { space: p.code_space(), offset: CODE }, 0, .Some(register), [minus_two])
+        assert e.run_code(p, code) == .None
+        assert e.state.get(half_of(register, 0)) == .Some(std.u64.MAX - 1)
+        assert e.state.get(half_of(register, 8)) == .Some(std.u64.MAX)
+    }
+}
+
 test "a table gives bytes by their number, and leaves those past its end" {
     provide { std.sys.Host } {
         let p = load_x86()?
@@ -675,6 +788,22 @@ test "a jump to Thumb code changes how the processor decodes" {
         e.state.set(named(p, "ZR")?, 0)?
         assert e.run(p, 1) == .Limit
         assert e.program_counter() == CODE + 8
+    }
+}
+
+test "a run can start in Thumb code" {
+    provide { std.sys.Host } {
+        let p = load_processor("ARM", "ARM.ldefs", "ARM:LE:32:v8")?
+        // movs r0, #7
+        let e = start(p, "0720000000000000", "", Options {})?
+        let context = p.default_context(CODE)
+        let .Some(at) = p.context_variables().find_index({ variable => variable.name == "TMode" }) else { fail NotFound {} }
+        context.set(p.context_variables()[at], 1)
+        e.jump_with(p, CODE, context)
+        assert e.run(p, 1) == .Limit
+        assert number(e, p, "r0") == .Some(7)
+        assert e.program_counter() == CODE + 2
+        assert e.context() == context
     }
 }
 
