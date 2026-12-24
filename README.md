@@ -5,16 +5,17 @@ Gutted is a reverse engineering toolkit written in [Blood](https://github.com/an
 The goal is to do everything that Ghidra and IDA Pro do. That means loading any executable, disassembling it, finding its functions and data types, and turning the machine code back into code that a person can read.
 
 > [!NOTE]
-> Gutted is at the very start. It recognizes ten file formats, and nothing more. The [feature scoreboard](docs/features.md) shows what is planned and what is done.
+> Gutted is at the very start. It recognizes a dozen file formats, and nothing more. The [feature scoreboard](docs/features.md) shows what is planned and what is done.
 
 ## Try it
 
 You need [Blood](https://github.com/anomalyco/blood#get-started) 0.0.22, which needs Clang 16 or newer.
 
 ```sh
-git clone https://github.com/Stephanvs/autopsy
-cd gut
-blood run gutted.cli.main -- identify samples/bin/linux-x86_64/crackme-O2 samples/bin/windows-x86_64/crackme-O2.exe
+git clone https://github.com/Stephanvs/autopsy gutted
+cd gutted
+blood build gutted.cli.main -o gut
+./gut identify samples/bin/linux-x86_64/crackme-O2 samples/bin/windows-x86_64/crackme-O2.exe
 ```
 
 ```text
@@ -22,11 +23,13 @@ samples/bin/linux-x86_64/crackme-O2: ELF
 samples/bin/windows-x86_64/crackme-O2.exe: PE
 ```
 
+On Windows, the same command makes `gut.exe`. Put the file in a folder on your `PATH` to call it as `gut` from anywhere.
+
 The [sample programs](samples/README.md) are small, and their source is next to them. One of them is a puzzle.
 
 ## The plan
 
-We listed what the toolkit has to do before we started on the engine. The [feature index](docs/README.md) names 3,947 distinct features of Ghidra 12.2 and IDA Pro 9.5 in 19 areas. Every row cites the plugin, the menu action or the page of documentation that it comes from, and [a program](tools/index.blood) checks that nothing in the inventory is unaccounted for.
+We listed what the toolkit has to do before we started on the engine. The [feature index](docs/README.md) names almost 4,000 distinct features of Ghidra 12.2 and IDA Pro 9.5 in 19 areas. Every row cites the plugin, the menu action or the page of documentation that it comes from, and [a program](tools/index.blood) checks that nothing in the inventory is unaccounted for.
 
 | To do this | Areas |
 |---|---|
@@ -77,9 +80,9 @@ blood run gutted.tools.index.main
 
 When a feature works and a test proves it, change its `status` in `docs/<area>/features.tsv` to `done`. Then update the scoreboard with `blood run gutted.tools.index.main -- --write`.
 
-## Names
+## Ghidra and IDA Pro
 
-This project has no connection to [Gutted](https://www.gutted.com), the digital forensics platform. Ghidra is a project of the National Security Agency, and IDA Pro is a product of Hex-Rays. Neither has anything to do with this project.
+Ghidra is a project of the National Security Agency, and IDA Pro is a product of Hex-Rays. Gutted is not connected to either of them.
 
 ## License
 

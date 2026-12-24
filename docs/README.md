@@ -27,7 +27,9 @@ A row is one capability that a person could ask for, test, and tick off by itsel
 
 [`inventory.tsv`](inventory.tsv) names the things that the two tools ship. For Ghidra, these are the plugins, analyzers, loaders, exporters, file systems, scripts, processors, extensions and help topics of a released copy. For IDA Pro, they are the pages and the action reference of the public documentation. A feature cites each of them, or the inventory says why it is not a feature.
 
-That method has two limits. We did not run IDA Pro, so a feature that its documentation leaves out is missing here. And a person can read a page wrong, so a row can be mistaken. If you find either, please fix the row.
+AI agents wrote the rows from these sources, and other agents tried to prove them wrong. At the end, a model that had not worked on the index checked 200 random rows. It found 190 right and 7 wrong, and could not settle 3. Those ten are fixed, but expect a mistake in about one row out of thirty.
+
+The method has another limit. Nobody ran IDA Pro for this, so a feature that its documentation leaves out is missing here. If you find a mistake or a gap, please fix the row.
 
 ## Change the index
 
