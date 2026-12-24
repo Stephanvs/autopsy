@@ -47,16 +47,18 @@ priv fn Typing.join(mut t: Typing, a: gutted.ir.ValueId, b: gutted.ir.ValueId) {
 
 priv fn Typing.declare(mut t: Typing, id: gutted.ir.ValueId, of: CType) {
     let class = t.find(id)
-    if of == (CType { base: .Void, stars: 1 }) { t.facts[class].is_pointer = true } else if t.facts[class].declared.is_none() { t.facts[class].declared = .Some(of) }
+    if of == (ANY_POINTER) { t.facts[class].is_pointer = true } else if t.facts[class].declared.is_none() { t.facts[class].declared = .Some(of) }
 }
 
 /// Splits an address into parts. Without a pointer among the parts, the base is `None`.
-priv fn reach_of(f: gutted.ir.Function, t: Typing, address: gutted.ir.ValueId) -> Reach {
+priv fn reach_of(plan: Plan, t: Typing, address: gutted.ir.ValueId) -> Reach {
+    let f = plan.f
     let reach = Reach { base: .None, offset: 0, indexes: [] }
     let plain: Vec<gutted.ir.ValueId> = []
     let open: Vec<gutted.ir.ValueId> = [address]
     while open.try_pop() is .Some(at) {
-        if frame_offset(f, at).is_some() {
+        // What has a name was calculated somewhere else, so only the name can be used here.
+        if frame_offset(f, at).is_some() || (plan.is_named[at.index] && at != address) || (plan.is_named[at.index] && f.op(at) is .Phi | .Input | .Load | .Call) {
             plain.push(at)
             continue
         }
@@ -82,20 +84,34 @@ priv fn reach_of(f: gutted.ir.Function, t: Typing, address: gutted.ir.ValueId) -
     reach
 }
 
-priv fn infer_types(mut lens: gutted.model.Lens, plan: Plan, variables: Variables, parameters: [(gutted.ir.ValueId, CType)]) -> Typing {
+priv fn infer_types(mut lens: gutted.model.Lens, plan: Plan, variables: Variables, parameters: [(gutted.ir.ValueId, CType)], texts: Map<u64, str>) -> Typing {
     let f = plan.f
     let count = f.values.len()
     let t = Typing { leader: [at.to_u32() for at in 0..count], facts: [Facts {} for _ in 0..count], records: [] }
     for values in variables.values { for value in values { if f.width(value) == f.width(values[0]) { t.join(values[0], value) } } }
-    for parameter in parameters { t.declare(parameter.0, parameter.1) }
+    for parameter in parameters { if parameter.1.size() > 0 { t.declare(parameter.0, parameter.1) } }
     let (values, _) = f.live_values(plan.order)
     for block in plan.order { for phi in f.blocks[block.index].phis { for arg in f.args(phi) { if !(f.op(arg) is .Constant) { t.join(phi, arg) } } } }
     for id in values { gather(mut lens, f, mut t, id) }
+    let text = CType { base: .Character, stars: 1 }
+    // A choice between texts is a text, and what a function returns when it calls itself is its own result.
+    let result: Option<gutted.ir.ValueId> = .None
+    for id in values {
+        if f.op(id) is .Select && f.width(id) == 8 { for arg in f.args(id)[1..] { if f.op(arg) is .Constant && texts.contains(f.values[arg.index].number) { t.declare(id, text) } } }
+        if f.op(id) is .Call { declare_by_format(f, mut t, id, texts) }
+    }
+    for block in plan.order {
+        for phi in f.blocks[block.index].phis { if f.width(phi) == 8 { for arg in f.args(phi) { if f.op(arg) is .Constant && texts.contains(f.values[arg.index].number) { t.declare(phi, text) } } } }
+        if f.blocks[block.index].end is .Return { value: .Some(id) } && !(f.op(id) is .Constant) { if result is .Some(other) { t.join(other, id) } else { result = .Some(id) } }
+    }
+    if result is .Some(own) {
+        for id in values { if f.op(id) is .Call && f.calls[f.values[id.index].number].target == .Some(f.address) && f.width(id) == f.width(own) { t.join(own, id) } }
+    }
     // An address needs to know which of its parts is a pointer, so those that are clear come first.
     for only_clear in [true, false] {
         for id in values {
             if !(f.op(id) is .Load | .Store) { continue }
-            let reach = reach_of(f, t, f.arg(id, 0))
+            let reach = reach_of(plan, t, f.arg(id, 0))
             let .Some(base) = reach.base else { continue }
             if only_clear != reach.indexes.is_empty() { continue }
             let class = t.find(base)
@@ -103,6 +119,12 @@ priv fn infer_types(mut lens: gutted.model.Lens, plan: Plan, variables: Variable
             t.facts[class].is_pointer = true
             t.facts[class].accesses.push(MemoryUse { offset: reach.offset, size: f.width(value), is_indexed: !reach.indexes.is_empty(), value })
         }
+    }
+    // What a pointer is said to lead to is what it leads to.
+    for class in 0..count {
+        let .Some(of) = t.facts[class].declared else { continue }
+        if !of.is_pointer() { continue }
+        for access in t.facts[class].accesses.clone() { if access.size == of.target().size() && !(f.op(access.value) is .Constant) { t.declare(access.value, of.target()) } }
     }
     // What is read from the same place has the same type.
     for class in 0..count {
@@ -122,6 +144,29 @@ priv fn infer_types(mut lens: gutted.model.Lens, plan: Plan, variables: Variable
     t
 }
 
+/// A text such as "%d of %s" says what the arguments behind it are.
+priv fn declare_by_format(f: gutted.ir.Function, mut t: Typing, call: gutted.ir.ValueId, texts: Map<u64, str>) {
+    let args = f.args(call)
+    let .Some(format) = args.find_index({ a => f.constant(a) is .Some(number) && texts.contains(number) && (texts.lookup(number) ?? "").contains("%") }) else { return }
+    let text = texts.lookup(f.values[args[format].index].number) ?? ""
+    let next = format + 1
+    let at: u64 = 0
+    while at + 1 < text.len() && next < args.len() {
+        if text.byte(at) != '%' {
+            at += 1
+            continue
+        }
+        at += 1
+        while at < text.len() && "0123456789.-+# lhzjt".contains(text[at..at + 1]) { at += 1 }
+        if at >= text.len() { return }
+        let kind = text.byte(at)
+        at += 1
+        if kind == '%' { continue }
+        if kind == 's' && f.width(args[next]) == 8 && !(f.op(args[next]) is .Constant) { t.declare(args[next], CType { base: .Character, stars: 1 }) }
+        next += 1
+    }
+}
+
 /// Whether all accesses fit an array of equal elements.
 priv fn is_array_like(accesses: [MemoryUse]) -> bool {
     if accesses.is_empty() { return true }
@@ -133,7 +178,8 @@ priv fn is_array_like(accesses: [MemoryUse]) -> bool {
         let _ = offsets.insert(access.offset)
         if access.is_indexed { is_indexed = true }
     }
-    is_indexed || offsets.len() == 1 && offsets.contains(0) || size < 8 && offsets.contains(0)
+    // Fields of one size after each other look the same as an array, and an array is shorter to read.
+    is_indexed || offsets.len() > 0
 }
 
 priv fn vote(mut t: Typing, at: gutted.ir.ValueId, signed: bool) {
@@ -190,7 +236,7 @@ pub fn Typing.type_of(mut t: Typing, f: gutted.ir.Function, id: gutted.ir.ValueI
 priv fn Typing.pointer_type(mut t: Typing, f: gutted.ir.Function, class: u32, depth: u32) -> CType {
     if t.facts[class].record is .Some(index) { return CType { base: .Record(index), stars: 1 } }
     let accesses = t.facts[class].accesses.clone()
-    if accesses.is_empty() || depth > 4 { return CType { base: .Void, stars: 1 } }
+    if accesses.is_empty() || depth > 4 { return ANY_POINTER }
     // What holds a pointer to its own kind is an element of a list or a tree.
     let is_linked = accesses.find_index({ access => access.size == 8 && !(f.op(access.value) is .Constant) && t.find(access.value) == class }).is_some()
     if is_array_like(accesses) && !is_linked { return t.element_type(f, accesses, 0, true, depth).pointer() }

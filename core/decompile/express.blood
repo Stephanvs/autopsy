@@ -55,7 +55,7 @@ priv fn Expresser.frame_address(mut e: Expresser, offset: i64, origin: gutted.ir
         return e.advance(start, (offset - object.0).to_u64(), origin)
     }
     // Only a function that reads above its own frame gets here.
-    e.tree.express(.Call { name: "frame_address", at: .None, arguments: [e.number(offset.to_u64(), CType.integer(8, true))] }, CType { base: .Void, stars: 1 }, origin)
+    e.tree.express(.Call { name: "frame_address", at: .None, arguments: [e.number(offset.to_u64(), CType.integer(8, true))] }, ANY_POINTER, origin)
 }
 
 /// A pointer that is `bytes` further.
@@ -88,6 +88,11 @@ pub fn Expresser.convert(mut e: Expresser, id: ExpressionId, to: CType) -> Expre
     if from == to || to.size() == 0 { return id }
     let origin = e.tree.expressions[id.index].origin
     if e.tree.expressions[id.index].form is .Number(value) && !to.is_pointer() { return e.tree.express(.Number(value & gutted.ir.mask_of(to.size())), to, origin) }
+    // What looks like a text is only one if the code uses it as one.
+    if e.tree.expressions[id.index].form is .Text { address, .. } && to != ANY_POINTER {
+        let number = e.tree.express(.Number(address), CType.integer(8, false), origin)
+        return if to.is_pointer() { e.tree.express(.Cast(number), to, origin) } else { e.convert(number, to) }
+    }
     // A cast that cuts a value off makes an earlier cast that was at least as wide useless.
     if e.tree.expressions[id.index].form is .Cast(inner) {
         let before = e.tree.type_of(inner)
@@ -113,7 +118,7 @@ pub fn Expresser.convert_silently(mut e: Expresser, id: ExpressionId, to: CType)
         if e.tree.expressions[id.index].form is .Number(value) { return e.number(value & gutted.ir.mask_of(to.size()), to) }
         return id
     }
-    if from.is_pointer() && to.is_pointer() && (from == CType { base: .Void, stars: 1 } || to == CType { base: .Void, stars: 1 }) { return id }
+    if from.is_pointer() && to.is_pointer() && (from == ANY_POINTER || to == ANY_POINTER) { return id }
     e.convert(id, to)
 }
 
@@ -132,7 +137,7 @@ pub fn Expresser.is_plain_number(e: Expresser, id: ExpressionId) -> bool { e.is_
 
 /// The type that the elements behind an address have, for a constant that has no type of its own.
 pub fn Expresser.element_wanted(mut e: Expresser, address: gutted.ir.ValueId, width: u8) -> CType {
-    let reach = reach_of(e.plan.f, e.typing, address)
+    let reach = reach_of(e.plan, e.typing, address)
     if reach.base is .Some(base) && !frame_offset(e.plan.f, base).is_some() {
         let to = e.typing.type_of(e.plan.f, base, 0).target()
         if to.size() == width { return to }
@@ -165,14 +170,38 @@ priv fn Expresser.arithmetic(mut e: Expresser, operator: Operator, id: gutted.ir
         let of = e.wanted(id)
         return e.tree.express(.Cast(sum), if of.is_pointer() { CType.integer(width, false) } else { of }, origin)
     }
+    let is_bitwise = operator is .BitAnd | .BitOr | .BitXor
+    if is_bitwise {
+        left = e.as_shift(left)
+        right = e.as_shift(right)
+    }
     let (a, b) = (e.tree.type_of(left), e.tree.type_of(right))
     let is_signed = if e.is_number(right) { a.is_signed() } else if e.is_number(left) { b.is_signed() } else { a.is_signed() && b.is_signed() }
     let of = CType.integer(width, is_signed)
-    if e.is_number(right) { right = e.convert(right, of) } else if e.is_number(left) { left = e.convert(left, of) } else {
+    if e.is_number(right) {
+        right = e.convert(right, of)
+        // A mask that clears a few bits reads best as the opposite of these bits.
+        if operator is .BitAnd && e.tree.expressions[right.index].form is .Number(mask) && gutted.ir.signed(mask, width) < 0 && ~mask & gutted.ir.mask_of(width) <= 0xFFFF_FFFF {
+            let bits = e.number(~mask & gutted.ir.mask_of(width), of)
+            right = e.tree.express(.Invert(bits), of, origin)
+        }
+    } else if e.is_number(left) { left = e.convert(left, of) } else {
         let short = e.drop_widening(left)
         if short != left { left = short } else { right = e.drop_widening(right) }
     }
     e.binary(operator, left, right, of, origin)
+}
+
+/// Next to other operations on bits, a product with a power of two is a shift.
+priv fn Expresser.as_shift(mut e: Expresser, id: ExpressionId) -> ExpressionId {
+    let .Binary { operator: .Multiply, left, right } = e.tree.expressions[id.index].form else { return id }
+    let .Number(factor) = e.tree.expressions[right.index].form else { return id }
+    if factor < 2 || factor & (factor - 1) != 0 { return id }
+    let of = e.tree.type_of(id)
+    // The operand of a shift is not widened by the other one.
+    let wide = if e.tree.type_of(left).size() < of.size() { e.convert(left, of) } else { left }
+    let count = e.number(63 - factor.leading_zeros(), CType.integer(4, true))
+    e.binary(.ShiftLeft, wide, count, of, e.tree.expressions[id.index].origin)
 }
 
 priv fn Expresser.read_arg(mut e: Expresser, id: gutted.ir.ValueId, at: u32) -> ExpressionId { e.read(e.plan.f.arg(id, at)) }
@@ -244,7 +273,7 @@ priv fn Expresser.equality(mut e: Expresser, operator: Operator, id: gutted.ir.V
     if a.is_pointer() != b.is_pointer() {
         if a.is_pointer() && e.is_number(right) { right = e.tree.express(.Cast(right), a, e.origin(id)) } else if a.is_pointer() { left = e.convert(left, CType.integer(8, false)) } else { right = e.convert(right, CType.integer(8, false)) }
     } else if a.is_pointer() && a != b {
-        right = e.convert(right, CType { base: .Void, stars: 1 })
+        right = e.convert(right, ANY_POINTER)
     } else if e.is_number(right) || (width < 4 && a != b) {
         right = e.convert(right, a)
     } else if width >= 4 && a.size() == b.size() {
@@ -263,7 +292,7 @@ pub fn Expresser.compute(mut e: Expresser, id: gutted.ir.ValueId) -> ExpressionI
     let signed = CType.integer(v.width, true)
     match v.op {
         .Constant => {
-            if v.width == 8 && e.readable.texts.lookup(v.number) is .Some(text) { return e.tree.express(.Text(move text), CType { base: .Character, stars: 1 }, origin) }
+            if v.width == 8 && e.readable.texts.lookup(v.number) is .Some(text) { return e.tree.express(.Text { text: move text, address: v.number }, CType { base: .Character, stars: 1 }, origin) }
             if v.width == 8 && e.readable.names.lookup(v.number) is .Some(name) { return e.tree.express(.Call { name: move name, at: .Some(v.number), arguments: [] }, unsigned, origin) }
             e.tree.express(.Number(v.number), signed, origin)
         },
@@ -327,10 +356,11 @@ pub fn Expresser.compute(mut e: Expresser, id: gutted.ir.ValueId) -> ExpressionI
             e.equality(if v.op is .Eq { .Equal } else { .NotEqual }, id)
         },
         .Less | .LessEqual | .SignedLess | .SignedLessEqual => {
+            if v.op is .Less && e.range_check(id) is .Some(both) { return both }
             let result = e.with_sign(if v.op is .Less | .SignedLess { .Less } else { .LessEqual }, id, v.op is .SignedLess | .SignedLessEqual, BOOL)
             // People write the constant on the right.
             if e.tree.expressions[result.index].form is .Binary { operator, left, right } && e.is_number(left) {
-                return e.binary(if operator is .Less { .Greater } else { .GreaterEqual }, right, left, BOOL, origin)
+                return e.with_round_number(if operator is .Less { .Greater } else { .GreaterEqual }, right, left, origin)
             }
             // They also start with what the code looks at, and end with what it compares that to.
             if e.tree.expressions[result.index].form is .Binary { operator, left, right } && e.is_parameter(left) && !e.is_number(right) && !e.is_parameter(right) {
@@ -355,8 +385,10 @@ pub fn Expresser.compute(mut e: Expresser, id: gutted.ir.ValueId) -> ExpressionI
         },
         .Select => {
             let condition = e.read_arg(id, 0)
-            let yes = e.read_arg(id, 1)
-            let no = e.read_arg(id, 2)
+            let is_swapped = is_negative(e.tree, condition)
+            if is_swapped { condition = e.negate(condition) }
+            let yes = e.read_arg(id, if is_swapped { 2 } else { 1 })
+            let no = e.read_arg(id, if is_swapped { 1 } else { 2 })
             if is_bool { return e.tree.express(.Choice { condition, yes, no }, BOOL, origin) }
             let of = if e.is_number(yes) || e.tree.type_of(yes) == BOOL { e.tree.type_of(no) } else { e.tree.type_of(yes) }
             if of == BOOL || e.is_number(yes) && e.is_number(no) { of = e.wanted(id) }
@@ -405,6 +437,7 @@ pub fn Expresser.negate(mut e: Expresser, id: ExpressionId) -> ExpressionId {
         _ => .None,
     }
     if opposite is .Some(operator) && e.tree.expressions[id.index].form is .Binary { left, right, .. } {
+        if operator is .Less | .LessEqual | .Greater | .GreaterEqual { return e.with_round_number(operator, left, right, origin) }
         if operator is .And | .Or {
             let a = e.negate(left)
             let b = e.negate(right)
@@ -414,6 +447,72 @@ pub fn Expresser.negate(mut e: Expresser, id: ExpressionId) -> ExpressionId {
     }
     e.tree.express(.Not(id), BOOL, origin)
 }
+
+/// Compilers check `x >= 'A' && x <= 'Z'` with one comparison, as `x - 'A' < 26` without signs. This prints the
+/// two. The range has to lie among the numbers whose sign does not matter.
+priv fn Expresser.range_check(mut e: Expresser, id: gutted.ir.ValueId) -> Option<ExpressionId> {
+    let f = e.plan.f
+    let width = f.width(f.arg(id, 0))
+    let mask = gutted.ir.mask_of(width)
+    let (left, right) = (f.arg(id, 0), f.arg(id, 1))
+    // `sum < limit`, or its opposite when the constant is on the left.
+    let is_inside = f.constant(right).is_some()
+    let sum = if is_inside { left } else { right }
+    let limit = if is_inside { f.constant(right)? } else { (f.constant(left)?.wrapping_add(1)) & mask }
+    if plan_names(e.plan, sum) || !(f.op(sum) is .Add) { return .None }
+    let first = 0u64.wrapping_sub(f.constant(f.arg(sum, 1))?) & mask
+    let x = f.arg(sum, 0)
+    if !is_repeatable(f, e.plan, x, 0) { return .None }
+    let end = first.wrapping_add(limit) & mask
+    let highest = mask >> 1
+    // When the range goes over the top, it is the outside of the range between.
+    let wraps = end < first
+    let (low, high) = if wraps { (end, first) } else { (first, end) }
+    if low == 0 || high == 0 || high > highest || limit == 0 { return .None }
+    let origin = e.origin(id)
+    let a = e.read(x)
+    let of = e.tree.type_of(a)
+    if of.is_pointer() || of == BOOL { return .None }
+    let above = e.compare_nicely(.GreaterEqual, a, low, origin)
+    let below = e.compare_nicely(.Less, e.read(x), high, origin)
+    let both = e.binary(.And, above, below, BOOL, origin)
+    .Some(if is_inside != wraps { both } else { e.negate(both) })
+}
+
+/// A comparison with a constant as people write it: `x < 4` and not `x <= 3`, and `x >= 10` and not `x > 9`.
+priv fn Expresser.with_round_number(mut e: Expresser, operator: Operator, left: ExpressionId, right: ExpressionId, origin: gutted.ir.OriginId) -> ExpressionId {
+    let of = e.tree.type_of(right)
+    let .Number(number) = e.tree.expressions[right.index].form else { return e.binary(operator, left, right, BOOL, origin) }
+    let next = number + 1
+    if of.size() == 0 || of.is_pointer() || number == 0 || number >= gutted.ir.mask_of(of.size()) >> 1 || (e.tree.type_of(left).size() == 1 && is_edge(number)) { return e.binary(operator, left, right, BOOL, origin) }
+    let is_round = next % 10 == 0 || next >= 8 && next & number == 0
+    match operator {
+        .LessEqual => e.binary(.Less, left, e.number(next, of), BOOL, origin),
+        .Greater if is_round => e.binary(.GreaterEqual, left, e.number(next, of), BOOL, origin),
+        _ => e.binary(operator, left, right, BOOL, origin),
+    }
+}
+
+priv fn plan_names(plan: Plan, id: gutted.ir.ValueId) -> bool { plan.is_named[id.index] }
+
+/// Whether writing a value twice in one statement gives the same twice.
+priv fn is_repeatable(f: gutted.ir.Function, plan: Plan, id: gutted.ir.ValueId, depth: u32) -> bool {
+    if plan.is_named[id.index] { return true }
+    if f.op(id) is .Call | .Named || depth > 3 { return false }
+    for arg in f.args(id) { if !is_repeatable(f, plan, arg, depth + 1) { return false } } else { true }
+}
+
+/// `x >= number` or `x < number`, or the form with the next number when that one is a letter, a digit or round.
+priv fn Expresser.compare_nicely(mut e: Expresser, operator: Operator, left: ExpressionId, number: u64, origin: gutted.ir.OriginId) -> ExpressionId {
+    let of = e.tree.type_of(left)
+    let before = number - 1
+    if operator is .Less && is_edge(before) && !is_edge(number) { return e.binary(.LessEqual, left, e.number(before, of), BOOL, origin) }
+    if operator is .GreaterEqual && is_edge(before) && !is_edge(number) { return e.binary(.Greater, left, e.number(before, of), BOOL, origin) }
+    e.binary(operator, left, e.number(number, of), BOOL, origin)
+}
+
+/// The numbers that ranges of characters start and end with.
+priv fn is_edge(number: u64) -> bool { number is 48 | 57 | 65 | 70 | 90 | 97 | 102 | 122 | 126 }
 
 /// The type of what `base` points to, and the expression for it.
 priv fn Expresser.base_of(mut e: Expresser, base: gutted.ir.ValueId) -> ExpressionId {
@@ -426,8 +525,14 @@ priv fn Expresser.base_of(mut e: Expresser, base: gutted.ir.ValueId) -> Expressi
 /// What a load reads or a store writes: an element, a field, or a cast pointer that is followed.
 pub fn Expresser.place_at(mut e: Expresser, address: gutted.ir.ValueId, width: u8, wanted: CType, origin: gutted.ir.OriginId) -> ExpressionId {
     let of = if wanted.size() == width { wanted } else { CType.integer(width, false) }
-    let reach = reach_of(e.plan.f, e.typing, address)
+    let reach = reach_of(e.plan, e.typing, address)
     let .Some(base) = reach.base else {
+        // An index and the address of an array in the program.
+        if !reach.indexes.is_empty() && reach.offset > 0xFFF {
+            let start = e.tree.express(.Cast(e.number(reach.offset.to_u64(), CType.integer(8, false))), of.pointer(), origin)
+            let rest = Reach { base: .None, offset: 0, indexes: reach.indexes.clone() }
+            if e.is_even_reach(rest, width) { return e.element(start, rest, width.to_i64(), origin) }
+        }
         let there = if reach.indexes.is_empty() { e.number(reach.offset.to_u64(), CType.integer(8, false)) } else { e.integer_sum(address) }
         return e.tree.express(.Follow(e.tree.express(.Cast(there), of.pointer(), origin)), of, origin)
     }
@@ -441,14 +546,20 @@ pub fn Expresser.place_at(mut e: Expresser, address: gutted.ir.ValueId, width: u
     }
     let size = width.to_i64()
     let element = e.tree.type_of(pointer).target()
-    let is_even = offset % size == 0 && !(reach.indexes.view_of().find_index({ i => i.1.to_i64() % size != 0 })).is_some()
-    if is_even {
+    if e.is_even_reach(reach, width) {
         let typed = if element.size() == width { pointer } else { e.convert(pointer, of.pointer()) }
         return e.element(typed, reach, size, origin)
     }
     let bytewise = e.convert(pointer, CType { base: .Integer { size: 1, signed: false }, stars: 1 })
     let there = e.element_address(bytewise, reach, 1, origin)
     e.tree.express(.Follow(e.convert(there, of.pointer())), of, origin)
+}
+
+/// Whether an address is a whole number of elements away from its base.
+priv fn Expresser.is_even_reach(e: Expresser, reach: Reach, width: u8) -> bool {
+    let size = width.to_i64()
+    if size == 0 || reach.offset % size != 0 { return false }
+    for index in reach.indexes { if index.1.to_i64() % size != 0 { return false } } else { true }
 }
 
 /// The number of elements between the base and the address.
@@ -505,14 +616,13 @@ priv fn Expresser.pointer_sum(mut e: Expresser, id: gutted.ir.ValueId) -> Option
     let f = e.plan.f
     let origin = e.origin(id)
     if frame_offset(f, id) is .Some(offset) { return .Some(e.frame_address(offset, origin)) }
-    let reach = reach_of(f, e.typing, id)
+    let reach = reach_of(e.plan, e.typing, id)
     let base = reach.base?
     let pointer = if frame_offset(f, base) is .Some(start) { e.frame_address(start, origin) } else { e.read(base) }
     let of = e.tree.type_of(pointer)
     if !of.is_pointer() { return .None }
     let size = of.target().size().to_i64()
-    let is_even = size > 0 && reach.offset % size == 0 && !(reach.indexes.view_of().find_index({ i => i.1.to_i64() % size != 0 })).is_some()
-    if is_even { return .Some(e.element_address(pointer, reach, size, origin)) }
+    if e.is_even_reach(reach, of.target().size()) { return .Some(e.element_address(pointer, reach, size, origin)) }
     let bytewise = e.convert(pointer, CType { base: .Integer { size: 1, signed: false }, stars: 1 })
     let there = e.element_address(bytewise, reach, 1, origin)
     .Some(if size == 0 && of.base is .Record(_) { there } else { e.convert(there, of) })

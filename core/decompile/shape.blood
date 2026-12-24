@@ -3,11 +3,34 @@ namespace gutted.decompile
 // These passes undo what compilers do to loops and branches, so that every compiler's version of a loop ends
 // up the same. Each one keeps what the function computes, and tests run the function before and after.
 
+/// Leads every way out of the function through one block, so that equal exits look equal.
+priv fn join_returns(mut f: gutted.ir.Function) {
+    let exits: Vec<(gutted.ir.BlockId, Option<gutted.ir.ValueId>)> = []
+    for block in f.order() { if f.blocks[block.index].end is .Return { value } { exits.push((block, value)) } }
+    if exits.len() < 2 { return }
+    let last = gutted.ir.BlockId { index: f.blocks.len().to_u32() }
+    f.blocks.push(gutted.ir.Block {})
+    let values: Vec<gutted.ir.ValueId> = []
+    for exit in exits {
+        f.blocks[exit.0.index].end = .Jump(last)
+        f.blocks[last.index].before.push(exit.0)
+        if exit.1 is .Some(value) { values.push(value) }
+    }
+    if values.is_empty() {
+        f.blocks[last.index].end = .Return { value: .None }
+        return
+    }
+    let phi = f.push(.Phi, f.width(values[0]), values, 0, gutted.ir.NOWHERE)
+    f.blocks[last.index].phis.push(phi)
+    f.blocks[last.index].end = .Return { value: .Some(phi) }
+}
+
 /// Replaces a branch that only chooses a value by the choice itself. Compilers do the opposite and the same
 /// as they like, so conditional moves, flags as numbers and short branches all become one form.
 priv fn choose_values(move f: gutted.ir.Function, rules: gutted.ir.Rules) -> gutted.ir.Function {
     let b = gutted.ir.Builder.adopt(move f, rules)
     let order = b.f.order()
+    let parents = b.f.dominators(order)
     order.reverse()
     for block in order {
         let .Branch { condition, yes, no } = b.f.blocks[block.index].end else { continue }
@@ -18,7 +41,9 @@ priv fn choose_values(move f: gutted.ir.Function, rules: gutted.ir.Rules) -> gut
         let join = if through_yes is .Some(to) && (to == no || through_no == .Some(to)) { to } else if through_no is .Some(to) && to == yes { to } else { continue }
         let from_yes = if yes == join { block } else { yes }
         let from_no = if no == join { block } else { no }
-        if join == block || !is_simple_choice(b.f, join, from_yes, from_no) { continue }
+        if join == block { continue }
+        free_division(mut b, parents, block, condition, join, from_yes, from_no)
+        if !is_simple_choice(b.f, join, from_yes, from_no) { continue }
         let phis = b.f.blocks[join.index].phis.clone()
         let edge_yes = edge_of(b.f, join, from_yes)
         let edge_no = edge_of(b.f, join, from_no)
@@ -42,6 +67,53 @@ priv fn choose_values(move f: gutted.ir.Function, rules: gutted.ir.Rules) -> gut
     }
     let changed = move b.f
     changed.simplify(rules)
+}
+
+/// Some processors divide by zero without a fault, and their code asks for zero around each division. Where
+/// the divisor is known not to be zero, the division can be done without asking.
+priv fn free_division(
+    mut b: gutted.ir.Builder, parents: [u32], block: gutted.ir.BlockId, condition: gutted.ir.ValueId, join: gutted.ir.BlockId, yes: gutted.ir.BlockId, no: gutted.ir.BlockId,
+) {
+    if !(b.f.op(condition) is .Eq | .Ne) || b.f.constant(b.f.arg(condition, 1)) != .Some(0) { return }
+    let divisor = b.f.settled(b.f.arg(condition, 0))
+    let from = if b.f.op(condition) is .Eq { no } else { yes }
+    let other = if from == yes { no } else { yes }
+    for phi in b.f.blocks[join.index].phis.clone() {
+        let at = edge_of(b.f, join, from)
+        let quotient = b.f.settled(b.f.arg(phi, at))
+        let v = b.f.values[quotient.index]
+        if !v.op.is_division() || v.number == 0 || b.f.settled(b.f.arg(quotient, 1)) != divisor { continue }
+        if !is_never_zero(mut b, parents, block, divisor) { continue }
+        let args = b.f.args(quotient).to_vec()
+        let free = b.make(v.op, v.width, args, block.index.to_u64() + 1, v.origin)
+        let all = b.f.args(phi).to_vec()
+        all[at] = free
+        all[edge_of(b.f, join, other)] = free
+        b.f.set_args(phi, all)
+    }
+}
+
+/// Whether a value is not 0 whenever control gets to `block`.
+priv fn is_never_zero(mut b: gutted.ir.Builder, parents: [u32], block: gutted.ir.BlockId, id: gutted.ir.ValueId) -> bool {
+    let zero = b.constant(b.f.width(id), 0, gutted.ir.NOWHERE)
+    if is_known(mut b, parents, block, b.make(.Ne, 1, [id, zero], 0, gutted.ir.NOWHERE)) { return true }
+    if !(b.f.op(id) is .Phi) { return false }
+    // It is enough that every way to the phi brings a value that is not 0.
+    let .Some(home) = b.f.blocks.find_index({ x => x.phis.contains(id) }) else { return false }
+    for at in 0..b.f.blocks[home].before.len() {
+        let from = b.f.blocks[home].before[at]
+        let arg = b.f.settled(b.f.arg(id, at.to_u32()))
+        if b.f.constant(arg) is .Some(number) && number != 0 { continue }
+        let holds = b.make(.Ne, 1, [arg, zero], 0, gutted.ir.NOWHERE)
+        let is_not = b.opposite(holds, gutted.ir.NOWHERE)
+        let is_direct = if b.f.blocks[from.index].end is .Branch { condition, yes, no } && yes != no {
+            (yes.index == home && condition == holds) || (no.index == home && condition == is_not)
+        } else {
+            false
+        }
+        if !is_direct && !is_known(mut b, parents, from, holds) { return false }
+    }
+    true
 }
 
 /// Where a block leads that does nothing and only follows `from`.
@@ -616,6 +688,7 @@ priv fn ask_quotients(mut b: gutted.ir.Builder) {
 /// Puts a block on every edge from a block with several ways out to one with several ways in, so that phis have
 /// a place to get their values.
 priv fn split_edges(mut f: gutted.ir.Function) {
+    share_edges(mut f)
     for block in f.order() {
         let .Branch { condition, yes, no } = f.blocks[block.index].end else { continue }
         let ways: [gutted.ir.BlockId; 2] = [yes, no]
@@ -628,6 +701,32 @@ priv fn split_edges(mut f: gutted.ir.Function) {
             ways[at] = between
         }
         f.blocks[block.index].end = .Branch { condition, yes: ways[0], no: ways[1] }
+    }
+}
+
+/// Leads edges that bring the same values to the same phis through one block, so that the values are only
+/// written down once.
+priv fn share_edges(mut f: gutted.ir.Function) {
+    for block in f.order() {
+        let count = f.blocks[block.index].before.len()
+        if count < 3 || f.blocks[block.index].phis.is_empty() { continue }
+        let groups: Map<Vec<u32>, Vec<u32>> = Map.new()
+        for at in 0..count.to_u32() { groups.push_entry([f.settled(f.arg(phi, at)).index for phi in f.blocks[block.index].phis], at) }
+        let shared: Option<Vec<u32>> = .None
+        groups.for_each { _, edges => if edges.len() > 1 && edges.len() < count && shared.is_none() { shared = .Some(edges.clone()) } }
+        let .Some(edges) = shared else { continue }
+        let between = gutted.ir.BlockId { index: f.blocks.len().to_u32() }
+        let sources = [f.blocks[block.index].before[at] for at in edges]
+        for from in sources {
+            f.blocks[from.index].end = match f.blocks[from.index].end {
+                .Jump(_) => .Jump(between),
+                .Branch { condition, yes, no } => .Branch { condition, yes: if yes == block { between } else { yes }, no: if no == block { between } else { no } },
+                end => end,
+            }
+        }
+        f.blocks.push(gutted.ir.Block { end: .Jump(block), before: sources.clone() })
+        f.blocks[block.index].before[edges[0]] = between
+        for from in sources[1..] { f.drop_edge(from, block) }
     }
 }
 
