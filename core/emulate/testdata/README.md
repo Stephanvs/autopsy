@@ -17,5 +17,5 @@ Registers and memory start with bytes that `Filling` in `tools/emulate.blood` co
 The rows are a selection from larger files. It has every operation with every size of its operands that these files have for a language, as far as 30 KB allow. This command writes it again:
 
 ```bash
-blood run gutted.tools.emulate.main -- compare <Ghidra's Processors folder> <folder with the larger files> --sample core/testdata/emulate
+blood run gutted.tools.emulate.main -- compare <Ghidra's Processors folder> <folder with the larger files> --sample core/emulate/testdata
 ```
