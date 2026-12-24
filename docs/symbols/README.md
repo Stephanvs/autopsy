@@ -42,7 +42,7 @@ Imports by ordinal get their names from IDS files. These also hold comments and 
 
 Debug formats are plugins with configuration files, `pdb.cfg` and `dwarf.cfg`, and with command line switches. The PDB plugin uses its own parser and can fall back to the Microsoft library. The DWARF plugin looks for companion files with a strategy like that of GDB. For very large programs it can import only the types that named functions and globals use. IDA groups functions by the source file they came from, with data from DWARF, PDB, TDS, COFF and other formats.
 
-## What this means for Autopsy
+## What this means for Gutted
 
 The core has to hold these facts:
 

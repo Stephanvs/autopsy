@@ -44,7 +44,7 @@ Functions, segments, structures, and freely chosen ranges can be hidden behind o
 
 Patched bytes stay in the database beside the original values. A window lists them, single patches can be reverted, and the changes can be written to the input file. Ghidra stores the original file bytes too, and its Original File exporter writes a file with or without the changes, but its documentation describes no list of patches.
 
-## What this means for Autopsy
+## What this means for Gutted
 
 The core has to hold these facts:
 
@@ -63,7 +63,7 @@ Some parts are hard:
 
 - **Overlapping code.** Two instructions can share bytes, and both can be valid. A model with one item per byte cannot show both.
 - **Undoing a mistake.** One wrong start can create thousands of false instructions. Removing them must not remove code that something else still refers to.
-- **Shared code.** Ghidra and IDA disagree about blocks that several functions use. Autopsy has to choose a model early, because graphs, stack tracking, and the decompiler depend on it.
+- **Shared code.** Ghidra and IDA disagree about blocks that several functions use. Gutted has to choose a model early, because graphs, stack tracking, and the decompiler depend on it.
 - **Strings.** Terminator, length prefix, unit size, and character set are independent choices. They belong in a description of the string and not in a fixed list of string types.
 - **Speed.** A listing can have millions of lines. The core has to produce any part of it without computing the lines before that part.
 
