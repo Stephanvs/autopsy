@@ -1,0 +1,226 @@
+/// Copies the processor definitions of a Ghidra release into `library`, and writes the two tables with
+/// which the core finds a language.
+namespace gutted.tools.library
+
+priv const FOLDER: str = "library"
+priv const WANTED: [str; 6] = [".sla", ".pspec", ".cspec", ".ldefs", ".opinion", ".xml"]
+
+/// Ghidra's names for the loaders whose files the core can ask about.
+priv const LOADERS: [(str, gutted.library.Container); 5] = [
+    ("Executable and Linking Format (ELF)", .Elf), ("Portable Executable (PE)", .Pe), ("Common Object File Format (COFF)", .Coff),
+    ("MS Common Object File Format (COFF)", .MsCoff), ("Mac OS X Mach-O", .MachO),
+]
+
+@derive(Copy, Eq)
+priv enum Kind { Language, Compiler, Other }
+
+priv struct Element { kind: Kind, depth: u64, attributes: Vec<(str, str)> }
+
+priv fn Element.get(element: Element, name: str) -> str {
+    for attribute in element.attributes { if attribute.0 == name { return attribute.1.clone() } }
+    ""
+}
+
+/// The elements of a document in order, with the given attributes. The outermost one has depth 0.
+priv fn elements(document: [u8], names: [str]) -> Vec<Element> fails { Failure } {
+    let scanner = xml.Scanner.new()
+    scanner.push(document)
+    scanner.finish()
+    let out: Vec<Element> = []
+    let depth: u64 = 0
+    while true {
+        let step = scanner.next() catch { _error => fail Failure { message: "bad XML at ${scanner.offset()}" } }
+        let .Token(token) = step else { break }
+        let buffer = scanner.buffer()
+        if token.kind is .EndTag { depth -= std.num.min(depth, 1) }
+        if !(token.kind is .StartTag | .EmptyTag) { continue }
+        let attributes: Vec<(str, str)> = []
+        for name in names { if token.attr(buffer, name) is .Some(found) { attributes.push((name.clone(), found.value(buffer))) } }
+        let kind: Kind = if token.named(buffer, "language") { .Language } else if token.named(buffer, "compiler") { .Compiler } else { .Other }
+        out.push(Element { kind, depth, attributes: move attributes })
+        if token.kind is .StartTag { depth += 1 }
+    }
+    out
+}
+
+@derive(Eq, Show)
+priv struct Failure { message: str }
+
+priv struct Language { id: str, file: str, processor: str, order: str, bits: str, variant: str, compilers: Vec<str> }
+
+/// Files whose names end in `ending`, below `library`.
+priv fn files(ending: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    for family in std.sys.Fs.list("$FOLDER/Processors")? {
+        let folder = "Processors/${family.name}/data/languages"
+        if !std.sys.Fs.exists("$FOLDER/$folder")? { continue }
+        for entry in std.sys.Fs.list("$FOLDER/$folder")? { if entry.name.ends_with(ending) { out.push("$folder/${entry.name}") } }
+    }
+    out.sort()
+    out
+}
+
+priv fn read_languages() -> Vec<Language> needs { std.sys.Fs } fails { std.sys.IoError, Failure } {
+    let out: Vec<Language> = []
+    for file in files(".ldefs")? {
+        for element in elements(std.sys.Fs.read("$FOLDER/$file")?, ["id", "processor", "endian", "size", "variant", "slafile", "processorspec"])? {
+            if element.kind is .Language {
+                for part in ["slafile", "processorspec"] {
+                    let path = "$FOLDER/${std.path.parent(file) ?? ""}/${element.get(part)}"
+                    if !std.sys.Fs.exists(path)? { fail Failure { message: "${element.get("id")} needs $path" } }
+                }
+                out.push(Language {
+                    id: element.get("id"), file: file.clone(), processor: element.get("processor"), order: element.get("endian")
+                    bits: element.get("size"), variant: element.get("variant"), compilers: []
+                })
+            } else if element.kind is .Compiler && !out.is_empty() {
+                out[out.len() - 1].compilers.push(element.get("id"))
+            }
+        }
+    }
+    out
+}
+
+/// The bits of the detail that have to be there, as Ghidra writes them: a number, or 32 binary digits
+/// with a dot for a bit that does not matter. `None` stands for words, which name a compiler.
+priv fn mask_and_value(secondary: str) -> Option<(u64, u64)> {
+    if secondary.is_empty() { return .Some((0, 0)) }
+    let text = secondary.replace(" ", "").replace("_", "")
+    if gutted.model.parse_offset(text) is .Some(value) { return .Some((0xFFFF_FFFF, value)) }
+    if (try std.num.parse_u64(text)).ok() is .Some(value) { return .Some((0xFFFF_FFFF, value)) }
+    let digits = (try text.strip_prefix("0b")).ok()?
+    let mask: u64 = 0
+    let value: u64 = 0
+    for i in 0..digits.len() {
+        mask = mask << 1 | (if digits.byte(i) == '.' { 0 } else { 1 })
+        value = value << 1 | (if digits.byte(i) == '1' { 1 } else { 0 })
+    }
+    .Some((mask, value))
+}
+
+priv fn language_table(languages: Vec<Language>) -> str {
+    let rows = ["${language.id}\t${language.file}\n" for language in languages]
+    rows.sort()
+    "${gutted.library.LANGUAGE_HEADER}${std.text.join(rows, "")}"
+}
+
+priv const INHERITED: [str; 8] = ["loader", "compilerSpecID", "primary", "secondary", "processor", "endian", "size", "variant"]
+
+priv fn machine_table(languages: Vec<Language>) -> str needs { std.sys.Fs } fails { std.sys.IoError, Failure } {
+    let exact: Vec<str> = []
+    let general: Vec<str> = []
+    for file in files(".opinion")? {
+        // An element has the attributes of the ones around it, unless it sets them again.
+        let around: Vec<Element> = []
+        let all = elements(std.sys.Fs.read("$FOLDER/$file")?, INHERITED)?
+        for i in 0..all.len() {
+            around.truncate(all[i].depth)
+            let full = Element { kind: .Other, depth: 0, attributes: [] }
+            for name in INHERITED {
+                let own = all[i].get(name)
+                let value = if own.is_empty() && !around.is_empty() { around[around.len() - 1].get(name) } else { own }
+                full.attributes.push((name.clone(), move value))
+            }
+            let is_leaf = i + 1 == all.len() || all[i + 1].depth <= all[i].depth
+            if is_leaf { add_machines(full, languages, mut exact, mut general) }
+            around.push(move full)
+        }
+    }
+    "${gutted.library.MACHINE_HEADER}${std.text.join(exact, "")}${std.text.join(general, "")}"
+}
+
+priv fn add_machines(constraint: Element, languages: Vec<Language>, mut exact: Vec<str>, mut general: Vec<str>) {
+    let loader = LOADERS.find_index({ l => l.0 == constraint.get("loader") }) ?? return
+    let (mask, value) = mask_and_value(constraint.get("secondary")) ?? return
+    // A language called "default" comes first when the constraint does not name one.
+    for wants_default in [true, false] {
+        for language in languages {
+            if (language.variant == "default") != wants_default || language.processor != constraint.get("processor") { continue }
+            let differs = (constraint.get("endian") != "" && constraint.get("endian") != language.order)
+                || (constraint.get("size") != "" && constraint.get("size") != language.bits)
+                || (constraint.get("variant") != "" && constraint.get("variant") != language.variant)
+            if differs || !language.compilers.contains(constraint.get("compilerSpecID")) { continue }
+            for primary in constraint.get("primary").split(",") {
+                // The number of a Mach-O processor can have the number of its variant behind a dot.
+                let parts = primary.trim().split(".")
+                let number = (try std.num.parse_u64(parts[0])).ok() ?? continue
+                let (mask, value) = if parts.len() == 2 { (0xFFFF_FFFFu64, (try std.num.parse_u64(parts[1])).ok() ?? continue) } else { (mask, value) }
+                let machine = "${LOADERS[loader].1.name()}\t$number\t${offset(mask)}\t${offset(value)}\t${language.bits}\t${language.order}\t"
+                let row = "$machine${language.id}\t${constraint.get("compilerSpecID")}\n"
+                if mask == 0 { add_first(mut general, machine, row) } else { add_first(mut exact, machine, row) }
+            }
+        }
+    }
+}
+
+priv fn add_first(mut rows: Vec<str>, machine: str, row: str) {
+    if !rows.any({ other => other.starts_with(machine) }) { rows.push(row.clone()) }
+}
+
+priv fn offset(value: u64) -> str { gutted.model.Address.new(value).offset_text() }
+
+priv fn copy_from(source: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let count: u64 = 0
+    std.sys.Fs.remove_tree("$FOLDER/Processors")?
+    for family in std.sys.Fs.list(source)? {
+        for part in ["languages", "patterns"] {
+            let from = "$source/${family.name}/data/$part"
+            if !std.sys.Fs.exists(from)? { continue }
+            for entry in std.sys.Fs.list(from)? {
+                if !WANTED.any({ ending => entry.name.ends_with(ending) }) { continue }
+                let to = "$FOLDER/Processors/${family.name}/data/$part"
+                std.sys.Fs.make_dir_all(to)?
+                std.sys.Fs.write("$to/${entry.name}", std.sys.Fs.read("$from/${entry.name}")?)?
+                count += 1
+            }
+        }
+    }
+    count
+}
+
+priv fn tables_of(languages: Vec<Language>) -> Vec<(str, str)> needs { std.sys.Fs } fails { std.sys.IoError, Failure } {
+    [(gutted.library.LANGUAGES, language_table(languages)), (gutted.library.MACHINES, machine_table(languages)?)]
+}
+
+/// Update the library from a Ghidra release
+@derive(cli.Command)
+@cli.Command(name: "library")
+priv struct Args {
+    @cli.Command(positional: true, help: "Ghidra's Processors folder. Without it, the tables are checked against the files")
+    source: Option<str>
+}
+
+priv fn run(args: Args) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, Failure } {
+    if args.source is .Some(source) { std.sys.Stdio.write_out("copied ${copy_from(source)?} files\n")? }
+    let languages = read_languages()?
+    for table in tables_of(languages)? {
+        let path = "$FOLDER/${table.0}"
+        if args.source.is_some() {
+            std.sys.write_text(path, table.1)?
+        } else if std.sys.Fs.read_text(path)? != table.1 {
+            fail Failure { message: "$path does not fit the files in $FOLDER/Processors" }
+        }
+    }
+    std.sys.Stdio.write_out("${languages.len()} languages\n")?
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    try {
+        run(cli.parse<Args>(std.os.args())?)?
+    } catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("library: $path: $kind")
+            1
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("library: a table is not valid UTF-8")
+            1
+        },
+        Failure { message } => {
+            std.sys.Stdio.eprintln("library: $message")
+            1
+        },
+        usage => cli.report(usage),
+    }
+}
