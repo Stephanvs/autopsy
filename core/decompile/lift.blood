@@ -1,0 +1,402 @@
+namespace gutted.decompile
+
+/// Why a function has no pseudocode, or less than it should.
+@derive(Eq, Show)
+pub struct Trouble { pub at: u64, pub what: str }
+
+/// The machine code of a function, before it becomes values.
+priv struct Listing {
+    code: gutted.pcode.Code
+    instructions: Vec<Decoded>
+    by_address: Map<u64, u32>
+    troubles: Vec<Trouble>
+}
+
+@derive(Copy)
+priv struct Decoded { address: u64, first: u32, end: u32, next: Option<u64> }
+
+/// A place in the code where a block starts: an instruction, and an operation in it.
+@derive(Copy, Eq, Ord, Hash)
+priv struct Point { instruction: u32, operation: u32 }
+
+priv const MOST_INSTRUCTIONS: u64 = 200_000
+
+/// Decodes everything that control can reach from `address`, without the functions that it calls.
+priv fn list_code(mut lens: gutted.model.Lens, p: gutted.processors.Processor, address: u64) -> Listing {
+    let listing = Listing { code: gutted.pcode.Code.new(), instructions: [], by_address: Map.new(), troubles: [] }
+    let open: Vec<u64> = [address]
+    let instruction = gutted.processors.Instruction.new()
+    let targets: Vec<gutted.pcode.Address> = []
+    let bytes: [u8; 48] = [0; 48]
+    while open.try_pop() is .Some(at) {
+        if listing.by_address.contains(at) { continue }
+        if listing.instructions.len() >= MOST_INSTRUCTIONS || !lens.step() {
+            listing.troubles.push(Trouble { at, what: "the function is too large" })
+            break
+        }
+        let count = lens.read(gutted.model.Address.new(at), mut bytes)
+        if !(try p.decode(bytes[0..count], at, p.default_context(at), mut instruction)).is_ok() {
+            listing.troubles.push(Trouble { at, what: "there is no instruction" })
+            continue
+        }
+        let flow = p.flow(mut instruction, mut targets)
+        let first = listing.code.ops.len().to_u32()
+        p.write_pcode(mut instruction, mut listing.code)
+        listing.by_address.insert(at, listing.instructions.len().to_u32())
+        listing.instructions.push(Decoded { address: at, first, end: listing.code.ops.len().to_u32(), next: flow.next })
+        for target in targets {
+            if flow.kind is .Jump | .ConditionalJump && !is_elsewhere(mut lens, address, target.offset) { open.push(target.offset) }
+        }
+        if flow.next is .Some(next) { open.push(next) }
+    }
+    listing
+}
+
+/// Whether a jump to `target` leaves the function that starts at `address`.
+priv fn is_elsewhere(mut lens: gutted.model.Lens, address: u64, target: u64) -> bool {
+    target != address && (lens.function_at(gutted.model.Address.new(target)) || lens.prototype_at(gutted.model.Address.new(target)).is_some())
+}
+
+/// Turns machine code into values.
+priv struct Lifter {
+    f: gutted.ir.Function
+    places: Places
+    listing: Listing
+    blocks: Map<Point, gutted.ir.BlockId>
+    points: Vec<Point>
+    convention: Convention
+    spaces: Vec<gutted.pcode.Space>
+}
+
+/// The function at `address` with registers as values, and memory still as loads and stores.
+priv fn lift(mut lens: gutted.model.Lens, p: gutted.processors.Processor, convention: Convention, address: u64, mut troubles: Vec<Trouble>) -> gutted.ir.Function {
+    let listing = list_code(mut lens, p, address)
+    let l = Lifter {
+        f: gutted.ir.Function.new(address), places: new_places([], false, 0), listing: move listing, blocks: Map.new(), points: []
+        convention: convention.clone(), spaces: p.spaces().to_vec()
+    }
+    // Nothing may jump to the entry, so it is a block of its own.
+    l.f.blocks.push(gutted.ir.Block {})
+    l.points.push(Point { instruction: 0, operation: 0 })
+    if l.listing.instructions.is_empty() {
+        troubles.append_cloned(l.listing.troubles)
+        return move l.f
+    }
+    let first = l.block_at(Point { instruction: l.listing.by_address.lookup(address) ?? 0, operation: 0 })
+    l.f.blocks[0].end = .Jump(first)
+    l.find_blocks()
+    let accesses: Vec<(u32, i64, u32)> = []
+    for op in l.listing.code.ops {
+        if op.output is .Some(output) && l.is_value(output) { accesses.push((output.space.index, output.offset.to_i64(), output.size)) }
+        for input in l.listing.code.inputs(op) { if l.is_value(input) && input.size > 0 { accesses.push((input.space.index, input.offset.to_i64(), input.size)) } }
+    }
+    let registers = l.convention.registers.index
+    for register in l.convention.arguments { accesses.push((registers, register.to_i64(), 1)) }
+    accesses.push((registers, l.convention.result.to_i64(), 1))
+    accesses.push((registers, l.convention.stack_pointer.to_i64(), 8))
+    l.places = new_places(accesses, p.id.contains(":BE:"), l.points.len())
+    for place in mut l.places.ranges { place.lost = place.space == registers && !l.convention.kept.contains((place.offset - place.offset % 8).to_u64()) }
+    let stack_pointer = l.f.input(.StackPointer, 8)
+    let origin = l.f.one_origin(address)
+    write_place(mut l.places, mut l.f, gutted.ir.ENTRY, registers, l.convention.stack_pointer.to_i64(), 8, stack_pointer, origin)
+    l.find_ends(mut lens)
+    for block in l.f.order() { if block != gutted.ir.ENTRY { l.fill(mut lens, block) } }
+    close_places(mut l.places, mut l.f)
+    troubles.append_cloned(l.listing.troubles)
+    move l.f
+}
+
+priv fn Lifter.is_value(l: Lifter, v: gutted.pcode.Varnode) -> bool { l.spaces[v.space.index].kind is .Register | .Unique }
+
+priv fn Lifter.block_at(mut l: Lifter, point: Point) -> gutted.ir.BlockId {
+    if l.blocks.lookup(point) is .Some(known) { return known }
+    let id = gutted.ir.BlockId { index: l.points.len().to_u32() }
+    l.blocks.insert(point, id)
+    l.points.push(point)
+    l.f.blocks.push(gutted.ir.Block {})
+    id
+}
+
+/// The point where control goes on after the last operation of an instruction.
+priv fn Lifter.behind(l: Lifter, instruction: u32) -> Option<Point> {
+    let next = l.listing.instructions[instruction].next?
+    .Some(Point { instruction: l.listing.by_address.lookup(next)?, operation: 0 })
+}
+
+/// Where a branch leads, or `None` when that is not in this function.
+priv fn Lifter.target(l: Lifter, instruction: u32, op: gutted.pcode.Op) -> Option<Point> {
+    let to = l.listing.code.inputs(op)[0]
+    if to.space != gutted.pcode.CONSTANT { return .Some(Point { instruction: l.listing.by_address.lookup(to.offset)?, operation: 0 }) }
+    let operation = op.index.wrapping_add(to.offset.to_u32())
+    let decoded = l.listing.instructions[instruction]
+    if operation >= decoded.end - decoded.first { l.behind(instruction) } else { .Some(Point { instruction, operation }) }
+}
+
+/// Makes a block for every point that a branch leads to.
+priv fn Lifter.find_blocks(mut l: Lifter) {
+    for at in 0..l.listing.instructions.len().to_u32() {
+        let decoded = l.listing.instructions[at]
+        for index in decoded.first..decoded.end {
+            let op = l.listing.code.ops[index]
+            if !(op.opcode is .Branch | .BranchIf) { continue }
+            if l.target(at, op) is .Some(point) { let _ = l.block_at(point) }
+            if op.opcode is .BranchIf && l.after(at, index - decoded.first) is .Some(point) { let _ = l.block_at(point) }
+        }
+    }
+}
+
+/// The point after an operation.
+priv fn Lifter.after(l: Lifter, instruction: u32, operation: u32) -> Option<Point> {
+    let decoded = l.listing.instructions[instruction]
+    if operation + 1 >= decoded.end - decoded.first { l.behind(instruction) } else { .Some(Point { instruction, operation: operation + 1 }) }
+}
+
+/// What the walk over the operations of a block meets at its end.
+priv enum Way { Goes(Point), Branches { yes: Option<Point>, no: Option<Point> }, Leaves { op: u32 }, Returns, Stops }
+
+/// Visits the operations of a block in order, and says how it ends. The visit gets the instruction and the
+/// index of the operation.
+priv fn Lifter.walk(l: Lifter, block: gutted.ir.BlockId, mut ops: Vec<(u32, u32)>, mut lens: gutted.model.Lens) -> Way {
+    ops.clear()
+    let at = l.points[block.index]
+    loop {
+        let decoded = l.listing.instructions[at.instruction]
+        if decoded.first + at.operation < decoded.end {
+            let index = decoded.first + at.operation
+            let op = l.listing.code.ops[index]
+            match op.opcode {
+                .Branch => return if l.target(at.instruction, op) is .Some(point) { .Goes(point) } else { .Leaves { op: index } },
+                .BranchIf => {
+                    ops.push((at.instruction, index))
+                    return .Branches { yes: l.target(at.instruction, op), no: l.after(at.instruction, at.operation) }
+                },
+                .Return => return .Returns,
+                .BranchIndirect => return .Leaves { op: index },
+                _ => ops.push((at.instruction, index)),
+            }
+            if op.opcode is .Call && !lens.returns_at(gutted.model.Address.new(l.listing.code.inputs(op)[0].offset)) { return .Stops }
+        }
+        let .Some(next) = l.after(at.instruction, at.operation) else { return .Stops }
+        if l.blocks.contains(next) { return .Goes(next) }
+        at = next
+    }
+}
+
+/// Connects the blocks. Conditions come later.
+priv fn Lifter.find_ends(mut l: Lifter, mut lens: gutted.model.Lens) {
+    let ops: Vec<(u32, u32)> = []
+    let unknown = l.f.push(.Unknown, 1, [], 0, gutted.ir.NOWHERE)
+    let stop: Option<gutted.ir.BlockId> = .None
+    for at in 1..l.points.len() {
+        l.f.blocks[at].end = match l.walk(gutted.ir.BlockId { index: at.to_u32() }, mut ops, mut lens) {
+            .Goes(point) => .Jump(l.block_at(point)),
+            .Branches { yes, no } => {
+                if yes.is_none() || no.is_none() && stop.is_none() {
+                    stop = .Some(gutted.ir.BlockId { index: l.f.blocks.len().to_u32() })
+                    l.f.blocks.push(gutted.ir.Block {})
+                }
+                let nowhere = stop ?? gutted.ir.ENTRY
+                .Branch {
+                    condition: unknown
+                    yes: if yes is .Some(point) { l.block_at(point) } else { nowhere }, no: if no is .Some(point) { l.block_at(point) } else { nowhere }
+                }
+            },
+            .Leaves { .. } | .Returns => .Return { value: .None },
+            .Stops => .Stop,
+        }
+    }
+    for at in 0..l.f.blocks.len() {
+        for to in l.f.blocks[at].end.targets() { l.f.blocks[to.index].before.push(gutted.ir.BlockId { index: at.to_u32() }) }
+    }
+}
+
+priv fn Lifter.fill(mut l: Lifter, mut lens: gutted.model.Lens, block: gutted.ir.BlockId) {
+    if block.index >= l.points.len() { return }
+    let ops: Vec<(u32, u32)> = []
+    let way = l.walk(block, mut ops, mut lens)
+    for entry in ops {
+        let op = l.listing.code.ops[entry.1]
+        let origin = l.f.one_origin(l.listing.instructions[entry.0].address)
+        if op.opcode is .BranchIf {
+            let condition = l.read(block, l.listing.code.inputs(op)[1], origin)
+            if l.f.blocks[block.index].end is .Branch { yes, no, .. } { l.f.blocks[block.index].end = .Branch { condition, yes, no } }
+            l.f.blocks[block.index].end_origin = origin
+        } else {
+            l.lift_op(mut lens, block, op, origin)
+        }
+    }
+    let last = if way is .Leaves { op } { Option.Some(op) } else { Option<u32>.None }
+    if last is .Some(index) {
+        // A jump out of the function is a call whose result this function returns.
+        let op = l.listing.code.ops[index]
+        let origin = l.f.one_origin(op.address.offset)
+        let to = l.listing.code.inputs(op)[0]
+        if op.opcode is .Branch { l.call(mut lens, block, .Some(to.offset), .None, op.address.offset, true, origin) } else {
+            let pointer = l.read(block, to, origin)
+            l.call(mut lens, block, .None, .Some(pointer), op.address.offset, true, origin)
+        }
+    }
+    if way is .Returns | .Leaves { .. } {
+        let origin = gutted.ir.NOWHERE
+        let place = l.places.ranges[find_place(l.places, l.convention.registers.index, l.convention.result.to_i64())]
+        let value = read_place(mut l.places, mut l.f, block, place.space, l.convention.result.to_i64(), place.size, origin)
+        l.f.blocks[block.index].end = .Return { value: .Some(value) }
+    }
+}
+
+priv fn Lifter.read(mut l: Lifter, block: gutted.ir.BlockId, v: gutted.pcode.Varnode, origin: gutted.ir.OriginId) -> gutted.ir.ValueId {
+    let width = std.num.min(rounded(v.size), 16).to_u8()
+    if v.space == gutted.pcode.CONSTANT { return l.f.push(.Constant, width, [], v.offset & gutted.ir.mask_of(std.num.min(v.size, 8).to_u8()), origin) }
+    if l.is_value(v) { return read_place(mut l.places, mut l.f, block, v.space.index, v.offset.to_i64(), std.num.min(v.size, 16), origin) }
+    let address = l.f.push(.Constant, 8, [], v.offset, origin)
+    l.effect(block, .Load, width, [address], 0, origin)
+}
+
+priv fn Lifter.write(mut l: Lifter, block: gutted.ir.BlockId, v: gutted.pcode.Varnode, value: gutted.ir.ValueId, origin: gutted.ir.OriginId) {
+    if l.is_value(v) {
+        write_place(mut l.places, mut l.f, block, v.space.index, v.offset.to_i64(), std.num.min(v.size, 16), value, origin)
+        return
+    }
+    let address = l.f.push(.Constant, 8, [], v.offset, origin)
+    let _ = l.effect(block, .Store, 0, [address, value], 0, origin)
+}
+
+priv fn Lifter.effect(mut l: Lifter, block: gutted.ir.BlockId, op: gutted.ir.Op, width: u8, args: [gutted.ir.ValueId], number: u64, origin: gutted.ir.OriginId) -> gutted.ir.ValueId {
+    let id = l.f.push(op, width, args, number, origin)
+    l.f.blocks[block.index].effects.push(id)
+    id
+}
+
+/// Operations that mean the same in p-code and here.
+priv const SAME: [(gutted.pcode.Opcode, gutted.ir.Op); 26] = [
+    (.IntAdd, .Add), (.IntSub, .Sub), (.IntMult, .Mul), (.IntAnd, .And), (.IntOr, .Or), (.IntXor, .Xor), (.BoolAnd, .And), (.BoolOr, .Or)
+    (.BoolXor, .Xor), (.IntDiv, .Div), (.IntSignedDiv, .SignedDiv), (.IntRem, .Rem), (.IntSignedRem, .SignedRem), (.IntEqual, .Eq)
+    (.IntNotEqual, .Ne), (.IntLess, .Less), (.IntLessEqual, .LessEqual), (.IntSignedLess, .SignedLess), (.IntSignedLessEqual, .SignedLessEqual)
+    (.IntCarry, .Carry), (.IntSignedCarry, .SignedCarry), (.IntSignedBorrow, .SignedBorrow), (.IntZeroExtend, .ZeroExtend)
+    (.IntSignExtend, .SignExtend), (.PopCount, .PopCount), (.LeadingZeroCount, .LeadingZeros)
+]
+
+priv fn Lifter.lift_op(mut l: Lifter, mut lens: gutted.model.Lens, block: gutted.ir.BlockId, op: gutted.pcode.Op, origin: gutted.ir.OriginId) {
+    let inputs = l.listing.code.inputs(op).to_vec()
+    if op.opcode is .Call {
+        l.call(mut lens, block, .Some(inputs[0].offset), .None, op.address.offset, false, origin)
+        return
+    }
+    let args: Vec<gutted.ir.ValueId> = []
+    // The first input of these names a space or an operation.
+    let from = if op.opcode is .Load | .Store | .CallOther { 1u64 } else { 0 }
+    for input in inputs[from..] { args.push(l.read(block, input, origin)) }
+    if op.opcode is .CallIndirect {
+        l.call(mut lens, block, .None, .Some(args[0]), op.address.offset, false, origin)
+        return
+    }
+    if op.opcode is .Store {
+        let _ = l.effect(block, .Store, 0, args, 0, origin)
+        return
+    }
+    let size = if op.output is .Some(output) { std.num.min(output.size, 16) } else { 0 }
+    let width = if size == 0 { 0u8 } else { rounded(size).to_u8() }
+    let value = match op.opcode {
+        .Copy => args[0],
+        .Load => l.effect(block, .Load, width, args, 0, origin),
+        .BoolNot => l.f.push(.Eq, 1, [args[0], l.f.push(.Constant, 1, [], 0, origin)], 0, origin),
+        .IntNegate => l.f.push(.Sub, width, [l.f.push(.Constant, width, [], 0, origin), args[0]], 0, origin),
+        .IntNot => l.f.push(.Xor, width, [args[0], l.f.push(.Constant, width, [], gutted.ir.mask_of(width), origin)], 0, origin),
+        .IntLeft | .IntRight | .IntSignedRight => {
+            let shift: gutted.ir.Op = if op.opcode is .IntLeft { .Shl } else if op.opcode is .IntRight { .Shr } else { .Sar }
+            let count = if l.f.constant(args[1]) is .Some(number) {
+                l.f.push(.Constant, width, [], std.num.min(number, 255), origin)
+            } else {
+                resized(mut l.f, args[1], width, origin)
+            }
+            l.f.push(shift, width, [args[0], count], 0, origin)
+        },
+        .Piece => {
+            let bits = l.f.push(.Constant, width, [], 8 * inputs[1].size.to_u64(), origin)
+            let high = l.f.push(.Shl, width, [resized(mut l.f, args[0], width, origin), bits], 0, origin)
+            l.f.push(.Or, width, [high, resized(mut l.f, args[1], width, origin)], 0, origin)
+        },
+        .SubPiece => {
+            let wide = l.f.width(args[0])
+            let bits = l.f.push(.Constant, wide, [], 8 * inputs[1].offset, origin)
+            resized(mut l.f, l.f.push(.Shr, wide, [args[0], bits], 0, origin), width, origin)
+        },
+        .PopCount | .LeadingZeroCount => {
+            let count: gutted.ir.Op = if op.opcode is .PopCount { .PopCount } else { .LeadingZeros }
+            resized(mut l.f, l.f.push(count, l.f.width(args[0]), args, 0, origin), width, origin)
+        },
+        _ => if SAME[..].find_index({ s => s.0 == op.opcode }) is .Some(index) {
+            let same = SAME[index].1
+            if same is .ZeroExtend | .SignExtend && l.f.width(args[0]) == width { args[0] } else {
+                l.f.push(same, width, args, if same.is_division() { block.index.to_u64() + 1 } else { 0 }, origin)
+            }
+        } else {
+            let name = if op.opcode is .CallOther { "operation_${inputs[0].offset}" } else { op.opcode.name().clone() }
+            l.f.names.push(move name)
+            l.effect(block, .Named, width, args, l.f.names.len() - 1, origin)
+        },
+    }
+    if op.output is .Some(output) && size > 0 { l.write(block, gutted.pcode.Varnode { size, ..output }, value, origin) }
+}
+
+/// Bytes that a value of this type takes in a register, or 0 for no value.
+pub fn size_of(of: gutted.model.Type) -> u8 {
+    match of {
+        .Void => 0,
+        .Bool => 1,
+        .Integer { size, .. } => size,
+        .Character { size } | .Float { size } => size,
+        .Unknown { size } => std.num.min(size, 8).to_u8(),
+        _ => 8,
+    }
+}
+
+/// Adds a call. Without a prototype it gets every argument that the convention has room for, and
+/// `settle_calls` finds out later which ones are real.
+priv fn Lifter.call(
+    mut l: Lifter, mut lens: gutted.model.Lens, block: gutted.ir.BlockId, target: Option<u64>, pointer: Option<gutted.ir.ValueId>, instruction: u64, is_last: bool, origin: gutted.ir.OriginId,
+) {
+    let registers = l.convention.registers.index
+    let prototype: Option<gutted.model.Prototype> = if target is .Some(to) { lens.prototype_at(gutted.model.Address.new(to)) } else { .None }
+    let args: Vec<gutted.ir.ValueId> = []
+    if pointer is .Some(value) { args.push(value) }
+    let stack = read_place(mut l.places, mut l.f, block, registers, l.convention.stack_pointer.to_i64(), 8, origin)
+    let result: u8 = 8
+    if prototype is .Some(known) {
+        result = size_of(known.result)
+        for at in 0..known.parameters.len() {
+            let size = size_of(known.parameters[at].of)
+            if at < l.convention.arguments.len() {
+                let register = l.convention.arguments[at].to_i64()
+                let place = l.places.ranges[find_place(l.places, registers, register)]
+                let value = read_place(mut l.places, mut l.f, block, registers, register, std.num.min(size.to_u32(), place.size), origin)
+                args.push(resized(mut l.f, value, size, origin))
+            } else {
+                // A jump finds the arguments behind the return address, and a call has just pushed one.
+                let offset = l.convention.stack_arguments + (at - l.convention.arguments.len()) * 8
+                let address = l.f.push(.Add, 8, [stack, l.f.push(.Constant, 8, [], offset, origin)], 0, origin)
+                args.push(l.effect(block, .Load, size, [address], 0, origin))
+            }
+        }
+    } else {
+        for register in l.convention.arguments {
+            let place = l.places.ranges[find_place(l.places, registers, register.to_i64())]
+            args.push(read_place(mut l.places, mut l.f, block, registers, register.to_i64(), place.size, origin))
+        }
+    }
+    l.f.calls.push(gutted.ir.CallSite { target, instruction })
+    let call = l.effect(block, .Call, result, args, l.f.calls.len() - 1, origin)
+    l.places.called[block.index] = true
+    for index in 0..l.places.ranges.len().to_u32() { if l.places.ranges[index].lost { let _ = l.places.ends.remove((block.index, index)) } }
+    if result > 0 {
+        let register = l.convention.result.to_i64()
+        let place = l.places.ranges[find_place(l.places, registers, register)]
+        let size = std.num.min(result.to_u32(), place.size)
+        let value = resized(mut l.f, call, size.to_u8(), origin)
+        write_place(mut l.places, mut l.f, block, registers, register, size, value, origin)
+    }
+    if l.convention.popped > 0 && !is_last {
+        let after = l.f.push(.Add, 8, [stack, l.f.push(.Constant, 8, [], l.convention.popped, origin)], 0, origin)
+        write_place(mut l.places, mut l.f, block, registers, l.convention.stack_pointer.to_i64(), 8, after, origin)
+    }
+}

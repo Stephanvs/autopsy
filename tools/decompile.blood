@@ -1,0 +1,194 @@
+/// Prints a function of a program as C.
+///
+///     blood run gutted.tools.decompile.main -- samples/bin/linux-x86_64/control_flow-O2 0x1001ad0
+///
+/// `--prototypes` names a file with a line for each known function, as in `0x1002040 int puts(char *text)`.
+namespace gutted.tools.decompile
+
+@derive(cli.Command)
+@cli.Command(name: "decompile", version: "0.1.0")
+pub struct Arguments {
+    @cli.Command(positional: true, help: "Program")
+    input: str
+    @cli.Command(positional: true, help: "Addresses or names of functions, with commas between them")
+    functions: str
+    @cli.Command(help: "File with the prototypes of functions")
+    prototypes: str = ""
+    @cli.Command(help: "Print the function after each stage")
+    stages: bool = false
+}
+
+/// Why the tool cannot do what it was asked.
+pub struct Failure { pub text: str }
+
+priv const DEFINITIONS: str = "third_party/ghidra/Processors"
+
+/// A program with the names, the memory and the prototypes that are known.
+pub struct Opened { pub program: gutted.model.Program, pub language: str }
+
+pub fn open_program(path: str, prototypes: str) -> Opened needs { std.sys.Fs } fails { Failure } {
+    let file = std.sys.Fs.read(path) catch { _ => fail Failure { text: "cannot read $path" } }
+    let loaded = gutted.load.Loaded {}
+    match gutted.load.Format.identify(file) {
+        .Some(.MachO) => load_mach_o(file, mut loaded),
+        .Some(format) => if gutted.load.find_loader(format) is .Some(loader) {
+            let load = loader.load
+            load(file, mut loaded)
+        },
+        .None => {},
+    }
+    let program = gutted.model.Program.new(move file, [("file", .Loaded), ("person", .Stated)])
+    if program.layer_of("file") is .Some(layer) { let _ = program.absorb(layer, .Whole, std.mem.replace(mut loaded.draft, gutted.model.Draft.new())) }
+    let draft = gutted.model.Draft.new()
+    for line in prototypes.lines() { if !line.trim().is_empty() { read_prototype(line, mut draft)? } }
+    if program.layer_of("person") is .Some(layer) { let _ = program.absorb(layer, .Whole, move draft) }
+    Opened { program: move program, language: loaded.language.clone() }
+}
+
+/// Reads the segments and the names of functions of a 64-bit program for ARM or x86.
+priv fn load_mach_o(file: [u8], mut loaded: gutted.load.Loaded) {
+    let fields = gutted.load.Fields.new(file, false)
+    loaded.language = if fields.number(4, 4) == .Some(0x0100_000C) { "AARCH64:LE:64:v8A" } else { "x86:LE:64:default" }
+    let at: u64 = 32
+    for _ in 0..std.num.min(fields.number(16, 4) ?? 0, 1000) {
+        let kind = fields.number(at, 4) ?? 0
+        if kind == 0x19 {
+            let size = fields.number(at + 32, 8) ?? 0
+            let start = fields.number(at + 24, 8) ?? 0
+            if size > 0 && start > 0 {
+                loaded.draft.say(.Region { at: gutted.model.Address.new(start), mapped: .{
+                    name: fields.text(at + 8, 16) ?? "", size, access: .{ read: true, write: false, execute: true }
+                    file_offset: fields.number(at + 40, 8) ?? 0, file_size: fields.number(at + 48, 8) ?? 0
+                } })
+            }
+        }
+        if kind == 2 {
+            let symbols = fields.number(at + 8, 4) ?? 0
+            let names = fields.number(at + 16, 4) ?? 0
+            for n in 0..std.num.min(fields.number(at + 12, 4) ?? 0, 100_000) {
+                let symbol = symbols + 16 * n
+                let value = fields.number(symbol + 8, 8) ?? 0
+                if (fields.number(symbol + 4, 1) ?? 0) & 0xEE != 0x0E || value == 0 { continue }
+                let text = fields.text(names + (fields.number(symbol, 4) ?? 0), 256) ?? ""
+                if text.starts_with("__mh_") { continue }
+                let place = gutted.model.Address.new(value)
+                let plain: str = if text.starts_with("_") { text[1..].clone() } else { text.clone() }
+                loaded.draft.say(.Function(place))
+                loaded.draft.say(.Name { at: place, name: .{ text: move plain, role: .Function } })
+            }
+        }
+        at += fields.number(at + 4, 4) ?? 8
+    }
+}
+
+/// Reads a type and the name behind it, as in `const char *text`.
+priv fn read_declaration(text: str) -> Option<(gutted.model.Type, str)> {
+    let words = text.replace("*", " * ").split(" ")
+    let stars: u64 = 0
+    let is_unsigned = false
+    let base: Option<gutted.model.Type> = .None
+    let name = ""
+    for word in words {
+        match word {
+            "" | "const" | "signed" | "struct" => {},
+            "*" => stars += 1,
+            "unsigned" => {
+                is_unsigned = true
+                if base.is_none() { base = .Some(.Integer { size: 4, signed: false }) }
+            },
+            "void" => base = .Some(.Void),
+            "bool" | "_Bool" => base = .Some(.Bool),
+            "char" => base = .Some(if is_unsigned { .Integer { size: 1, signed: false } } else { .Character { size: 1 } }),
+            "short" | "int16_t" => base = .Some(.Integer { size: 2, signed: !is_unsigned }),
+            "int" | "int32_t" => base = .Some(.Integer { size: 4, signed: !is_unsigned }),
+            "long" | "int64_t" | "ssize_t" => base = .Some(.Integer { size: 8, signed: !is_unsigned }),
+            "size_t" | "uint64_t" => base = .Some(.Integer { size: 8, signed: false }),
+            "uint32_t" => base = .Some(.Integer { size: 4, signed: false }),
+            "uint16_t" => base = .Some(.Integer { size: 2, signed: false }),
+            "uint8_t" => base = .Some(.Integer { size: 1, signed: false }),
+            "int8_t" => base = .Some(.Integer { size: 1, signed: true }),
+            _ => name = word.clone(),
+        }
+    }
+    let of = base?
+    for _ in 0..stars { of = .Pointer { to: move of } }
+    .Some((move of, move name))
+}
+
+priv fn read_prototype(line: str, mut draft: gutted.model.Draft) fails { Failure } {
+    let bad = Failure { text: "this is no prototype: $line" }
+    let space = std.text.split_once(line.trim(), " ") catch { _ => fail bad }
+    let at = gutted.model.Address.new(gutted.model.parse_offset(space.before) ?? fail bad)
+    let open = std.text.split_once(space.after, "(") catch { _ => fail bad }
+    let .Some((result, name)) = read_declaration(open.before) else { fail bad }
+    let prototype = gutted.model.Prototype { result: move result, parameters: [] }
+    let inside = open.after.replace(")", "").replace(";", "")
+    for part in inside.split(",") {
+        if part.trim() == "..." {
+            prototype.variadic = true
+        } else if part.trim() != "void" && !part.trim().is_empty() {
+            let .Some((of, parameter)) = read_declaration(part) else { fail bad }
+            prototype.parameters.push(gutted.model.Parameter { name: move parameter, of: move of })
+        }
+    }
+    draft.say(.Function(at))
+    draft.say(.Name { at, name: .{ text: move name, role: .Function } })
+    draft.say(.Prototype { at, prototype: move prototype })
+}
+
+pub fn load_processor(language: str) -> gutted.processors.Processor needs { std.sys.Fs } fails { Failure } {
+    let (family, list) = if language.starts_with("x86") { ("x86", "x86.ldefs") } else { ("AARCH64", "AARCH64.ldefs") }
+    let folder = "$DEFINITIONS/$family/data/languages"
+    try {
+        for variant in gutted.processors.read_variants(std.sys.Fs.read("$folder/$list")?)? {
+            if variant.id != language { continue }
+            let definition = std.sys.Fs.read("$folder/${variant.definition_file}")?
+            return gutted.processors.Processor.load(variant, definition, std.sys.Fs.read("$folder/${variant.specification_file}")?)?
+        }
+    } catch { _ => {} }
+    fail Failure { text: "there is no definition for $language" }
+}
+
+pub fn find_function(program: gutted.model.Program, name: str) -> u64 fails { Failure } {
+    if name.starts_with("0x") { return gutted.model.parse_offset(name) ?? fail Failure { text: "there is no function $name" } }
+    let found = program.find_names(name)
+    if found.is_empty() { fail Failure { text: "there is no function $name" } }
+    found[0].at.offset()
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    try {
+        let arguments = cli.parse<Arguments>(std.os.args())?
+        let prototypes = if arguments.prototypes.is_empty() { "" } else { std.sys.Fs.read_text(arguments.prototypes)? }
+        let opened = open_program(arguments.input, prototypes)?
+        let processor = load_processor(opened.language)?
+        let decompiler = gutted.decompile.Decompiler.new(processor)?
+        for name in arguments.functions.split(",") {
+            let address = find_function(opened.program, name)?
+            let lens = gutted.model.Lens.new(opened.program)
+            let out = std.bytes.Bytes.new()
+            let result = decompiler.decompile(mut lens, address, { stage, f =>
+                if arguments.stages {
+                    out.push_str("=== $stage\n")
+                    f.write_text(mut out)
+                }
+            })
+            std.sys.Stdio.write_out(out.view_of())?
+            for trouble in result.troubles { std.sys.Stdio.eprintln("${gutted.model.Address.new(trouble.at).offset_text()}: ${trouble.what}") }
+            std.sys.Stdio.write_out(result.text.text)?
+        }
+        0
+    } catch {
+        Failure { text } => complain(text),
+        std.sys.IoError { path, .. } => complain("cannot use $path"),
+        std.Malformed => complain("the prototypes are not text"),
+        gutted.decompile.NoConvention => complain("the calling convention of this processor is not known"),
+        gutted.ir.BadRule { text } => complain("a rule is wrong: $text"),
+        usage => cli.report(usage),
+    }
+}
+
+pub fn complain(text: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("decompile: $text")
+    1
+}

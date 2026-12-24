@@ -1,0 +1,198 @@
+namespace gutted.decompile
+
+/// Turns places that code writes and reads again into values. Registers and slots of the stack both go
+/// through here. Every place is at most 8 bytes, and accesses that overlap share one place, so a write to
+/// AL and a read of EAX meet in it.
+priv struct Places {
+    /// Sorted, without overlap.
+    ranges: Vec<Place>
+    big_endian: bool
+    /// What each place holds at the start and at the end of each block, by block and place.
+    starts: Map<(u32, u32), gutted.ir.ValueId>
+    ends: Map<(u32, u32), gutted.ir.ValueId>
+    /// Phis that still need their arguments.
+    open: Vec<(gutted.ir.BlockId, u32, gutted.ir.ValueId)>
+    /// Blocks after whose first call the places in `lost` have no known value.
+    called: Vec<bool>
+}
+
+@derive(Copy, Eq, Ord, Show)
+priv struct Place { space: u32, offset: i64, size: u32, lost: bool }
+
+priv const WORD: i64 = 8
+
+/// `accesses` are space, offset and size.
+priv fn new_places(accesses: [(u32, i64, u32)], big_endian: bool, blocks: u64) -> Places {
+    let pieces: Vec<Place> = []
+    for access in accesses {
+        let at = access.1
+        let end = access.1 + access.2.to_i64()
+        while at < end {
+            let next = std.num.min(end, floor_word(at) + WORD)
+            pieces.push(Place { space: access.0, offset: at, size: (next - at).to_u32(), lost: false })
+            at = next
+        }
+    }
+    // A place starts at a multiple of its size, which is a power of two. Growing one can make it meet
+    // the next, so this goes on until nothing grows. No place grows more than three times.
+    for _ in 0u32..4 {
+        for piece in mut pieces {
+            let end = piece.offset + piece.size.to_i64()
+            let size = rounded(piece.size)
+            while floor_to(piece.offset, size.to_i64()) + size.to_i64() < end { size *= 2 }
+            piece.offset = floor_to(piece.offset, size.to_i64())
+            piece.size = size
+        }
+        pieces.sort()
+        let merged: Vec<Place> = []
+        for piece in pieces {
+            let top = merged.len()
+            if top > 0 && merged[top - 1].space == piece.space && piece.offset < merged[top - 1].offset + merged[top - 1].size.to_i64() {
+                let end = std.num.max(merged[top - 1].offset + merged[top - 1].size.to_i64(), piece.offset + piece.size.to_i64())
+                merged[top - 1].size = (end - merged[top - 1].offset).to_u32()
+            } else {
+                merged.push(piece)
+            }
+        }
+        pieces = move merged
+    }
+    Places { ranges: move pieces, big_endian, starts: Map.new(), ends: Map.new(), open: [], called: Vec.filled(blocks, false) }
+}
+
+/// The lowest power of two that is not less than `size`.
+priv fn rounded(size: u32) -> u32 {
+    let power: u32 = 1
+    while power < size && power < 0x8000_0000 { power *= 2 }
+    power
+}
+
+priv fn floor_word(at: i64) -> i64 { floor_to(at, WORD) }
+
+priv fn floor_to(at: i64, size: i64) -> i64 {
+    let rest = at % size
+    if rest < 0 { at - rest - size } else { at - rest }
+}
+
+priv fn find_place(places: Places, space: u32, offset: i64) -> u32 {
+    let after = places.ranges.view_of().partition_point { r => (r.space, r.offset) <= (space, offset) }
+    (after - 1).to_u32()
+}
+
+/// How far to the left the bytes of an access are inside its place, in bits.
+priv fn shift_in(places: Places, place: Place, offset: i64, size: u32) -> u64 {
+    let low = if places.big_endian { place.offset + place.size.to_i64() - offset - size.to_i64() } else { offset - place.offset }
+    low.to_u64() * 8
+}
+
+/// The value of `size` bytes, 16 at most.
+priv fn read_place(mut places: Places, mut f: gutted.ir.Function, block: gutted.ir.BlockId, space: u32, offset: i64, size: u32, origin: gutted.ir.OriginId) -> gutted.ir.ValueId {
+    let whole: Option<gutted.ir.ValueId> = .None
+    let width = std.num.min(rounded(size), 16).to_u8()
+    let at = offset
+    let end = offset + size.to_i64()
+    while at < end {
+        let index = find_place(places, space, at)
+        let place = places.ranges[index]
+        let next = std.num.min(end, place.offset + place.size.to_i64())
+        let part = (next - at).to_u32()
+        let value = current(mut places, mut f, block, index)
+        let shift = shift_in(places, place, at, part)
+        if shift != 0 { value = f.push(.Shr, place.size.to_u8(), [value, f.push(.Constant, place.size.to_u8(), [], shift, origin)], 0, origin) }
+        value = resized(mut f, value, rounded(part).to_u8(), origin)
+        value = resized(mut f, value, width, origin)
+        let above = if places.big_endian { end - next } else { at - offset }
+        if above > 0 { value = f.push(.Shl, width, [value, f.push(.Constant, width, [], above.to_u64() * 8, origin)], 0, origin) }
+        whole = .Some(if whole is .Some(low) { f.push(.Or, width, [value, low], 0, origin) } else { value })
+        at = next
+    }
+    whole ?? f.push(.Unknown, width, [], 0, origin)
+}
+
+/// A value with zeros added or high bytes taken away.
+priv fn resized(mut f: gutted.ir.Function, value: gutted.ir.ValueId, width: u8, origin: gutted.ir.OriginId) -> gutted.ir.ValueId {
+    let from = f.width(value)
+    if from == width { return value }
+    f.push(if from < width { .ZeroExtend } else { .Truncate }, width, [value], 0, origin)
+}
+
+priv fn write_place(
+    mut places: Places, mut f: gutted.ir.Function, block: gutted.ir.BlockId, space: u32, offset: i64, size: u32, value: gutted.ir.ValueId, origin: gutted.ir.OriginId,
+) {
+    let at = offset
+    let end = offset + size.to_i64()
+    while at < end {
+        let index = find_place(places, space, at)
+        let place = places.ranges[index]
+        let width = place.size.to_u8()
+        let next = std.num.min(end, place.offset + place.size.to_i64())
+        let part = (next - at).to_u32()
+        let below = (if places.big_endian { end - next } else { at - offset }).to_u64() * 8
+        let wide = f.width(value)
+        let piece = if below == 0 { value } else { f.push(.Shr, wide, [value, f.push(.Constant, wide, [], below, origin)], 0, origin) }
+        piece = resized(mut f, piece, width, origin)
+        if part != place.size {
+            let shift = shift_in(places, place, at, part)
+            let mask = gutted.ir.mask_of(part.to_u8()) << shift
+            let old = current(mut places, mut f, block, index)
+            let kept = f.push(.And, width, [old, f.push(.Constant, width, [], ~mask & gutted.ir.mask_of(width), origin)], 0, origin)
+            piece = f.push(.Shl, width, [piece, f.push(.Constant, width, [], shift, origin)], 0, origin)
+            piece = f.push(.And, width, [piece, f.push(.Constant, width, [], mask, origin)], 0, origin)
+            piece = f.push(.Or, width, [kept, piece], 0, origin)
+        }
+        places.ends.insert((block.index, index), piece)
+        at = next
+    }
+}
+
+/// What a place holds after the code of `block` so far.
+priv fn current(mut places: Places, mut f: gutted.ir.Function, block: gutted.ir.BlockId, index: u32) -> gutted.ir.ValueId {
+    if places.ends.lookup((block.index, index)) is .Some(value) { return value }
+    if places.called[block.index] && places.ranges[index].lost {
+        let value = f.push(.Unknown, places.ranges[index].size.to_u8(), [], 0, gutted.ir.NOWHERE)
+        places.ends.insert((block.index, index), value)
+        return value
+    }
+    // Climbs as long as there is only one way to get here.
+    let at = block
+    let passed: Vec<gutted.ir.BlockId> = [block]
+    let value: gutted.ir.ValueId = loop {
+        if places.starts.lookup((at.index, index)) is .Some(known) { break known }
+        if at == gutted.ir.ENTRY { break first_value(mut f, places.ranges[index]) }
+        if f.blocks[at.index].before.len() != 1 {
+            let phi = f.push(.Phi, places.ranges[index].size.to_u8(), [], 0, gutted.ir.NOWHERE)
+            f.blocks[at.index].phis.push(phi)
+            places.open.push((at, index, phi))
+            break phi
+        }
+        let above = f.blocks[at.index].before[0]
+        if places.ends.lookup((above.index, index)) is .Some(known) { break known }
+        if places.called[above.index] && places.ranges[index].lost {
+            let unknown = f.push(.Unknown, places.ranges[index].size.to_u8(), [], 0, gutted.ir.NOWHERE)
+            places.ends.insert((above.index, index), unknown)
+            break unknown
+        }
+        at = above
+        passed.push(at)
+    }
+    for one in passed { places.starts.insert((one.index, index), value) }
+    value
+}
+
+/// Slots of the stack are in this space.
+priv const STACK: u32 = std.u32.MAX
+
+priv fn first_value(mut f: gutted.ir.Function, place: Place) -> gutted.ir.ValueId {
+    f.input(if place.space == STACK { .Stack(place.offset) } else { .Register(place.offset.to_u64()) }, place.size.to_u8())
+}
+
+/// Gives all phis their arguments, once every block is filled.
+priv fn close_places(mut places: Places, mut f: gutted.ir.Function) {
+    while places.open.try_pop() is .Some((block, index, phi)) {
+        let args: Vec<gutted.ir.ValueId> = []
+        for at in 0..f.blocks[block.index].before.len() {
+            let before = f.blocks[block.index].before[at]
+            args.push(current(mut places, mut f, before, index))
+        }
+        f.set_args(phi, args)
+    }
+}
