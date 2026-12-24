@@ -1,0 +1,162 @@
+namespace gutted.demangle
+
+/// The words that D uses for its built-in types, by their letter.
+priv fn d_builtin(code: u8) -> str {
+    match code {
+        'v' => "void",
+        'g' => "byte",
+        'h' => "ubyte",
+        's' => "short",
+        't' => "ushort",
+        'i' => "int",
+        'k' => "uint",
+        'l' => "long",
+        'm' => "ulong",
+        'f' => "float",
+        'd' => "double",
+        'e' => "real",
+        'o' => "ifloat",
+        'p' => "idouble",
+        'j' => "ireal",
+        'q' => "cfloat",
+        'r' => "cdouble",
+        'c' => "creal",
+        'b' => "bool",
+        'a' => "char",
+        'u' => "wchar",
+        'w' => "dchar",
+        'n' => "typeof(null)",
+        _ => "",
+    }
+}
+
+/// Decodes a name of the D language. Templates and types that repeat are left alone.
+priv fn decode_d(name: [u8]) -> Option<Tree> {
+    if !name.starts_with(b"_D") { return .None }
+    let s = Scan.new(.D, name)
+    let .Ok(root) = try d_symbol(mut s) else { return .None }
+    s.tree.root = root
+    .Some(s.tree)
+}
+
+priv fn d_symbol(mut s: Scan) -> NodeId fails { Refused } {
+    if !s.eat_all(b"_D") { fail Refused {} }
+    if s.eat_all(b"main") && s.at_end() { return s.tree.add_name(b"D main")? }
+    let name = d_identifier(mut s, .None)?
+    while is_digit(s.peek()) {
+        if d_special(mut s) is .Some(what) { return s.add(.About { what, subject: name })? }
+        name = d_identifier(mut s, .Some(name))?
+    }
+    // Compilers end the names of data without a type in a `Z`.
+    if s.eat('Z') && s.at_end() { return name }
+    let of = d_type(mut s)?
+    if !s.at_end() { fail Refused {} }
+    s.add(.Declaration { name, of: .Some(of), access: .None, storage: .Normal })?
+}
+
+/// The compiler's own data about a class or a module, which ends the name.
+priv fn d_special(mut s: Scan) -> Option<Special> {
+    let rest = s.rest()
+    let what: Special = if rest.eq(b"6__initZ") {
+        .StaticInitializer
+    } else if rest.eq(b"6__vtblZ") {
+        .VirtualTable
+    } else if rest.eq(b"7__ClassZ") {
+        .ClassInfo
+    } else if rest.eq(b"11__InterfaceZ") {
+        .InterfaceTable
+    } else if rest.eq(b"12__ModuleInfoZ") {
+        .ModuleInfo
+    } else {
+        return .None
+    }
+    s.at = s.name.len()
+    .Some(what)
+}
+
+/// Reads a name and puts it into its scope.
+priv fn d_identifier(mut s: Scan, scope: Option<NodeId>) -> NodeId fails { Refused } {
+    let length = s.number()?
+    let text = s.take(length)?
+    let bytes = s.tree.bytes(text)
+    if !is_c_name(bytes) || bytes.starts_with(b"__T") || bytes.starts_with(b"__U") { fail Refused {} }
+    let special = if bytes.eq(b"__ctor") { "this" } else if bytes.eq(b"__dtor") { "~this" } else if bytes.eq(b"__postblit") { "this(this)" } else { "" }
+    let name = if special.is_empty() { s.add(.Name(text))? } else {
+        let word = s.tree.add_name(special)?
+        s.add(if special == "~this" { .Destructor(word) } else { .Constructor(word) })?
+    }
+    let .Some(outer) = scope else { return name }
+    s.add(.Nested { scope: outer, name })?
+}
+
+priv fn d_type(mut s: Scan) -> NodeId fails { Refused } {
+    s.enter()?
+    let c = s.next()?
+    let of = match c {
+        'A' => {
+            let of = d_type(mut s)?
+            s.add(.Array { of, size: .None })?
+        },
+        'G' => {
+            let digits = s.digits()
+            if digits.is_empty() { fail Refused {} }
+            let size = s.add(.Integer { of: .None, digits, negative: false })?
+            let of = d_type(mut s)?
+            s.add(.Array { of, size: .Some(size) })?
+        },
+        'P' => {
+            let to = d_type(mut s)?
+            s.add(.Pointer { to, sort: .Pointer, qualifiers: UNQUALIFIED })?
+        },
+        'x' => d_wrapped(mut s, "const")?,
+        'y' => d_wrapped(mut s, "immutable")?,
+        'O' => d_wrapped(mut s, "shared")?,
+        'C' | 'S' | 'E' | 'I' => {
+            let name = d_identifier(mut s, .None)?
+            while is_digit(s.peek()) { name = d_identifier(mut s, .Some(name))? }
+            name
+        },
+        'M' => {
+            // The function takes its object.
+            if s.peek() != 'F' { fail Refused {} }
+            d_type(mut s)?
+        },
+        'F' => d_function(mut s)?,
+        _ => {
+            let word = d_builtin(c)
+            if word.is_empty() { fail Refused {} }
+            s.tree.add_name(word)?
+        },
+    }
+    s.leave()
+    of
+}
+
+/// `const(type)`
+priv fn d_wrapped(mut s: Scan, word: str) -> NodeId fails { Refused } {
+    let name = s.tree.add_name(word)?
+    let of = d_type(mut s)?
+    s.add(.Computed { name, of })?
+}
+
+/// Reads the attributes, the parameters and the result of a function.
+priv fn d_function(mut s: Scan) -> NodeId fails { Refused } {
+    // Attributes such as `pure` and `nothrow`. `Ng` and its relatives belong to a parameter.
+    while s.peek() == 'N' && s.peek_at(1) >= 'a' && s.peek_at(1) <= 'm' && s.peek_at(1) != 'g' && s.peek_at(1) != 'h' && s.peek_at(1) != 'k' { s.at += 2 }
+    let mark = s.start()
+    loop {
+        if s.eat('Z') { break }
+        if s.eat('X') || s.eat('Y') {
+            let rest = s.add(.Builtin(.Ellipsis))?
+            s.push(rest)
+            break
+        }
+        // How the function takes the parameter: `scope`, `return`, `out`, `ref` or `lazy`.
+        while s.peek() == 'M' || (s.peek() >= 'J' && s.peek() <= 'L') { s.at += 1 }
+        let parameter = d_type(mut s)?
+        s.push(parameter)
+    }
+    let parameters = s.finish(mark)?
+    let result = d_type(mut s)?
+    s.add(.Function(Signature { result: .Some(result), parameters }))?
+}

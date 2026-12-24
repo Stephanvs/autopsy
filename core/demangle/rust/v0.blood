@@ -1,0 +1,364 @@
+namespace gutted.demangle
+
+priv struct RustV0 {
+    s: Scan
+    /// Where the path starts, behind the prefix. Repeated parts count from here.
+    base: u64
+    /// The lifetimes that the `for<...>` around the current part declare.
+    lifetimes: u32
+}
+
+/// The lifetimes that one `for<...>` can declare.
+priv const MOST_LIFETIMES: u64 = 1000
+
+priv fn decode_rust_v0(name: [u8]) -> Option<Tree> {
+    if !name.starts_with(b"_R") && !name.starts_with(b"__R") { return .None }
+    let p = RustV0 { s: Scan.new(.RustV0, name), base: 0, lifetimes: 0 }
+    let .Ok(root) = try rust_symbol(mut p) else { return .None }
+    p.s.tree.root = root
+    .Some(p.s.tree)
+}
+
+priv fn rust_symbol(mut p: RustV0) -> NodeId fails { Refused } {
+    if !p.s.eat_all(b"_R") && !p.s.eat_all(b"__R") { fail Refused {} }
+    p.base = p.s.at
+    let c = p.s.peek()
+    // A number here would be a later version of the encoding.
+    if c < 'A' || c > 'Z' { fail Refused {} }
+    let root = rust_path(mut p, true)?
+    // The crate that caused a generic function to be compiled.
+    if p.s.peek() >= 'A' && p.s.peek() <= 'Z' { let _ = rust_path(mut p, false)? }
+    if p.s.peek() == '.' {
+        let suffix = p.s.take(p.s.name.len() - p.s.at)?
+        root = p.s.add(.Suffixed { of: root, suffix })?
+    }
+    if !p.s.at_end() { fail Refused {} }
+    root
+}
+
+/// Reads `_` as 0, and a number in base 62 that ends in `_` as 1 more than its value.
+priv fn rust_base62(mut p: RustV0) -> u64 fails { Refused } {
+    if p.s.eat('_') { return 0 }
+    let value: u64 = 0
+    loop {
+        let c = p.s.next()?
+        let digit = if is_digit(c) {
+            c - '0'
+        } else if c >= 'a' && c <= 'z' {
+            c - 'a' + 10
+        } else if c >= 'A' && c <= 'Z' {
+            c - 'A' + 36
+        } else if c == '_' {
+            return value.checked_add(1) ?? { fail Refused {} }
+        } else {
+            fail Refused {}
+        }
+        value = value.checked_mul(62) ?? { fail Refused {} }
+        value = value.checked_add(digit.to_u64()) ?? { fail Refused {} }
+    }
+}
+
+/// Reads a number that is 0 when its mark is missing.
+priv fn rust_marked(mut p: RustV0, mark: u8) -> u64 fails { Refused } {
+    if !p.s.eat(mark) { return 0 }
+    rust_base62(mut p)?.checked_add(1) ?? { fail Refused {} }
+}
+
+/// Reads a name with its length. Names with other letters than ASCII ones are in Punycode.
+priv fn rust_identifier(mut p: RustV0) -> Text fails { Refused } {
+    let encoded = p.s.eat('u')
+    // A number with a zero in front would be two names.
+    let length = if p.s.eat('0') { 0u64 } else { p.s.number()? }
+    let _ = p.s.eat('_')
+    let text = p.s.take(length)?
+    if !encoded { return text }
+    let decoded: Vec<u32> = decode_punycode(p.s.tree.bytes(text))?
+    let out = std.bytes.Bytes.new()
+    for scalar in decoded { let _ = out.push_scalar(scalar) }
+    p.s.tree.write(out)
+}
+
+/// Goes back to an earlier part of the name. The caller returns to the old place afterwards.
+priv fn rust_go_back(mut p: RustV0) -> u64 fails { Refused } {
+    let mark = p.s.at - 1
+    let target = rust_base62(mut p)? + p.base
+    if target >= mark { fail Refused {} }
+    let after = p.s.at
+    p.s.at = target
+    after
+}
+
+/// Reads a path. Type arguments need a `::` in front in the path of a value.
+priv fn rust_path(mut p: RustV0, of_value: bool) -> NodeId fails { Refused } {
+    p.s.enter()?
+    let path = match p.s.next()? {
+        'C' => {
+            let _ = rust_marked(mut p, 's')?
+            let name = rust_identifier(mut p)?
+            p.s.add(.Crate(name))?
+        },
+        'M' => {
+            rust_skip_place(mut p)?
+            let of = rust_type(mut p)?
+            p.s.add(.Implementation { of, trait_: .None })?
+        },
+        'X' => {
+            rust_skip_place(mut p)?
+            rust_trait_implementation(mut p)?
+        },
+        'Y' => rust_trait_implementation(mut p)?,
+        'N' => rust_nested(mut p, of_value)?,
+        'I' => {
+            let name = rust_path(mut p, of_value)?
+            let mark = p.s.start()
+            while !p.s.eat('E') {
+                let argument = rust_argument(mut p)?
+                p.s.push(argument)
+            }
+            let arguments = p.s.finish(mark)?
+            p.s.add(if of_value { .Instance { name, arguments } } else { .Template { name, arguments } })?
+        },
+        'B' => {
+            let after = rust_go_back(mut p)?
+            let repeated = rust_path(mut p, of_value)?
+            p.s.at = after
+            repeated
+        },
+        _ => fail Refused {},
+    }
+    p.s.leave()
+    path
+}
+
+/// Skips the module that an `impl` block is in.
+priv fn rust_skip_place(mut p: RustV0) fails { Refused } {
+    let _ = rust_marked(mut p, 's')?
+    let _ = rust_path(mut p, false)?
+}
+
+priv fn rust_trait_implementation(mut p: RustV0) -> NodeId fails { Refused } {
+    let of = rust_type(mut p)?
+    let implemented = rust_path(mut p, false)?
+    p.s.add(.Implementation { of, trait_: .Some(implemented) })?
+}
+
+priv fn rust_nested(mut p: RustV0, of_value: bool) -> NodeId fails { Refused } {
+    let space = p.s.next()?
+    let scope = rust_path(mut p, of_value)?
+    let number = rust_marked(mut p, 's')?
+    let text = rust_identifier(mut p)?
+    let name = if space >= 'A' && space <= 'Z' {
+        let sort = match space {
+            'C' => p.s.tree.write(b"closure"),
+            'S' => p.s.tree.write(b"shim"),
+            _ => {
+                let letter: [u8; 1] = [space]
+                p.s.tree.write(letter)
+            },
+        }
+        p.s.add(.Numbered { sort, name: text, number })?
+    } else if space >= 'a' && space <= 'z' {
+        // The compiler gives no name to some parts that are only there to tell others apart.
+        if text.is_empty() { return scope }
+        p.s.add(if space == 't' { .TypeName(text) } else { .Name(text) })?
+    } else {
+        fail Refused {}
+    }
+    p.s.add(.Nested { scope, name })?
+}
+
+priv fn rust_argument(mut p: RustV0) -> NodeId fails { Refused } {
+    if p.s.eat('L') {
+        let outward = rust_lifetime(mut p)?
+        return p.s.add(.Lifetime(outward))?
+    }
+    if p.s.eat('K') { return rust_constant(mut p, false)? }
+    rust_type(mut p)?
+}
+
+priv fn rust_lifetime(mut p: RustV0) -> u32 fails { Refused } {
+    let outward = rust_base62(mut p)?
+    if outward > p.lifetimes { fail Refused {} }
+    outward.to_u32()
+}
+
+/// Reads the number of lifetimes that a `for<...>` declares, and brings them into scope.
+priv fn rust_binder(mut p: RustV0) -> u32 fails { Refused } {
+    let count = rust_marked(mut p, 'G')?
+    if count > MOST_LIFETIMES || p.lifetimes.to_u64() + count > MOST_LIFETIMES { fail Refused {} }
+    p.lifetimes += count.to_u32()
+    count.to_u32()
+}
+
+priv fn rust_builtin(code: u8) -> Option<Builtin> {
+    match code {
+        'a' => .Some(.RustI8),
+        'b' => .Some(.Bool),
+        'c' => .Some(.Char),
+        'd' => .Some(.RustF64),
+        'e' => .Some(.RustStr),
+        'f' => .Some(.RustF32),
+        'h' => .Some(.RustU8),
+        'i' => .Some(.RustIsize),
+        'j' => .Some(.RustUsize),
+        'l' => .Some(.RustI32),
+        'm' => .Some(.RustU32),
+        'n' => .Some(.RustI128),
+        'o' => .Some(.RustU128),
+        'p' => .Some(.RustInferred),
+        's' => .Some(.RustI16),
+        't' => .Some(.RustU16),
+        'u' => .Some(.RustUnit),
+        'v' => .Some(.Ellipsis),
+        'x' => .Some(.RustI64),
+        'y' => .Some(.RustU64),
+        'z' => .Some(.RustNever),
+        _ => .None,
+    }
+}
+
+priv fn rust_type(mut p: RustV0) -> NodeId fails { Refused } {
+    p.s.enter()?
+    let c = p.s.next()?
+    let of = if rust_builtin(c) is .Some(builtin) { p.s.add(.Builtin(builtin))? } else {
+        match c {
+            'A' => {
+                let of = rust_type(mut p)?
+                let length = rust_constant(mut p, true)?
+                p.s.add(.Slice { of, length: .Some(length) })?
+            },
+            'S' => {
+                let of = rust_type(mut p)?
+                p.s.add(.Slice { of, length: .None })?
+            },
+            'T' => {
+                let mark = p.s.start()
+                while !p.s.eat('E') {
+                    let member = rust_type(mut p)?
+                    p.s.push(member)
+                }
+                let members = p.s.finish(mark)?
+                p.s.add(.Tuple(members))?
+            },
+            'R' | 'Q' => {
+                let lifetime: Option<NodeId> = .None
+                if p.s.eat('L') {
+                    let outward = rust_lifetime(mut p)?
+                    if outward > 0 { lifetime = .Some(p.s.add(.Lifetime(outward))?) }
+                }
+                let to = rust_type(mut p)?
+                p.s.add(.Borrow { to, mutable: c == 'Q', lifetime })?
+            },
+            'P' | 'O' => {
+                let to = rust_type(mut p)?
+                p.s.add(.RawPointer { to, mutable: c == 'O' })?
+            },
+            'F' => rust_function(mut p)?,
+            'D' => rust_dynamic(mut p)?,
+            'W' => {
+                let of = rust_type(mut p)?
+                let pattern = rust_pattern(mut p)?
+                p.s.add(.Patterned { of, pattern })?
+            },
+            'B' => {
+                let after = rust_go_back(mut p)?
+                let repeated = rust_type(mut p)?
+                p.s.at = after
+                repeated
+            },
+            _ => {
+                p.s.at -= 1
+                rust_path(mut p, false)?
+            },
+        }
+    }
+    p.s.leave()
+    of
+}
+
+priv fn rust_function(mut p: RustV0) -> NodeId fails { Refused } {
+    let outer = p.lifetimes
+    let lifetimes = rust_binder(mut p)?
+    let unsafe_ = p.s.eat('U')
+    let abi: Option<Text> = .None
+    if p.s.eat('K') {
+        abi = .Some(if p.s.eat('C') { p.s.tree.write(b"C") } else {
+            // The names of calling conventions have a `-` where the encoding has a `_`.
+            let name = rust_identifier(mut p)?
+            let spelled: Vec<u8> = [if c == '_' { '-' } else { c } for c in p.s.tree.bytes(name)]
+            p.s.tree.write(spelled)
+        })
+    }
+    let mark = p.s.start()
+    while !p.s.eat('E') {
+        let parameter = rust_type(mut p)?
+        p.s.push(parameter)
+    }
+    let parameters = p.s.finish(mark)?
+    let result: Option<NodeId> = .None
+    if !p.s.eat('u') { result = .Some(rust_type(mut p)?) }
+    p.lifetimes = outer
+    p.s.add(.FunctionPointer { lifetimes, unsafe_, abi, parameters, result })?
+}
+
+priv fn rust_dynamic(mut p: RustV0) -> NodeId fails { Refused } {
+    let outer = p.lifetimes
+    let lifetimes = rust_binder(mut p)?
+    let mark = p.s.start()
+    while !p.s.eat('E') {
+        let bound = rust_bound(mut p)?
+        p.s.push(bound)
+    }
+    let bounds = p.s.finish(mark)?
+    p.lifetimes = outer
+    p.s.expect('L')?
+    let outward = rust_lifetime(mut p)?
+    let lifetime: Option<NodeId> = .None
+    if outward > 0 { lifetime = .Some(p.s.add(.Lifetime(outward))?) }
+    p.s.add(.Dynamic { lifetimes, bounds, lifetime })?
+}
+
+/// Reads a trait with its associated types, as in `Iterator<Item = u8>`.
+priv fn rust_bound(mut p: RustV0) -> NodeId fails { Refused } {
+    let path = rust_path(mut p, false)?
+    if p.s.peek() != 'p' { return path }
+    let name = path
+    let mark = p.s.start()
+    if p.s.tree.at(path) is .Template { name: inner, arguments } {
+        name = inner
+        for i in 0..arguments.count { p.s.push(p.s.tree.lists[(arguments.from + i).to_u64()]) }
+    }
+    while p.s.eat('p') {
+        let associated = rust_identifier(mut p)?
+        let value = if p.s.eat('K') { rust_constant(mut p, false)? } else { rust_type(mut p)? }
+        let binding = p.s.add(.Associated { name: associated, value })?
+        p.s.push(binding)
+    }
+    let arguments = p.s.finish(mark)?
+    p.s.add(.Template { name, arguments })?
+}
+
+/// Reads the pattern that restricts the values of a type.
+priv fn rust_pattern(mut p: RustV0) -> NodeId fails { Refused } {
+    p.s.enter()?
+    let pattern = match p.s.next()? {
+        'R' => {
+            let first = rust_constant(mut p, true)?
+            let last = rust_constant(mut p, true)?
+            p.s.add(.Between { first, last })?
+        },
+        'O' => {
+            let mark = p.s.start()
+            while !p.s.eat('E') {
+                let alternative = rust_pattern(mut p)?
+                p.s.push(alternative)
+            }
+            let alternatives = p.s.finish(mark)?
+            p.s.add(.AnyOf(alternatives))?
+        },
+        'N' => p.s.tree.add_name(b"!null")?,
+        _ => fail Refused {},
+    }
+    p.s.leave()
+    pattern
+}
