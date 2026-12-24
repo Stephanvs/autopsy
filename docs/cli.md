@@ -1,31 +1,31 @@
 # The command line
 
-This is the plan for the `autopsy` command. The table under [What exists today](#what-exists-today) says how far it is.
+This is the plan for the `gut` command. The table under [What exists today](#what-exists-today) says how far it is.
 
 ## What it looks like
 
 ```sh
-autopsy open crackme                        # make a project and analyze the file
-autopsy list functions
-autopsy decompile check_key
-autopsy rename function_401136 check_key
-autopsy show check_key                      # everything known there, and who says so
-autopsy undo
+gut open crackme                        # make a project and analyze the file
+gut list functions
+gut decompile check_key
+gut rename function_401136 check_key
+gut show check_key                      # everything known there, and who says so
+gut undo
 ```
 
 A command reads as a sentence: a verb, what it is about, and a place. A place is a name such as `main`, an address such as `0x401000`, or a generated name such as `function_401000`. The same three forms work in every command.
 
 ## Projects
 
-`autopsy open FILE` makes a folder beside the file, `FILE.autopsy`. The folder holds a copy of the file and a journal of what people changed. Everything else in it can be worked out again.
+`gut open FILE` makes a folder beside the file, `FILE.gut`. The folder holds a copy of the file and a journal of what people changed. Everything else in it can be worked out again.
 
 A command uses the project in the current folder. If the folder has more than one project, the command lists them and stops, and `--project NAME` chooses. There is no hidden current project.
 
-Every change is on disk before the command says that it is done. `autopsy undo` therefore works on a change that another process made yesterday.
+Every change is on disk before the command says that it is done. `gut undo` therefore works on a change that another process made yesterday.
 
 ## Commands
 
-The first group makes Autopsy useful for reading a program. Each later group opens another area of the [feature index](README.md).
+The first group makes Gutted useful for reading a program. Each later group opens another area of the [feature index](README.md).
 
 | Command | What it does | Area |
 |---|---|---|
@@ -70,7 +70,7 @@ Without options, a command prints text for a person. `--json` prints the same an
 | 1 | The request failed. The message says why and what to do. |
 | 2 | The command line itself was wrong. |
 
-A damaged file is not a failure. The command answers with what it could read, and `autopsy list problems` says what is wrong with the rest.
+A damaged file is not a failure. The command answers with what it could read, and `gut list problems` says what is wrong with the rest.
 
 ## How it stays small
 

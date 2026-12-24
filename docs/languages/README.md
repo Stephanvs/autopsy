@@ -46,7 +46,7 @@ The largest difference is how far the results travel. IDA carries language knowl
 
 IDA documents less automatic recovery for ordinary C++ classes. It annotates the type records and understands virtual tables that follow its naming rule, `CLASS_vtbl`. We found no description of automatic constructor or destructor discovery. The picture reverses for Apple kernel code, where IDA rebuilds the class tree, instance structures and virtual tables from the registration calls. We found no counterpart in Ghidra. The same holds for UEFI modules, where IDA 9.5 types the service tables and names the functions behind each protocol.
 
-## What this means for Autopsy
+## What this means for Gutted
 
 The core has to hold these facts:
 

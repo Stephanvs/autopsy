@@ -1,8 +1,8 @@
 # Feature scoreboard
 
-<!-- Generated from the feature tables. Run `blood run autopsy.tools.index.main -- --write` to update it. -->
+<!-- Generated from the feature tables. Run `blood run gutted.tools.index.main -- --write` to update it. -->
 
-This page counts the features of Ghidra and IDA Pro, and how many of them Autopsy has. Autopsy has
+This page counts the features of Ghidra and IDA Pro, and how many of them Gutted has. Gutted has
 the same capabilities as both tools when every feature is done.
 
 ## By area
@@ -34,7 +34,7 @@ Each area links to an explanation. Each total links to the table of features.
 
 ## By layer
 
-The layer is the lowest part of Autopsy that has to implement the feature.
+The layer is the lowest part of Gutted that has to implement the feature.
 
 | Layer | Features | In both | Ghidra only | IDA Pro only | Done | Partial |
 |---|---:|---:|---:|---:|---:|---:|

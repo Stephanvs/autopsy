@@ -1,12 +1,12 @@
 # The feature index
 
-This folder lists what Autopsy has to do to match Ghidra 12.2 and IDA Pro 9.5. The [scoreboard](features.md) counts the features and shows how many of them Autopsy has.
+This folder lists what Gutted has to do to match Ghidra 12.2 and IDA Pro 9.5. The [scoreboard](features.md) counts the features and shows how many of them Gutted has.
 
 ## One folder for each area
 
 Every folder holds the same three files:
 
-- `README.md` explains the area. It says what the area is for, how Ghidra and IDA Pro approach it, and what that means for Autopsy.
+- `README.md` explains the area. It says what the area is for, how Ghidra and IDA Pro approach it, and what that means for Gutted.
 - `features.tsv` lists the features, one on each row. GitHub shows it as a table that you can search.
 - `sources.tsv` lists the evidence. It connects each feature to the parts of Ghidra and IDA Pro that show it.
 
@@ -20,7 +20,7 @@ A row is one capability that a person could ask for, test, and tick off by itsel
 | `feature` | A plain name for the capability. |
 | `summary` | What a person can do with it, or what the engine works out. |
 | `ghidra`, `ida` | What each tool calls it, or `-` when the tool does not have it. |
-| `layer` | The lowest part of Autopsy that has to implement it: `core`, `cli`, `ui` or `service`. |
+| `layer` | The lowest part of Gutted that has to implement it: `core`, `cli`, `ui` or `service`. |
 | `status` | `planned`, `partial` or `done`. A feature is done when it works and a test proves it. |
 
 ## Where the list comes from
@@ -37,7 +37,7 @@ The method has another limit. Nobody ran IDA Pro for this, so a feature that its
 2. Update the scoreboard, which also checks every table:
 
    ```sh
-   blood run autopsy.tools.index.main -- --write
+   blood run gutted.tools.index.main -- --write
    ```
 
 3. Commit the tables and `features.md` together. CI runs the same check.

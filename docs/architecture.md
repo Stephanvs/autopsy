@@ -1,4 +1,4 @@
-# How Autopsy is built
+# How Gutted is built
 
 This page explains the design of the core library and why it looks this way. The design is a plan with a tested prototype behind it. The code moves into `core/` piece by piece.
 
@@ -6,7 +6,7 @@ This page explains the design of the core library and why it looks this way. The
 
 Many authors say things about the same bytes. The file has headers and symbols. A dozen analyses add functions, types and names. People correct them. The authors disagree, change their minds, and run again.
 
-Autopsy gives each author a layer of its own. A layer holds everything that one author says: regions, code and data, names, functions, prototypes, references, comments, types, problems. Only its author writes it. When someone asks for a fact, the strongest layer that has a word on it answers.
+Gutted gives each author a layer of its own. A layer holds everything that one author says: regions, code and data, names, functions, prototypes, references, comments, types, problems. Only its author writes it. When someone asks for a fact, the strongest layer that has a word on it answers.
 
 | Strength | Who |
 |---|---|
@@ -73,14 +73,14 @@ AI assistants get a journal and a layer of their own. A person sees their sugges
 
 | Package | What it owns |
 |---|---|
-| `autopsy.model` | Facts, layers, the journal, problems, printed text |
-| `autopsy.ir` | One function as operations on values |
-| `autopsy.processor` | Processor definitions, decoding, p-code |
-| `autopsy.load` | File formats |
-| `autopsy.analysis` | The engine and the analyses |
-| `autopsy.decompile` | The way from p-code to pseudocode |
-| `autopsy` | What front ends use: sessions, requests, answers |
-| `autopsy.host` | What all front ends need from the system: project folders, the library folder, threads |
-| `autopsy.cli` | The command |
+| `gutted.model` | Facts, layers, the journal, problems, printed text |
+| `gutted.ir` | One function as operations on values |
+| `gutted.processor` | Processor definitions, decoding, p-code |
+| `gutted.load` | File formats |
+| `gutted.analysis` | The engine and the analyses |
+| `gutted.decompile` | The way from p-code to pseudocode |
+| `gutted` | What front ends use: sessions, requests, answers |
+| `gutted.host` | What all front ends need from the system: project folders, the library folder, threads |
+| `gutted.cli` | The command |
 
 Other areas get a package when their work starts. A package may only use the ones that it declares, and the compiler refuses the rest. That lets people work on different areas at the same time.
