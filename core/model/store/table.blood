@@ -12,6 +12,8 @@ pub enum Unit {
     Place { at: Address }
 }
 
+priv const LAST_UNIT: Unit = Unit.Place { at: LAST }
+
 pub trait Near {
     /// Whether only a few different keys can lie between two keys of the same unit. A table then
     /// finds one from the other, and remembers only the first.
@@ -29,10 +31,29 @@ priv struct Claim<K> { key: K, unit: Unit }
 
 pub struct Table<K, V> {
     priv claims: Track<Claim<K>, V>
-    priv written: Track<Unit, Starts<K>>
+    priv written: Track<Unit, Written<K>>
 }
 
-priv struct Starts<K> { first: K, rest: Vec<K> }
+/// Where the rows of a unit are: its first key, and each further key that is not near the one before.
+/// Without them, a unit with rows at both ends of the program would search all rows between them.
+priv struct Written<K> {
+    first: K
+    far: Vec<K>
+    /// When the unit last added or replaced a row.
+    latest: u32
+}
+
+/// What a write did to the answer about a key.
+@derive(Copy, Eq)
+pub enum Effect {
+    /// Nobody could read another answer before.
+    Added
+    Replaced
+    /// The unit took its word back. Another word can take its place.
+    Removed
+    /// Everybody reads the same answer as before, and one unit less stands behind it.
+    Thinned
+}
 
 pub fn Table.new<K, V>() -> Table<K, V> { Table { claims: Track.new(), written: Track.new() } }
 
@@ -58,6 +79,25 @@ pub fn Table.find<K: Copy + Ord + Eq + Storable, V>(table: Table<K, V>, key: K, 
 
 pub fn Table.at<K, V>(table: Table<K, V>, cursor: Cursor) -> Option<view V> { .Some(table.claims.at(cursor)?.value) }
 
+/// How new the word on `key` is: the smallest `latest` of the units that say the same. A few of them
+/// are enough, because each one alone supports the word.
+pub fn Table.age<K: Copy + Ord + Eq + Storable, V: Eq + Storable>(table: Table<K, V>, key: K, except: Option<Unit>) -> Option<u32> {
+    let cursor = table.find(key, except)?
+    let spoken = table.claims.at(cursor)?
+    let oldest = std.u32.MAX
+    for _ in 0..MOST_SUPPORTERS {
+        let .Some(row) = table.claims.at(cursor) else { break }
+        if row.key.key != key { break }
+        if except != .Some(row.key.unit) && row.value == spoken.value {
+            if table.written.find(row.key.unit) is .Some(written) { oldest = std.num.min(oldest, written.latest) }
+        }
+        cursor = table.claims.after(cursor)
+    }
+    .Some(oldest)
+}
+
+priv const MOST_SUPPORTERS: u64 = 16
+
 pub fn Table.speaker<K: Copy + Ord + Eq + Storable, V>(table: Table<K, V>, key: K) -> Option<Unit> {
     .Some(table.claims.key_at(table.find(key, .None)?)?.unit)
 }
@@ -65,7 +105,7 @@ pub fn Table.speaker<K: Copy + Ord + Eq + Storable, V>(table: Table<K, V>, key: 
 /// The last key that is not above `key`, and the first one that is.
 pub fn Table.around<K: Copy + Ord + Eq + Storable, V>(table: Table<K, V>, key: K) -> (Option<K>, Option<K>) {
     if table.claims.is_empty() { return (.None, .None) }
-    let cursor = table.claims.seek(Claim { key, unit: .Place { at: LAST } })
+    let cursor = table.claims.seek(Claim { key, unit: LAST_UNIT })
     let next = table.claims.key_at(cursor)
     if next is .Some(claim) && claim.key == key { return (.Some(key), table.above(key)) }
     let floor: Option<K> = .None
@@ -84,12 +124,11 @@ pub fn Table.from<K: Copy + Ord + Eq + Storable, V>(table: Table<K, V>, key: K) 
 }
 
 pub fn Table.above<K: Copy + Ord + Eq + Storable, V>(table: Table<K, V>, key: K) -> Option<K> {
-    let cursor = table.claims.seek(Claim { key, unit: .Whole })
-    while table.claims.at(cursor) is .Some(row) {
-        if row.key.key != key { return .Some(row.key.key) }
-        cursor = table.claims.after(cursor)
-    }
-    .None
+    if table.claims.is_empty() { return .None }
+    let last = Claim { key, unit: LAST_UNIT }
+    let cursor = table.claims.seek(last)
+    if table.claims.key_at(cursor)? == last { cursor = table.claims.after(cursor) }
+    .Some(table.claims.key_at(cursor)?.key)
 }
 
 /// Visits every row in `from..=to`, in the order of the keys and then of the units.
@@ -111,40 +150,73 @@ pub fn Table.for_each<K, V>(table: Table<K, V>, visit: (K, Unit, V) -> ()) {
 
 /// Makes `rows` everything that `unit` says. `rows` is sorted by key without repeats.
 ///
-/// `heard` gets each key about which somebody hears something else now, with what this unit said
-/// before. It answers whether the unit took back anything.
+/// `heard` gets each key where the write had an effect, with what this unit said before. `now` only
+/// ever grows.
 pub fn Table.write<K: Copy + Ord + Eq + Storable + Near, V: Eq + Storable>(
     mut table: Table<K, V>,
     unit: Unit,
     move rows: Vec<(K, V)>,
-    heard: (K, Option<V>) -> (),
-) -> bool {
+    now: Revision,
+    heard: (K, Effect, Option<V>) -> (),
+) {
+    let latest: u32 = 0
     let stale: Vec<K> = []
-    if table.written.remove(unit) is .Some(starts) {
+    if table.written.remove(unit) is .Some(written) {
+        latest = written.latest
         let next: u64 = 0
-        for key in table.keys_of(unit, starts.first, starts.rest) {
+        for key in table.keys_of(unit, written.first, written.far) {
             while next < rows.len() && rows[next].0 < key { next += 1 }
             if next == rows.len() || rows[next].0 != key { stale.push(key.clone()) }
         }
     }
     for key in stale {
         let old = table.claims.remove(Claim { key, unit })
-        if !table.is_silent(key, unit, old) { heard(key, old) }
+        heard(key, if table.is_news_to_nobody(key, unit, old) { .Thinned } else { .Removed }, old)
     }
-    if !rows.is_empty() {
-        let rest: Vec<K> = []
-        for i in 1..rows.len() { if !Near.near(rows[i - 1].0, rows[i].0) { rest.push(rows[i].0.clone()) } }
-        let _ = table.written.put(unit, Starts { first: rows[0].0.clone(), rest: move rest })
-    }
+    if rows.is_empty() { return }
+    let first: K = rows[0].0.clone()
+    let far: Vec<K> = []
+    for i in 1..rows.len() { if !Near.near(rows[i - 1].0, rows[i].0) { far.push(rows[i].0.clone()) } }
     for row in move rows {
         let (key, value) = move row
-        let old = table.claims.put(Claim { key, unit }, move value)
-        if !table.is_silent(key, unit, old) { heard(key, old) }
+        let claim = Claim { key, unit }
+        let old = table.claims.put(claim, move value)
+        let is_same = if old is .Some(before) && table.claims.find(claim) is .Some(after) { before == after } else { false }
+        if is_same { continue }
+        latest = short(now)
+        let is_silent = table.is_news_to_nobody(key, unit, old)
+        if old.is_some() {
+            heard(key, if is_silent { .Thinned } else { .Replaced }, old)
+        } else if !is_silent {
+            heard(key, if table.agrees_with_all(key, unit) { .Added } else { .Replaced }, old)
+        }
     }
-    !stale.is_empty()
+    let _ = table.written.put(unit, Written { first, far: move far, latest })
 }
 
-priv fn Table.is_silent<K: Copy + Ord + Eq + Storable, V: Eq + Storable>(table: Table<K, V>, key: K, unit: Unit, old: Option<V>) -> bool {
+/// Everything that one unit says.
+pub fn Table.rows_of<K: Copy + Ord + Eq + Storable + Near, V: std.Clone>(table: Table<K, V>, unit: Unit) -> Vec<(K, V)> {
+    let out: Vec<(K, V)> = []
+    let .Some(written) = table.written.find(unit) else { return out }
+    for key in table.keys_of(unit, written.first, written.far) {
+        if table.claims.value_at(table.claims.seek(Claim { key, unit })) is .Some(value) { out.push((key.clone(), move value)) }
+    }
+    out
+}
+
+/// Whether the units around `unit` say the same about `key`, or nothing.
+priv fn Table.agrees_with_all<K: Copy + Ord + Eq + Storable, V: Eq + Storable>(table: Table<K, V>, key: K, unit: Unit) -> bool {
+    let first = table.claims.seek(Claim { key, unit: .Whole })
+    let .Some(speaking) = table.claims.at(first) else { return true }
+    let second = table.claims.after(first)
+    let .Some(next) = table.claims.at(second) else { return true }
+    next.key.key != key || next.value == speaking.value
+}
+
+/// Whether every reader reads the same as before `unit` changed its word from `old`. A reader sees the
+/// first word that is not its own. So nobody sees a word behind two others, or one that says the same
+/// as two others.
+priv fn Table.is_news_to_nobody<K: Copy + Ord + Eq + Storable, V: Eq + Storable>(table: Table<K, V>, key: K, unit: Unit, old: Option<V>) -> bool {
     let mine: Option<view V> = .None
     let other: Option<view V> = .None
     let cursor = table.claims.seek(Claim { key, unit: .Whole })
@@ -165,11 +237,10 @@ priv fn Table.is_silent<K: Copy + Ord + Eq + Storable, V: Eq + Storable>(table: 
 
 priv fn says_only<V: Eq>(word: Option<view V>, value: V) -> bool { if word is .Some(said) { said == value } else { true } }
 
-priv fn Table.keys_of<K: Copy + Ord + Eq + Storable + Near, V>(table: Table<K, V>, unit: Unit, first: K, rest: Vec<K>) -> Vec<K> {
-    let last_unit = Unit.Place { at: LAST }
+priv fn Table.keys_of<K: Copy + Ord + Eq + Storable + Near, V>(table: Table<K, V>, unit: Unit, first: K, far: Vec<K>) -> Vec<K> {
     let keys: Vec<K> = []
-    for i in 0..=rest.len() {
-        let start: K = if i == 0 { first.clone() } else { rest[i - 1].clone() }
+    for i in 0..=far.len() {
+        let start: K = if i == 0 { first.clone() } else { far[i - 1].clone() }
         let last: K = start.clone()
         let cursor = table.claims.seek(Claim { key: start, unit })
         while true {
@@ -181,7 +252,7 @@ priv fn Table.keys_of<K: Copy + Ord + Eq + Storable + Near, V>(table: Table<K, V
                 cursor = table.claims.after(cursor)
                 continue
             }
-            let jump = Claim { key: claim.key, unit: if claim.unit < unit { unit } else { last_unit } }
+            let jump = Claim { key: claim.key, unit: if claim.unit < unit { unit } else { LAST_UNIT } }
             cursor = table.claims.seek(jump)
             if jump.unit != unit && table.claims.find(jump).is_some() { cursor = table.claims.after(cursor) }
         }

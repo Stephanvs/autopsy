@@ -1,8 +1,10 @@
+namespace gutted.model
+
+/// How work reads a program. It writes down every question.
+///
 /// An analysis does not see what the same unit said the last time. Otherwise the result would depend
 /// on how often it ran. For what covers bytes, it does not see the words of its own layer at all,
 /// because units of one analysis would then stand in each other's way.
-namespace gutted.model
-
 pub struct Lens {
     priv program: view Program
     priv unseen: Unseen
@@ -10,19 +12,52 @@ pub struct Lens {
 }
 
 priv struct Notes {
+    /// The latest questions, one area for each topic. Questions about neighbours grow it.
     open: Vec<Area> = []
     closed: Vec<Area> = []
+    /// How many closed areas there have to be before joining them is worth the time.
     crowded: u64 = 1024
     spent: u64 = 0
     limit: u64 = std.u64.MAX
+    weighs: bool = false
+    newest_support: u32 = 0
 }
 
 /// A lens for a stage that writes no facts.
 pub fn Lens.new(program: Program) -> Lens { Lens { program, unseen: .Nothing, notes: Notes {} } }
 
-/// A lens for one unit of an analysis that writes `layer`. The unit may take `limit` steps.
-pub fn Lens.for_unit(program: Program, layer: LayerId, unit: Unit, limit: u64) -> Lens {
-    Lens { program, unseen: .OneUnit { layer, unit }, notes: Notes { limit } }
+/// A lens for one unit of an analysis that writes `layer`. The unit may take `limit` steps. With
+/// `weighs`, the lens can answer `stands_on_older_words` in the end, and every question takes longer.
+pub fn Lens.for_unit(program: Program, layer: LayerId, unit: Unit, limit: u64, weighs: bool) -> Lens {
+    Lens { program, unseen: .OneUnit { layer, unit }, notes: Notes { limit, weighs } }
+}
+
+/// Whether everything that analyses told this unit is older than its own words. Then none of it can
+/// come from those words, so the unit and what it read do not keep each other alive.
+pub fn Lens.stands_on_older_words(lens: Lens) -> bool {
+    let .OneUnit { layer, unit } = lens.unseen else { return true }
+    if lens.program.layers[layer.index].since.find(unit) is .Some(since) { lens.notes.newest_support < since } else { true }
+}
+
+/// Whether there is still a reason for the unit to exist: its function, or a slot in `callers`.
+pub fn Lens.is_called(mut lens: Lens, callers: Callers) -> bool {
+    let .OneUnit { unit, .. } = lens.unseen else { return true }
+    if unit is .Function(at) { return lens.function_at(at) }
+    // One caller is enough, so the oldest one decides how well the unit stands.
+    let oldest: Option<u32> = .None
+    let answers: u64 = 0
+    let next = next_caller(callers, unit, .None)
+    while next is .Some(slot) && answers < MOST_SUPPORTERS {
+        note(mut lens.notes, slot.area())
+        if age_of_answer(lens.program, slot, lens.unseen) is .Some(age) {
+            answers += 1
+            oldest = .Some(std.num.min(oldest ?? age, age))
+            if !lens.notes.weighs { return true }
+        }
+        next = next_caller(callers, unit, .Some(slot))
+    }
+    if oldest is .Some(age) { lens.notes.newest_support = std.num.max(lens.notes.newest_support, age) }
+    oldest.is_some()
 }
 
 /// Counts a step. It answers `false` when the work has to stop with what it has, so every loop over
@@ -48,7 +83,7 @@ priv fn note(mut notes: Notes, area: Area) {
     for i in 0..notes.open.len() {
         let open = notes.open[i]
         if open.topic != area.topic { continue }
-        if touches(open, area, GAP) {
+        if touches(open, area, JOIN_WITHIN) {
             notes.open[i] = join(open, area)
             return
         }
@@ -63,15 +98,30 @@ priv fn note(mut notes: Notes, area: Area) {
     notes.open.push(area)
 }
 
-priv fn ask<Q: Kind<K, V>, K: Copy + Ord + Eq + Storable, V>(mut lens: Lens, key: K) -> Option<Known<V>> {
+/// Notes how new the answer about `key` is, if an analysis gave it.
+priv fn weigh<Q: Kind<K, V>, K: Copy + Ord + Eq + Storable, V: Eq + Storable>(mut lens: Lens, key: K, unseen: Unseen) {
+    if !lens.notes.weighs { return }
+    let spoken = speaker<Q, K, V>(lens.program, key, unseen) ?? return
+    let layer = lens.program.layers[spoken.by.index]
+    if !is_worked_out(layer.strength) { return }
+    let age = Kind.table<Q>(layer.facts).age(key, hidden_unit(unseen, spoken.by.index)) ?? 0
+    lens.notes.newest_support = std.num.max(lens.notes.newest_support, age)
+}
+
+priv fn ask<Q: Kind<K, V>, K: Copy + Ord + Eq + Storable, V: Eq + Storable>(mut lens: Lens, key: K) -> Option<Known<V>> {
     note(mut lens.notes, Kind.slot<Q>(key).area())
+    weigh<Q, K, V>(mut lens, key, lens.unseen)
     word<Q, K, V>(lens.program, key, lens.unseen)
 }
 
-priv fn see<Q: Kind<Address, V>, V: Sized>(mut lens: Lens, at: Address) -> Option<Located> {
-    let found = locate<Q, V>(lens.program, at, whole_layer(lens.unseen))
+priv fn see<Q: Kind<Address, V>, V: Sized + Eq + Storable>(mut lens: Lens, at: Address) -> Option<Located> {
+    let unseen = without_own_layer(lens.unseen)
+    let found = locate<Q, V>(lens.program, at, unseen)
     let area = Kind.slot<Q>(at).area()
-    if found is .Some(there) { area.last = there.extent.end + (if there.is_cut { 1 } else { 0 }) }
+    if found is .Some(there) {
+        area = Area { topic: area.topic, start: at.space.at(there.depends_from), last: there.depends_to }
+        weigh<Q, Address, V>(mut lens, there.begins, unseen)
+    }
     note(mut lens.notes, area)
     found
 }
@@ -95,26 +145,67 @@ pub fn Lens.region_at(mut lens: Lens, at: Address) -> Option<Seen<Region>> {
     .Some(Seen { extent: there.extent, value: layer.facts.regions.at(there.at)?.to_owned(), strength: layer.strength })
 }
 
+priv fn spaces_from(mut lens: Lens, space: Space) -> Vec<Space> {
+    let out: Vec<Space> = [space]
+    while out.len() < MOST_OVERLAYS {
+        let memory = lens.memory(out[out.len() - 1]) ?? break
+        out.push(memory.covers ?? break)
+    }
+    out
+}
+
 /// Where a pointer with this value leads. See `Program.resolve`.
 pub fn Lens.resolve(mut lens: Lens, at: Address) -> Address {
-    let below = (lens.memory(at.space) ?? return at).covers ?? return at
-    if see<Regions, Region>(mut lens, at).is_some() { at } else { below.at(at.offset()) }
+    let spaces = spaces_from(mut lens, at.space)
+    if spaces.len() == 1 { return at }
+    for space in spaces { if see<Regions, Region>(mut lens, space.at(at.offset())).is_some() { return space.at(at.offset()) } }
+    spaces[spaces.len() - 1].at(at.offset())
 }
 
-/// Copies the bytes from `at` on into `out`, with patches, and answers how many there were.
+/// Copies the bytes from `at` on into `out`. See `Program.read`.
 pub fn Lens.read(mut lens: Lens, at: Address, mut out: [u8]) -> u64 {
     if out.is_empty() { return 0 }
-    let from = lens.resolve(at)
-    let last = if from.plus(out.len() - 1) is .Some(end) { end.offset() } else { std.u64.MAX }
-    note(mut lens.notes, Area { topic: .Byte, start: from, last })
-    note(mut lens.notes, Area { topic: .Region, start: from, last })
-    read_bytes(lens.program, lens.unseen, from, mut out)
+    let spaces = spaces_from(mut lens, at.space)
+    let first = at.offset()
+    let last = if out.len() - 1 > std.u64.MAX - first { std.u64.MAX } else { first + (out.len() - 1) }
+    for space in spaces {
+        note(mut lens.notes, Area { topic: .Byte, start: space.at(first), last })
+        note(mut lens.notes, Area { topic: .Region, start: space.at(first), last })
+    }
+    if lens.notes.weighs { weigh_bytes(mut lens, spaces, first, last) }
+    read_bytes(lens.program, lens.unseen, spaces, first, mut out)
 }
 
-/// Whether an author other than this analysis says that a function starts here.
+priv fn weigh_bytes(mut lens: Lens, spaces: Vec<Space>, first: u64, last: u64) {
+    let unseen = without_own_layer(lens.unseen)
+    let done: u64 = 0
+    while done <= last - first {
+        let piece = next_piece(lens.program, lens.unseen, spaces, first + done, last - first - done + 1) ?? break
+        if locate<Regions, Region>(lens.program, piece.at, unseen) is .Some(found) { weigh<Regions, Address, Region>(mut lens, found.begins, unseen) }
+        for i in 0..lens.program.layers.len() {
+            if !is_worked_out(lens.program.layers[i].strength) { continue }
+            let next = lens.program.layers[i].facts.bytes.from(piece.at)
+            while next is .Some(place) && (place.since(piece.at) ?? piece.count) < piece.count {
+                weigh<Bytes, Address, u8>(mut lens, place, lens.unseen)
+                next = lens.program.layers[i].facts.bytes.above(place)
+            }
+        }
+        if piece.count > last - first - done { break }
+        done += piece.count
+    }
+}
+
+/// Whether the file, an assistant or a person says that a function starts here. An analysis that stops
+/// at a function can only stop at these. Any other can depend on what lies behind it, and then the
+/// two would take turns forever.
 pub fn Lens.given_function_at(mut lens: Lens, at: Address) -> bool {
     note(mut lens.notes, Area.one(.Function, at))
-    speaker<Functions, Address, Mark>(lens.program, at, whole_layer(lens.unseen)).is_some()
+    for layer in lens.program.layers {
+        if is_worked_out(layer.strength) { continue }
+        if layer.facts.functions.find(at, .None).is_some() { return true }
+        if layer.facts.denials.find(.Function(at), .None).is_some() { return false }
+    }
+    false
 }
 
 /// The first function at or after `at` in the same space.
@@ -122,21 +213,32 @@ pub fn Lens.function_from(mut lens: Lens, at: Address) -> Option<Address> {
     let start = function_from(lens.program, lens.unseen, at) ?? LAST
     let is_here = start.space == at.space
     note(mut lens.notes, Area { topic: .Function, start: at, last: if is_here { start.offset() } else { std.u64.MAX } })
-    if is_here { .Some(start) } else { .None }
+    if !is_here { return .None }
+    weigh<Functions, Address, Mark>(mut lens, start, lens.unseen)
+    .Some(start)
 }
 
 /// The functions with a part of their body in `extent`, in order.
 pub fn Lens.functions_in(mut lens: Lens, extent: Extent) -> Vec<Address> {
     note(mut lens.notes, Area { topic: .Body, start: extent.start, last: extent.end })
+    if lens.notes.weighs {
+        let parts: Vec<Part> = []
+        for_each_part(lens.program, lens.unseen, extent) { part => parts.push(part) }
+        for part in parts { weigh<Bodies, Part, u32>(mut lens, part, lens.unseen) }
+    }
     functions_in(lens.program, lens.unseen, extent)
 }
 
 pub fn Lens.links_to(mut lens: Lens, to: Address) -> Vec<(Link, LinkKind)> {
     note(mut lens.notes, Area.one(.LinkTo, to))
-    links_to(lens.program, lens.unseen, to)
+    let found = links_to(lens.program, lens.unseen, to)
+    for link in found { weigh<Links, Link, LinkKind>(mut lens, link.0, lens.unseen) }
+    found
 }
 
 pub fn Lens.links_from(mut lens: Lens, from: Address) -> Vec<(Link, LinkKind)> {
     note(mut lens.notes, Area.one(.LinkFrom, from))
-    links_from(lens.program, lens.unseen, from)
+    let found = links_from(lens.program, lens.unseen, from)
+    for link in found { weigh<Links, Link, LinkKind>(mut lens, link.0, lens.unseen) }
+    found
 }
