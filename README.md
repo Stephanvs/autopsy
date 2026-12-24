@@ -12,15 +12,18 @@ The goal is to do everything that Ghidra and IDA Pro do. That means loading any 
 You need [Blood](https://github.com/anomalyco/blood#get-started) 0.0.22, which needs Clang 16 or newer.
 
 ```sh
-git clone https://github.com/Stephanvs/autopsy
-cd gut
-blood run gutted.cli.main -- identify samples/bin/linux-x86_64/crackme-O2 samples/bin/windows-x86_64/crackme-O2.exe
+git clone https://github.com/Stephanvs/autopsy gutted
+cd gutted
+blood build gutted.cli.main -o gut
+./gut identify samples/bin/linux-x86_64/crackme-O2 samples/bin/windows-x86_64/crackme-O2.exe
 ```
 
 ```text
 samples/bin/linux-x86_64/crackme-O2: ELF
 samples/bin/windows-x86_64/crackme-O2.exe: PE
 ```
+
+On Windows, the same command makes `gut.exe`. Put the file in a folder on your `PATH` to call it as `gut` from anywhere.
 
 The [sample programs](samples/README.md) are small, and their source is next to them. One of them is a puzzle.
 
@@ -77,9 +80,9 @@ blood run gutted.tools.index.main
 
 When a feature works and a test proves it, change its `status` in `docs/<area>/features.tsv` to `done`. Then update the scoreboard with `blood run gutted.tools.index.main -- --write`.
 
-## Names
+## Ghidra and IDA Pro
 
-This project has no connection to [Gutted](https://www.gutted.com), the digital forensics platform. Ghidra is a project of the National Security Agency, and IDA Pro is a product of Hex-Rays. Neither is connected to this project.
+Ghidra is a project of the National Security Agency, and IDA Pro is a product of Hex-Rays. Gutted is not connected to either of them.
 
 ## License
 
