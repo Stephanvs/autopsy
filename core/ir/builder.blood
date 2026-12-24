@@ -20,6 +20,19 @@ priv const DEEPEST: u32 = 24
 
 pub fn Builder.new(move f: Function, rules: Rules) -> Builder { Builder { f: move f, rules, known: Map.new(), depth: 0 } }
 
+/// Goes on with a function in normal form, so that the passes that change it find the values that it has.
+pub fn Builder.adopt(move f: Function, rules: Rules) -> Builder {
+    let b = Builder { f: move f, rules, known: Map.new(), depth: 0 }
+    for index in 0..b.f.values.len().to_u32() {
+        let v = b.f.values[index]
+        if v.op.has_effect() || v.op is .Phi | .Unknown { continue }
+        let parts: [u32; 3] = [NOT_THERE, NOT_THERE, NOT_THERE]
+        for at in 0..std.num.min(v.count, 3) { parts[at] = b.f.arg(ValueId { index }, at).index }
+        b.known.insert(Key { op: v.op, width: v.width, a: parts[0], b: parts[1], c: parts[2], number: v.number }, ValueId { index })
+    }
+    b
+}
+
 pub fn Builder.constant(mut b: Builder, width: u8, number: u64, origin: OriginId) -> ValueId {
     b.intern(.Constant, width, [], number & mask_of(width), origin)
 }
@@ -58,7 +71,8 @@ pub fn Builder.make(mut b: Builder, op: Op, width: u8, args: [ValueId], number: 
     let home = if op.is_division() && numbers[1] == 0 { number } else { 0 }
     if b.depth < DEEPEST {
         b.depth += 1
-        let better = b.convert(op, width, args, home, origin)
+        let better = undo_division(mut b, op, width, args, origin)
+        if better.is_none() { better = b.convert(op, width, args, home, origin) }
         if better.is_none() { better = apply_rules(mut b, op, width, args, home, origin) }
         b.depth -= 1
         if better is .Some(id) {
@@ -152,6 +166,7 @@ priv fn Builder.convert(mut b: Builder, op: Op, width: u8, args: [ValueId], numb
             }
         },
         .Truncate => return b.truncate(width, x, origin),
+        .Add | .Sub => if width <= 8 && c.is_none() { return b.cancel(op, width, x, y, origin) },
         .And => if c is .Some(mask) && width <= 8 {
             if mask.popcount().to_u32() == 64 - mask.leading_zeros().to_u32() {
                 let kept = mask.popcount().to_u32()
@@ -216,6 +231,7 @@ priv fn Builder.convert(mut b: Builder, op: Op, width: u8, args: [ValueId], numb
                 if value == 0 && b.inverted(x, origin) is .Some(opposite) { return .Some(opposite) }
                 return if value == 0 { .None } else { .Some(b.make(.Eq, 1, [x, b.constant(1, 0, origin)], 0, origin)) }
             }
+            if op is .Eq | .Ne && from <= 8 && from >= 4 && b.balance(op, x, y, from, origin) is .Some(simpler) { return .Some(simpler) }
             let wide = if inner.op is .ZeroExtend | .SignExtend { x } else { y }
             let extension = b.f.values[wide.index].op
             if !(extension is .ZeroExtend | .SignExtend) { return .None }
@@ -259,6 +275,109 @@ priv fn Builder.join_halves(mut b: Builder, op: Op, x: ValueId, y: ValueId, c: O
         },
         _ => .None,
     }
+}
+
+/// A part of a sum, with the number that it is multiplied by.
+@derive(Copy)
+pub struct Part { pub value: ValueId, pub times: u64 }
+
+/// Sums with more parts stay as they are.
+priv const MOST_PARTS: u64 = 12
+
+/// A value as a sum. Parts can occur more than once.
+pub struct Sum { pub parts: Vec<Part>, pub constant: u64 }
+
+/// Takes a value apart, also through products with sums and through `Truncate`. It answers `None` for long sums.
+@overflow(wrap)
+pub fn Builder.sum_of(mut b: Builder, start: [Part], width: u8) -> Option<Sum> {
+    let sum = Sum { parts: [], constant: 0 }
+    let open = start.to_vec()
+    while open.try_pop() is .Some(part) {
+        let v = b.f.values[part.value.index]
+        let known = if v.count == 2 { b.f.constant(b.f.arg(part.value, 1)) } else { Option<u64>.None }
+        match v.op {
+            .Constant => sum.constant += part.times * v.number,
+            .Add | .Sub => {
+                open.push(Part { value: b.f.arg(part.value, 1), times: if v.op is .Sub { 0 - part.times } else { part.times } })
+                open.push(Part { value: b.f.arg(part.value, 0), times: part.times })
+            },
+            .Mul => if known is .Some(number) {
+                open.push(Part { value: b.f.arg(part.value, 0), times: part.times * number })
+            } else {
+                // x * (y + 1) is x * y + x.
+                let (x, y) = (b.f.arg(part.value, 0), b.f.arg(part.value, 1))
+                let op = b.f.op(y)
+                let extra = if op is .Add { b.f.constant(b.f.arg(y, 1)) } else if op is .Sub { b.f.constant(b.f.arg(y, 0)) } else { Option<u64>.None }
+                if extra is .Some(number) {
+                    let other = b.f.arg(y, if op is .Add { 0 } else { 1 })
+                    let product = b.make(.Mul, width, [x, other], 0, v.origin)
+                    sum.parts.push(Part { value: product, times: if op is .Add { part.times } else { 0 - part.times } })
+                    open.push(Part { value: x, times: part.times * number })
+                } else {
+                    sum.parts.push(part)
+                }
+            },
+            .Truncate if b.f.op(b.f.arg(part.value, 0)) is .Add | .Sub => {
+                let whole = b.f.arg(part.value, 0)
+                let left = b.make(.Truncate, width, [b.f.arg(whole, 0)], 0, v.origin)
+                let right = b.make(.Truncate, width, [b.f.arg(whole, 1)], 0, v.origin)
+                open.push(Part { value: right, times: if b.f.op(whole) is .Sub { 0 - part.times } else { part.times } })
+                open.push(Part { value: left, times: part.times })
+            },
+            _ => sum.parts.push(part),
+        }
+        if sum.parts.len() > MOST_PARTS || open.len() > MOST_PARTS { return .None }
+    }
+    .Some(move sum)
+}
+
+/// The value of a sum. What is added comes first, so that nothing starts with a minus.
+@overflow(wrap)
+pub fn Builder.from_sum(mut b: Builder, sum: Sum, width: u8, origin: OriginId) -> ValueId {
+    let mask = mask_of(width)
+    let whole: Option<ValueId> = .None
+    for is_minus in [false, true] {
+        for part in sum.parts {
+            let times = part.times & mask
+            if times == 0 || (signed(times, width) < 0) != is_minus { continue }
+            let amount = if is_minus && whole.is_some() { (0 - times) & mask } else { times }
+            let term = b.make(.Mul, width, [part.value, b.constant(width, amount, origin)], 0, origin)
+            whole = .Some(if whole is .Some(left) { b.make(if is_minus { .Sub } else { .Add }, width, [left, term], 0, origin) } else { term })
+        }
+    }
+    let rest = b.constant(width, sum.constant, origin)
+    if whole is .Some(left) { b.make(.Add, width, [left, rest], 0, origin) } else { rest }
+}
+
+/// Compares two sums that have parts in common without those.
+@overflow(wrap)
+priv fn Builder.balance(mut b: Builder, op: Op, x: ValueId, y: ValueId, width: u8, origin: OriginId) -> Option<ValueId> {
+    if !(b.f.op(x) is .Add | .Sub) || !(b.f.op(y) is .Add | .Sub) { return .None }
+    let difference = b.make(.Sub, width, [x, y], 0, origin)
+    let sum = b.sum_of([Part { value: difference, times: 1 }], width)?
+    let before = b.sum_of([Part { value: x, times: 1 }, Part { value: y, times: 1 }], width)?
+    if sum.parts.len() >= before.parts.len() { return .None }
+    let left = Sum { parts: [], constant: sum.constant }
+    let right = Sum { parts: [], constant: 0 }
+    for part in sum.parts {
+        if signed(part.times & mask_of(width), width) < 0 { right.parts.push(Part { value: part.value, times: 0 - part.times }) } else { left.parts.push(part) }
+    }
+    let a = b.from_sum(left, width, origin)
+    let c = b.from_sum(right, width, origin)
+    .Some(b.make(op, 1, [a, c], 0, origin))
+}
+
+/// Rebuilds a sum in which parts cancel or occur twice. It answers `None` when every part is there once, so
+/// each use leaves fewer parts.
+@overflow(wrap)
+priv fn Builder.cancel(mut b: Builder, op: Op, width: u8, x: ValueId, y: ValueId, origin: OriginId) -> Option<ValueId> {
+    let sum = b.sum_of([Part { value: y, times: if op is .Sub { std.u64.MAX } else { 1 } }, Part { value: x, times: 1 }], width)?
+    let count = sum.parts.len()
+    let joined: Vec<Part> = []
+    for part in sum.parts { if joined.find_index({ p => p.value == part.value }) is .Some(known) { joined[known].times += part.times } else { joined.push(part) } }
+    joined.retain({ p => p.times & mask_of(width) != 0 })
+    if joined.len() == count { return .None }
+    .Some(b.from_sum(Sum { parts: move joined, constant: sum.constant }, width, origin))
 }
 
 /// Whether a value is a condition that was made as wide as a number.

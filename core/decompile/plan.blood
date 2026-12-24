@@ -11,6 +11,8 @@ pub struct Plan {
     /// Loops around each block.
     depth: Vec<u32>
     is_named: Vec<bool>
+    /// Values that must not get a name, because it would only be a copy.
+    unnamed: Set<gutted.ir.ValueId>
     /// The statements of each block, in order.
     blocks: Vec<Vec<Step>>
 }
@@ -33,14 +35,14 @@ priv const ON_EDGE: u32 = 0xFFFF_FFFF
 /// An expression with more operations than this gets split up.
 priv const LARGEST_EXPRESSION: u32 = 14
 
-priv fn new_plan(move f: gutted.ir.Function) -> Plan {
+priv fn new_plan(move f: gutted.ir.Function, move unnamed: Set<gutted.ir.ValueId>) -> Plan {
     let order = f.order()
     let place: Vec<u32> = Vec.filled(f.blocks.len(), gutted.ir.NOT_THERE)
     for at in 0..order.len() { place[order[at].index] = at.to_u32() }
     let parents = f.dominators(order)
     let depth = loop_depths(f, order, place, parents)
     let count = f.values.len()
-    let plan = Plan { f: move f, order: move order, place: move place, parents: move parents, depth: move depth, is_named: Vec.filled(count, false), blocks: [] }
+    let plan = Plan { f: move f, order: move order, place: move place, parents: move parents, depth: move depth, is_named: Vec.filled(count, false), unnamed: move unnamed, blocks: [] }
     plan.choose_places()
     plan
 }
@@ -162,6 +164,7 @@ priv fn Plan.choose_places(mut plan: Plan) {
 priv fn Plan.is_inline(plan: Plan, id: gutted.ir.ValueId, read: Readers, size: u32) -> bool {
     if plan.f.op(id) is .Unknown { return false }
     if read.count == 1 { return size <= LARGEST_EXPRESSION }
+    if plan.unnamed.contains(id) || size == 0 { return true }
     // The next value of a variable that something else reads as well has to be that variable.
     if read.on_edge { return false }
     size <= 1 && !plan.f.op(id).is_division() && !(plan.f.op(id) is .Select | .MulHigh | .SignedMulHigh)
@@ -213,17 +216,58 @@ priv fn Plan.write_steps(mut plan: Plan, values: [gutted.ir.ValueId], sites: [Si
     // Pure values with a name, by block. `values` has each one behind what it needs.
     let named: Vec<Vec<gutted.ir.ValueId>> = [[] for _ in 0..plan.f.blocks.len()]
     for id in values { if plan.is_named[id.index] && !plan.f.op(id).has_effect() && !(plan.f.op(id) is .Input) { named[sites[id.index].block].push(id) } }
+    let updates = plan.phi_updates()
     for index in 0..plan.f.blocks.len() {
         let steps: Vec<Step> = []
         let effects = plan.f.blocks[index].effects.view_of()
-        for at in 0..effects.len() {
-            for id in named[index] { if sites[id.index].at == at { steps.push(Step { value: id, is_named: true }) } }
+        for at in 0..=effects.len() {
+            let here: Vec<gutted.ir.ValueId> = [id for id in named[index] if (sites[id.index].at == at || (at == effects.len() && sites[id.index].at >= at))]
+            plan.push_group(move here, updates, mut steps)
+            if at == effects.len() { break }
             let v = plan.f.values[effects[at].index]
             let is_statement = plan.is_named[effects[at].index] || v.width == 0 || sites[effects[at].index] == Site { block: index.to_u32(), at: at.to_u32() }
             if is_statement { steps.push(Step { value: effects[at], is_named: plan.is_named[effects[at].index] }) }
         }
-        for id in named[index] { if sites[id.index].at >= effects.len() { steps.push(Step { value: id, is_named: true }) } }
         plan.blocks.push(move steps)
+    }
+}
+
+/// Values that a phi gets for the next round and that are made from the phi itself, as in `i = i + 1`.
+priv fn Plan.phi_updates(plan: Plan) -> Set<gutted.ir.ValueId> {
+    let updates: Set<gutted.ir.ValueId> = Set.new()
+    let names: Vec<gutted.ir.ValueId> = []
+    for block in plan.order {
+        for phi in plan.f.blocks[block.index].phis {
+            for arg in plan.f.args(phi) {
+                names.clear()
+                plan.names_in(arg, mut names)
+                if names.contains(phi) { let _ = updates.insert(arg) }
+            }
+        }
+    }
+    updates
+}
+
+/// Adds statements that can stand in the same place. Those that change a variable for the next round come
+/// last, so that the others can still read its old value.
+priv fn Plan.push_group(plan: Plan, move group: Vec<gutted.ir.ValueId>, updates: Set<gutted.ir.ValueId>, mut steps: Vec<Step>) {
+    let names: Vec<gutted.ir.ValueId> = []
+    while !group.is_empty() {
+        let pick: Option<u64> = .None
+        for at in 0..group.len() {
+            names.clear()
+            plan.names_in(group[at], mut names)
+            if group.find_index({ other => names.contains(other) }).is_some() { continue }
+            if !updates.contains(group[at]) {
+                pick = .Some(at)
+                break
+            }
+            if pick.is_none() { pick = .Some(at) }
+        }
+        // Values never need each other in a circle, so there is always one.
+        let at = pick ?? 0
+        steps.push(Step { value: group[at], is_named: true })
+        let _ = try group.remove(at)
     }
 }
 
