@@ -38,7 +38,7 @@ IDA has several separate emulators, and each one has its own purpose.
 
 The approaches differ in three ways. Ghidra has one engine for all processors, and IDA has engines for selected ones. RAX refuses a processor that it does not support. Ghidra gives you the parts to model an operating system, and IDA includes ready models. Ghidra names a state by the steps that lead to it, and RAX saves and restores explicit checkpoints.
 
-## What this means for Autopsy
+## What this means for Gutted
 
 The core has to hold these facts:
 

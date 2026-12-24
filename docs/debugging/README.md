@@ -49,7 +49,7 @@ The two designs differ most in what they remember. Ghidra records every stop and
 
 A `-` in the table means that the tool does not offer the feature itself. The external debugger's own command line may still reach it.
 
-## What this means for Autopsy
+## What this means for Gutted
 
 The core has to hold these facts:
 

@@ -45,7 +45,7 @@ The two products differ in four ways that matter for a design:
 - BSim finds similar functions. FLIRT and Lumina find only equal ones, apart from the masked bytes.
 - A BSim search returns names, prototypes and the program behind a match. Lumina returns the analyst's work on the function itself, including comments and stack variables.
 
-## What this means for Autopsy
+## What this means for Gutted
 
 The core has to hold the body of each function, its callers and callees, and for each operand whether it is an address or a constant. It also needs a record of every match with the library, the score and the losing candidates. Each name needs an origin, because a library match must not silently replace a name that a person typed.
 
