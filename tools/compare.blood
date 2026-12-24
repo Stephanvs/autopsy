@@ -1,0 +1,294 @@
+/// Compares what Gutted finds in a program with what Ghidra found.
+///
+/// The oracle folder has a folder for each program, `<system>/<program>`, with `program.tsv`,
+/// `functions.tsv`, `instructions.tsv` and `references.tsv`. Only functions, instructions and
+/// references that both sides could know count: those in the memory of the program and in functions
+/// that both have.
+namespace gutted.tools.compare
+
+@derive(Copy, Eq, Show)
+priv struct Score { same: u64 = 0, missing: u64 = 0, extra: u64 = 0, different: u64 = 0 }
+
+priv fn add(mut total: Score, score: Score) {
+    total.same += score.same
+    total.missing += score.missing
+    total.extra += score.extra
+    total.different += score.different
+}
+
+priv fn Score.to_text(score: Score) -> str { "${score.same}\t${score.missing}\t${score.extra}\t${score.different}" }
+
+/// What one side says about a program. Addresses are those of our side.
+priv struct Side {
+    /// Where each function starts, with its name.
+    functions: std.BTreeMap<u64, str>
+    /// The bytes and the text of each instruction of the functions that both sides have.
+    instructions: std.BTreeMap<u64, str>
+    /// The kind of each reference from one of those instructions. A target in another file has its
+    /// name in place of an address.
+    references: std.BTreeMap<(u64, str), str>
+}
+
+priv fn new_side() -> Side { Side { functions: std.BTreeMap.new(), instructions: std.BTreeMap.new(), references: std.BTreeMap.new() } }
+
+priv fn number(digits: str) -> Option<u64> { (try gutted.model.hex_number(digits)).ok() }
+
+/// Finds what is only there, only here, or different, and adds up to `show` examples to `report`.
+priv fn compare<K: Clone + Ord + Eq>(
+    what: str, ours: std.BTreeMap<K, str>, theirs: std.BTreeMap<K, str>, key_text: K -> str, ignores_value: bool, show: u64, mut report: str,
+) -> Score {
+    let score = Score {}
+    let shown: u64 = 0
+    let lines: Vec<str> = []
+    theirs.for_each { key, value =>
+        match ours.get_cloned(key) {
+            .None => {
+                score.missing += 1
+                lines.push("  - $what ${key_text(key)} $value")
+            }
+            .Some(mine) => if ignores_value || mine == value { score.same += 1 } else {
+                score.different += 1
+                lines.push("  ! $what ${key_text(key)} $mine, Ghidra $value")
+            },
+        }
+    }
+    ours.for_each { key, value => if !theirs.contains(key) {
+        score.extra += 1
+        lines.push("  + $what ${key_text(key)} $value")
+    } }
+    for line in lines {
+        if shown < show { report.push("$line\n") }
+        shown += 1
+    }
+    score
+}
+
+priv struct Oracle {
+    side: Side
+    language: str
+    /// What to add to an address of ours to get one of Ghidra's.
+    shift: u64
+    /// Instructions and references of functions that we lack.
+    bodies: Vec<(u64, Vec<(u64, u64)>)>
+}
+
+@overflow(wrap)
+priv fn shifted(value: u64, by: u64) -> u64 { value - by }
+
+priv fn read_oracle(
+    folder: str, our_functions: std.BTreeMap<u64, str>, our_base: u64,
+) -> Oracle needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let side = new_side()
+    let language = ""
+    let lowest: Option<u64> = .None
+    let foreign: Vec<(u64, u64)> = []
+    for line in std.sys.Fs.read_text("$folder/program.tsv")?.lines() {
+        let cells = line.split("\t")
+        if cells[0] == "language" { language = cells[1].clone() }
+        if cells[0] != "block" { continue }
+        let start = number(plain_address(cells[2])) ?? continue
+        if cells[1] == "EXTERNAL" { foreign.push((start, start + ((try std.num.parse_u64(cells[3])).ok() ?? 0))) } else {
+            lowest = .Some(std.num.min(lowest ?? start, start))
+        }
+    }
+    let shift = shifted(lowest ?? 0, our_base)
+    let is_foreign = foreign
+    // Ghidra gives the functions of other files addresses in a block of their own.
+    let foreign_names: std.BTreeMap<u64, str> = std.BTreeMap.new()
+    let bodies: Vec<(u64, Vec<(u64, u64)>)> = []
+    for line in std.sys.Fs.read_text("$folder/functions.tsv")?.lines() {
+        let cells = line.split("\t")
+        let at = number(plain_address(cells[0])) ?? continue
+        if is_foreign.any({ block => at >= block.0 && at < block.1 }) {
+            foreign_names.insert(at, cells[1].replace("<EXTERNAL>::", ""))
+            continue
+        }
+        let ours = shifted(at, shift)
+        side.functions.insert(ours, "${cells[2]} ${cells[1]}")
+        let ranges: Vec<(u64, u64)> = []
+        for range in cells[3].split(",") {
+            let ends = range.split("-")
+            if ends.len() != 2 { continue }
+            ranges.push((shifted(number(plain_address(ends[0])) ?? continue, shift), shifted(number(plain_address(ends[1])) ?? continue, shift)))
+        }
+        bodies.push((ours, move ranges))
+    }
+    let wanted: Vec<(u64, u64)> = []
+    for body in bodies { if our_functions.contains(body.0) { wanted.append_copy(body.1) } }
+    wanted.sort()
+    for line in std.sys.Fs.read_text("$folder/instructions.tsv")?.lines() {
+        let cells = line.split("\t")
+        let at = shifted(number(plain_address(cells[0])) ?? continue, shift)
+        // A star marks an instruction in a delay slot.
+        if is_inside(wanted, at) { side.instructions.insert(at, "${cells[1]} ${cells[2].replace("_", "").trim()}") }
+    }
+    for line in std.sys.Fs.read_text("$folder/references.tsv")?.lines() {
+        let cells = line.split("\t")
+        let from = shifted(number(plain_address(cells[0])) ?? continue, shift)
+        if !side.instructions.contains(from) { continue }
+        let to = number(plain_address(cells[1])) ?? continue
+        let target = if foreign_names.get_cloned(to) is .Some(name) { move name } else { hex(shifted(to, shift)) }
+        side.references.insert((from, move target), kind_of(cells[2]))
+    }
+    Oracle { side: move side, language: move language, shift, bodies: move bodies }
+}
+
+/// Ghidra writes the space in front of an address when the program has another one of the same size.
+priv fn plain_address(text: str) -> str { (try text.strip_prefix("ram:")).ok() ?? text.clone() }
+
+priv fn is_inside(ranges: Vec<(u64, u64)>, at: u64) -> bool {
+    let index = ranges.view_of().partition_point { range => range.0 <= at }
+    for i in std.num.max(index, 8) - 8..index { if at <= ranges[i].1 { return true } }
+    false
+}
+
+priv fn hex(value: u64) -> str { gutted.model.Address.new(value).offset_text() }
+
+priv fn kind_of(name: str) -> str {
+    if name.contains("CALL") { return "call" }
+    if name.contains("JUMP") { return "jump" }
+    if name == "READ" || name == "READ_WRITE" { return "read" }
+    if name == "WRITE" { return "write" }
+    "pointer"
+}
+
+priv fn our_kind(kind: gutted.model.LinkKind) -> str {
+    match kind {
+        .Call => "call",
+        .Jump => "jump",
+        .Read => "read",
+        .Write => "write",
+        .Pointer => "pointer",
+    }
+}
+
+/// Fills in our instructions and references for the functions that Ghidra has too. The text is that
+/// of the same bytes at Ghidra's address, because text can contain the address.
+priv fn read_ours(session: gutted.Session, processor: gutted.processors.Processor, oracle: Oracle, mut side: Side) {
+    let program = session.program()
+    let i = gutted.processors.Instruction.new()
+    for body in oracle.bodies {
+        if !side.functions.contains(body.0) { continue }
+        for extent in gutted.body_of(session, gutted.model.Address.new(body.0)) {
+            let next: Option<gutted.model.Address> = .Some(extent.start)
+            while next is .Some(at) && extent.contains(at) {
+                next = .None
+                let .Some(found) = program.cover_at(at) else { break }
+                let .Code { context, .. } = found.value else { break }
+                let there = at.offset() + oracle.shift
+                let known = if context.is_empty() { processor.default_context(there) } else { gutted.processors.Context.from_words(context) }
+                let bytes: Vec<u8> = Vec.filled(64, 0)
+                let count = program.read(at, mut bytes)
+                if (try processor.decode(bytes[0..count], there, known, mut i)).is_err() { break }
+                let text = std.bytes.Bytes.new()
+                processor.write_text(mut i, mut text)
+                let size = i.length().to_u64()
+                let shown = (text.to_str() ?? "").replace("_", "").trim()
+                side.instructions.insert(at.offset(), "${std.enc.hex_str(bytes[0..std.num.min(size, 64)])} $shown")
+                for (link, kind) in program.links_from(at) {
+                    let target = if link.to.space == gutted.model.Space.main() { hex(link.to.offset()) } else { session.name_of(link.to) }
+                    side.references.insert((at.offset(), move target), our_kind(kind))
+                }
+                next = at.plus(size)
+            }
+        }
+    }
+}
+
+priv fn compare_program(
+    file: str, folder: str, show: u64, mut totals: [Score; 3], mut report: str,
+) needs { std.sys.Fs, gutted.model.Library, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, gutted.Refusal } {
+    let session = gutted.Session.open(std.sys.Fs.read(file)?, gutted.Saved {})?
+    provide { gutted.analysis.Monitor.Silent } { let _ = session.analyze() }
+    let program = session.program()
+    let main = gutted.model.Space.main()
+    let ours = new_side()
+    let next = program.function_from(gutted.model.Address.new(0))
+    while next is .Some(at) && at.space == main {
+        ours.functions.insert(at.offset(), session.name_of(at))
+        next = program.function_from(gutted.model.next_address(at) ?? break)
+    }
+    let base = program.region_from(gutted.model.Address.new(0)) ?? gutted.model.Address.new(0)
+    let oracle = read_oracle(folder, ours.functions, base.offset())?
+    let processor = gutted.library.open_processor(oracle.language) catch { reason => {
+        report.push("$file\t${reason.to_text()}\n")
+        return
+    } }
+    read_ours(session, processor, oracle, mut ours)
+    let details = ""
+    let scores = [
+        compare("function", ours.functions, oracle.side.functions, { at => hex(at) }, true, show, mut details)
+        compare("instruction", ours.instructions, oracle.side.instructions, { at => hex(at) }, false, show, mut details)
+        compare("reference", ours.references, oracle.side.references, { key => "${hex(key.0)} ${key.1}" }, false, show, mut details)
+    ]
+    report.push("$file")
+    for i in 0..3 {
+        add(mut totals[i], scores[i])
+        report.push("\t${scores[i].to_text()}")
+    }
+    report.push("\n$details")
+}
+
+/// Compare the analysis of programs with Ghidra's
+@derive(cli.Command)
+@cli.Command(name: "compare")
+priv struct Args {
+    @cli.Command(positional: true, help: "A program, or a folder with a folder of programs for each system")
+    sample: str
+    @cli.Command(positional: true, help: "The folder with Ghidra's results")
+    oracle: str
+    @cli.Command(default: "0", help: "How many differences to show for each program and each kind")
+    show: u64
+}
+
+/// The programs at or below `path` that the oracle knows, with the oracle's folder for each.
+priv fn find_programs(path: str, oracle: str) -> Vec<(str, str)> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let clean = path.replace("\\", "/")
+    if (try std.sys.Fs.list(clean)).is_err() {
+        let parts = clean.split("/")
+        let system = if parts.len() > 1 { parts[parts.len() - 2].clone() } else { "" }
+        return [(clean.clone(), "$oracle/$system/${parts[parts.len() - 1]}")]
+    }
+    let out: Vec<(str, str)> = []
+    for entry in std.sys.Fs.list(clean)? {
+        for found in find_programs("$clean/${entry.name}", oracle)? { if std.sys.Fs.exists("${found.1}/program.tsv")? { out.push(found.clone()) } }
+    }
+    out
+}
+
+priv fn run(
+    args: Args,
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+    let totals = [Score {}, Score {}, Score {}]
+    std.sys.Stdio.write_out("program\tfunctions: same\tmissing\textra\tdifferent\tinstructions: same\tmissing\textra\tdifferent\treferences: same\tmissing\textra\tdifferent\n")?
+    let folder = gutted.host.library_folder()
+    for (file, results) in find_programs(args.sample, args.oracle)? {
+        let report = ""
+        provide { gutted.host.Library.Folder(folder.clone()) } {
+            compare_program(file, results, args.show, mut totals, mut report) catch {
+                gutted.Refusal { message, .. } => report.push("$file\t$message\n"),
+                _ => ?,
+            }
+        }
+        std.sys.Stdio.write_out(report)?
+    }
+    std.sys.Stdio.write_out("all\t${totals[0].to_text()}\t${totals[1].to_text()}\t${totals[2].to_text()}\n")?
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    try {
+        let args = cli.parse<Args>(std.os.args())?
+        provide { std.tasks.PoolTasks } { run(args)? }
+    } catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("compare: $path: $kind")
+            1
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("compare: a file is not valid UTF-8")
+            1
+        },
+        usage => cli.report(usage),
+    }
+}
