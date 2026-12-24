@@ -1,0 +1,817 @@
+namespace gutted.processors
+
+// Small definitions for limits that no real definition reaches, and for features that none of them uses.
+
+priv enum Cell { Flag(bool), Signed(i64), Unsigned(u64), Space(u64), Text(str) }
+
+priv fn push_number(mut out: Vec<u8>, shape: u8, value: u64) {
+    let digits: Vec<u8> = []
+    let rest = value
+    while rest > 0 {
+        digits.push(0x80 | (rest & 0x7F).to_u8())
+        rest = rest >> 7
+    }
+    digits.reverse()
+    out.push(shape << 4 | digits.len().to_u8())
+    out.push_bytes(digits)
+}
+
+priv fn push_head(mut out: Vec<u8>, head: u8, kind: u32) {
+    if kind < 32 {
+        out.push(head | kind.to_u8())
+    } else {
+        out.push(head | LONG_KIND | (kind >> 7).to_u8())
+        out.push(0x80 | (kind & 0x7F).to_u8())
+    }
+}
+
+priv fn record(kind: u32, cells: Vec<(u32, Cell)>, inside: Vec<Vec<u8>>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_head(mut out, RECORD_START, kind)
+    for cell in cells {
+        push_head(mut out, ATTRIBUTE, cell.0)
+        match cell.1 {
+            .Flag(value) => out.push(if value { 0x11 } else { 0x10 }),
+            .Signed(value) => if value < 0 {
+                push_number(mut out, 3, value.wrapping_neg().to_u64())
+            } else {
+                push_number(mut out, 2, value.to_u64())
+            },
+            .Unsigned(value) => push_number(mut out, 4, value),
+            .Space(value) => push_number(mut out, 5, value),
+            .Text(value) => {
+                push_number(mut out, 7, value.len())
+                out.push_str(value)
+            },
+        }
+    }
+    for part in inside { out.push_bytes(part) }
+    push_head(mut out, RECORD_END, kind)
+    out
+}
+
+/// A little-endian processor with 32-bit spaces. Symbol 0 has to be the table "instruction".
+priv struct Craft {
+    /// The kind of the head record and the name of each symbol.
+    symbols: Vec<(u32, str)>
+    bodies: Vec<Vec<u8>>
+    unique_base: u64 = 0x1000
+    unique_mask: u64 = 0
+    sections: u64 = 0
+    /// Bytes at each address of the memory.
+    word_size: i64 = 1
+}
+
+priv const UNIQUE: u64 = 2
+priv const RAM: u64 = 3
+priv const REGISTER: u64 = 4
+
+priv fn crafted_space(kind: u32, name: str, number: i64, delay: i64, word_size: i64) -> Vec<u8> {
+    record(kind, [
+        (ATT_NAME, .Text(name.clone())), (ATT_INDEX, .Signed(number)), (ATT_SIZE, .Signed(4)), (ATT_DELAY, .Signed(delay)),
+        (ATT_WORD_SIZE, .Signed(word_size)),
+    ], [])
+}
+
+priv fn craft(c: Craft) -> Processor fails { LoadError } {
+    let spaces = record(REC_SPACES, [(ATT_DEFAULT_SPACE, .Text("ram"))], [
+        crafted_space(REC_SPACE_OTHER, "OTHER", 1, 0, 1), crafted_space(REC_SPACE_UNIQUE, "unique", 2, 0, 1),
+        crafted_space(REC_SPACE, "ram", 3, 1, c.word_size), crafted_space(REC_SPACE, "register", 4, 0, 1),
+    ])
+    let parts: Vec<Vec<u8>> = [record(REC_SCOPE, [], [])]
+    for id in 0..c.symbols.len() {
+        parts.push(record(c.symbols[id].0, [(ATT_NAME, .Text(c.symbols[id].1.clone())), (ATT_ID, .Unsigned(id))], []))
+    }
+    for body in c.bodies { parts.push(body.clone()) }
+    let count = c.symbols.len().to_i64()
+    let symbols = record(REC_SYMBOLS, [(ATT_SCOPE_COUNT, .Signed(1)), (ATT_SYMBOL_COUNT, .Signed(count))], parts)
+    let data = record(REC_DEFINITION, [
+        (ATT_VERSION, .Signed(4)), (ATT_BIG_ENDIAN, .Flag(false)), (ATT_ALIGN, .Signed(1)),
+        (ATT_UNIQUE_BASE, .Unsigned(c.unique_base)), (ATT_UNIQUE_MASK, .Unsigned(c.unique_mask)),
+        (ATT_SECTION_COUNT, .Unsigned(c.sections)),
+    ], [record(REC_SOURCE_FILES, [], []), spaces, symbols])
+    let variant = Variant {
+        id: "crafted", description: "", big_endian: false, definition_file: "", specification_file: "", truncated: []
+    }
+    load_records(variant, move data)?
+}
+
+priv fn defect_of(c: Craft) -> Option<Defect> {
+    match try craft(c) {
+        .Ok(_) => .None,
+        .Err(error) => .Some(error.defect),
+    }
+}
+
+/// A row of a decision that takes a constructor when the first byte is `byte`, or always.
+priv fn choice(constructor: i64, byte: Option<u8>) -> Vec<u8> {
+    let words: Vec<Vec<u8>> = []
+    let length: i64 = 0
+    if byte is .Some(value) {
+        words.push(record(REC_MASK_WORD, [(ATT_MASK, .Unsigned(0xFF00_0000)), (ATT_VALUE, .Unsigned(value.to_u64() << 24))], []))
+        length = 1
+    }
+    choice_with(constructor, length, words)
+}
+
+/// A pattern of negative length never matches.
+priv fn choice_with(constructor: i64, length: i64, words: Vec<Vec<u8>>) -> Vec<u8> {
+    let block = record(REC_PATTERN_BLOCK, [(ATT_OFFSET, .Signed(0)), (ATT_NONZERO, .Signed(length))], words)
+    record(REC_PAIR, [(ATT_ID, .Signed(constructor))], [record(REC_INSTRUCTION_PATTERN, [], [block])])
+}
+
+priv fn table(id: u64, constructors: Vec<Vec<u8>>, choices: Vec<Vec<u8>>) -> Vec<u8> {
+    let parts = constructors.clone()
+    parts.push(record(REC_DECISION, [(ATT_CONTEXT, .Flag(false)), (ATT_START_BIT, .Signed(0)), (ATT_SIZE, .Signed(0))], choices))
+    record(REC_TABLE, [(ATT_ID, .Unsigned(id)), (ATT_CONSTRUCTOR_COUNT, .Signed(constructors.len().to_i64()))], parts)
+}
+
+priv fn single(id: u64, move constructor: Vec<u8>) -> Vec<u8> { table(id, [constructor], [choice(0, .None)]) }
+
+/// The second print is the space after the mnemonic.
+priv fn constructor(length: i64, inside: Vec<Vec<u8>>) -> Vec<u8> {
+    record(REC_CONSTRUCTOR, [(ATT_FIRST, .Signed(1)), (ATT_LENGTH, .Signed(length))], inside)
+}
+
+priv fn uses(symbol: u64) -> Vec<u8> { record(REC_OPERAND_REFERENCE, [(ATT_ID, .Unsigned(symbol))], []) }
+priv fn prints(text: str) -> Vec<u8> { record(REC_PRINT, [(ATT_PIECE, .Text(text.clone()))], []) }
+priv fn shows(operand: i64) -> Vec<u8> { record(REC_PRINT_OPERAND, [(ATT_ID, .Signed(operand))], []) }
+priv fn integer(value: i64) -> Vec<u8> { record(REC_INTEGER, [(ATT_VALUE, .Signed(value))], []) }
+priv fn sum(move left: Vec<u8>, move right: Vec<u8>) -> Vec<u8> { record(REC_ADD, [], [left, right]) }
+
+/// Operand `index` starts `offset` bytes after operand `base`, or after the start of its constructor for -1.
+@derive(Copy)
+priv struct OperandAt { index: i64 = 0, base: i64 = -1, offset: i64 = 0, length: i64 = 0 }
+
+priv fn operand_cells(id: u64, at: OperandAt) -> Vec<(u32, Cell)> {
+    [
+        (ATT_ID, .Unsigned(id)), (ATT_INDEX, .Signed(at.index)), (ATT_OFFSET, .Signed(at.offset)),
+        (ATT_BASE, .Signed(at.base)), (ATT_MIN_LENGTH, .Signed(at.length)),
+    ]
+}
+
+priv fn operand_for(id: u64, at: OperandAt, symbol: u64) -> Vec<u8> {
+    let cells = operand_cells(id, at)
+    cells.push((ATT_SUBSYMBOL, .Unsigned(symbol)))
+    record(REC_OPERAND, cells, [integer(0)])
+}
+
+priv fn operand_with(id: u64, at: OperandAt, move formula: Vec<u8>) -> Vec<u8> {
+    record(REC_OPERAND, operand_cells(id, at), [integer(0), formula])
+}
+
+/// The value of an operand of the first constructor of a table.
+priv fn operand_value(table: u64, operand: i64) -> Vec<u8> {
+    record(REC_OPERAND_VALUE, [(ATT_INDEX, .Signed(operand)), (ATT_TABLE, .Unsigned(table)), (ATT_CONSTRUCTOR, .Unsigned(0))], [])
+}
+
+/// Sets the bits `mask` of the first word of the context.
+priv fn sets(mask: u64, move formula: Vec<u8>) -> Vec<u8> {
+    record(REC_CONTEXT_CHANGE, [(ATT_I, .Signed(0)), (ATT_SHIFT, .Signed(0)), (ATT_MASK, .Unsigned(mask))], [formula])
+}
+
+priv fn real(value: u64) -> Vec<u8> { record(REC_REAL, [(ATT_VALUE, .Unsigned(value))], []) }
+priv fn varnode(space: u64, move offset: Vec<u8>) -> Vec<u8> {
+    record(REC_VARNODE_TEMPLATE, [], [record(REC_SPACE_PART, [(ATT_SPACE, .Space(space))], []), offset, real(4)])
+}
+priv fn label(index: u64) -> Vec<u8> { varnode(0, record(REC_RELATIVE, [(ATT_VALUE, .Unsigned(index))], [])) }
+priv fn nothing() -> Vec<u8> { record(REC_NULL, [], []) }
+
+priv const COPY: i64 = 1
+priv const BRANCH: i64 = 4
+priv const BRANCH_IF: i64 = 5
+
+priv fn action(code: i64, move output: Vec<u8>, inputs: Vec<Vec<u8>>) -> Vec<u8> {
+    let parts: Vec<Vec<u8>> = [output]
+    for input in inputs { parts.push(input.clone()) }
+    record(REC_OPERATION, [(ATT_CODE, .Signed(code))], parts)
+}
+
+/// Copies register `from` to a temporary, which makes it easy to see where an operation comes from.
+priv fn copies(from: u64) -> Vec<u8> { action(COPY, varnode(UNIQUE, real(0x10)), [varnode(REGISTER, real(from))]) }
+
+priv fn directive(code: u64, value: u64) -> Vec<u8> { action(code.to_i64(), nothing(), [varnode(0, real(value))]) }
+
+/// The template of a named section, or the main one for -1.
+priv fn template(section: i64, labels: i64, actions: Vec<Vec<u8>>) -> Vec<u8> {
+    let cells: Vec<(u32, Cell)> = [(ATT_LABELS, .Signed(labels))]
+    if section >= 0 { cells.push((ATT_SECTION, .Signed(section))) }
+    let parts: Vec<Vec<u8>> = [nothing()]
+    for one in actions { parts.push(one.clone()) }
+    record(REC_TEMPLATE, cells, parts)
+}
+
+/// One instruction of two bytes that shows a formula.
+priv fn with_formula(move formula: Vec<u8>) -> Craft {
+    Craft {
+        symbols: [(REC_TABLE_HEAD, "instruction"), (REC_OPERAND_HEAD, "value")]
+        bodies: [
+            single(0, constructor(2, [uses(1), prints("OP"), prints(" "), shows(0)])),
+            operand_with(1, OperandAt { length: 2 }, move formula),
+        ]
+    }
+}
+
+/// Instructions of one byte. Byte `n` takes constructor `n`, and the last constructor takes all other bytes.
+priv fn with_instructions(constructors: Vec<Vec<u8>>) -> Craft {
+    let choices = [choice(at.to_i64(), .Some(at.to_u8())) for at in 0..constructors.len()]
+    choices.push(choice(constructors.len().to_i64() - 1, .None))
+    Craft { symbols: [(REC_TABLE_HEAD, "instruction")], bodies: [table(0, constructors, choices)] }
+}
+
+priv fn refusal(p: Processor, bytes: [u8]) -> Option<Refusal> {
+    let i = Instruction.new()
+    (try p.decode(bytes, 0, p.default_context(0), mut i)).err()
+}
+
+priv fn pcode_of(p: Processor, bytes: [u8], address: u64) -> str fails { Refusal } {
+    let i = Instruction.new()
+    p.decode(bytes, address, p.default_context(address), mut i)?
+    let code = gutted.pcode.Code.new()
+    p.write_pcode(mut i, mut code)
+    let out = std.bytes.Bytes.new()
+    code.write_text(p.spaces(), mut out)
+    out.to_str() ?? ""
+}
+
+priv fn token(first_bit: i64, last_bit: i64, big_endian: bool) -> Vec<u8> {
+    record(REC_TOKEN_FIELD, [
+        (ATT_BIG_ENDIAN, .Flag(big_endian)), (ATT_SIGN_BIT, .Flag(false)), (ATT_START_BIT, .Signed(first_bit)),
+        (ATT_END_BIT, .Signed(last_bit)), (ATT_START_BYTE, .Signed(0)), (ATT_END_BYTE, .Signed(1)), (ATT_SHIFT, .Signed(first_bit)),
+    ], [])
+}
+
+test "a field has to fit in its token" {
+    assert defect_of(with_formula(token(4, 15, true))) == .None
+    assert defect_of(with_formula(token(4, 16, true))) == .Some(.OutOfRange)
+    assert defect_of(with_formula(token(0, 40, false))) == .Some(.OutOfRange)
+
+    let big = craft(with_formula(token(4, 7, true)))?
+    let i = Instruction.new()
+    big.decode([0x12, 0x34], 0, big.default_context(0), mut i)?
+    assert big.operand_bits(mut i) == [[0x00, 0xF0]]
+    let little = craft(with_formula(token(4, 7, false)))?
+    little.decode([0x12, 0x34], 0, little.default_context(0), mut i)?
+    assert little.operand_bits(mut i) == [[0xF0, 0x00]]
+}
+
+test "the engine's own temporaries have to fit in their space" {
+    assert defect_of(Craft { unique_base: 0xFFFF_FEFF, ..with_formula(integer(1)) }) == .None
+    assert defect_of(Craft { unique_base: 0xFFFF_FF00, ..with_formula(integer(1)) }) == .Some(.OutOfRange)
+    assert defect_of(Craft { unique_base: std.u64.MAX, ..with_formula(integer(1)) }) == .Some(.OutOfRange)
+}
+
+test "a symbol has one definition" {
+    let c = with_formula(integer(1))
+    c.bodies.push(c.bodies[1].clone())
+    assert defect_of(c) == .Some(.DefinedTwice)
+}
+
+test "names, offsets and lists have limits" {
+    let named = with_formula(integer(1))
+    named.symbols[1].1 = "n".repeat(LONGEST_NAME)
+    assert defect_of(named) == .None
+    named.symbols[1].1 = "n".repeat(LONGEST_NAME + 1)
+    assert defect_of(named) == .Some(.OutOfRange)
+
+    let far = Craft { ..with_formula(integer(1)) }
+    far.bodies[1] = operand_with(1, OperandAt { offset: LONGEST_INSTRUCTION.to_i64() + 1 }, integer(1))
+    assert defect_of(far) == .Some(.OutOfRange)
+
+    let many = Craft { ..with_formula(integer(1)) }
+    many.bodies[0] = single(0, constructor(2, [uses(1) for _ in 0..MOST_PARTS + 1]))
+    assert defect_of(many) == .Some(.OutOfRange)
+
+    let slot = with_instructions([constructor(1, [template(-1, 0, [directive(CODE_DELAY_SLOT, LONGEST_DELAY_SLOT.to_u64() + 1)])])])
+    assert defect_of(slot) == .Some(.OutOfRange)
+}
+
+/// An instruction whose three operands follow each other.
+priv fn three_operands(length: i64) -> Craft {
+    Craft {
+        symbols: [(REC_TABLE_HEAD, "instruction"), (REC_OPERAND_HEAD, "a"), (REC_OPERAND_HEAD, "b"), (REC_OPERAND_HEAD, "c")]
+        bodies: [
+            single(0, constructor(1, [uses(1), uses(2), uses(3), prints("OP")])),
+            operand_with(1, OperandAt { length }, integer(1)),
+            operand_with(2, OperandAt { index: 1, base: 0, length }, integer(1)),
+            operand_with(3, OperandAt { index: 2, base: 1, length }, integer(1)),
+        ]
+    }
+}
+
+test "an instruction has a longest length" {
+    let p = craft(three_operands(LONGEST_INSTRUCTION.to_i64() / 3))?
+    let i = Instruction.new()
+    p.decode([0], 0, p.default_context(0), mut i)?
+    assert i.length() == LONGEST_INSTRUCTION / 3 * 3
+    assert refusal(craft(three_operands(LONGEST_INSTRUCTION.to_i64() / 2))?, [0]) == .Some(.TooComplex)
+}
+
+test "an operand starts after an earlier one" {
+    let c = three_operands(1)
+    assert defect_of(c) == .None
+    c.bodies[2] = operand_with(2, OperandAt { index: 1, base: 2, length: 1 }, integer(1))
+    assert defect_of(c) == .Some(.BadReference)
+    c.bodies[2] = operand_with(2, OperandAt { index: 1, base: 1, length: 1 }, integer(1))
+    assert defect_of(c) == .Some(.BadReference)
+}
+
+/// An instruction with `operands` parts that each change the context `changes` times to a formula. Every
+/// change refers to the same formula, so the file is small and the work is the product.
+priv fn busy(operands: u64, changes: u64, move formula: Vec<u8>) -> Craft {
+    let inside: Vec<Vec<u8>> = [uses(2) for _ in 0..operands]
+    inside.push(prints("NOP"))
+    let part: Vec<Vec<u8>> = [uses(3)]
+    for _ in 0..changes { part.push(sets(1, operand_value(1, 0))) }
+    Craft {
+        symbols: [
+            (REC_TABLE_HEAD, "instruction"), (REC_TABLE_HEAD, "part"), (REC_OPERAND_HEAD, "sub"), (REC_OPERAND_HEAD, "value"),
+        ]
+        bodies: [
+            single(0, constructor(1, inside)), single(1, constructor(0, part)),
+            operand_for(2, OperandAt { length: 1 }, 1), operand_with(3, OperandAt {}, move formula),
+        ]
+    }
+}
+
+test "the work of a decode is limited as a whole" {
+    let long = integer(1)
+    for _ in 0..40 { long = sum(move long, integer(1)) }
+    assert refusal(craft(busy(4, 4, long.clone()))?, [0]) == .None
+    // Every single number here is allowed, but 1000 operands with 1000 changes of 80 steps are too much.
+    assert refusal(craft(busy(1000, 1000, long.clone()))?, [0]) == .Some(.TooComplex)
+}
+
+test "the instructions around one share its work" {
+    let next2 = record(REC_NEXT2_VALUE, [], [])
+    let code: [u8; 40] = [0; 40]
+    assert refusal(craft(busy(2, 2, next2.clone()))?, code) == .None
+    // Each use decodes the instruction behind this one, which does the same work again.
+    assert refusal(craft(busy(100, 100, next2.clone()))?, code) == .Some(.TooComplex)
+}
+
+/// Constructors inside each other, `levels` deep. Each has the next one as its only operand, and mentions
+/// it `times` times in its text and in its p-code. Only the outer one has text of its own.
+priv fn nested(levels: u64, times: u64) -> Craft {
+    let c = Craft { symbols: [(REC_TABLE_HEAD, "instruction")], bodies: [] }
+    for level in 1..levels {
+        c.symbols.push((REC_OPERAND_HEAD, "sub"))
+        c.symbols.push((REC_TABLE_HEAD, "part"))
+        c.bodies.push(operand_for(2 * level - 1, OperandAt {}, 2 * level))
+    }
+    for level in 0..levels {
+        let inside: Vec<Vec<u8>> = if level == 0 { [prints("OP"), prints(" ")] } else { [] }
+        let builds: Vec<Vec<u8>> = []
+        if level + 1 < levels {
+            inside.push(uses(2 * level + 1))
+            for _ in 0..times {
+                inside.push(shows(0))
+                builds.push(directive(CODE_BUILD, 0))
+            }
+        }
+        inside.push(template(-1, 0, builds))
+        c.bodies.push(single(2 * level, constructor(1, inside)))
+    }
+    c
+}
+
+test "parts that repeat each other run out of steps" {
+    let small = craft(nested(3, 2))?
+    assert describe(small, [0], 0, small.default_context(0)) == "1\tOP \t"
+    // 100 times 100 times 100, and so on, although the file has only 600 of each.
+    let p = craft(nested(7, 100))?
+    assert describe(p, [0], 0, p.default_context(0)) == "1\tOP \tUNIMPLEMENTED -"
+    let i = Instruction.new()
+    p.decode([0], 0, p.default_context(0), mut i)?
+    let targets: Vec<gutted.pcode.Address> = []
+    assert p.flow(mut i, mut targets).kind == .Unclear
+}
+
+/// An instruction that inserts the p-code of its only part `times` times.
+priv fn building(times: u64, move part: Vec<u8>) -> Craft {
+    let builds = template(-1, 0, [directive(CODE_BUILD, 0) for _ in 0..times])
+    Craft {
+        symbols: [(REC_TABLE_HEAD, "instruction"), (REC_TABLE_HEAD, "part"), (REC_OPERAND_HEAD, "sub")]
+        bodies: [
+            single(0, constructor(1, [uses(2), prints("OP"), builds])), single(1, constructor(0, [part])),
+            operand_for(2, OperandAt {}, 1),
+        ]
+    }
+}
+
+test "operations, their inputs and their labels are work" {
+    let bare = action(COPY, varnode(UNIQUE, real(0x10)), [])
+    let wide = action(COPY, varnode(UNIQUE, real(0x10)), [varnode(0, real(1)) for _ in 0u64..1000])
+    for part in [template(-1, 0, [bare.clone() for _ in 0u64..1000]), template(-1, 0, [wide]), template(-1, 1000, [])] {
+        assert pcode_of(craft(building(1, part.clone()))?, [0], 0)? != "UNIMPLEMENTED -"
+        assert pcode_of(craft(building(100, part.clone()))?, [0], 0)? == "UNIMPLEMENTED -"
+    }
+}
+
+/// An instruction that inserts a section of the one behind it. That builds a part `times` times, which
+/// does not have the section, and neither do its 200 parts.
+priv fn searching(times: u64) -> Craft {
+    let insert = action(CODE_CROSS_BUILD.to_i64(), nothing(), [varnode(RAM, real(1)), varnode(0, real(0))])
+    let builds = template(0, 0, [directive(CODE_BUILD, 0) for _ in 0..times])
+    Craft {
+        sections: 1
+        symbols: [
+            (REC_TABLE_HEAD, "instruction"), (REC_TABLE_HEAD, "part"), (REC_TABLE_HEAD, "leaf"),
+            (REC_OPERAND_HEAD, "sub"), (REC_OPERAND_HEAD, "end"),
+        ]
+        bodies: [
+            table(0, [
+                constructor(1, [prints("CALLER"), template(-1, 0, [insert])]), constructor(1, [uses(3), prints("PROVIDER"), builds]),
+            ], [choice(0, .Some(0)), choice(1, .Some(1))])
+            single(1, constructor(0, [uses(4) for _ in 0u64..200])), single(2, constructor(0, []))
+            operand_for(3, OperandAt {}, 1), operand_for(4, OperandAt {}, 2),
+        ]
+    }
+}
+
+test "looking for a section is work" {
+    for (times, kind, code) in [(1u64, FlowKind.Next, ""), (1000, .Unclear, "UNIMPLEMENTED -")] {
+        let p = craft(searching(times))?
+        assert pcode_of(p, [0, 1], 0)? == code
+        let i = Instruction.new()
+        p.decode([0, 1], 0, p.default_context(0), mut i)?
+        let targets: Vec<gutted.pcode.Address> = []
+        assert p.flow(mut i, mut targets).kind == kind
+    }
+}
+
+/// Passes the first bit of the context on to the address that a symbol stands for.
+priv fn commits(symbol: u64) -> Vec<u8> {
+    record(REC_COMMIT, [(ATT_ID, .Unsigned(symbol)), (ATT_NUMBER, .Signed(0)), (ATT_MASK, .Unsigned(0x8000_0000))], [])
+}
+
+test "parts, patterns and commits are work" {
+    let whole = constructor(1, [uses(2) for _ in 0u64..100])
+    let few = constructor(0, [uses(3)])
+    let many = constructor(0, [uses(3) for _ in 0u64..1000])
+    let changing = constructor(0, [commits(4) for _ in 0u64..1000])
+    let others = [choice(0, .Some(9)) for _ in 0u64..1000]
+    others.push(choice(0, .None))
+    let cases: Vec<(Vec<u8>, Vec<Vec<u8>>, Option<Refusal>)> = [
+        (few.clone(), [choice(0, .None)], .None), (many, [choice(0, .None)], .Some(.TooComplex)),
+        (few, others, .Some(.TooComplex)), (changing, [choice(0, .None)], .Some(.TooComplex)),
+    ]
+    for (part, choices, expected) in cases {
+        let p = craft(Craft {
+            symbols: [
+                (REC_TABLE_HEAD, "instruction"), (REC_TABLE_HEAD, "part"), (REC_OPERAND_HEAD, "sub"), (REC_OPERAND_HEAD, "value"),
+                (REC_NEXT_SYMBOL_HEAD, "inst_next"),
+            ]
+            bodies: [
+                single(0, whole.clone()), table(1, [part.clone()], choices), operand_for(2, OperandAt {}, 1),
+                operand_with(3, OperandAt {}, integer(1)), record(REC_NEXT_SYMBOL, [(ATT_ID, .Unsigned(4))], []),
+            ]
+        })?
+        assert refusal(p, [0]) == expected
+    }
+}
+
+test "a look at the next instruction is work, however short that is" {
+    let next2 = record(REC_NEXT2_VALUE, [], [])
+    for (times, answers) in [(10u64, 1u64), (1000, 0)] {
+        let looks: Vec<Vec<u8>> = [uses(1) for _ in 0..times]
+        looks.append_move([prints("OP"), prints(" "), shows(0)])
+        let p = craft(Craft {
+            symbols: [(REC_TABLE_HEAD, "instruction"), (REC_OPERAND_HEAD, "value")]
+            bodies: [
+                table(0, [constructor(1, looks), constructor(1, [])], [choice(0, .Some(0)), choice(1, .Some(1))]),
+                operand_with(1, OperandAt {}, sum(next2.clone(), next2.clone())),
+            ]
+        })?
+        let i = Instruction.new()
+        p.decode([0, 1], 0, p.default_context(0), mut i)?
+        assert p.operands(mut i).len() == answers
+    }
+}
+
+test "text is limited" {
+    // A part prints 200 bytes, and the instruction shows it 1000 times.
+    let shown: Vec<Vec<u8>> = [uses(2), prints("OP"), prints(" ")]
+    for _ in 0u64..1000 { shown.push(shows(0)) }
+    let p = craft(Craft {
+        symbols: [(REC_TABLE_HEAD, "instruction"), (REC_TABLE_HEAD, "part"), (REC_OPERAND_HEAD, "sub")]
+        bodies: [
+            single(0, constructor(1, shown)), single(1, constructor(0, [prints("x".repeat(200))])),
+            operand_for(2, OperandAt { length: 1 }, 1),
+        ]
+    })?
+    let i = Instruction.new()
+    p.decode([0], 0, p.default_context(0), mut i)?
+    let text = std.bytes.Bytes.new()
+    p.write_text(mut i, mut text)
+    assert text.len() > 1000 && text.len() <= MOST_WORK
+
+    // The text between the operands counts too.
+    let apart: Vec<Vec<u8>> = [uses(1) for _ in 0u64..400]
+    apart.push(prints("OP"))
+    apart.push(prints(" "))
+    for at in 0i64..400 {
+        apart.push(shows(at))
+        apart.push(prints("y".repeat(LONGEST_NAME)))
+    }
+    let q = craft(Craft {
+        symbols: [(REC_TABLE_HEAD, "instruction"), (REC_OPERAND_HEAD, "value")]
+        bodies: [single(0, constructor(1, apart)), operand_with(1, OperandAt {}, integer(1))]
+    })?
+    q.decode([0], 0, q.default_context(0), mut i)?
+    text.clear()
+    q.write_text(mut i, mut text)
+    assert text.len() > 1000 && text.len() <= MOST_WORK
+
+    // So do the names of registers, in the mnemonic and after it.
+    let starts: Vec<Vec<Vec<u8>>> = [[], [prints("OP"), prints(" ")]]
+    for before in starts {
+        let named = before.clone()
+        named.push(uses(1))
+        for _ in 0u64..1000 { named.push(shows(0)) }
+        let r = craft(Craft {
+            symbols: [(REC_TABLE_HEAD, "instruction"), (REC_OPERAND_HEAD, "value"), (REC_VARNODE_HEAD, "r".repeat(LONGEST_NAME))]
+            bodies: [
+                single(0, constructor(1, named)), operand_for(1, OperandAt {}, 2),
+                record(REC_VARNODE, [
+                    (ATT_ID, .Unsigned(2)), (ATT_SPACE, .Space(REGISTER)), (ATT_OFFSET, .Unsigned(0)), (ATT_SIZE, .Signed(4)),
+                ], []),
+            ]
+        })?
+        r.decode([0], 0, r.default_context(0), mut i)?
+        text.clear()
+        r.write_text(mut i, mut text)
+        assert text.len() > 1000 && text.len() <= MOST_WORK + LONGEST_NAME
+    }
+}
+
+test "a pattern of negative length never matches" {
+    let first = constructor(1, [prints("FIRST")])
+    let second = constructor(1, [prints("SECOND")])
+    let p = craft(Craft {
+        symbols: [(REC_TABLE_HEAD, "instruction")]
+        bodies: [table(0, [first, second], [choice_with(0, -1, []), choice(1, .None)])]
+    })?
+    assert describe(p, [0], 0, p.default_context(0)) == "1\tSECOND\tUNIMPLEMENTED -"
+}
+
+test "labels belong to the template that defines them" {
+    // The outer template jumps to its label 0 around the inner one, which has a label 0 of its own.
+    let jump = action(BRANCH, nothing(), [label(0)])
+    let outer = template(-1, 1, [jump.clone(), directive(CODE_BUILD, 0), directive(CODE_LABEL, 0), copies(1)])
+    let inner = template(-1, 1, [copies(2), directive(CODE_LABEL, 0), copies(3), jump.clone()])
+    let p = craft(Craft {
+        symbols: [(REC_TABLE_HEAD, "instruction"), (REC_TABLE_HEAD, "part"), (REC_OPERAND_HEAD, "sub")]
+        bodies: [
+            single(0, constructor(1, [uses(2), prints("OP"), outer])), single(1, constructor(0, [inner])),
+            operand_for(2, OperandAt { length: 1 }, 1),
+        ]
+    })?
+    assert pcode_of(p, [0], 0)? == "BRANCH - const:4:4; COPY unique:10:4 register:2:4; COPY unique:10:4 register:3:4; BRANCH - const:ffffffff:4; COPY unique:10:4 register:1:4"
+}
+
+test "temporaries of a delay slot are apart from those of the jump" {
+    let jump = constructor(1, [prints("JUMP"), template(-1, 0, [copies(1), directive(CODE_DELAY_SLOT, 1), copies(2)])])
+    let plain = constructor(1, [prints("OP"), template(-1, 0, [copies(3)])])
+    let p = craft(Craft { unique_mask: 0xFF, ..with_instructions([jump, plain]) })?
+    assert pcode_of(p, [0, 1], 0x1020)? == "COPY unique:2010:4 register:1:4; COPY unique:2110:4 register:3:4; COPY unique:2010:4 register:2:4"
+}
+
+test "a delay slot can be missing or invalid" {
+    let jump = constructor(1, [prints("JUMP"), template(-1, 0, [directive(CODE_DELAY_SLOT, 1)])])
+    let long = constructor(2, [prints("LONG"), template(-1, 0, [copies(3)])])
+    let p = craft(with_instructions([jump, long]))?
+    assert slot_of(p, [0, 1, 0])? == (.Bytes(2), .Some(3))
+    assert slot_of(p, [0])? == (.Missing, .None)
+    // The second byte of the slot is not there.
+    assert slot_of(p, [0, 1])? == (.Missing, .None)
+    // A jump cannot be in the slot of another one.
+    assert slot_of(p, [0, 0, 1, 0])? == (.Invalid, .Some(1))
+    assert slot_of(p, [1, 0])? == (.None, .Some(2))
+}
+
+test "a delay slot is missing while its first bytes leave a choice" {
+    let jump = constructor(1, [prints("JUMP"), template(-1, 0, [directive(CODE_DELAY_SLOT, 1)])])
+    let pair = constructor(2, [prints("PAIR"), template(-1, 0, [copies(3)])])
+    let both = record(REC_MASK_WORD, [(ATT_MASK, .Unsigned(0xFFFF_0000)), (ATT_VALUE, .Unsigned(0x0105_0000))], [])
+    let p = craft(Craft {
+        symbols: [(REC_TABLE_HEAD, "instruction")]
+        bodies: [table(0, [jump, pair], [choice(0, .Some(0)), choice_with(1, 2, [both])])]
+    })?
+    assert slot_of(p, [0, 1, 5])? == (.Bytes(2), .Some(3))
+    assert slot_of(p, [0, 1, 6])? == (.Invalid, .Some(1))
+    assert slot_of(p, [0, 1])? == (.Missing, .None)
+}
+
+priv fn slot_of(p: Processor, bytes: [u8]) -> (DelaySlot, Option<u64>) fails { Refusal } {
+    let i = Instruction.new()
+    p.decode(bytes, 0, p.default_context(0), mut i)?
+    let targets: Vec<gutted.pcode.Address> = []
+    let flow = p.flow(mut i, mut targets)
+    (flow.delay_slot, flow.next)
+}
+
+/// A template that inserts section 0 of the instruction at `address`.
+priv fn cross_build(section: i64, address: u64) -> Vec<u8> {
+    template(section, 0, [copies(1), action(CODE_CROSS_BUILD.to_i64(), nothing(), [varnode(RAM, real(address)), varnode(0, real(0))])])
+}
+
+test "a cross-build inserts a section of another instruction" {
+    let caller = constructor(1, [prints("CALLER"), cross_build(-1, 1)])
+    let provider = constructor(1, [prints("PROVIDER"), template(0, 0, [copies(7)])])
+    let nested = constructor(1, [prints("NESTED"), cross_build(0, 2)])
+    let p = craft(Craft { sections: 1, ..with_instructions([caller, provider, nested]) })?
+    assert pcode_of(p, [0, 1], 0)? == "COPY unique:10:4 register:1:4; COPY unique:10:4 register:7:4"
+    // A section cannot insert another one, even if that is there. And the bytes have to be there.
+    assert pcode_of(p, [0, 2, 1], 0)? == "UNIMPLEMENTED -"
+    assert pcode_of(p, [0], 0)? == "UNIMPLEMENTED -"
+}
+
+test "an instruction can skip the next one, whatever its length" {
+    let skip = constructor(1, [
+        prints("SKIP"), template(-1, 0, [action(BRANCH_IF, nothing(), [varnode(RAM, record(REC_NEXT2_PART, [], [])), varnode(REGISTER, real(0))])]),
+    ])
+    let p = craft(with_instructions([skip, constructor(3, [prints("LONG")]), constructor(1, [prints("SHORT")])]))?
+    let i = Instruction.new()
+    let targets: Vec<gutted.pcode.Address> = []
+    p.decode([0, 1, 0, 0, 2], 0x100, p.default_context(0), mut i)?
+    assert p.flow(mut i, mut targets) == Flow { kind: .ConditionalJump, next: .Some(0x101), delay_slot: .None }
+    assert [t.offset for t in targets] == [0x104]
+    assert pcode_of(p, [0, 1, 0, 0], 0x100)? == "CBRANCH - ram:104:4 register:0:4"
+    assert pcode_of(p, [0, 2, 0, 0], 0x100)? == "CBRANCH - ram:102:4 register:0:4"
+}
+
+test "the address after the next instruction can be an operand" {
+    let show = constructor(1, [uses(2), prints("SKIP"), prints(" "), shows(0)])
+    let long = constructor(3, [prints("LONG")])
+    let p = craft(Craft {
+        symbols: [(REC_TABLE_HEAD, "instruction"), (REC_NEXT2_SYMBOL_HEAD, "inst_next2"), (REC_OPERAND_HEAD, "target")]
+        bodies: [
+            table(0, [show, long], [choice(0, .Some(0)), choice(1, .None)]),
+            record(REC_NEXT2_SYMBOL, [(ATT_ID, .Unsigned(1))], []), operand_for(2, OperandAt {}, 1),
+        ]
+    })?
+    assert describe(p, [0, 1, 0, 0], 0x100, p.default_context(0)) == "1\tSKIP 0x00000104\tUNIMPLEMENTED -"
+}
+
+test "a neighbor does not look at its own neighbors" {
+    let p = craft(with_instructions([constructor(1, [prints("OP")])]))?
+    let i = Instruction.new()
+    p.decode([0, 0, 0, 0], 0x100, p.default_context(0), mut i)?
+    let work = MOST_WORK
+    assert after_next(p.d, i, mut work) == 0x102
+    let next = decode_near(p.d, i, 0x101, i.before, mut work)?
+    assert after_next(p.d, next, mut work) == 0
+}
+
+priv fn context_field(first_bit: i64, last_bit: i64) -> Vec<u8> {
+    record(REC_CONTEXT_FIELD, [
+        (ATT_SIGN_BIT, .Flag(false)), (ATT_START_BIT, .Signed(first_bit)), (ATT_END_BIT, .Signed(last_bit)),
+        (ATT_START_BYTE, .Signed(0)), (ATT_END_BYTE, .Signed(0)), (ATT_SHIFT, .Signed(7 - last_bit)),
+    ], [])
+}
+
+priv fn context_variable(id: u64, first_bit: i64, last_bit: i64, follows_flow: bool) -> Vec<u8> {
+    record(REC_CONTEXT, [(ATT_ID, .Unsigned(id)), (ATT_FLOW, .Flag(follows_flow))], [context_field(first_bit, last_bit)])
+}
+
+test "a commit of several variables gives a change for each kind" {
+    let commit = record(REC_COMMIT, [(ATT_ID, .Unsigned(4)), (ATT_NUMBER, .Signed(0)), (ATT_MASK, .Unsigned(0xC000_0000))], [])
+    let p = craft(Craft {
+        symbols: [
+            (REC_TABLE_HEAD, "instruction"), (REC_CONTEXT_HEAD, "stays"), (REC_CONTEXT_HEAD, "passes"),
+            (REC_CONTEXT_HEAD, "alias"), (REC_NEXT_SYMBOL_HEAD, "inst_next"),
+        ]
+        bodies: [
+            single(0, constructor(1, [prints("SET"), sets(0xC000_0000, integer(0xC000_0000)), commit])),
+            context_variable(1, 0, 0, true), context_variable(2, 1, 1, false),
+            // Another name for the first bit cannot change that it follows the flow.
+            context_variable(3, 0, 0, false), record(REC_NEXT_SYMBOL, [(ATT_ID, .Unsigned(4))], []),
+        ]
+    })?
+    assert [v.follows_flow for v in p.context_variables()] == [true, false, true]
+    let context = p.default_context(0x100)
+    let i = Instruction.new()
+    p.decode([0], 0x100, context, mut i)?
+    assert [(c.address, c.follows_flow) for c in i.changes()] == [(0x101, true), (0x101, false)]
+
+    p.follow_flow(mut context, 0x101)
+    for change in i.changes() { context.apply(change) }
+    assert [context.get(v) for v in p.context_variables()] == [1, 1, 1]
+    p.follow_flow(mut context, 0x102)
+    assert [context.get(v) for v in p.context_variables()] == [1, 0, 1]
+}
+
+test "asking for bits that take too much work leaves the instruction alone" {
+    let inside: Vec<Vec<u8>> = [uses(1), prints("OP"), prints(" ")]
+    for _ in 0..100 { inside.push(shows(0)) }
+    for _ in 0..1000 { inside.push(sets(0xC000_0000, integer(0x4000_0000))) }
+    inside.push(sets(0xC000_0000, integer(0x8000_0000)))
+    let p = craft(Craft {
+        symbols: [(REC_TABLE_HEAD, "instruction"), (REC_OPERAND_HEAD, "value")]
+        bodies: [single(0, constructor(1, inside)), operand_with(1, OperandAt {}, context_field(0, 1))]
+    })?
+    let i = Instruction.new()
+    p.decode([0], 0, p.default_context(0), mut i)?
+    let before = p.operands(mut i)
+    assert before[0].value is .Some(value) && value.offset == 2
+    p.decode([0], 0, p.default_context(0), mut i)?
+    let _ = p.operand_bits(mut i)
+    assert p.operands(mut i) == before
+}
+
+test "finding the bits of operands is work" {
+    // The first operand is a field, and each of the others is twice the one before it.
+    let doubled: Vec<Vec<u8>> = [operand_with(1, OperandAt { length: 2 }, token(4, 7, true))]
+    for at in 1i64..=20 {
+        doubled.push(operand_with(at.to_u64() + 1, OperandAt { index: at }, sum(operand_value(0, at - 1), operand_value(0, at - 1))))
+    }
+    // The last one takes 2^20 steps, which leaves none for the operand that is shown after it.
+    for (last, bits) in [(3i64, 0xF0u8), (20, 0x00)] {
+        let inside: Vec<Vec<u8>> = [uses(at) for at in 1u64..=21]
+        inside.append_move([prints("OP"), prints(" "), shows(last), shows(0)])
+        let c = Craft { symbols: [(REC_OPERAND_HEAD, "value") for _ in 0u64..22], bodies: [single(0, constructor(2, inside))] }
+        c.symbols[0] = (REC_TABLE_HEAD, "instruction")
+        for one in doubled { c.bodies.push(one.clone()) }
+        let p = craft(c)?
+        let i = Instruction.new()
+        p.decode([0x12, 0x34], 0, p.default_context(0), mut i)?
+        assert p.operand_bits(mut i) == [[0x00, 0xF0], [0x00, bits]]
+    }
+}
+
+test "finding the bits that select an operand is work" {
+    // An operand costs a look at every part of the instruction with its changes, and at the patterns of its own part.
+    for (parts, patterns, changes, times, last) in [
+        (1u64, 100u64, 0u64, 2u64, 0xFFu8), (1, 100, 0, 1000, 0x00), (100, 1, 0, 1000, 0x00), (1, 1, 100, 1000, 0x00),
+    ] {
+        let choices = [choice(0, .Some(9)) for _ in 1..patterns]
+        choices.push(choice(0, .Some(0)))
+        let inside: Vec<Vec<u8>> = [uses(1) for _ in 0..parts]
+        inside.append_move([prints("OP"), prints(" ")])
+        for _ in 0..times { inside.push(shows(0)) }
+        for _ in 0..changes { inside.push(commits(3)) }
+        let p = craft(Craft {
+            symbols: [
+                (REC_TABLE_HEAD, "instruction"), (REC_OPERAND_HEAD, "sub"), (REC_TABLE_HEAD, "part"), (REC_NEXT_SYMBOL_HEAD, "inst_next"),
+            ]
+            bodies: [
+                single(0, constructor(1, inside)), operand_for(1, OperandAt {}, 2), table(2, [constructor(0, [])], choices),
+                record(REC_NEXT_SYMBOL, [(ATT_ID, .Unsigned(3))], []),
+            ]
+        })?
+        let i = Instruction.new()
+        p.decode([0], 0, p.default_context(0), mut i)?
+        assert p.operand_bits(mut i)[times - 1] == [last]
+    }
+}
+
+test "a passing bit gets its default from any variable that has it" {
+    let p = craft(Craft {
+        symbols: [(REC_TABLE_HEAD, "instruction"), (REC_CONTEXT_HEAD, "both"), (REC_CONTEXT_HEAD, "passes")]
+        bodies: [
+            single(0, constructor(1, [prints("OP")])), context_variable(1, 0, 1, true), context_variable(2, 1, 1, false),
+        ]
+    })?
+    let both = p.context_variables()[0].clone()
+    p.defaults.push(DefaultValue { variable: both.clone(), value: 3, first: 0x100, last: 0x1FF })
+    let context = p.default_context(0)
+    p.follow_flow(mut context, 0x100)
+    assert context.get(both) == 1
+    context.set(both, 3)
+    p.follow_flow(mut context, 0x200)
+    assert context.get(both) == 2
+}
+
+test "a computed address of a commit counts words" {
+    let c = Craft {
+        symbols: [(REC_TABLE_HEAD, "instruction"), (REC_OPERAND_HEAD, "target")]
+        bodies: [
+            single(0, constructor(1, [uses(1), prints("SET"), sets(0x8000_0000, integer(0x8000_0000)), commits(1)])),
+            operand_with(1, OperandAt {}, integer(0x80)),
+        ]
+    }
+    for size in [1i64, 2] {
+        c.word_size = size
+        let p = craft(c)?
+        let i = Instruction.new()
+        p.decode([0], 0, p.default_context(0), mut i)?
+        assert [change.address for change in i.changes()] == [0x80 * size.to_u64()]
+    }
+}
+
+test "arithmetic in formulas wraps and keeps signs" {
+    let low = std.i64.MIN
+    assert (try combine(.Add, std.i64.MAX, 1)) == .Ok(low)
+    assert (try combine(.Subtract, low, 1)) == .Ok(std.i64.MAX)
+    assert (try combine(.Multiply, low, -1)) == .Ok(low)
+    assert (try combine(.Divide, -7, 2)) == .Ok(-3)
+    assert (try combine(.Divide, low, -1)) == .Ok(low)
+    assert (try combine(.Divide, 7, 0)) == .Err(.Unknown)
+    assert (try combine(.ShiftLeft, 1, 65)) == .Ok(2)
+    assert (try combine(.ShiftRight, -8, 1)) == .Ok(-4)
+    assert (try combine(.ShiftRight, -8, 65)) == .Ok(-4)
+    assert (try combine(.And, 12, 10)) == .Ok(8)
+    assert (try combine(.Or, 12, 10)) == .Ok(14)
+    assert (try combine(.Xor, 12, 10)) == .Ok(6)
+}
