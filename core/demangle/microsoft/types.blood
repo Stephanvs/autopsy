@@ -103,29 +103,22 @@ priv fn microsoft_pointer_words(mut p: Microsoft) -> PointerWords fails { Refuse
     words
 }
 
-/// Adds qualifiers to a type, unless there are none. A pointer that is `const` or `volatile` has a
-/// place for that itself, and its code can say the same.
+/// A type with the qualifiers that the place in front of it gives. For a pointer they replace the
+/// `const` and `volatile` of its own code, which says the same again or nothing.
 priv fn microsoft_qualify(mut p: Microsoft, to: NodeId, qualifiers: Qualifiers) -> NodeId fails { Refused } {
-    let rest = qualifiers
-    let target = to
-    if qualifiers.constant || qualifiers.volatile {
-        let merged: Option<Node> = match p.s.tree.at(to) {
-            .Pointer { to: inner, sort, qualifiers: own } => .Some(.Pointer { to: inner, sort, qualifiers: either(own, qualifiers) }),
-            .MemberPointer { class, to: inner, qualifiers: own } => .Some(.MemberPointer { class, to: inner, qualifiers: either(own, qualifiers) }),
-            _ => .None,
-        }
-        if merged is .Some(node) {
-            target = p.s.add(node)?
-            rest.constant = false
-            rest.volatile = false
-        }
+    let rest = Qualifiers { constant: false, volatile: false, ..qualifiers }
+    let target = match p.s.tree.at(to) {
+        .Pointer { to: inner, sort, qualifiers: own } => {
+            let placed = Qualifiers { constant: qualifiers.constant, volatile: qualifiers.volatile, ..own }
+            if placed == own { to } else { p.s.add(.Pointer { to: inner, sort, qualifiers: placed })? }
+        },
+        .MemberPointer { class, to: inner, qualifiers: own } => {
+            let placed = Qualifiers { constant: qualifiers.constant, volatile: qualifiers.volatile, ..own }
+            if placed == own { to } else { p.s.add(.MemberPointer { class, to: inner, qualifiers: placed })? }
+        },
+        _ => return if qualifiers == UNQUALIFIED { to } else { p.s.add(.Qualified { to, qualifiers })? },
     }
     if rest == UNQUALIFIED { target } else { p.s.add(.Qualified { to: target, qualifiers: rest })? }
-}
-
-/// The qualifiers of a pointer, made `const` or `volatile` as `more` asks.
-priv fn either(own: Qualifiers, more: Qualifiers) -> Qualifiers {
-    Qualifiers { constant: own.constant || more.constant, volatile: own.volatile || more.volatile, ..own }
 }
 
 priv fn microsoft_type(mut p: Microsoft) -> NodeId fails { Refused } {
@@ -147,7 +140,7 @@ priv fn microsoft_type_inside(mut p: Microsoft) -> NodeId fails { Refused } {
         'U' => microsoft_tagged(mut p, .Struct)?,
         'V' => microsoft_tagged(mut p, .Class)?,
         'W' => microsoft_enumeration(mut p)?,
-        'Y' => microsoft_array(mut p)?,
+        'Y' => microsoft_tagged(mut p, .Cointerface)?,
         'A' => microsoft_pointer(mut p, .Reference, UNQUALIFIED)?,
         'B' => microsoft_pointer(mut p, .Reference, Qualifiers { volatile: true })?,
         'P' => microsoft_pointer(mut p, .Pointer, UNQUALIFIED)?,
@@ -158,6 +151,8 @@ priv fn microsoft_type_inside(mut p: Microsoft) -> NodeId fails { Refused } {
             p.s.expect('$')?
             microsoft_extended(mut p)?
         },
+        // A type that Clang makes up, such as `<auto>` for the result of a lambda.
+        '?' if p.s.peek() == '<' => microsoft_type_name(mut p)?,
         _ => fail Refused {},
     }
 }
@@ -166,7 +161,7 @@ priv fn microsoft_type_inside(mut p: Microsoft) -> NodeId fails { Refused } {
 priv fn microsoft_extended(mut p: Microsoft) -> NodeId fails { Refused } {
     match p.s.next()? {
         'A' => microsoft_lone_function(mut p)?,
-        'B' => microsoft_type(mut p)?,
+        'B' => if p.s.eat('Y') { microsoft_array(mut p)? } else { microsoft_type(mut p)? },
         'C' => {
             let (qualifiers, _) = microsoft_qualifiers(mut p)?
             let to = microsoft_type(mut p)?
@@ -220,7 +215,7 @@ priv fn microsoft_array(mut p: Microsoft) -> NodeId fails { Refused } {
         sizes.push(size)
     }
     let member = microsoft_type(mut p)?
-    let of = microsoft_plain(mut p, member)?
+    let of = microsoft_qualify(mut p, member, UNQUALIFIED)?
     while (try sizes.pop()).ok() is .Some(size) { of = p.s.add(.Array { of, size: .Some(size) })? }
     of
 }
@@ -247,7 +242,7 @@ priv fn microsoft_pointer(mut p: Microsoft, sort: PointerSort, own: Qualifiers) 
         let to = microsoft_qualify(mut p, inner, target)?
         return p.s.add(.MemberPointer { class, to, qualifiers })?
     }
-    let inner = microsoft_type(mut p)?
+    let inner = if p.s.eat('Y') { microsoft_array(mut p)? } else { microsoft_type(mut p)? }
     let to = microsoft_qualify(mut p, inner, target)?
     match words.managed {
         .No => p.s.add(.Pointer { to, sort, qualifiers })?,
@@ -327,37 +322,32 @@ priv fn microsoft_convention(code: u8) -> Option<Convention> fails { Refused } {
 
 /// Reads a function type: the calling convention, the result, the parameters and whether it throws.
 priv fn microsoft_function(mut p: Microsoft, of_member: bool) -> NodeId fails { Refused } {
-    let signature = microsoft_signature(mut p, of_member)?
-    if signature.result is .Some(result) { signature.result = .Some(microsoft_plain(mut p, result)?) }
+    let signature = microsoft_signature(mut p, of_member, false)?
     p.s.add(.Function(signature))?
 }
 
-priv fn microsoft_signature(mut p: Microsoft, of_member: bool) -> Signature fails { Refused } {
+priv fn microsoft_signature(mut p: Microsoft, of_member: bool, of_conversion: bool) -> Signature fails { Refused } {
     let signature = Signature {}
     if of_member { microsoft_object(mut p, mut signature)? }
     let code = p.s.next()?
     signature.convention = microsoft_convention(code)?
     // Constructors and destructors have no result.
-    if !p.s.eat('@') { signature.result = .Some(microsoft_result(mut p)?) }
+    if !p.s.eat('@') { signature.result = .Some(microsoft_result(mut p, of_conversion)?) }
     signature.parameters = microsoft_parameters(mut p)?
     if p.s.eat_all(b"_E") { signature.exceptions = .None } else { p.s.expect('Z')? }
     signature
 }
 
-/// The type of a result, a variable or the members of an array. A `const` or `volatile` that a
-/// pointer has there says nothing: a variable has its own, and arrays look like constant pointers.
-priv fn microsoft_plain(mut p: Microsoft, of: NodeId) -> NodeId fails { Refused } {
-    if p.s.tree.at(of) is .Pointer { to, sort, qualifiers } && (qualifiers.constant || qualifiers.volatile) {
-        return p.s.add(.Pointer { to, sort, qualifiers: Qualifiers { constant: false, volatile: false, ..qualifiers } })?
+/// Reads the type of a result or of a type descriptor, which can have qualifiers of its own. Without
+/// them, a pointer that says that it is constant is not, except as the type of a conversion.
+priv fn microsoft_result(mut p: Microsoft, of_conversion: bool) -> NodeId fails { Refused } {
+    if !p.s.eat('?') {
+        let of = microsoft_type(mut p)?
+        return if of_conversion { of } else { microsoft_qualify(mut p, of, UNQUALIFIED)? }
     }
-    of
-}
-
-/// Reads the type of a result or of a type descriptor, which can have qualifiers of its own.
-priv fn microsoft_result(mut p: Microsoft) -> NodeId fails { Refused } {
-    if !p.s.eat('?') { return microsoft_type(mut p)? }
     let words = microsoft_pointer_words(mut p)?
-    let (qualifiers, _) = microsoft_qualifiers(mut p)?
+    let (qualifiers, of_member) = microsoft_qualifiers(mut p)?
+    if of_member { fail Refused {} }
     let of = microsoft_type(mut p)?
     microsoft_qualify(mut p, of, Qualifiers { unaligned: words.unaligned, ..qualifiers })?
 }
@@ -384,65 +374,7 @@ priv fn microsoft_parameters(mut p: Microsoft) -> List fails { Refused } {
         if p.s.at - from > 1 && p.types.len() < MOST_REPEATED { p.types.push(of) }
         p.s.push(of)
     }
+    // A function without parameters has an `X`.
+    if p.s.members(mark) == 0 { fail Refused {} }
     p.s.finish(mark)?
-}
-
-/// Reads template arguments up to an `@`.
-priv fn microsoft_arguments(mut p: Microsoft) -> List fails { Refused } {
-    let mark = p.s.start()
-    while !p.s.eat('@') {
-        // An empty pack, or the place between two packs.
-        if p.s.eat_all(b"$$V") || p.s.eat_all(b"$$Z") || p.s.eat_all(b"$$$V") || p.s.eat_all(b"$S") { continue }
-        let argument = microsoft_argument(mut p)?
-        p.s.push(argument)
-    }
-    p.s.finish(mark)?
-}
-
-priv fn microsoft_argument(mut p: Microsoft) -> NodeId fails { Refused } {
-    if p.s.peek() != '$' || p.s.peek_at(1) == '$' { return microsoft_type(mut p)? }
-    p.s.at += 1
-    if p.s.eat('M') {
-        // The type of a parameter that the template declares as `auto`.
-        let _ = microsoft_type(mut p)?
-        let _ = p.s.eat('$')
-    }
-    microsoft_value(mut p)?
-}
-
-/// Reads a template argument that is no type.
-priv fn microsoft_value(mut p: Microsoft) -> NodeId fails { Refused } {
-    match p.s.next()? {
-        '0' => microsoft_integer(mut p)?,
-        '1' => {
-            let object = microsoft_symbol(mut p)?
-            p.s.add(.AddressOf { object, reference: false })?
-        },
-        'E' => microsoft_symbol(mut p)?,
-        'F' => {
-            let numbers = microsoft_integers(mut p, 2)?
-            p.s.add(.Parts(numbers))?
-        },
-        'G' => {
-            let numbers = microsoft_integers(mut p, 3)?
-            p.s.add(.Parts(numbers))?
-        },
-        'H' => microsoft_member_value(mut p, 1)?,
-        'I' => microsoft_member_value(mut p, 2)?,
-        'J' => microsoft_member_value(mut p, 3)?,
-        _ => fail Refused {},
-    }
-}
-
-/// Reads a pointer to a member function of a class with several bases.
-priv fn microsoft_member_value(mut p: Microsoft, count: u64) -> NodeId fails { Refused } {
-    let mark = p.s.start()
-    let function = microsoft_symbol(mut p)?
-    p.s.push(function)
-    for _ in 0..count {
-        let number = microsoft_integer(mut p)?
-        p.s.push(number)
-    }
-    let parts = p.s.finish(mark)?
-    p.s.add(.Parts(parts))?
 }
