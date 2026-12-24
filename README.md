@@ -12,7 +12,7 @@ The goal is to do everything that Ghidra and IDA Pro do. That means loading any 
 You need [Blood](https://github.com/anomalyco/blood#get-started) 0.0.22, which needs Clang 16 or newer.
 
 ```sh
-git clone https://github.com/Stephanvs/autopsy gutted
+git clone https://github.com/Stephanvs/gutted
 cd gutted
 blood build gutted.cli.main -o gut
 ./gut identify samples/bin/linux-x86_64/crackme-O2 samples/bin/windows-x86_64/crackme-O2.exe
