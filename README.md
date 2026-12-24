@@ -26,7 +26,7 @@ The [sample programs](samples/README.md) are small, and their source is next to 
 
 ## The plan
 
-We listed what the toolkit has to do before we started on the engine. The [feature index](docs/README.md) names 3,947 distinct features of Ghidra 12.2 and IDA Pro 9.5 in 19 areas. Every row cites the plugin, the menu action or the page of documentation that it comes from, and [a program](tools/index.blood) checks that nothing in the inventory is unaccounted for.
+We listed what the toolkit has to do before we started on the engine. The [feature index](docs/README.md) names almost 4,000 distinct features of Ghidra 12.2 and IDA Pro 9.5 in 19 areas. Every row cites the plugin, the menu action or the page of documentation that it comes from, and [a program](tools/index.blood) checks that nothing in the inventory is unaccounted for.
 
 | To do this | Areas |
 |---|---|
@@ -79,7 +79,7 @@ When a feature works and a test proves it, change its `status` in `docs/<area>/f
 
 ## Names
 
-This project has no connection to [Autopsy](https://www.autopsy.com), the digital forensics platform. Ghidra is a project of the National Security Agency, and IDA Pro is a product of Hex-Rays. Neither has anything to do with this project.
+This project has no connection to [Autopsy](https://www.autopsy.com), the digital forensics platform. Ghidra is a project of the National Security Agency, and IDA Pro is a product of Hex-Rays. Neither is connected to this project.
 
 ## License
 
