@@ -1,0 +1,363 @@
+namespace gutted.emulate
+
+/// The binary floating point formats that processors use.
+@derive(Copy, Eq, Show)
+priv enum FloatFormat { Half, Single, Double, Extended, Quad }
+
+/// How a format divides its bits. `fraction_bits` leaves out the leading one, also where the format stores it.
+@derive(Copy)
+priv struct FloatLayout { exponent_bits: u32, fraction_bits: u32, stores_leading_one: bool }
+
+priv fn float_format(size: u32) -> Option<FloatFormat> {
+    match size {
+        2 => .Some(.Half),
+        4 => .Some(.Single),
+        8 => .Some(.Double),
+        10 => .Some(.Extended),
+        16 => .Some(.Quad),
+        _ => .None,
+    }
+}
+
+priv fn layout_of(format: FloatFormat) -> FloatLayout {
+    match format {
+        .Half => FloatLayout { exponent_bits: 5, fraction_bits: 10, stores_leading_one: false },
+        .Single => FloatLayout { exponent_bits: 8, fraction_bits: 23, stores_leading_one: false },
+        .Double => FloatLayout { exponent_bits: 11, fraction_bits: 52, stores_leading_one: false },
+        .Extended => FloatLayout { exponent_bits: 15, fraction_bits: 63, stores_leading_one: true },
+        .Quad => FloatLayout { exponent_bits: 15, fraction_bits: 112, stores_leading_one: false },
+    }
+}
+
+/// A number with 128 bits.
+@derive(Copy, Eq, Show)
+priv struct Pair { high: u64, low: u64 }
+
+priv const ZERO_PAIR: Pair = Pair { high: 0, low: 0 }
+priv const TOP_BIT: u64 = 0x8000_0000_0000_0000
+
+@derive(Copy, Eq, Show)
+priv enum Real {
+    /// The sign that the result of an operation on this value gets.
+    Nan { negative: bool }
+    Infinite { negative: bool }
+    Zero { negative: bool }
+    /// `significand / 2^127 * 2^exponent`, where the highest bit of the significand is set. The lowest
+    /// bit is also set when bits below it were lost, which is enough to round correctly.
+    Finite { negative: bool, exponent: i32, significand: Pair }
+}
+
+priv fn Pair.is_zero(a: Pair) -> bool { a.high | a.low == 0 }
+
+priv fn Pair.less(a: Pair, b: Pair) -> bool { a.high < b.high || (a.high == b.high && a.low < b.low) }
+
+@overflow(wrap)
+priv fn Pair.minus(a: Pair, b: Pair) -> Pair {
+    let borrow: u64 = if a.low < b.low { 1 } else { 0 }
+    Pair { high: a.high - b.high - borrow, low: a.low - b.low }
+}
+
+/// The sum, and whether it needs a bit more.
+@overflow(wrap)
+priv fn Pair.plus(a: Pair, b: Pair) -> (Pair, bool) {
+    let low = a.low + b.low
+    let carry: u64 = if low < a.low { 1 } else { 0 }
+    let high = a.high + b.high + carry
+    (Pair { high, low }, high < a.high || (high == a.high && carry == 1 && b.high == std.u64.MAX))
+}
+
+priv fn Pair.leading_zeros(a: Pair) -> u32 {
+    if a.high != 0 { a.high.leading_zeros().to_u32() } else { 64 + a.low.leading_zeros().to_u32() }
+}
+
+priv fn Pair.shifted_left(a: Pair, count: u32) -> Pair {
+    if count == 0 { return a }
+    if count >= 128 { return ZERO_PAIR }
+    if count >= 64 { return Pair { high: a.low << (count - 64), low: 0 } }
+    Pair { high: a.high << count | a.low >> (64 - count), low: a.low << count }
+}
+
+priv fn Pair.shifted_right(a: Pair, count: u32) -> Pair {
+    if count == 0 { return a }
+    if count >= 128 { return ZERO_PAIR }
+    if count >= 64 { return Pair { high: 0, low: a.high >> (count - 64) } }
+    Pair { high: a.high >> count, low: a.low >> count | a.high << (64 - count) }
+}
+
+/// Shifts right and keeps a trace of the lost bits in the lowest one.
+priv fn Pair.shifted_right_sticky(a: Pair, count: u32) -> Pair {
+    let out = a.shifted_right(count)
+    let lost = if count >= 128 { !a.is_zero() } else { out.shifted_left(count) != a }
+    if lost { Pair { high: out.high, low: out.low | 1 } } else { out }
+}
+
+/// A finite number from any significand.
+priv fn normalize(negative: bool, exponent: i32, significand: Pair) -> Real {
+    if significand.is_zero() { return .Zero(negative) }
+    let shift = significand.leading_zeros()
+    .Finite { negative, exponent: exponent - shift.to_i32(), significand: significand.shifted_left(shift) }
+}
+
+/// Reads an encoding. An 80-bit number that lacks its leading one counts by its value, although
+/// processors since the 80387 refuse it.
+priv fn decode_float(format: FloatFormat, bits: Pair) -> Real {
+    let layout = layout_of(format)
+    let stored = layout.fraction_bits + if layout.stores_leading_one { 1 } else { 0 }
+    let highest = (1u32 << layout.exponent_bits) - 1
+    let head = bits.shifted_right(stored)
+    let exponent = head.low.to_u32() & highest
+    let negative = head.low >> layout.exponent_bits & 1 == 1
+    let mantissa = bits.shifted_left(128 - stored).shifted_right(128 - stored)
+    let fraction = bits.shifted_left(128 - layout.fraction_bits)
+    if exponent == highest {
+        if fraction.is_zero() { return .Infinite(negative) }
+        // Ghidra passes the sign of a NaN on for doubles only.
+        return .Nan(negative && format is .Double)
+    }
+    let bias = (highest / 2).to_i32()
+    let first = 127 - layout.fraction_bits.to_i32()
+    if exponent == 0 { return normalize(negative, first + 1 - bias, mantissa) }
+    if layout.stores_leading_one { return normalize(negative, first + exponent.to_i32() - bias, mantissa) }
+    let one = Pair { high: 0, low: 1 }.shifted_left(layout.fraction_bits)
+    normalize(negative, first + exponent.to_i32() - bias, Pair { high: mantissa.high | one.high, low: mantissa.low | one.low })
+}
+
+/// Puts a sign, an exponent and a fraction together. `mantissa` includes the leading one if the format stores it.
+priv fn assemble(layout: FloatLayout, negative: bool, exponent: u32, mantissa: Pair) -> Pair {
+    let stored = layout.fraction_bits + if layout.stores_leading_one { 1 } else { 0 }
+    let sign: u64 = if negative { 1 } else { 0 }
+    let head = Pair { high: 0, low: sign << layout.exponent_bits | exponent.to_u64() }.shifted_left(stored)
+    Pair { high: head.high | mantissa.high, low: head.low | mantissa.low }
+}
+
+/// Rounds to the nearest number of the format, and to the even one of two that are equally near.
+priv fn encode_float(format: FloatFormat, value: Real) -> Pair {
+    let layout = layout_of(format)
+    let highest = (1u32 << layout.exponent_bits) - 1
+    let leading_one = if layout.stores_leading_one { Pair { high: 0, low: TOP_BIT } } else { ZERO_PAIR }
+    match value {
+        .Nan { negative } => {
+            let quiet = Pair { high: 0, low: 1 }.shifted_left(layout.fraction_bits - 1)
+            let mantissa = Pair { high: quiet.high, low: quiet.low | leading_one.low }
+            assemble(layout, negative && layout.fraction_bits <= 52, highest, mantissa)
+        },
+        .Infinite { negative } => assemble(layout, negative, highest, leading_one),
+        .Zero { negative } => assemble(layout, negative, 0, ZERO_PAIR),
+        .Finite { negative, exponent, significand } => {
+            let bias = (highest / 2).to_i32()
+            let biased = exponent + bias
+            // Numbers below the normal range lose one more bit for each step.
+            let extra: u32 = if biased < 1 { std.num.min(1 - biased, 200).to_u32() } else { 0 }
+            let drop = 127 - layout.fraction_bits
+            let kept = significand.shifted_right_sticky(extra)
+            let mantissa = kept.shifted_right(drop)
+            let rest = kept.shifted_left(128 - drop)
+            let half = Pair { high: TOP_BIT, low: 0 }
+            let up = half.less(rest) || (rest == half && mantissa.low & 1 == 1)
+            if up { mantissa = mantissa.plus(Pair { high: 0, low: 1 }).0 }
+            let field: i32 = if extra > 0 { 0 } else { biased }
+            let one = Pair { high: 0, low: 1 }.shifted_left(layout.fraction_bits)
+            if !mantissa.less(one.shifted_left(1)) {
+                mantissa = mantissa.shifted_right(1)
+                field += 1
+            }
+            if field == 0 && !mantissa.less(one) { field = 1 }
+            if field >= highest.to_i32() { return assemble(layout, negative, highest, leading_one) }
+            if !layout.stores_leading_one {
+                mantissa = Pair { high: mantissa.high & ~one.high, low: mantissa.low & ~one.low }
+            }
+            assemble(layout, negative, field.to_u32(), mantissa)
+        },
+    }
+}
+
+/// What an operation without a defined result gives. x86 has the same sign for it.
+priv const INVALID: Real = Real.Nan { negative: true }
+
+priv fn Real.is_negative(a: Real) -> bool {
+    match a {
+        .Nan { negative } | .Infinite { negative } | .Zero { negative } | .Finite { negative, .. } => negative,
+    }
+}
+
+priv fn negate_float(a: Real) -> Real {
+    match a {
+        .Nan { negative } => .Nan(!negative),
+        .Infinite { negative } => .Infinite(!negative),
+        .Zero { negative } => .Zero(!negative),
+        .Finite { negative, exponent, significand } => .Finite { negative: !negative, exponent, significand },
+    }
+}
+
+priv fn absolute_float(a: Real) -> Real { if a.is_negative() { negate_float(a) } else { a } }
+
+priv fn add_floats(a: Real, b: Real) -> Real {
+    if a is .Nan(_) { return a }
+    if b is .Nan(_) { return b }
+    if a is .Infinite(first) {
+        return if b is .Infinite(second) && first != second { INVALID } else { a }
+    }
+    if b is .Infinite(_) { return b }
+    if a is .Zero(first) {
+        return if b is .Zero(second) { .Zero(first && second) } else { b }
+    }
+    let .Finite { negative, exponent, significand } = a else { return a }
+    let .Finite { negative: other_negative, exponent: other_exponent, significand: other } = b else { return a }
+    let is_smaller = exponent < other_exponent || (exponent == other_exponent && significand.less(other))
+    if is_smaller { return add_floats(b, a) }
+    // One bit of headroom for the sum. The formats leave at least 14 bits for the trace of lost bits.
+    let distance = std.num.min(exponent - other_exponent, 200).to_u32()
+    let left = significand.shifted_right_sticky(1)
+    let right = other.shifted_right_sticky(1 + distance)
+    if negative == other_negative { return normalize(negative, exponent + 1, left.plus(right).0) }
+    let rest = left.minus(right)
+    if rest.is_zero() { .Zero(false) } else { normalize(negative, exponent + 1, rest) }
+}
+
+priv fn subtract_floats(a: Real, b: Real) -> Real { if b is .Nan(_) { add_floats(a, b) } else { add_floats(a, negate_float(b)) } }
+
+/// The highest 128 bits of a product, with a trace of the others.
+@overflow(wrap)
+priv fn multiply_high(a: Pair, b: Pair) -> Pair {
+    let lowest = a.low * b.low
+    let (middle, first_carry) = Pair { high: a.high.mul_hi(b.low), low: a.high * b.low }.plus(Pair { high: a.low.mul_hi(b.high), low: a.low * b.high })
+    let (sum, second_carry) = middle.plus(Pair { high: 0, low: a.low.mul_hi(b.low) })
+    let top: u64 = if first_carry || second_carry { 1 } else { 0 }
+    let out = Pair { high: a.high.mul_hi(b.high), low: a.high * b.high }.plus(Pair { high: top, low: sum.high }).0
+    if lowest | sum.low != 0 { Pair { high: out.high, low: out.low | 1 } } else { out }
+}
+
+priv fn multiply_floats(a: Real, b: Real) -> Real {
+    if a is .Nan(_) { return a }
+    if b is .Nan(_) { return b }
+    let negative = a.is_negative() != b.is_negative()
+    if a is .Infinite(_) || b is .Infinite(_) {
+        return if a is .Zero(_) || b is .Zero(_) { INVALID } else { .Infinite(negative) }
+    }
+    let .Finite { exponent, significand, .. } = a else { return .Zero(negative) }
+    let .Finite { exponent: other_exponent, significand: other, .. } = b else { return .Zero(negative) }
+    normalize(negative, exponent + other_exponent + 1, multiply_high(significand, other))
+}
+
+priv fn divide_floats(a: Real, b: Real) -> Real {
+    if a is .Nan(_) { return a }
+    if b is .Nan(_) { return b }
+    let negative = a.is_negative() != b.is_negative()
+    if a is .Infinite(_) { return if b is .Infinite(_) { INVALID } else { .Infinite(negative) } }
+    if b is .Infinite(_) { return .Zero(negative) }
+    if b is .Zero(_) { return if a is .Zero(_) { INVALID } else { .Infinite(negative) } }
+    let .Finite { exponent, significand, .. } = a else { return .Zero(negative) }
+    let .Finite { exponent: other_exponent, significand: divisor, .. } = b else { return .Zero(negative) }
+    // Long division. Both significands have their highest bit set, so the first quotient bit counts as 2^0.
+    let rest = significand
+    let quotient = ZERO_PAIR
+    let overflowed = false
+    for _ in 0u32..128 {
+        quotient = quotient.shifted_left(1)
+        if overflowed || !rest.less(divisor) {
+            rest = rest.minus(divisor)
+            quotient.low = quotient.low | 1
+        }
+        overflowed = rest.high & TOP_BIT != 0
+        rest = rest.shifted_left(1)
+    }
+    if overflowed || !rest.is_zero() { quotient.low = quotient.low | 1 }
+    normalize(negative, exponent - other_exponent, quotient)
+}
+
+priv fn root_float(a: Real) -> Real {
+    let .Finite { negative, exponent, significand } = a else {
+        return if a is .Infinite(negative) && negative { INVALID } else { a }
+    }
+    if negative { return INVALID }
+    // An even exponent keeps the root of the power of two whole.
+    let is_odd = exponent & 1 != 0
+    let target = if is_odd { significand } else { significand.shifted_right_sticky(1) }
+    let half: i32 = if is_odd { (exponent - 1) / 2 } else { exponent / 2 }
+    // `root / 2^127` squared must not exceed `target / 2^126`. The highest bits decide first.
+    let root = ZERO_PAIR
+    for step in 0u32..120 {
+        let bit = Pair { high: TOP_BIT, low: 0 }.shifted_right(step)
+        let trial = Pair { high: root.high | bit.high, low: root.low | bit.low }
+        if !target.less(multiply_high(trial, trial)) { root = trial }
+    }
+    let square = multiply_high(root, root)
+    if square != target { root.low = root.low | 1 }
+    normalize(false, half, root)
+}
+
+@derive(Copy)
+priv enum Rounding { Down, Up }
+
+/// The nearest whole number in one direction.
+priv fn round_to_whole(a: Real, direction: Rounding) -> Real {
+    let .Finite { negative, exponent, significand } = a else { return a }
+    if exponent >= 127 { return a }
+    let away = match direction { .Down => negative, .Up => !negative }
+    let one = Real.Finite { negative, exponent: 0, significand: Pair { high: TOP_BIT, low: 0 } }
+    if exponent < 0 { return if away { one } else { .Zero(negative) } }
+    let drop = (127 - exponent).to_u32()
+    let whole = significand.shifted_right(drop).shifted_left(drop)
+    let truncated = Real.Finite { negative, exponent, significand: whole }
+    if away && whole != significand { add_floats(truncated, one) } else { truncated }
+}
+
+/// How the first number relates to the second, or `None` when one of them is not a number.
+priv fn compare_floats(a: Real, b: Real) -> Option<Ordering> {
+    if a is .Nan(_) || b is .Nan(_) { return .None }
+    let difference = match (a, b) {
+        (.Infinite { negative }, .Infinite { negative: other }) if negative == other => Real.Zero { negative: false },
+        _ => subtract_floats(a, b),
+    }
+    if difference is .Zero(_) { return .Some(.Equal) }
+    .Some(if difference.is_negative() { .Less } else { .Greater })
+}
+
+/// A whole number as a floating point number.
+priv fn float_from_whole(negative: bool, magnitude: Pair) -> Real {
+    if magnitude.is_zero() { .Zero(false) } else { normalize(negative, 127, magnitude) }
+}
+
+/// The nearest whole number, where a half goes up.
+priv fn round_float(a: Real) -> Real {
+    let half = Real.Finite { negative: false, exponent: -1, significand: Pair { high: TOP_BIT, low: 0 } }
+    round_to_whole(add_floats(a, half), .Down)
+}
+
+/// The number without its fraction, as limbs of 64 bits that hold its lowest bits in two's complement.
+priv fn whole_limbs(a: Real, count: u64) -> Vec<u64> {
+    let limbs: Vec<u64> = [0 for _ in 0..count]
+    match a {
+        .Nan(_) | .Zero(_) => return limbs,
+        .Infinite { negative } => {
+            for at in 0..count { limbs[at] = if negative { 0 } else { std.u64.MAX } }
+            limbs[count - 1] = if negative { TOP_BIT } else { ~TOP_BIT }
+            return limbs
+        },
+        .Finite { negative, exponent, significand } => {
+            if exponent < 0 { return limbs }
+            let parts: [u64; 2] = [significand.low, significand.high]
+            // The significand counts units of 2^(exponent - 127).
+            for at in 0..count {
+                for part in 0u64..2 {
+                    let shift = exponent.to_i64() - 127 + 64 * part.to_i64() - 64 * at.to_i64()
+                    if shift >= 0 && shift < 64 {
+                        limbs[at] = limbs[at] | parts[part] << shift.to_u64()
+                    } else if shift < 0 && shift > -64 {
+                        limbs[at] = limbs[at] | parts[part] >> (-shift).to_u64()
+                    }
+                }
+            }
+            if negative { negate_limbs(mut limbs) }
+            limbs
+        },
+    }
+}
+
+priv fn negate_limbs(mut limbs: Vec<u64>) {
+    let carry = true
+    for at in 0..limbs.len() {
+        limbs[at] = if carry { 0u64.wrapping_sub(limbs[at]) } else { ~limbs[at] }
+        carry = carry && limbs[at] == 0
+    }
+}

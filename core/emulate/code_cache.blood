@@ -1,0 +1,152 @@
+namespace gutted.emulate
+
+/// An instruction that is ready to run.
+@derive(Copy)
+priv struct Plan {
+    address: u64
+    context: u32
+    first: u32
+    end: u32
+    /// The address after the instruction and its delay slot.
+    next: u64
+    /// The plan at `next`, once it is known.
+    next_plan: u32
+    /// The last target of a jump, the context when it was taken, and the plan there.
+    jump_target: u64
+    jump_context: u32
+    jump_plan: u32
+    /// The version of the registers for which all registers that the steps use have a value.
+    approved_at: u32
+    /// The pages that the bytes came from, with their versions then.
+    first_page: u32
+    last_page: u32
+    first_version: u32
+    last_version: u32
+    first_touched: u32
+    end_touched: u32
+    first_change: u64
+    end_change: u64
+    /// Whether every arrival has to look for a breakpoint first.
+    is_guarded: bool
+}
+
+/// How the last plan was left.
+@derive(Copy)
+priv struct Link { from: u32, jumped: bool, context: u32 }
+
+priv const SLOTS: u64 = 0x4000
+priv const MOST_PLANS: u64 = 0x1_0000
+priv const MOST_STEPS: u64 = 0x8_0000
+priv const MOST_CONSTANT_BYTES: u64 = 0x100_0000
+
+/// Bytes to look at first. All instructions but a few jump tables of virtual machines fit in this.
+priv const USUAL_CODE: u64 = 64
+priv const MOST_CODE: u64 = 0x10_0000
+/// Some instructions depend on the length of the one that follows.
+priv const LOOK_AHEAD: u64 = 8
+
+/// The instructions that ran before.
+priv struct CodeCache {
+    plans: Vec<Plan>
+    /// The plan of an address, or `NOWHERE`. A new one takes the slot of an older one.
+    slots: Vec<u32>
+    t: Translator
+    changes: Vec<gutted.processors.ContextChange>
+    instruction: gutted.processors.Instruction
+    code: gutted.pcode.Code
+    bytes: Vec<u8>
+    targets: Vec<gutted.pcode.Address>
+    is_stale: bool
+    /// Grows when all plans go away.
+    version: u32
+}
+
+priv fn new_code_cache() -> CodeCache {
+    CodeCache {
+        plans: [], slots: Vec.filled(SLOTS, NOWHERE), t: new_translator(), changes: []
+        instruction: gutted.processors.Instruction.new(), code: gutted.pcode.Code.new(), bytes: [], targets: []
+        is_stale: false, version: 0
+    }
+}
+
+priv fn clear_code(mut c: CodeCache) {
+    c.plans.clear()
+    for at in 0..SLOTS { c.slots[at] = NOWHERE }
+    c.t.steps.clear()
+    c.t.arguments.clear()
+    c.t.touched.clear()
+    c.changes.clear()
+    c.is_stale = false
+    c.version = c.version.wrapping_add(1)
+}
+
+priv fn is_code_full(c: CodeCache, s: State) -> bool {
+    c.plans.len() >= MOST_PLANS || c.t.steps.len() >= MOST_STEPS || s.file.len() - s.map.size.to_u64() >= MOST_CONSTANT_BYTES
+}
+
+@inline
+priv fn is_plan_valid(c: CodeCache, m: Memory, plan: u32) -> bool {
+    let p = c.plans[plan]
+    m.pages[p.first_page].code_version == p.first_version && m.pages[p.last_page].code_version == p.last_version
+}
+
+priv fn code_slot(address: u64, context: u32) -> u64 {
+    (address ^ context.to_u64() << 40).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 50
+}
+
+priv fn cached_plan(c: CodeCache, m: Memory, address: u64, context: u32) -> Option<u32> {
+    let plan = c.slots[code_slot(address, context)]
+    if plan == NOWHERE || c.plans[plan].address != address || c.plans[plan].context != context || !is_plan_valid(c, m, plan) { return .None }
+    .Some(plan)
+}
+
+/// Notes which plan follows another one.
+priv fn connect_plans(mut c: CodeCache, link: Link, plan: u32) {
+    if c.plans[plan].is_guarded { return }
+    if link.jumped {
+        c.plans[link.from].jump_plan = plan
+        c.plans[link.from].jump_target = c.plans[plan].address
+        c.plans[link.from].jump_context = link.context
+    } else if c.plans[link.from].context == link.context {
+        c.plans[link.from].next_plan = plan
+    }
+}
+
+/// Decodes the instruction at an address and turns it into steps.
+priv fn build_plan(
+    mut c: CodeCache, mut s: State, p: gutted.processors.Processor, address: u64, context: gutted.processors.Context, context_number: u32,
+    is_guarded: bool,
+) -> u32 fails { Halt } {
+    let space = p.code_space().index
+    let most = USUAL_CODE
+    loop {
+        c.bytes.clear()
+        copy_known(s.memory, space, address, most, mut c.bytes)
+        p.decode(c.bytes, address, context, mut c.instruction) catch {
+            gutted.processors.Refusal.NoBytes => fail Halt { stop: .NoCode(address) },
+            refusal => fail Halt { stop: .UnknownInstruction(refusal) },
+        }
+        if c.instruction.length.to_u64() <= c.bytes.len() { break }
+        if c.bytes.len() < most || most >= MOST_CODE { fail Halt { stop: .NoCode(address.wrapping_add(c.bytes.len())) } }
+        most *= 8
+    }
+    let flow = p.flow(mut c.instruction, mut c.targets)
+    let length = c.instruction.length.to_u64() + flow.delay_slot.to_u64()
+    c.code.clear()
+    p.write_pcode(mut c.instruction, mut c.code)
+    let first_touched = c.t.touched.len().to_u32()
+    let first = translate(mut c.t, mut s, p, c.code)
+    let first_change = c.changes.len()
+    for change in c.instruction.changes { c.changes.push(change) }
+    let (first_page, last_page) = mark_code(mut s.memory, space, address, std.num.min(length + LOOK_AHEAD, c.bytes.len()))
+    let plan = c.plans.len().to_u32()
+    c.plans.push(Plan {
+        address, context: context_number, first, end: c.t.steps.len().to_u32()
+        next: wrap_offset(s.memory, space, address.wrapping_add(length)), next_plan: NOWHERE
+        jump_target: 0, jump_context: 0, jump_plan: NOWHERE, approved_at: 0
+        first_page, last_page, first_version: s.memory.pages[first_page].code_version, last_version: s.memory.pages[last_page].code_version
+        first_touched, end_touched: c.t.touched.len().to_u32(), first_change, end_change: c.changes.len(), is_guarded
+    })
+    c.slots[code_slot(address, context_number)] = plan
+    plan
+}

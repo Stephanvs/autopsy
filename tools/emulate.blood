@@ -1,0 +1,332 @@
+/// Compares the emulator with what Ghidra's emulator did.
+///
+/// `execute/<language>.tsv` in the oracle folder has a row for each instruction of
+/// `random/<language>.tsv` and each way to fill the registers and the memory: the row in the random
+/// file, the number of the filling, `ok` or the reason why Ghidra stopped, the address of the next
+/// instruction, the context variables that differ from the default there, and the bytes that changed.
+namespace gutted.tools.emulate
+
+/// The address of the instruction, which has 32 bytes of code.
+priv const START: u64 = 0x1000
+
+/// How the emulator did on one language.
+@derive(Copy, Eq, Show)
+pub struct Score {
+    pub rows: u64 = 0
+    pub matched: u64 = 0
+    /// Rows that Ghidra's emulator stopped at.
+    pub refused: u64 = 0
+    /// Rows that Ghidra ran and this emulator stopped at.
+    pub stopped: u64 = 0
+}
+
+/// A row of the random file as code, or nothing for bytes that Ghidra refused.
+priv struct Sample { code: Vec<u8>, text: str }
+
+/// Values that numbers go wrong at.
+priv const SPECIAL: [u64; 24] = [
+    0, 1, 0xFFFF_FFFF_FFFF_FFFF, 0x8000_0000_0000_0000, 0x7FFF_FFFF_FFFF_FFFF, 0x3FF0_0000_0000_0000, 0xBFF8_0000_0000_0000
+    0x7FF0_0000_0000_0000, 0xFFF0_0000_0000_0000, 0x7FF8_0000_0000_0000, 0x7FF0_0000_0000_0001, 0x000F_FFFF_FFFF_FFFF
+    0x3F80_0000_3F80_0000, 0x7F80_0000_FF80_0000, 0x7FC0_0000_0000_0001, 0x0000_0001_0000_0020, 0x4330_0000_0000_0000
+    0x41DF_FFFF_FFC0_0000, 0x8080_8080_8080_8080, 0x3C00_7C00_FC00_7E00, 0x8000_0000_FFFF_FFFF, 0x0000_0000_0000_0040
+    0x4024_0000_0000_0000, 0xC1E0_0000_0000_0000,
+]
+
+@overflow(wrap)
+priv fn mix(value: u64) -> u64 {
+    let x = value
+    x = (x ^ x >> 30) * 0xBF58_476D_1CE4_E5B9
+    x = (x ^ x >> 27) * 0x94D0_49BB_1331_11EB
+    x ^ x >> 31
+}
+
+/// What a space starts with. The oracle computes the same, so neither side has to store it.
+@derive(Copy)
+priv struct Filling { seed: u64, mode: u64, big_endian: bool }
+
+@overflow(wrap)
+priv fn filling_of(space: str, row: u64, mode: u64, big_endian: bool) -> Filling {
+    let hash: u64 = 0xCBF2_9CE4_8422_2325
+    for at in 0..space.len() { hash = (hash ^ space.byte(at).to_u64()) * 0x100_0000_01B3 }
+    Filling { seed: mix(hash + row * 31 + mode), mode, big_endian }
+}
+
+@overflow(wrap)
+priv fn Filling.byte(f: Filling, offset: u64) -> u8 {
+    let index = offset >> 3
+    let x = mix(f.seed + index * 0x9E37_79B9_7F4A_7C15)
+    let value = match f.mode {
+        1 => x & 0x0101_0101_0101_0101,
+        2 => SPECIAL[x % SPECIAL.len()],
+        3 => x & 0x0000_001F_0000_001F,
+        4 => {
+            // Two of these are a finite number with 80 or 128 bits.
+            let is_high = (index & 1 == 1) != f.big_endian
+            if is_high { 0x4000_0000_0000_0000 | x & 0x800F_0000_0000_800F | 0x3FF0 } else { x | 0x8000_0000_0000_0000 }
+        },
+        _ => x,
+    }
+    let at = offset & 7
+    (value >> (8 * if f.big_endian { 7 - at } else { at })).to_u8()
+}
+
+/// One emulator that starts over for each row.
+pub struct Bench {
+    emulator: gutted.emulate.Emulator
+    empty: gutted.emulate.Checkpoint
+    big_endian: bool
+}
+
+pub fn Bench.new(p: gutted.processors.Processor, big_endian: bool, program_counter: Option<gutted.pcode.Varnode>) -> Bench {
+    let emulator = gutted.emulate.Emulator.new(p, gutted.emulate.Options { program_counter })
+    let empty = emulator.state.checkpoint()
+    Bench { emulator: move emulator, empty, big_endian }
+}
+
+/// Runs the instruction in `code` once and writes what changed in the format of the oracle, or why it stopped.
+pub fn Bench.execute(
+    mut b: Bench, p: gutted.processors.Processor, code: [u8], row: u64, mode: u64,
+) -> str fails { gutted.emulate.MemoryFull } {
+    let _ = b.emulator.state.go_back(b.empty)
+    let start = gutted.pcode.Varnode { space: p.code_space(), size: code.len().to_u32(), offset: START }
+    b.emulator.state.write(start, code)?
+    b.emulator.jump(p, START)
+    // Ghidra copies the instruction set into this register when it starts.
+    for name in ["ISAModeSwitch", "TB"] {
+        if gutted.emulate.find_register(p, name) is .Some(register) && register.size == 1 { b.emulator.state.set(register, 0)? }
+    }
+    let fillings = [filling_of(space.name, row, mode, b.big_endian) for space in p.spaces()]
+    // More steps than any instruction needs for the values that the oracle has.
+    for _ in 0..100_000 {
+        let stop = b.emulator.run(p, 1)
+        match stop {
+            .Limit => if !b.emulator.is_inside_instruction() { return b.changes(p, code, fillings) },
+            .Unset { place } => b.fill(place, fillings[place.space.index])?,
+            // Ghidra gives 0 for the unsigned quotient, and stops at the others.
+            .DivisionByZero => {
+                let _ = b.emulator.answer([])
+            },
+            .NoModel { operation } => return "stopped at ${p.user_operation(operation.to_u64()) ?? "?"}",
+            _ => return "stopped: $stop",
+        }
+    }
+    "stopped: too many steps"
+}
+
+/// Gives the bytes of a place that have no value the one that the oracle starts with.
+priv fn Bench.fill(mut b: Bench, place: gutted.pcode.Varnode, filling: Filling) fails { gutted.emulate.MemoryFull } {
+    for at in 0..place.size.to_u64() {
+        let byte = gutted.pcode.Varnode { space: place.space, size: 1, offset: place.offset.wrapping_add(at) }
+        if b.emulator.state.read(byte) is .None { b.emulator.state.write(byte, [filling.byte(byte.offset)])? }
+    }
+}
+
+priv fn Bench.changes(b: Bench, p: gutted.processors.Processor, code: [u8], fillings: Vec<Filling>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("ok\t")
+    out.push_hex(b.emulator.program_counter(), 1, .Lower)
+    out.push_byte('\t')
+    out.push_str(context_text(p, b.emulator))
+    out.push_byte('\t')
+    let order: Vec<(str, u64)> = []
+    for at in 1..p.spaces().len() { order.push((p.spaces()[at].name.clone(), at)) }
+    order.sort_by { a, b => a.0.cmp(b.0) }
+    let is_first = true
+    for entry in order {
+        let space = gutted.pcode.SpaceId { index: entry.1.to_u32() }
+        for run in b.emulator.state.known_ranges(space) {
+            let is_open = false
+            for at in 0..run.1 {
+                let offset = run.0 + at
+                if b.is_housekeeping(p, space, offset) { continue }
+                let now = b.emulator.state.read(gutted.pcode.Varnode { space, size: 1, offset }) ?? [0]
+                let is_code = space == p.code_space() && offset >= START && offset - START < code.len()
+                let before = if is_code { code[offset - START] } else { fillings[entry.1].byte(offset) }
+                if now[0] == before {
+                    is_open = false
+                    continue
+                }
+                if !is_open {
+                    if !is_first { out.push_byte(' ') }
+                    out.push_str("${entry.0}:")
+                    out.push_hex(offset, 1, .Lower)
+                    out.push_byte('=')
+                    is_open = true
+                    is_first = false
+                }
+                out.push_hex(now[0].to_u64(), 2, .Lower)
+            }
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Whether the oracle leaves a byte out because it always changes.
+priv fn Bench.is_housekeeping(b: Bench, p: gutted.processors.Processor, space: gutted.pcode.SpaceId, offset: u64) -> bool {
+    let .Some(register) = b.emulator.program_counter_register() else { return false }
+    register.space == space && offset >= register.offset && offset - register.offset < register.size
+}
+
+/// The variables that differ from the default at the current address, by the bits that they cover,
+/// because some bits have several names.
+priv fn context_text(p: gutted.processors.Processor, e: gutted.emulate.Emulator) -> str {
+    let usual = p.default_context(e.program_counter())
+    let now = e.context()
+    let parts: Vec<str> = []
+    for variable in p.context_variables() {
+        let value = now.get(variable)
+        if value != usual.get(variable) { parts.push(variable_text(variable, value.to_u64())) }
+    }
+    join_unique(parts)
+}
+
+priv fn variable_text(variable: gutted.processors.ContextVariable, value: u64) -> str {
+    let digits = std.bytes.Bytes.new()
+    digits.push_hex(value, 1, .Lower)
+    "${variable.first_bit}-${variable.last_bit}=${digits.to_str() ?? ""}"
+}
+
+priv fn join_unique(texts: Vec<str>) -> str {
+    let parts = texts.clone()
+    parts.sort()
+    let out: Vec<str> = []
+    for part in parts { if !out.contains(part) { out.push(part.clone()) } }
+    std.text.join(out, ",")
+}
+
+/// The variables of the oracle in the same form.
+priv fn expected_context(p: gutted.processors.Processor, text: str) -> str {
+    let parts: Vec<str> = []
+    for part in text.split(",") {
+        for variable in p.context_variables() {
+            let name = "${variable.name}="
+            if part.starts_with(name) { parts.push("${variable.first_bit}-${variable.last_bit}=${part[name.len()..]}") }
+        }
+    }
+    join_unique(parts)
+}
+
+/// Compares all rows of one language. It appends up to `show` differences to `report`.
+pub fn compare(
+    mut b: Bench, p: gutted.processors.Processor, random: str, execute: str, show: u64, mut report: str,
+) -> Score fails { std.Malformed, gutted.emulate.MemoryFull } {
+    let samples: Vec<Sample> = []
+    for line in random.lines() {
+        let cells = line.split("\t")
+        let code: Vec<u8> = []
+        let _ = code.push_hex_decoded(cells[0])?
+        samples.push(Sample { code: move code, text: "${cells[2]}\n    p-code  ${cells[3]}" })
+    }
+    let score = Score {}
+    for line in execute.lines() {
+        let cells = line.split("\t")
+        if cells.len() != 6 { fail std.Malformed { at: 0 } }
+        let row = std.num.parse_u64(cells[0]) catch { std.Overflow => fail std.Malformed { at: 0 }, _ => ? }
+        let mode = std.num.parse_u64(cells[1]) catch { std.Overflow => fail std.Malformed { at: 0 }, _ => ? }
+        if row >= samples.len() { fail std.Malformed { at: 0 } }
+        score.rows += 1
+        let actual = b.execute(p, samples[row].code, row, mode)?
+        if cells[2] != "ok" {
+            score.refused += 1
+            continue
+        }
+        let expected = "ok\t${cells[3]}\t${expected_context(p, cells[4])}\t${cells[5]}"
+        if actual == expected {
+            score.matched += 1
+            continue
+        }
+        if actual.starts_with("stopped") { score.stopped += 1 }
+        if score.rows - score.matched - score.refused > show { continue }
+        report.push("  row $row filling $mode  ${samples[row].text}\n    ghidra  $expected\n    gutted  $actual\n")
+    }
+    score
+}
+
+/// The register that a processor specification names as the program counter.
+priv fn program_counter_name(specification: str) -> str {
+    let parts = specification.split("<programcounter register=\"")
+    if parts.len() < 2 { return "" }
+    let names = parts[1].split("\"")
+    names[0].clone()
+}
+
+priv fn program_counter(
+    p: gutted.processors.Processor, language: gutted.tools.oracle.Language,
+) -> Option<gutted.pcode.Varnode> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let name = language.variant.specification_file.clone()
+    let path = std.path.join(language.folder, name)
+    // Languages that Ghidra replaced by others use the files of the folder above.
+    let found = if std.sys.Fs.exists(path)? { path } else { std.path.normalize(std.path.join(language.folder, std.path.join("..", name))) }
+    gutted.emulate.find_register(p, program_counter_name(std.sys.Fs.read_text(found)?))
+}
+
+/// Compare the emulator with Ghidra's
+@derive(cli.Command)
+@cli.Command(name: "emulate")
+priv struct Args {
+    @cli.Command(help: "Only languages whose id contains this text")
+    only: Option<str>
+    @cli.Command(default: "3", help: "How many differences to show for each language")
+    show: u64
+    @cli.Command(default: "1", help: "Split the languages into this many parts")
+    parts: u64
+    @cli.Command(default: "0", help: "The number of the part to compare, from 0 on")
+    part: u64
+    @cli.Command(positional: true, help: "Ghidra's Processors folder")
+    definitions: str
+    @cli.Command(positional: true, help: "The folder with Ghidra's results")
+    oracle: str
+}
+
+priv fn run(args: Args) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails {
+    std.sys.IoError, std.Malformed, gutted.processors.LoadError, gutted.emulate.MemoryFull,
+} {
+    let total = Score {}
+    let number: u64 = 0
+    for language in gutted.tools.oracle.find_languages(args.definitions)? {
+        let id: view str = language.variant.id
+        if args.only is .Some(text) && !id.contains(text) { continue }
+        let file = gutted.tools.oracle.file_name(id)
+        let execute = std.path.join(args.oracle, std.path.join("execute", file))
+        if !std.sys.Fs.exists(execute)? { continue }
+        number += 1
+        if number % std.num.max(args.parts, 1) != args.part { continue }
+        let p = gutted.tools.oracle.load(language)?
+        let b = Bench.new(p, language.variant.big_endian, program_counter(p, language)?)
+        let report = ""
+        let random = std.sys.Fs.read_text(std.path.join(args.oracle, std.path.join("random", file)))?
+        let score = compare(mut b, p, random, std.sys.Fs.read_text(execute)?, args.show, mut report)?
+        let ran = score.rows - score.refused
+        std.sys.Stdio.write_out("$id ${score.matched} of $ran, stopped ${score.stopped}, Ghidra stopped ${score.refused}\n$report")?
+        total.rows += score.rows
+        total.matched += score.matched
+        total.refused += score.refused
+        total.stopped += score.stopped
+    }
+    std.sys.Stdio.write_out("all: ${total.matched} of ${total.rows - total.refused}, stopped ${total.stopped}, Ghidra stopped ${total.refused}\n")?
+    if total.matched == total.rows - total.refused { 0 } else { 1 }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    try {
+        run(cli.parse<Args>(std.os.args())?)?
+    } catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("emulate: $path: $kind")
+            1
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("emulate: a file has another format")
+            1
+        },
+        gutted.processors.LoadError { defect, offset } => {
+            std.sys.Stdio.eprintln("emulate: a definition does not load: $defect at $offset")
+            1
+        },
+        gutted.emulate.MemoryFull {} => {
+            std.sys.Stdio.eprintln("emulate: a row needs too much memory")
+            1
+        },
+        usage => cli.report(usage),
+    }
+}
