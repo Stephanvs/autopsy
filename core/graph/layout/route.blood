@@ -1,8 +1,10 @@
 namespace gutted.graph
 
+/// Holds the arrowhead.
 priv const ARROW_ROOM: i64 = 18
 priv const BAR_ROOM: i64 = 12
 priv const CORNER: i64 = 8
+/// A line with more corners runs outside, so that no edge has too many points.
 priv const MAX_CORNERS: u64 = 64
 priv const NO_BAR: u64 = std.u64.MAX
 
@@ -20,13 +22,25 @@ priv struct Router {
     outer_bars: Map<(u64, u64), u64>
 }
 
-@derive(Copy, Eq, Ord)
+@derive(Copy)
 priv struct Port {
     node: u64
     is_bottom: bool
-    group: u64
+    way: Way
+    /// Where the line goes from here.
     toward: i64
     end: LineEnd
+}
+
+@derive(Copy, Eq, Ord)
+priv enum Way { AroundLeft, Across, AroundRight }
+
+/// Puts the lines at one side of a node next to each other from left to right. A line that goes
+/// around the node starts closer to its corner than one that goes farther out, so that such lines
+/// lie inside each other.
+priv fn compare_ports(a: Port, b: Port) -> Ordering {
+    let nearest_first = if a.way == .Across { a.toward.cmp(b.toward) } else { b.toward.cmp(a.toward) }
+    a.node.cmp(b.node).then(a.is_bottom.cmp(b.is_bottom)).then(a.way.cmp(b.way)).then(nearest_first).then(a.end.cmp(b.end))
 }
 
 @derive(Copy, Eq, Ord)
@@ -43,25 +57,25 @@ priv fn route_lines(frame: Frame, move lines: Lines, move centers: Vec<i64>, opt
     router.place_lanes(frame, options)
     router.place_ports(frame, options)
     router.add_bars(frame)
-    let is_finished = assign_tracks(mut router.channels, frame.rows + 1, max_steps)
-    router.draw(frame, options, is_finished)
+    let stopped = assign_tracks(mut router.channels, frame.rows + 1, max_steps)
+    router.draw(frame, options, stopped)
 }
 
 priv fn Router.line_x(r: Router, i: u64, rank: u64) -> i64 {
     let line = r.lines[i]
-    if line.item is .Some(item) { r.centers[item + rank - line.first] } else { r.lanes[i] }
+    if line.first_bend is .Some(item) { r.centers[item + rank - line.first] } else { r.lanes[i] }
 }
 
 priv fn Router.find_corners(mut r: Router) {
     for i in 0..r.lines.len() {
         let line = r.lines[i]
-        if line.item.is_none() { continue }
+        if is_outside(line) { continue }
         for channel in line.first..line.first + std.num.max(line.bends, 1) - 1 {
             if r.line_x(i, channel) == r.line_x(i, channel + 1) { continue }
             r.corners[i].push(channel)
             if r.corners[i].len() > MAX_CORNERS {
                 r.corners[i].clear()
-                r.lines[i].item = .None
+                r.lines[i].first_bend = .None
                 break
             }
         }
@@ -69,7 +83,7 @@ priv fn Router.find_corners(mut r: Router) {
 }
 
 priv fn Router.place_lanes(mut r: Router, frame: Frame, options: LayoutOptions) {
-    let outside = [(r.lines[i].first, i) for i in 0..r.lines.len() if r.lines[i].item.is_none()]
+    let outside = [(r.lines[i].first, i) for i in 0..r.lines.len() if is_outside(r.lines[i])]
     if outside.is_empty() { return }
     let right = std.i64.MIN
     for item in 0..r.centers.len() {
@@ -77,19 +91,20 @@ priv fn Router.place_lanes(mut r: Router, frame: Frame, options: LayoutOptions) 
         right = std.num.max(right, r.centers[item] + half)
     }
     outside.sort_unstable()
-    let used: std.BinaryHeap<(u64, u64)> = std.BinaryHeap.new()
+    // The last channel of each lane in use, the lowest one first, and the lane.
+    let used: std.BinaryHeap<std.Reverse<(u64, u64)>> = std.BinaryHeap.new()
     let free: Vec<u64> = []
     let count: u64 = 0
     for one in outside {
         let line = r.lines[one.1]
-        while used.peek_cloned() is .Some(lane) {
-            if std.u64.MAX - lane.0 >= line.first - 1 { break }
-            free.push(lane.1)
+        while used.peek_cloned() is .Some(next) {
+            if next.value.0 >= line.first - 1 { break }
+            free.push(next.value.1)
             let _ = used.pop()
         }
         let lane = if free.try_pop() is .Some(old) { old } else { count }
         if lane == count { count += 1 }
-        used.push((std.u64.MAX - (line.first + line.bends - 1), lane))
+        used.push(std.Reverse { value: (line.first + line.bends - 1, lane) })
         r.lanes[one.1] = right + options.node_gap + lane.to_i64() * options.line_gap
     }
 }
@@ -112,7 +127,7 @@ priv fn Router.place_ports(mut r: Router, frame: Frame, options: LayoutOptions) 
         let node = if line.course == .Fan { frame.ends[edge].to } else { frame.ends[edge].from }
         ports.push(r.port(node, line.course != .Fan, line.course == .Up, toward, .Member(edge)))
     }
-    ports.sort_unstable()
+    ports.sort_unstable_by { a, b => compare_ports(a, b) }
     let runs: Vec<(u64, u64)> = []
     let start: u64 = 0
     for i in 1..ports.len() + 1 {
@@ -129,6 +144,7 @@ priv fn Router.place_ports(mut r: Router, frame: Frame, options: LayoutOptions) 
             r.set_pin(ports[i].end, r.centers[node] - width / 2 + width * step / (count + 1))
         }
     }
+    // An end that moves later must not undo a straight line, so ends below a bend go first.
     for pass in [Straighten.TopsToBends, .Bottoms, .Tops] {
         for run in runs {
             if ports[run.0].is_bottom != (pass == .Bottoms) { continue }
@@ -146,12 +162,14 @@ priv fn Router.place_ports(mut r: Router, frame: Frame, options: LayoutOptions) 
     r.separate_pins(frame, ports)
 }
 
+/// Two lines that meet the same channel at the same x, one from above and one from below, would hide
+/// each other for a while. A line that leaves a node moves a few pixels to prevent it.
 priv fn Router.separate_pins(mut r: Router, frame: Frame, ports: [Port]) {
     let arrivals: Vec<(u64, i64)> = []
     for port in ports { if !port.is_bottom { arrivals.push((frame.ranks[port.node], r.pin(port.end))) } }
     for i in 0..r.lines.len() {
         let line = r.lines[i]
-        if line.item.is_none() || line.course == .Up { continue }
+        if is_outside(line) || line.course == .Up { continue }
         for rank in line.first..line.first + line.bends { arrivals.push((rank, r.line_x(i, rank))) }
     }
     arrivals.sort_unstable()
@@ -176,13 +194,8 @@ priv fn Router.separate_pins(mut r: Router, frame: Frame, ports: [Port]) {
 }
 
 priv fn has_near(arrivals: [(u64, i64)], row: u64, x: i64) -> bool {
-    let low: u64 = 0
-    let high = arrivals.len()
-    while low < high {
-        let middle = low + (high - low) / 2
-        if arrivals[middle] < (row, x - NEAR + 1) { low = middle + 1 } else { high = middle }
-    }
-    low < arrivals.len() && arrivals[low].0 == row && arrivals[low].1 < x + NEAR
+    let at = std.slice.partition_point(arrivals, { one => one < (row, x - NEAR + 1) })
+    at < arrivals.len() && arrivals[at].0 == row && arrivals[at].1 < x + NEAR
 }
 
 @derive(Copy, Eq)
@@ -228,13 +241,13 @@ priv fn Router.bend_at(r: Router, frame: Frame, end: LineEnd) -> Option<i64> {
 }
 
 priv fn Router.port(r: Router, node: u64, is_bottom: bool, is_up: bool, toward: i64, end: LineEnd) -> Port {
-    if !is_up { return Port { node, is_bottom, group: 1, toward, end } }
-    Port { node, is_bottom, group: if toward < r.centers[node] { 0 } else { 2 }, toward: -toward, end }
+    let way: Way = if !is_up { .Across } else if toward < r.centers[node] { .AroundLeft } else { .AroundRight }
+    Port { node, is_bottom, way, toward, end }
 }
 
 priv fn Router.bar(mut r: Router, i: u64, channel: u64) -> u64 {
     let line = r.lines[i]
-    if line.item.is_none() {
+    if is_outside(line) {
         if r.outer_bars.get_cloned((i, channel)) is .Some(old) { return old }
         let bar = add_bar(mut r.channels, channel)
         r.outer_bars.insert((i, channel), bar)
@@ -249,7 +262,7 @@ priv fn Router.add_bars(mut r: Router, frame: Frame) {
     let slots: u64 = 0
     for line in r.lines {
         r.bar_starts.push(slots)
-        if line.item.is_some() { slots += line.bends + 1 }
+        if !is_outside(line) { slots += line.bends + 1 }
     }
     r.bar_at = Vec.filled(slots, NO_BAR)
     for i in 0..r.lines.len() {
@@ -269,7 +282,7 @@ priv fn Router.add_bars(mut r: Router, frame: Frame) {
     }
     for i in 0..r.lines.len() {
         let line = r.lines[i]
-        if line.item.is_none() { continue }
+        if is_outside(line) { continue }
         for channel in line.first..line.first + std.num.max(line.bends, 1) - 1 {
             let above = r.line_x(i, channel)
             let below = r.line_x(i, channel + 1)
@@ -281,7 +294,7 @@ priv fn Router.add_bars(mut r: Router, frame: Frame) {
     }
 }
 
-priv fn Router.draw(mut r: Router, frame: Frame, options: LayoutOptions, is_finished: bool) -> Sketch {
+priv fn Router.draw(mut r: Router, frame: Frame, options: LayoutOptions, stopped: Option<Limit>) -> Sketch {
     let heights: Vec<i64> = Vec.filled(frame.rows + 2, 0)
     for node in 0..frame.nodes.len() {
         heights[frame.ranks[node]] = std.num.max(heights[frame.ranks[node]], frame.sizes[node].height)
@@ -309,7 +322,7 @@ priv fn Router.draw(mut r: Router, frame: Frame, options: LayoutOptions, is_fini
         right = std.num.max(right, bar.high)
     }
     let sketch = Sketch {
-        boxes: [], routes: [], is_back: frame.is_back.clone(), is_finished
+        boxes: [], routes: [], is_back: frame.is_back.clone(), stopped
         size: Size { width: right - left, height: row_tops[frame.rows + 1] }
     }
     for node in 0..frame.nodes.len() {
