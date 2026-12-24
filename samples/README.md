@@ -19,7 +19,7 @@ These programs are small enough to read in a few minutes. Use them to try Autops
 - `O2` is optimized and has no symbols, which is what most released software looks like.
 - `O0` is not optimized. The Linux and macOS files also export the names of their functions, so you can compare the output with the source.
 
-The compiled files are in Git because the tests depend on their exact bytes. Another compiler version emits other code.
+The compiled files are in Git because expected results belong to their exact bytes. Another compiler version emits other code.
 
 ## Rebuild the compiled versions
 
