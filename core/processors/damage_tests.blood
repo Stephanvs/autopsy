@@ -1,0 +1,142 @@
+namespace gutted.processors
+
+// Definitions are input like any other, so a damaged one must fail to load or decode something, and
+// never trap or hang.
+
+priv const FAMILY: str = "third_party/ghidra/Processors/RISCV/data/languages"
+
+priv fn riscv() -> Variant needs { std.sys.Fs } fails { std.sys.IoError, LoadError } {
+    let variants = read_variants(std.sys.Fs.read("$FAMILY/riscv.ldefs")?)?
+    variants[0].clone()
+}
+
+/// Asks everything about a few instructions of a definition that loads in spite of the damage.
+priv fn use_definition(p: Processor) {
+    let i = Instruction.new()
+    let targets: Vec<gutted.pcode.Address> = []
+    let code = gutted.pcode.Code.new()
+    let text = std.bytes.Bytes.new()
+    for sample in ["13010180", "efbeadde", "ef008002", "97000000", "8280", "73001000", "d3f7f702", "00000000"] {
+        if !(try p.decode(std.text.from_hex(sample) ?? [], 0x1000, p.default_context(0x1000), mut i)).is_ok() { continue }
+        let _ = p.flow(mut i, mut targets)
+        let _ = p.operands(mut i)
+        let _ = p.opcode_bits(mut i)
+        code.clear()
+        p.write_pcode(mut i, mut code)
+        text.clear()
+        p.write_text(mut i, mut text)
+    }
+}
+
+/// Loads a definition from its decompressed records.
+priv fn load_records(variant: Variant, move data: Vec<u8>) -> Processor fails { LoadError } {
+    let d = load_definition(move data)?
+    let registers = name_registers(d, [], variant.big_endian)?
+    let has_registers: Vec<bool> = Vec.filled(d.spaces.len(), false)
+    Processor { id: variant.id.clone(), digest: [1; 32], d: move d, registers: move registers, has_registers: move has_registers, defaults: [] }
+}
+
+/// Numbers that look random and are the same in every run.
+priv fn next_random(mut state: u64) -> u64 {
+    state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    state >> 33
+}
+
+test "a definition that is cut short does not load" {
+    provide { std.sys.Host } {
+        let variant = riscv()?
+        let file = std.sys.Fs.read("$FAMILY/${variant.definition_file}")?
+        let settings = std.sys.Fs.read("$FAMILY/${variant.specification_file}")?
+        assert (try Processor.load(variant, file, settings)).is_ok()
+        for part in 0u64..64 {
+            let kept = file.len() * part / 64
+            assert (try Processor.load(variant, file.view_of()[0..kept], settings)).is_err()
+        }
+        assert (try Processor.load(variant, file.view_of()[0..file.len() - 1], settings)).is_err()
+    }
+}
+
+test "records that end early do not load" {
+    provide { std.sys.Host } {
+        let variant = riscv()?
+        let data = unpack(std.sys.Fs.read("$FAMILY/${variant.definition_file}")?)?
+        assert (try load_records(variant, data.clone())).is_ok()
+        for part in 0u64..48 {
+            let error = (try load_records(variant, data.slice(0, data.len() * part / 48))).err()
+            assert error is .Some(LoadError { defect: .Truncated | .UnexpectedRecord | .BadAttribute, .. })
+        }
+        // The last bytes close the outermost records.
+        assert (try load_records(variant, data.slice(0, data.len() - 1))).is_err()
+    }
+}
+
+test "flipped bits in the records never trap" {
+    provide { std.sys.Host } {
+        let variant = riscv()?
+        let data = unpack(std.sys.Fs.read("$FAMILY/${variant.definition_file}")?)?
+        let state: u64 = 1
+        let refused: u64 = 0
+        let rounds: u64 = 60
+        for _ in 0..rounds {
+            let damaged = data.clone()
+            let at = next_random(mut state) % data.len()
+            damaged[at] = damaged[at] ^ 1u8 << (next_random(mut state) % 8).to_u8()
+            match try load_records(variant, move damaged) {
+                .Ok(p) => use_definition(p),
+                .Err(_) => refused += 1,
+            }
+        }
+        assert refused > 0 && refused < rounds
+    }
+}
+
+test "files that are no definition say what is wrong" {
+    provide { std.sys.Host } {
+        let variant = riscv()?
+        let settings = std.sys.Fs.read("$FAMILY/${variant.specification_file}")?
+        assert (try Processor.load(variant, b"", settings)).err() == .Some(LoadError { defect: .NotADefinition, offset: 0 })
+        assert (try Processor.load(variant, b"PK\x03\x04", settings)).err() == .Some(LoadError { defect: .NotADefinition, offset: 0 })
+        assert (try Processor.load(variant, b"sla\x03xx", settings)).err() == .Some(LoadError { defect: .UnsupportedVersion, offset: 3 })
+        assert (try Processor.load(variant, b"sla\x04not zlib", settings)).err() == .Some(LoadError { defect: .BadCompression, offset: 0 })
+        let file = std.sys.Fs.read("$FAMILY/${variant.definition_file}")?
+        assert (try Processor.load(variant, file, b"<processor_spec")).err() is .Some(LoadError { defect: .BadSpecification, .. })
+        let unknown = "<processor_spec><context_data><context_set space=\"ram\"><set name=\"nothing\" val=\"1\"/></context_set></context_data></processor_spec>"
+        assert (try Processor.load(variant, file, unknown)).err() is .Some(LoadError { defect: .BadSpecification, .. })
+    }
+}
+
+/// A definition whose formulas are `formulas` and nothing else.
+priv fn formulas_only(move formulas: Vec<Formula>) -> bool {
+    let d = empty_definition()
+    d.formulas = move formulas
+    (try check_formulas(new_records([]), d)).is_ok()
+}
+
+test "formulas that would never end are refused" {
+    assert formulas_only([.Constant(1), .Constant(2), .Binary { how: .Add, left: 0, right: 1 }])
+    assert !formulas_only([.Negate(0)])
+    assert !formulas_only([.Negate(1), .Not(0)])
+    for depth in [DEEPEST, DEEPEST + 1] {
+        let deep: Vec<Formula> = [.Constant(1)]
+        for at in 0..depth { deep.push(.Negate(at)) }
+        assert formulas_only(move deep) == (depth == DEEPEST)
+    }
+    // Here each formula refers to the one behind it. Following them all would use up the stack.
+    let long: Vec<Formula> = [.Negate(at + 1) for at in 0u32..1_000_000]
+    long.push(.Constant(1))
+    assert !formulas_only(move long)
+}
+
+test "a formula that doubles its work runs out of steps" {
+    // Each formula uses the one before it twice. This nests only 40 deep, so it loads, but it would take
+    // 2^40 steps.
+    let d = empty_definition()
+    d.formulas = [.Constant(1)]
+    for at in 0u32..40 { d.formulas.push(.Binary { how: .Add, left: at, right: at }) }
+    assert (try check_formulas(new_records([]), d)).is_ok()
+    let work = MOST_WORK
+    let point = Point { node: NONE, constructor: NONE, offset: 0 }
+    assert (try evaluate(d, Instruction.new(), 10, point, mut work)) == .Ok(1024)
+    assert (try evaluate(d, Instruction.new(), 40, point, mut work)) == .Err(.TooComplex)
+    assert work == 0
+}

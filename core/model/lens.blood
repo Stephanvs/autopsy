@@ -1,0 +1,150 @@
+/// Analyses and the stages of the decompiler get a lens and no program. It writes down every
+/// question before it answers, so whoever keeps the result knows when it is outdated, and nobody can
+/// forget to say what a result depends on.
+///
+/// An analysis does not see what the same unit said the last time. Otherwise the result would depend
+/// on how often it ran. For what covers bytes, it does not see the words of its own layer at all,
+/// because units of one analysis would then stand in each other's way.
+namespace gutted.model
+
+pub struct Lens {
+    priv program: view Program
+    priv unseen: Unseen
+    priv notes: Notes
+}
+
+priv struct Notes {
+    /// For each topic, the area of the latest questions. Questions about neighbours grow it.
+    open: Vec<Area> = []
+    closed: Vec<Area> = []
+    /// The number of closed areas that makes joining them worth the time.
+    crowded: u64 = 1024
+    spent: u64 = 0
+    limit: u64 = std.u64.MAX
+}
+
+/// A lens for a stage that writes no facts.
+pub fn Lens.new(program: Program) -> Lens { Lens { program, unseen: .Nothing, notes: Notes {} } }
+
+/// A lens for one unit of an analysis that writes `layer`. The unit may take `limit` steps.
+pub fn Lens.for_unit(program: Program, layer: LayerId, unit: Unit, limit: u64) -> Lens {
+    Lens { program, unseen: .OneUnit { layer, unit }, notes: Notes { limit } }
+}
+
+/// Counts a step. It answers `false` when the work has to stop with what it has, so every loop over
+/// a program starts with `while lens.step()`. Questions count as steps too.
+pub fn Lens.step(mut lens: Lens) -> bool {
+    if lens.is_exhausted() { return false }
+    lens.notes.spent += 1
+    true
+}
+
+pub fn Lens.spent(lens: Lens) -> u64 { lens.notes.spent }
+
+pub fn Lens.is_exhausted(lens: Lens) -> bool { lens.notes.spent >= lens.notes.limit }
+
+pub fn Lens.asked(lens: Lens) -> Vec<Area> {
+    let areas = lens.notes.closed.clone()
+    areas.append_copy(lens.notes.open)
+    melted(move areas)
+}
+
+priv fn note(mut notes: Notes, area: Area) {
+    if notes.spent < notes.limit { notes.spent += 1 }
+    for i in 0..notes.open.len() {
+        let open = notes.open[i]
+        if open.topic != area.topic { continue }
+        if touches(open, area, GAP) {
+            notes.open[i] = join(open, area)
+            return
+        }
+        notes.open[i] = area
+        notes.closed.push(open)
+        if notes.closed.len() >= notes.crowded {
+            notes.closed = melted(std.mem.replace(mut notes.closed, []))
+            notes.crowded = std.num.max(1024, 2 * notes.closed.len())
+        }
+        return
+    }
+    notes.open.push(area)
+}
+
+/// Answers a question about one slot. Every reader of a single slot goes through here.
+priv fn ask<Q: Kind<K, V>, K: Copy + Ord + Eq + Storable, V>(mut lens: Lens, key: K) -> Option<Known<V>> {
+    note(mut lens.notes, Kind.slot<Q>(key).area())
+    word<Q, K, V>(lens.program, key, lens.unseen)
+}
+
+priv fn see<Q: Kind<Address, V>, V: Sized>(mut lens: Lens, at: Address) -> Option<Located> {
+    let found = locate<Q, V>(lens.program, at, whole_layer(lens.unseen))
+    let area = Kind.slot<Q>(at).area()
+    // An extent that another one cuts off gets longer when that one goes.
+    if found is .Some(there) { area.last = there.extent.end + (if there.is_cut { 1 } else { 0 }) }
+    note(mut lens.notes, area)
+    found
+}
+
+pub struct Seen<V> {
+    pub extent: Extent
+    pub value: V
+    pub strength: Strength
+}
+
+/// What others say that covers `at`.
+pub fn Lens.cover_at(mut lens: Lens, at: Address) -> Option<Seen<Cover>> {
+    let there = see<Covers, Cover>(mut lens, at)?
+    let layer = lens.program.layers[there.by.index]
+    .Some(Seen { extent: there.extent, value: layer.facts.cover.at(there.at)?.to_owned(), strength: layer.strength })
+}
+
+pub fn Lens.region_at(mut lens: Lens, at: Address) -> Option<Seen<Region>> {
+    let there = see<Regions, Region>(mut lens, at)?
+    let layer = lens.program.layers[there.by.index]
+    .Some(Seen { extent: there.extent, value: layer.facts.regions.at(there.at)?.to_owned(), strength: layer.strength })
+}
+
+/// Where a pointer with this value leads. See `Program.resolve`.
+pub fn Lens.resolve(mut lens: Lens, at: Address) -> Address {
+    let below = (lens.memory(at.space) ?? return at).covers ?? return at
+    if see<Regions, Region>(mut lens, at).is_some() { at } else { below.at(at.offset()) }
+}
+
+/// Copies the bytes from `at` on into `out`, with patches, and answers how many there were.
+pub fn Lens.read(mut lens: Lens, at: Address, mut out: [u8]) -> u64 {
+    if out.is_empty() { return 0 }
+    let from = lens.resolve(at)
+    let last = if from.plus(out.len() - 1) is .Some(end) { end.offset() } else { std.u64.MAX }
+    note(mut lens.notes, Area { topic: .Byte, start: from, last })
+    note(mut lens.notes, Area { topic: .Region, start: from, last })
+    read_bytes(lens.program, lens.unseen, from, mut out)
+}
+
+/// Whether an author other than this analysis says that a function starts here.
+pub fn Lens.given_function_at(mut lens: Lens, at: Address) -> bool {
+    note(mut lens.notes, Area.one(.Function, at))
+    speaker<Functions, Address, Mark>(lens.program, at, whole_layer(lens.unseen)).is_some()
+}
+
+/// The first function at or after `at` in the same space.
+pub fn Lens.function_from(mut lens: Lens, at: Address) -> Option<Address> {
+    let start = function_from(lens.program, lens.unseen, at) ?? LAST
+    let is_here = start.space == at.space
+    note(mut lens.notes, Area { topic: .Function, start: at, last: if is_here { start.offset() } else { std.u64.MAX } })
+    if is_here { .Some(start) } else { .None }
+}
+
+/// The functions with a part of their body in `extent`, in order.
+pub fn Lens.functions_in(mut lens: Lens, extent: Extent) -> Vec<Address> {
+    note(mut lens.notes, Area { topic: .Body, start: extent.start, last: extent.end })
+    functions_in(lens.program, lens.unseen, extent)
+}
+
+pub fn Lens.links_to(mut lens: Lens, to: Address) -> Vec<(Link, LinkKind)> {
+    note(mut lens.notes, Area.one(.LinkTo, to))
+    links_to(lens.program, lens.unseen, to)
+}
+
+pub fn Lens.links_from(mut lens: Lens, from: Address) -> Vec<(Link, LinkKind)> {
+    note(mut lens.notes, Area.one(.LinkFrom, from))
+    links_from(lens.program, lens.unseen, from)
+}
