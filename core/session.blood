@@ -1,0 +1,116 @@
+namespace gutted
+
+pub struct Session {
+    priv program: gutted.model.Program
+    priv processor: gutted.processor.Processor
+    priv engine: gutted.analysis.Engine
+    priv journal: gutted.model.Journal
+    priv suggestions: gutted.model.Journal
+}
+
+/// What a project keeps besides the file: the journal of people, and the one of assistants.
+@derive(Eq)
+pub struct Saved { pub journal: str = "", pub suggestions: str = "" }
+
+priv const PERSON: str = "person"
+priv const ASSISTANT: str = "assistant"
+/// Says what is wrong with the project itself, such as a journal with a damaged line.
+priv const PROJECT: str = "project"
+
+/// Opens a file with the earlier work on it, which is empty the first time. Nothing is analyzed yet.
+/// A damaged file opens too, with problems.
+pub fn Session.open(move file: Vec<u8>, saved: Saved) -> Session needs { gutted.model.Library } fails { Refusal } {
+    let format = gutted.load.Format.identify(file) ?? fail Refusal {
+        reason: .UnknownFormat, message: "Gutted does not know this file format.", hint: "It can load ELF files."
+    }
+    let loader = gutted.load.find_loader(format) ?? fail Refusal {
+        reason: .UnknownFormat, message: "Gutted cannot load a file of the format ${format.label()} yet.", hint: "It can load ELF files."
+    }
+    let loaded = gutted.load.Loaded {}
+    let load = loader.load
+    load(file, mut loaded)
+
+    let engine = gutted.analysis.Engine.new<Standard>()
+    let authors = engine.authors()
+    authors.push((loader.author.clone(), .Loaded))
+    authors.push((PROJECT, .Loaded))
+    authors.push((ASSISTANT, .Suggested))
+    authors.push((PERSON, .Stated))
+    let problems: Vec<gutted.model.Problem> = []
+    let processor = gutted.processor.Processor.open(loaded.language) catch {
+        missing => {
+            problems.push(.{ cause: .Unsupported, subject: "no instructions, because ${missing.to_text()}" })
+            gutted.processor.Processor.none()
+        }
+    }
+    let session = Session {
+        program: gutted.model.Program.new(move file, move authors)
+        processor: move processor
+        engine: move engine
+        journal: gutted.model.Journal.parse(saved.journal, "journal", mut problems)
+        suggestions: gutted.model.Journal.parse(saved.suggestions, "suggestions", mut problems)
+    }
+    let trouble = gutted.model.Draft.new()
+    for problem in move problems { trouble.say(.Problem { at: gutted.model.Address.new(0), problem: move problem }) }
+    tell(mut session, PROJECT, move trouble)
+    tell(mut session, loader.author, move loaded.draft)
+    tell(mut session, ASSISTANT, session.suggestions.draft())
+    tell(mut session, PERSON, session.journal.draft())
+    session
+}
+
+/// The program, for front ends that need more than `ask`, such as a listing that scrolls.
+pub fn Session.program(session: Session) -> view gutted.model.Program { session.program }
+
+/// Runs whatever analysis waits. It is safe to call at any time, and to go on after a cancel.
+pub fn Session.analyze(mut session: Session) -> gutted.analysis.Outcome needs { gutted.analysis.Monitor, std.tasks.Tasks } {
+    session.engine.run<Standard>(mut session.program, session.processor)
+}
+
+priv fn tell(mut session: Session, author: str, move draft: gutted.model.Draft) {
+    let .Some(layer) = session.program.layer_of(author) else { return }
+    session.engine.notice(session.program.absorb(layer, .Whole, move draft))
+}
+
+priv fn journal_of(session: Session, role: Role) -> view gutted.model.Journal {
+    match role { .Person => session.journal, .Assistant => session.suggestions }
+}
+
+priv fn change(
+    mut session: Session, asker: Asker, label: str, move edits: Vec<gutted.model.Edit>,
+) -> Reply needs { gutted.analysis.Monitor, std.tasks.Tasks } {
+    let recorded = match asker.role {
+        .Person => session.journal.record(asker.stamp, label, move edits),
+        .Assistant => session.suggestions.record(asker.stamp, label, move edits),
+    }
+    finish_change(mut session, asker.role, move recorded)
+}
+
+priv fn undo(mut session: Session, asker: Asker) -> Reply needs { gutted.analysis.Monitor, std.tasks.Tasks } fails { Refusal } {
+    let undone = match asker.role {
+        .Person => session.journal.undo(asker.stamp),
+        .Assistant => session.suggestions.undo(asker.stamp),
+    }
+    finish_change(mut session, asker.role, undone ?? fail Refusal { reason: .NothingToUndo, message: "There is nothing to undo." })
+}
+
+priv fn redo(mut session: Session, asker: Asker) -> Reply needs { gutted.analysis.Monitor, std.tasks.Tasks } fails { Refusal } {
+    let redone = match asker.role {
+        .Person => session.journal.redo(asker.stamp),
+        .Assistant => session.suggestions.redo(asker.stamp),
+    }
+    finish_change(mut session, asker.role, redone ?? fail Refusal { reason: .NothingToUndo, message: "There is nothing to redo." })
+}
+
+priv fn finish_change(
+    mut session: Session, role: Role, move recorded: gutted.model.Recorded,
+) -> Reply needs { gutted.analysis.Monitor, std.tasks.Tasks } {
+    let author = match role { .Person => PERSON, .Assistant => ASSISTANT }
+    tell(mut session, author, journal_of(session, role).draft())
+    let _ = session.analyze()
+    let additions = match role {
+        .Person => Saved { journal: move recorded.line },
+        .Assistant => Saved { suggestions: move recorded.line },
+    }
+    Reply { answer: .Done(move recorded.label), additions: move additions }
+}

@@ -1,0 +1,249 @@
+/// Work goes in rounds. All units of a round read the same program and run in parallel. Then their
+/// drafts are written in a fixed order, and the changes wake further units. So the result does not
+/// depend on the number of threads.
+namespace gutted.analysis
+
+pub service Monitor default Monitor.Silent {
+    fn progress(report: Progress) -> ();
+    fn cancelled() -> bool;
+}
+
+pub layer Monitor.Silent: Monitor {
+    fn progress(report: Progress) {}
+    fn cancelled() -> bool { false }
+}
+
+@derive(Copy)
+pub struct Progress {
+    pub phase: Phase
+    pub finished: u64
+    pub waiting: u64
+}
+
+/// It outlives a run, so a cancelled analysis can go on later.
+pub struct Engine {
+    priv passes: Vec<Station>
+    /// The units that wait, by phase, pass and place.
+    priv queue: std.BTreeSet<Job>
+    /// How often each unit has run since the last news from outside.
+    priv runs: std.BTreeMap<Job, u32>
+    priv finished: u64
+    /// The steps since the last news from outside.
+    priv steps: u64
+    /// Whether a unit took back a function since the last sweep.
+    priv is_shaken: bool
+}
+
+priv struct Station {
+    pass: Pass
+    reads: gutted.model.Reads
+}
+
+@derive(Copy, Eq, Ord)
+priv struct Job {
+    phase: Phase
+    pass: u32
+    unit: gutted.model.Unit
+}
+
+priv struct Result {
+    draft: gutted.model.Draft
+    reads: Vec<gutted.model.Area>
+    spent: u64
+    is_exhausted: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum Outcome {
+    Finished
+    /// The front end asked to stop. Run again to go on.
+    Cancelled
+    /// The work grew out of proportion to the file. What was found so far is there.
+    GaveUp
+}
+
+/// The units in a round. This is a constant because the result may not depend on the machine.
+priv const ROUND: u64 = 1024
+
+priv const SHARE: u64 = 16
+
+/// A unit runs again for every function that turns up in its way, which can be dozens. One that runs
+/// this often is chasing its own tail.
+priv const MAX_RUNS: u32 = 256
+
+priv const MAX_STEPS: u64 = 4_000_000
+
+/// The steps that a whole analysis may take, for each byte of the file and to begin with. A hostile
+/// file can make every unit reach the same code, which costs units times code without a limit.
+priv const STEPS_PER_BYTE: u64 = 4096
+priv const FREE_STEPS: u64 = 64_000_000
+
+pub fn Engine.new<R: Roster>() -> Engine {
+    let passes: Vec<Station> = []
+    for pass in move Roster.passes<R>() { passes.push(Station { pass: move pass, reads: gutted.model.Reads.new() }) }
+    Engine { passes: move passes, queue: std.BTreeSet.new(), runs: std.BTreeMap.new(), finished: 0, steps: 0, is_shaken: false }
+}
+
+/// The layers that the passes write, for `Program.new`.
+pub fn Engine.authors(engine: Engine) -> Vec<(str, gutted.model.Strength)> {
+    [(station.pass.name.clone(), station.pass.strength) for station in engine.passes]
+}
+
+pub fn Engine.notice(mut engine: Engine, news: gutted.model.Absorbed) {
+    engine.runs.clear()
+    engine.steps = 0
+    if news.lost_function { engine.is_shaken = true }
+    wake(mut engine, news.changes, .None)
+}
+
+priv fn wake(mut engine: Engine, changes: Vec<gutted.model.Change>, by: Option<Job>) {
+    for index in 0..engine.passes.len() {
+        let pass = index.to_u32()
+        let own_unit: Option<gutted.model.Unit> = if by is .Some(job) && job.pass == pass { .Some(job.unit) } else { .None }
+        let phase = engine.passes[index].pass.phase
+        let units = units_to_wake(engine.passes[index], changes, own_unit)
+        for i in 0..units.len() { let _ = engine.queue.insert(Job { phase, pass, unit: units[i] }) }
+    }
+}
+
+/// `own_unit` is the unit that made the changes, when it belongs to this pass. It does not read its
+/// own words, and units of one pass do not see each other's extents, so neither wakes anybody.
+priv fn units_to_wake(station: Station, changes: Vec<gutted.model.Change>, own_unit: Option<gutted.model.Unit>) -> Vec<gutted.model.Unit> {
+    let units: Vec<gutted.model.Unit> = []
+    let wakes = station.pass.wakes
+    for change in changes {
+        wakes(change.slot, mut units)
+        if own_unit.is_some() && change.slot is .Cover(_) | .Region(_) { continue }
+        change.for_each_area { area => station.reads.collect(area, mut units) }
+    }
+    if own_unit is .Some(own) { units.retain { unit => unit != own } }
+    units
+}
+
+/// Runs until nothing waits or the front end cancels. Whatever is written by then is complete and
+/// correct for the units that ran. `R` is the roster that made this engine.
+pub fn Engine.run<R: Roster>(
+    mut engine: Engine,
+    mut program: gutted.model.Program,
+    processor: gutted.processor.Processor,
+) -> Outcome needs { Monitor, std.tasks.Tasks } {
+    let layers: Vec<gutted.model.LayerId> = []
+    for station in engine.passes { layers.push(program.layer_of(station.pass.name) ?? return .GaveUp) }
+    while true {
+        if Monitor.cancelled() { return .Cancelled }
+        if (engine.steps - std.num.min(engine.steps, FREE_STEPS)) / STEPS_PER_BYTE > program.file.len() {
+            engine.queue.clear()
+            return .GaveUp
+        }
+        // This comes before the units run. Two functions that only support each other would otherwise
+        // take turns: each disappears in the round in which the other comes back.
+        if engine.is_shaken { sweep(mut engine, mut program, layers) }
+        let jobs = next_round(mut engine)
+        if jobs.is_empty() { return .Finished }
+        Monitor.progress(Progress { phase: jobs[0].phase, finished: engine.finished, waiting: engine.queue.len() })
+        let results = run_round<R>(program, processor, layers, jobs)
+        // All units of the round read the same program. So the engine has to know what each of them
+        // read before it writes the first draft, or a unit would miss what the others changed.
+        for i in 0..jobs.len() { engine.passes[jobs[i].pass].reads.write(jobs[i].unit, results[i].reads) }
+        let number: u64 = 0
+        for result in move results {
+            commit(mut engine, mut program, layers, jobs[number], move result)
+            number += 1
+        }
+        engine.finished += jobs.len()
+    }
+    .Finished
+}
+
+priv fn next_round(mut engine: Engine) -> Vec<Job> {
+    let jobs: Vec<Job> = []
+    while jobs.len() < ROUND && engine.queue.first_cloned() is .Some(job) && (jobs.is_empty() || job.phase == jobs[0].phase) {
+        let _ = engine.queue.remove(job)
+        jobs.push(job)
+    }
+    jobs
+}
+
+priv fn run_round<R: Roster>(
+    program: gutted.model.Program,
+    processor: gutted.processor.Processor,
+    layers: Vec<gutted.model.LayerId>,
+    jobs: Vec<Job>,
+) -> Vec<Result> needs { std.tasks.Tasks } {
+    let starts = [i * SHARE for i in 0..(jobs.len() + SHARE - 1) / SHARE]
+    let shares = std.tasks.par_map_dynamic(starts, 1, { start =>
+        run_share<R>(program, processor, layers, jobs, start)
+    })
+    let results: Vec<Result> = Vec.with_capacity(jobs.len())
+    for share in move shares { results.append_move(move share) }
+    results
+}
+
+priv fn run_share<R: Roster>(
+    program: gutted.model.Program,
+    processor: gutted.processor.Processor,
+    layers: Vec<gutted.model.LayerId>,
+    jobs: Vec<Job>,
+    start: u64,
+) -> Vec<Result> {
+    let passes = Roster.passes<R>()
+    let results: Vec<Result> = Vec.with_capacity(SHARE)
+    let instruction = gutted.processor.Instruction.new()
+    for i in start..std.num.min(start + SHARE, jobs.len()) {
+        let unit = jobs[i].unit
+        let work = Work {
+            unit
+            lens: gutted.model.Lens.for_unit(program, layers[jobs[i].pass], unit, MAX_STEPS)
+            draft: gutted.model.Draft.new()
+            processor
+            instruction: move instruction
+            targets: []
+        }
+        // A function that is gone has nothing to say.
+        let is_there = if unit is .Function(at) { work.lens.function_at(at) } else { true }
+        if is_there {
+            let run = passes[jobs[i].pass].run
+            run(mut work)
+        }
+        let Work { lens, draft, instruction: used, .. } = move work
+        instruction = move used
+        results.push(Result { draft: move draft, reads: lens.asked(), spent: lens.spent(), is_exhausted: lens.is_exhausted() })
+    }
+    results
+}
+
+priv fn commit(mut engine: Engine, mut program: gutted.model.Program, layers: Vec<gutted.model.LayerId>, job: Job, move result: Result) {
+    let count = (engine.runs.get_cloned(job) ?? 0) + 1
+    engine.runs.insert(job, count)
+    engine.steps += result.spent
+    let draft = move result.draft
+    let at = match job.unit {
+        .Whole => gutted.model.Address.new(0),
+        .Function(at) | .Place(at) => at,
+    }
+    let name = engine.passes[job.pass].pass.name.clone()
+    if result.is_exhausted { draft.say(.Problem { at, problem: .{ cause: .GaveUp, subject: name.clone() } }) }
+    // The last allowed run counts, but nobody hears about it any more.
+    if count >= MAX_RUNS { draft.say(.Problem { at, problem: .{ cause: .Unstable, subject: move name } }) }
+    take(mut engine, mut program, layers[job.pass], job, move draft, count < MAX_RUNS)
+}
+
+priv fn take(
+    mut engine: Engine, mut program: gutted.model.Program, layer: gutted.model.LayerId, job: Job, move draft: gutted.model.Draft, is_news: bool,
+) {
+    let absorbed = program.absorb(layer, job.unit, move draft)
+    if absorbed.lost_function { engine.is_shaken = true }
+    if is_news { wake(mut engine, absorbed.changes, .Some(job)) }
+}
+
+/// Empties every unit whose function has no support from outside, neither directly nor through its
+/// callers.
+priv fn sweep(mut engine: Engine, mut program: gutted.model.Program, layers: Vec<gutted.model.LayerId>) {
+    for found in program.stranded(layers) {
+        let (layer, unit) = found
+        let pass = layers.find_index({ other => other == layer }) ?? continue
+        let job = Job { phase: engine.passes[pass].pass.phase, pass: pass.to_u32(), unit }
+        take(mut engine, mut program, layer, job, gutted.model.Draft.new(), true)
+    }
+    engine.is_shaken = false
+}

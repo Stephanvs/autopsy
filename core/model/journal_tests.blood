@@ -1,0 +1,112 @@
+namespace gutted.model
+
+priv fn stamp(id: str) -> Stamp { Stamp { id: id.clone(), author: "ada", time: 0 } }
+
+priv fn rename(offset: u64, text: str) -> Edit { .Say(.Name { at: at(offset), name: name(text) }) }
+
+/// Makes the person's layer agree with the journal, which is all that a session ever does.
+priv fn restate(mut program: Program, journal: Journal) -> Vec<Slot> {
+    [change.slot for change in program.absorb(layer(program, "person"), .Whole, journal.draft()).changes]
+}
+
+test "undo and redo survive a save, and the analysis shows through again" {
+    let program = Program.new([], authors())
+    let _ = says(mut program, "elf", .Whole, [.Name { at: at(16), name: name("_start") }])
+    let journal = Journal.new()
+    let file = journal.record(stamp("1"), "one", [rename(16, "entry"), rename(32, "helper")]).line
+    file.push(journal.record(stamp("2"), "two", [rename(16, "begin")]).line)
+    assert restate(mut program, journal) == [Slot.Name(at(16)), Slot.Name(at(32))]
+    if journal.undo(stamp("3")) is .Some(undone) {
+        assert undone.label == "Took back: two"
+        file.push(undone.line)
+    }
+    if journal.undo(stamp("4")) is .Some(undone) { file.push(undone.line) }
+    assert journal.undo(stamp("5")).is_none()
+    let _ = restate(mut program, journal)
+    assert name_text(program, 16) == "_start"
+    // Another process opens the file.
+    let problems: Vec<Problem> = []
+    let reopened = Journal.parse(file, "journal", mut problems)
+    assert problems.is_empty() && reopened.entries.len() == 4
+    assert reopened.redo(stamp("6")).is_some()
+    let _ = restate(mut program, reopened)
+    assert name_text(program, 16) == "entry"
+    assert reopened.find("2").is_some() && reopened.find("7").is_none()
+}
+
+test "a torn last line costs that line only" {
+    let journal = Journal.new()
+    let file = journal.record(stamp("1"), "one", [rename(1, "a")]).line
+    let second = journal.record(stamp("2"), "two", [rename(2, "b")]).line
+    file.push(second[0..second.len() / 2])
+    let problems: Vec<Problem> = []
+    let reopened = Journal.parse(file, "journal", mut problems)
+    assert reopened.draft().facts.len() == 1
+    assert problems == [Problem { cause: .Unreadable, subject: "journal line 2" }]
+    // The next entry does not end up on the torn line.
+    file.push(reopened.record(stamp("3"), "three", [rename(3, "c")]).line)
+    assert Journal.parse(file, "journal", mut problems).draft().facts.len() == 2
+}
+
+test "defining data takes back earlier words about the same bytes" {
+    let journal = Journal.new()
+    let _ = journal.record(stamp("1"), "data", [.Say(data(24, 4)), .Say(data(64, 4)), .Say(data(8, 9))])
+    let _ = journal.record(stamp("2"), "data", [.Say(data(16, 16))])
+    assert journal.draft().facts == [data(16, 16), data(64, 4)]
+    let _ = journal.record(stamp("3"), "deny", [.Deny(.Cover(at(16)))])
+    let _ = journal.record(stamp("4"), "data", [.Say(data(8, 32))])
+    assert journal.draft().facts == [data(8, 32), data(64, 4)]
+}
+
+test "a merge takes what only they changed and asks about what both changed" {
+    let mine = Journal.new()
+    let base = mine.record(stamp("1"), "base", [rename(1, "one"), rename(2, "two"), rename(3, "three")]).line
+    let problems: Vec<Problem> = []
+    let theirs = Journal.parse(base, "journal", mut problems)
+    let _ = mine.record(stamp("2"), "mine", [rename(1, "mine"), rename(4, "same")])
+    let _ = theirs.record(stamp("3"), "theirs", [rename(1, "theirs"), rename(2, "deux"), rename(4, "same"), .Withdraw(.Name(at(3)))])
+    let merge = mine.merge(theirs)
+    assert merge.edits == [rename(2, "deux"), .Withdraw(.Name(at(3)))]
+    assert merge.conflicts == [Conflict { slot: .Name(at(1)), mine: .Some(rename(1, "mine")), theirs: .Some(rename(1, "theirs")) }]
+    let _ = mine.record(stamp("4"), "merge", move merge.edits)
+    assert mine.merge(theirs).edits.is_empty()
+}
+
+test "a merge brings types before the facts that use them" {
+    let theirs = Journal.new()
+    let header = Declaration { name: "header", shape: .Alias { of: .Void } }
+    let of = Type.Named { id: TypeId.of("header") }
+    let use = Fact.Cover { at: at(16), cover: .Data { size: 8, of: move of } }
+    let _ = theirs.record(stamp("1"), "use", [.Say(use.clone()), .Say(.Type(header.clone()))])
+    assert Journal.new().merge(theirs).edits == [.Say(.Type(move header)), .Say(move use)]
+}
+
+test "the journal is readable text" {
+    let journal = Journal.new()
+    let line = journal.record(stamp("7"), "Renamed entry to main.", [rename(0x401000, "main")]).line
+    assert line.trim() == r#"{"stamp":{"id":"7","author":"ada","time":0},"label":"Renamed entry to main.","act":{"Did":{"edits":[{"Say":{"fact":{"Name":{"at":"0x401000","name":{"text":"main","role":"Label"}}}}}]}}}"#
+}
+
+test "no damage makes a journal trap" (seed: u64) {
+    let state = seed * 31 + 7
+    let journal = Journal.new()
+    let file = journal.record(stamp("1"), "one", [rename(1, "a"), .Say(data(24, 4)), .Deny(.Cover(at(3)))]).line
+    if journal.undo(stamp("2")) is .Some(undone) { file.push(undone.line) }
+    file.push(journal.record(stamp("3"), "two", [.Say(data(std.u64.MAX, 4)), .Say(data(20, 90)), .Withdraw(.Cover(at(20)))]).line)
+    let good: Vec<u8> = std.bytes.of_str(file)
+    let kept: u64 = 0
+    for _ in 0..500 {
+        let bad = good.clone()
+        for _ in 0..1 + state % 3 {
+            state = step_random(state)
+            bad[state % bad.len()] = (state >> 20).to_u8()
+        }
+        let problems: Vec<Problem> = []
+        let read = Journal.parse(std.text.from_utf8_lossy(bad), "journal", mut problems)
+        let program = Program.new([], authors())
+        let _ = restate(mut program, read)
+        kept += read.entries.len()
+    }
+    // Most lines survive, so the test gets past the parser.
+    assert kept > 500
+}
