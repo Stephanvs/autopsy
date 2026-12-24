@@ -41,7 +41,7 @@ Assist also links all open IDA instances of one user, so a question can span an 
 
 The two IDA products take opposite positions on tool design. IDA MCP gives an agent few tools and a programming language, and Assist gives it many narrow tools with checked arguments. Few tools cost less context and allow anything the interface allows. Narrow tools are easier to restrict, to undo and to audit. A script that runs inside IDA can bypass the edit permission, and the Assist documentation says so.
 
-## What this means for Autopsy
+## What this means for Gutted
 
 The core has to hold these facts:
 

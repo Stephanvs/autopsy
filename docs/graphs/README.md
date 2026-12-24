@@ -48,7 +48,7 @@ The two tools differ in three ways that matter here:
 - **Where the effort goes.** Ghidra has more layouts, more export formats and more ways to highlight flow inside a function. IDA has more ways to explore references, search for paths and keep the results.
 - **What a saved graph is.** Ghidra keeps view changes for each function. IDA keeps those too, and also keeps reference graphs as named objects.
 
-## What this means for Autopsy
+## What this means for Gutted
 
 The core has to hold these facts:
 

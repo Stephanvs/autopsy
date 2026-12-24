@@ -48,7 +48,7 @@ IDA can search for the definition or the next use of a register and work out its
 
 The largest difference between the tools is the unit of work. Ghidra works on sets of addresses and passes them from one command to the next. IDA works on a cursor and on one anchored range, and puts its effort into moving fast. The set model suits a command line and scripts better, because the output of one search can be the input of another. The single box suits a person at a keyboard better.
 
-## What this means for Autopsy
+## What this means for Gutted
 
 The core has to hold these facts:
 
