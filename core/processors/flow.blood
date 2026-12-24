@@ -1,0 +1,211 @@
+namespace autopsy.processors
+
+/// Where control goes after an instruction. "End" means that the function returns or the program stops.
+@derive(Copy, Eq, Show, std.Name)
+pub enum FlowKind {
+    /// To the next instruction only.
+    Next
+    Jump
+    ConditionalJump
+    /// To an address that the program computes.
+    ComputedJump
+    ConditionalComputedJump
+    Call
+    ConditionalCall
+    ComputedCall
+    ConditionalComputedCall
+    /// A call after which the function returns.
+    CallThenEnd
+    ComputedCallThenEnd
+    /// Either jumps or returns.
+    JumpOrEnd
+    End
+    ConditionalEnd
+    /// The operations contradict each other.
+    Unclear
+}
+
+/// Where control goes after an instruction.
+@derive(Copy, Eq, Show)
+pub struct Flow {
+    pub kind: FlowKind
+    /// The address of the instruction that runs next when no jump is taken, after any delay slot.
+    pub next: Option<u64>
+    /// Bytes after the instruction that execute before a jump or a call takes effect.
+    pub delay_slot: u32
+}
+
+/// Whether the instruction after this one can run next.
+pub fn FlowKind.continues(kind: FlowKind) -> bool {
+    !(kind is .Jump | .ComputedJump | .CallThenEnd | .ComputedCallThenEnd | .JumpOrEnd | .End)
+}
+
+/// Which kinds of operations an instruction has that change the flow.
+@derive(Copy)
+priv struct FlowScan {
+    jumps: bool, calls: bool, jumps_computed: bool, calls_computed: bool, returns: bool
+    /// A branch leads to the end of the instruction.
+    skips: bool
+    /// The last of these operations never continues with the next one.
+    stops: bool
+    /// The last of them is a label at the end.
+    ends_in_label: bool
+    delay: u32
+    budget: u64
+}
+
+priv fn new_scan() -> FlowScan {
+    FlowScan {
+        jumps: false, calls: false, jumps_computed: false, calls_computed: false, returns: false
+        skips: false, stops: false, ends_in_label: false, delay: 0, budget: MOST_ACTIONS
+    }
+}
+
+/// Says where control goes, and replaces `targets` by the known addresses that it can jump to or call.
+pub fn Processor.flow(p: Processor, mut i: Instruction, mut targets: Vec<autopsy.pcode.Address>) -> Flow {
+    targets.clear()
+    let scan = new_scan()
+    let next = next_address(p.d, i)
+    let complete = (try scan_node(p.d, mut i, 0, NONE, mut scan, mut targets)).is_ok()
+    let kind: FlowKind = if complete { kind_of(scan) } else { .Unclear }
+    let after = if scan.delay == 0 { next } else { after_delay_slot(p.d, i, scan.delay) }
+    Flow { kind, next: if kind.continues() { .Some(after) } else { .None }, delay_slot: after.wrapping_sub(next).to_u32() }
+}
+
+/// The address behind the instructions in the delay slot, as far as they decode.
+priv fn after_delay_slot(d: Definition, i: Instruction, bytes: u32) -> u64 {
+    let at = next_address(d, i)
+    let taken: u32 = 0
+    while taken < bytes {
+        match try decode_near(d, i, at, i.before) {
+            .Ok(slot) => {
+                at = next_address(d, slot)
+                taken += slot.length
+            },
+            .Err(_) => return next_address(d, i),
+        }
+    }
+    at
+}
+
+/// How many bytes the delay slot of an instruction has at least.
+priv fn delay_bytes(d: Definition, i: Instruction) -> u32 fails { Refusal } {
+    let budget = MOST_ACTIONS
+    delay_of_node(d, i, 0, mut budget)?
+}
+
+priv fn delay_of_node(d: Definition, i: Instruction, at: u32, mut budget: u64) -> u32 fails { Refusal } {
+    let node = i.nodes[at]
+    if node.constructor == NONE || d.constructors[node.constructor].template == NONE { return 0 }
+    let flow = d.templates[d.constructors[node.constructor].template].flow
+    let most: u32 = 0
+    for index in flow.first..flow.first + flow.count {
+        spend(mut budget)?
+        match d.flow_actions[index] {
+            .DelaySlot { bytes } => most = std.num.max(most, bytes),
+            .Build { operand } => most = std.num.max(most, delay_of_node(d, i, node.first_child + operand, mut budget)?),
+            _ => {},
+        }
+    }
+    most
+}
+
+/// Collects the flow of a node. `section` is `NONE` for the main template.
+priv fn scan_node(
+    d: Definition, mut i: Instruction, at: u32, section: u32, mut scan: FlowScan, mut targets: Vec<autopsy.pcode.Address>,
+) fails { Refusal } {
+    let node = i.nodes[at]
+    if node.constructor == NONE { return }
+    let constructor = d.constructors[node.constructor]
+    let template = if section == NONE { constructor.template } else { section_of(d, constructor, section) }
+    if template == NONE {
+        if section == NONE { return }
+        for child in node.first_child..node.first_child + node.visited {
+            spend(mut scan.budget)?
+            scan_node(d, mut i, child, section, mut scan, mut targets)?
+        }
+        return
+    }
+    let flow = d.templates[template].flow
+    for index in flow.first..flow.first + flow.count {
+        spend(mut scan.budget)?
+        match d.flow_actions[index] {
+            .Build { operand } => scan_node(d, mut i, node.first_child + operand, section, mut scan, mut targets)?,
+            .DelaySlot { bytes } => scan.delay = std.num.max(scan.delay, bytes),
+            .Label => {
+                scan.stops = false
+                scan.ends_in_label = true
+            },
+            .CrossBuild { target, section: wanted } => {
+                if section != NONE { fail .Unknown }
+                resolve_handles(d, mut i)?
+                let address = target_of(d, i, node, d.varnodes[target], here_of(d, i))?
+                let other = decode_near(d, i, address, i.before)?
+                scan_node(d, mut other, 0, wanted, mut scan, mut targets)?
+            },
+            .Emit { opcode, inputs, .. } => scan_operation(d, mut i, node, opcode, d.varnodes[inputs.first].offset, mut scan, mut targets)?,
+        }
+    }
+}
+
+priv fn scan_operation(
+    d: Definition, mut i: Instruction, node: Node, opcode: autopsy.pcode.Opcode, target: Part,
+    mut scan: FlowScan, mut targets: Vec<autopsy.pcode.Address>,
+) fails { Refusal } {
+    scan.stops = opcode is .BranchIndirect | .Return || (opcode is .Branch && !(target is .Next))
+    scan.ends_in_label = false
+    match opcode {
+        .BranchIndirect => scan.jumps_computed = true,
+        .CallIndirect => scan.calls_computed = true,
+        .Return => scan.returns = true,
+        .Call => scan.calls = true,
+        _ => {
+            if target is .Next { scan.skips = true }
+            if target is .Next | .Start | .Label(_) { return }
+            scan.jumps = true
+        },
+    }
+    if !(opcode is .Branch | .BranchIf | .Call) { return }
+    if target is .Next2 {
+        targets.push(autopsy.pcode.Address { space: d.default_space, offset: after_next(d, i) })
+        return
+    }
+    let operand = operand_in(target)
+    if operand == NONE || !d.operands[i.nodes[node.first_child + operand].operand].is_code { return }
+    resolve_handles(d, mut i)?
+    let handle = i.handles[node.first_child + operand]
+    if handle.space == NONE || handle.pointer_space != NONE || d.spaces[handle.space].kind is .Unique { return }
+    targets.push(autopsy.pcode.Address {
+        space: autopsy.pcode.SpaceId { index: handle.space }, offset: d.spaces[handle.space].wrap(handle.offset)
+    })
+}
+
+/// Combines what the operations do into one answer. An instruction with a branch to its own end
+/// does the rest only under a condition.
+priv fn kind_of(scan: FlowScan) -> FlowKind {
+    let conditional = scan.skips || scan.ends_in_label
+    let stops = scan.stops && !conditional
+    match (scan.jumps, scan.calls, scan.jumps_computed, scan.calls_computed, scan.returns) {
+        (false, false, false, false, false) => if stops { .End } else { .Next },
+        (true, false, false, false, false) => if stops { .Jump } else { .ConditionalJump },
+        (false, false, true, false, false) | (true, false, true, false, false) => {
+            if stops { .ComputedJump } else if conditional { .ConditionalComputedJump } else { .Unclear }
+        },
+        (false, true, false, false, false) => {
+            if scan.stops { .Unclear } else if conditional { .ConditionalCall } else { .Call }
+        },
+        (false, false, false, true, false) => {
+            if conditional { .ConditionalComputedCall } else if scan.stops { .Unclear } else { .ComputedCall }
+        },
+        (false, false, false, false, true) => {
+            if stops { .End } else if conditional { .ConditionalEnd } else { .Unclear }
+        },
+        (true, true, false, false, false) => if stops { .ComputedJump } else { .Unclear },
+        (true, false, false, false, true) | (false, false, true, false, true) => if stops { .JumpOrEnd } else { .Unclear },
+        (false, true, false, false, true) => {
+            if stops { .CallThenEnd } else if scan.stops { .Call } else { .Unclear }
+        },
+        (false, false, false, true, true) => if stops { .ComputedCallThenEnd } else { .Unclear },
+        _ => .Unclear,
+    }
+}

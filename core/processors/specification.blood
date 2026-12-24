@@ -1,0 +1,130 @@
+namespace autopsy.processors
+
+/// One language of a processor family, as in "x86:LE:64:default".
+@derive(Eq, Show)
+pub struct Variant {
+    pub id: str
+    pub description: str
+    /// The order of the bytes in data. Instructions can use another order.
+    pub big_endian: bool
+    /// The names of the files with the compiled definition and the processor specification.
+    pub definition_file: str
+    pub specification_file: str
+    /// Address spaces that this language makes smaller, with their size in bytes.
+    truncated: Vec<(str, u32)>
+}
+
+/// A value that a variable has before the program sets it, for the addresses `first..=last`.
+priv struct ContextDefault { space: str, first: u64, last: u64, name: str, value: u64 }
+
+/// What a processor specification changes about the decoder.
+priv struct Settings {
+    segmented: Option<(str, autopsy.pcode.Layout)>
+    context: Vec<ContextDefault>
+    /// Registers that get another name.
+    renames: Vec<(str, str)>
+}
+
+priv fn xml_error(scanner: xml.Scanner) -> LoadError {
+    LoadError { defect: .BadSpecification, offset: scanner.offset() }
+}
+
+priv fn next_token(mut scanner: xml.Scanner) -> Option<xml.Token> fails { LoadError } {
+    let step = scanner.next() catch { _error => fail xml_error(scanner) }
+    if step is .Token(token) { .Some(token) } else { .None }
+}
+
+/// The text of an attribute, or "" when the element does not have it.
+priv fn attribute_text(scanner: xml.Scanner, token: xml.Token, name: str) -> str {
+    let buffer = scanner.buffer()
+    if token.attr(buffer, name) is .Some(attribute) { attribute.value(buffer) } else { "" }
+}
+
+/// A decimal number, or a hexadecimal one after `0x`.
+priv fn parse_number(text: str) -> Option<u64> {
+    let digits = text.strip_prefix("0x") ?? text.strip_prefix("0X") ?? ""
+    if digits.is_empty() { return (try std.num.parse_u64(text)).ok() }
+    if digits.len() > 16 { return .None }
+    let value: u64 = 0
+    for i in 0..digits.len() {
+        let c = digits.byte(i)
+        let digit: u8 = if c >= '0' && c <= '9' {
+            c - '0'
+        } else if c >= 'a' && c <= 'f' {
+            c - 'a' + 10
+        } else if c >= 'A' && c <= 'F' {
+            c - 'A' + 10
+        } else {
+            return .None
+        }
+        value = value << 4 | digit.to_u64()
+    }
+    .Some(value)
+}
+
+/// The languages that an `.ldefs` file lists.
+pub fn read_variants(ldefs: [u8]) -> Vec<Variant> fails { LoadError } {
+    let scanner = xml.Scanner.new()
+    scanner.push(ldefs)
+    scanner.finish()
+    let variants: Vec<Variant> = []
+    let in_description = false
+    while next_token(mut scanner)? is .Some(token) {
+        let buffer = scanner.buffer()
+        let starts = token.kind is .StartTag | .EmptyTag
+        if starts && token.named(buffer, "language") {
+            variants.push(Variant {
+                id: attribute_text(scanner, token, "id")
+                description: ""
+                big_endian: attribute_text(scanner, token, "endian") == "big"
+                definition_file: attribute_text(scanner, token, "slafile")
+                specification_file: attribute_text(scanner, token, "processorspec")
+                truncated: []
+            })
+        } else if starts && token.named(buffer, "truncate_space") && !variants.is_empty() {
+            let .Some(size) = parse_number(attribute_text(scanner, token, "size")) else { fail xml_error(scanner) }
+            if size < 1 || size > 8 { fail xml_error(scanner) }
+            variants[variants.len() - 1].truncated.push((attribute_text(scanner, token, "space"), size.to_u32()))
+        } else if token.kind is .Text && in_description && !variants.is_empty() {
+            variants[variants.len() - 1].description = xml.decode(token.content(buffer)).trim()
+        }
+        in_description = token.kind is .StartTag && token.named(buffer, "description")
+    }
+    variants
+}
+
+priv fn read_settings(pspec: [u8]) -> Settings fails { LoadError } {
+    let scanner = xml.Scanner.new()
+    scanner.push(pspec)
+    scanner.finish()
+    let settings = Settings { segmented: .None, context: [], renames: [] }
+    let range: Option<(str, u64, u64)> = .None
+    while next_token(mut scanner)? is .Some(token) {
+        let buffer = scanner.buffer()
+        if token.kind is .EndTag && token.named(buffer, "context_set") { range = .None }
+        if !(token.kind is .StartTag | .EmptyTag) { continue }
+        if token.named(buffer, "segmented_address") {
+            let layout: autopsy.pcode.Layout =
+                if attribute_text(scanner, token, "type") == "protected" { .ProtectedMode } else { .RealMode }
+            settings.segmented = .Some((attribute_text(scanner, token, "space"), layout))
+        } else if token.named(buffer, "context_set") {
+            let first = attribute_text(scanner, token, "first")
+            let last = attribute_text(scanner, token, "last")
+            range = .Some((
+                attribute_text(scanner, token, "space"),
+                if first == "" { 0 } else { parse_number(first) ?? std.u64.MAX },
+                if last == "" { std.u64.MAX } else { parse_number(last) ?? 0 },
+            ))
+        } else if token.named(buffer, "set") && range is .Some(covers) {
+            settings.context.push(ContextDefault {
+                space: covers.0.clone(), first: covers.1, last: covers.2
+                name: attribute_text(scanner, token, "name")
+                value: parse_number(attribute_text(scanner, token, "val")) ?? 0
+            })
+        } else if token.named(buffer, "register") {
+            let rename = attribute_text(scanner, token, "rename")
+            if rename != "" { settings.renames.push((attribute_text(scanner, token, "name"), move rename)) }
+        }
+    }
+    settings
+}

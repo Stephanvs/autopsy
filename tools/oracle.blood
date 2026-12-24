@@ -1,0 +1,209 @@
+/// Compares the processor engine with what Ghidra decoded.
+///
+/// `random/<language>.tsv` in the oracle folder holds instructions that Ghidra decoded from random
+/// bytes at address 0x1000: the bytes, the length, the text and the p-code. A length of 0 means that
+/// Ghidra refused the bytes.
+namespace autopsy.tools.oracle
+
+/// A language with the folder that its definition files are in.
+pub struct Language { pub folder: str, pub variant: autopsy.processors.Variant }
+
+/// How many rows matched, and in which ways the others differ.
+@derive(Copy, Eq, Show)
+pub struct Score {
+    pub rows: u64 = 0
+    pub matched: u64 = 0
+    pub length: u64 = 0
+    pub text: u64 = 0
+    pub pcode: u64 = 0
+}
+
+/// The memory for one decoder, which every row uses again.
+pub struct Workspace {
+    instruction: autopsy.processors.Instruction
+    code: autopsy.pcode.Code
+    text: std.bytes.Bytes
+    pcode: std.bytes.Bytes
+}
+
+pub fn Workspace.new() -> Workspace {
+    Workspace {
+        instruction: autopsy.processors.Instruction.new(), code: autopsy.pcode.Code.new()
+        text: std.bytes.Bytes.new(), pcode: std.bytes.Bytes.new()
+    }
+}
+
+/// The address at which the random bytes were decoded.
+priv const RANDOM_ADDRESS: u64 = 0x1000
+
+/// Decodes `bytes` and fills in the text and the p-code. It returns the length, or 0 for bytes that
+/// are no instruction.
+pub fn Workspace.decode(
+    mut w: Workspace, processor: autopsy.processors.Processor, bytes: [u8], address: u64, context: autopsy.processors.Context,
+) -> u32 {
+    w.code.clear()
+    w.text.clear()
+    w.pcode.clear()
+    if !(try processor.decode(bytes, address, context, mut w.instruction)).is_ok() { return 0 }
+    processor.write_pcode(mut w.instruction, mut w.code)
+    w.code.write_text(processor.spaces(), mut w.pcode)
+    processor.write_text(mut w.instruction, mut w.text)
+    w.instruction.length
+}
+
+/// The file name that the oracle uses for a language.
+pub fn file_name(id: str) -> str { "${id.replace(":", "_").replace("/", "_")}.tsv" }
+
+priv fn hex_bytes(text: str) -> Vec<u8> fails { std.Malformed } {
+    let bytes: Vec<u8> = []
+    let _ = bytes.push_hex_decoded(text)?
+    bytes
+}
+
+/// Compares every row of one random file. It appends up to `show` differences to `report`.
+pub fn compare_random(processor: autopsy.processors.Processor, rows: str, show: u64, mut report: str) -> Score fails { std.Malformed } {
+    let w = Workspace.new()
+    let score = Score {}
+    let context = processor.default_context(RANDOM_ADDRESS)
+    for line in rows.lines() {
+        let cells = line.split("\t")
+        score.rows += 1
+        if cells.len() != 4 {
+            score.length += 1
+            report.push("  not a row: $line\n")
+            continue
+        }
+        let bytes = hex_bytes(cells[0])?
+        let length = w.decode(processor, bytes, RANDOM_ADDRESS, context)
+        let expected = std.num.parse_u64(cells[1]) catch { std.Overflow => fail std.Malformed { at: 0 }, _ => ? }
+        if expected == 0 && length == 0 {
+            score.matched += 1
+            continue
+        }
+        let same_length = length == expected
+        let same_text = w.text.view_of().eq(std.bytes.of_str(cells[2]))
+        let same_pcode = w.pcode.view_of().eq(std.bytes.of_str(cells[3]))
+        if same_length && same_text && same_pcode {
+            score.matched += 1
+            continue
+        }
+        if !same_length { score.length += 1 }
+        if same_length && !same_text { score.text += 1 }
+        if same_length && !same_pcode { score.pcode += 1 }
+        if score.rows - score.matched <= show {
+            report.push("  ${cells[0]}\n    ghidra  $expected ${cells[2]}\n    autopsy $length ${w.text.to_str()?}\n")
+            if same_length && !same_pcode { report.push("    ghidra  ${cells[3]}\n    autopsy ${w.pcode.to_str()?}\n") }
+        }
+    }
+    score
+}
+
+/// Finds the languages of every processor family below `definitions`, which is laid out like
+/// Ghidra's `Processors` folder.
+pub fn find_languages(definitions: str) -> Vec<Language> needs { std.sys.Fs } fails { std.sys.IoError, autopsy.processors.LoadError } {
+    let languages: Vec<Language> = []
+    for family in std.sys.Fs.list(definitions)? {
+        let folder = std.path.join(definitions, std.path.join(family.name, "data/languages"))
+        // Languages that Ghidra replaced by others are in a folder of their own.
+        for place in [folder.clone(), std.path.join(folder, "old")] {
+            if std.sys.Fs.exists(place)? { add_languages(place, mut languages)? }
+        }
+    }
+    languages
+}
+
+priv fn add_languages(folder: str, mut languages: Vec<Language>) needs { std.sys.Fs } fails { std.sys.IoError, autopsy.processors.LoadError } {
+    for entry in std.sys.Fs.list(folder)? {
+        if !entry.name.ends_with(".ldefs") { continue }
+        let variants = autopsy.processors.read_variants(std.sys.Fs.read(std.path.join(folder, entry.name))?)?
+        for variant in move variants { languages.push(Language { folder: folder.clone(), variant: move variant }) }
+    }
+}
+
+/// The languages in `old` use the files of the folder above.
+priv fn find_file(language: Language, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(language.folder, name)
+    if std.sys.Fs.exists(path)? { path } else { std.path.normalize(std.path.join(language.folder, std.path.join("..", name))) }
+}
+
+pub fn load(language: Language) -> autopsy.processors.Processor needs { std.sys.Fs } fails { std.sys.IoError, autopsy.processors.LoadError } {
+    let definition = std.sys.Fs.read(find_file(language, language.variant.definition_file)?)?
+    let specification = std.sys.Fs.read(find_file(language, language.variant.specification_file)?)?
+    autopsy.processors.Processor.load(language.variant, definition, specification)?
+}
+
+/// Compare the processor engine with Ghidra
+@derive(cli.Command)
+@cli.Command(name: "oracle")
+priv struct Args {
+    @cli.Command(help: "Only languages whose id contains this text")
+    only: Option<str>
+    @cli.Command(default: "3", help: "How many differences to show for each language")
+    show: u64
+    @cli.Command(positional: true, help: "Ghidra's Processors folder")
+    definitions: str
+    @cli.Command(positional: true, help: "The folder with Ghidra's results")
+    oracle: str
+}
+
+priv fn run(args: Args) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let languages = find_languages(args.definitions) catch {
+        autopsy.processors.LoadError { defect, offset } => {
+            std.sys.Stdio.eprintln("oracle: a list of languages is damaged: $defect at $offset")
+            return 1
+        },
+        _ => ?,
+    }
+    let total = Score {}
+    let failed: u64 = 0
+    let compared: Set<str> = Set.new()
+    for language in languages {
+        let id: view str = language.variant.id
+        if args.only is .Some(text) && !id.contains(text) { continue }
+        let path = std.path.join(args.oracle, std.path.join("random", file_name(id)))
+        if !std.sys.Fs.exists(path)? { continue }
+        let _ = compared.insert(file_name(id))
+        let processor = load(language) catch {
+            autopsy.processors.LoadError { defect, offset } => {
+                std.sys.Stdio.write_out("$id does not load: $defect at $offset\n")?
+                failed += 1
+                continue
+            },
+            _ => ?,
+        }
+        let report = ""
+        let score = compare_random(processor, std.sys.Fs.read_text(path)?, args.show, mut report)?
+        std.sys.Stdio.write_out("$id ${score.matched} of ${score.rows}")?
+        if score.matched != score.rows {
+            std.sys.Stdio.write_out(", wrong length ${score.length}, text ${score.text}, p-code ${score.pcode}")?
+        }
+        std.sys.Stdio.write_out("\n$report")?
+        total.rows += score.rows
+        total.matched += score.matched
+    }
+    if args.only is .None {
+        for entry in std.sys.Fs.list(std.path.join(args.oracle, "random"))? {
+            if !entry.name.ends_with(".tsv") || compared.contains(entry.name) { continue }
+            std.sys.Stdio.write_out("${entry.name} belongs to no language in ${args.definitions}\n")?
+            failed += 1
+        }
+    }
+    std.sys.Stdio.write_out("random: ${total.matched} of ${total.rows} rows match, $failed languages were not compared\n")?
+    if total.matched == total.rows && failed == 0 { 0 } else { 1 }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    try {
+        run(cli.parse<Args>(std.os.args())?)?
+    } catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("oracle: $path: $kind")
+            1
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("oracle: a file is not valid UTF-8")
+            1
+        },
+        usage => cli.report(usage),
+    }
+}
