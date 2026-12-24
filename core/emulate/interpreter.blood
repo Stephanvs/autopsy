@@ -256,9 +256,17 @@ priv fn run_rare(mut e: Emulator, p: gutted.processors.Processor, step: Step) ->
 /// Reads or writes a register whose offset is computed.
 priv fn access_register(mut s: State, step: Step, pointer: u64) -> Option<Stop> {
     let size = step.out_size.to_u32()
-    let place = accessed(step, pointer.wrapping_mul(step.b.to_u64()))
-    let .Some(position) = position_of(s.map, place) else { return .Some(.Unsupported(if step.kind is .LoadRegister { .Load } else { .Store })) }
-    if step.kind is .LoadRegister {
+    let place = accessed(step, wrap_offset(s.memory, step.c, pointer.wrapping_mul(step.b.to_u64())))
+    let is_load = step.kind is .LoadRegister
+    let .Some(position) = position_of(s.map, place) else {
+        if is_load {
+            load_long(mut s, step, place.offset) catch { fault => return .Some(stop_for(fault, step, place.offset)) }
+        } else {
+            store_long(mut s, step, place.offset) catch { fault => return .Some(stop_for(fault, step, place.offset)) }
+        }
+        return .None
+    }
+    if is_load {
         if !is_known(s, position, size) { return .Some(.Unset(place)) }
         for at in 0..size { s.file[step.out + at] = s.file[position + at] }
     } else {
@@ -277,7 +285,53 @@ priv fn run_user_operation(mut e: Emulator, p: gutted.processors.Processor, step
         e.context = switch_mode(mut e.contexts, p, e.context, bit(value != 0))
         return .None
     }
+    if model is .SaveContext | .RestoreContext { return move_context(mut e, model is .SaveContext) }
     let out = Place { position: step.out, size: step.out_size.to_u32() }
     if model is .Missing | .SwitchMode || !run_model(mut e.wide, mut e.state.file, model, inputs, out) { return .Some(.NoModel(step.c)) }
+    .None
+}
+
+priv fn context_register(e: Emulator, name: str) -> Option<gutted.pcode.Varnode> {
+    for entry in e.context_registers { if entry.0 == name { return .Some(entry.1) } }
+    .None
+}
+
+/// Moves the upper context of a TriCore processor between its registers and the list of free areas in
+/// memory. The architecture manual describes both under "Context Save Areas".
+priv fn move_context(mut e: Emulator, saves: bool) -> Option<Stop> {
+    let link_register = if saves { "FCX" } else { "PCXI" }
+    let .Some(link) = context_register(e, link_register) else { return .Some(.Unsupported(.CallOther)) }
+    let .Some(area) = e.state.get(link) else { return .Some(.Unset(link)) }
+    let address = (area & 0xFFFF_0000) << 12 & 0xFFFF_FFFF | (area & 0xFFFF) << 6
+    let places: Vec<gutted.pcode.Varnode> = []
+    for name in CONTEXT_AREA {
+        let .Some(register) = context_register(e, name) else { return .Some(.Unsupported(.CallOther)) }
+        places.push(register)
+    }
+    let word = gutted.pcode.Varnode { space: gutted.pcode.SpaceId { index: e.code_space }, size: 4, offset: address }
+    let .Some(free) = context_register(e, "FCX") else { return .Some(.Unsupported(.CallOther)) }
+    let .Some(first_free) = e.state.get(free) else { return .Some(.Unset(free)) }
+    if saves {
+        let .Some(next) = e.state.get(word) else { return .Some(.Unset(word)) }
+        for place in places { if e.state.get(place) is .None { return .Some(.Unset(place)) } }
+        for at in 0..places.len() {
+            let value = e.state.get(places[at]) ?? 0
+            e.state.set(gutted.pcode.Varnode { offset: address + 4 * at, ..word }, value) catch { MemoryFull {} => return .Some(.MemoryFull) }
+        }
+        let previous = e.state.get(places[0]) ?? 0
+        let after = if next == 0 { first_free + 1 } else { next }
+        e.state.set(places[0], previous & 0xFFF0_0000 | first_free & 0xF_FFFF) catch { MemoryFull {} => return .Some(.MemoryFull) }
+        e.state.set(free, first_free & 0xFFF0_0000 | after & 0xF_FFFF) catch { MemoryFull {} => return .Some(.MemoryFull) }
+        return .None
+    }
+    for at in 0..places.len() {
+        let from = gutted.pcode.Varnode { offset: address + 4 * at, ..word }
+        if e.state.get(from) is .None { return .Some(.Unset(from)) }
+    }
+    for at in 0..places.len() {
+        let value = e.state.get(gutted.pcode.Varnode { offset: address + 4 * at, ..word }) ?? 0
+        e.state.set(places[at], value) catch { MemoryFull {} => return .Some(.MemoryFull) }
+    }
+    e.state.set(free, first_free & 0xFFF0_0000 | area & 0xF_FFFF) catch { MemoryFull {} => return .Some(.MemoryFull) }
     .None
 }
