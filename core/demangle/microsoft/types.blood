@@ -1,0 +1,372 @@
+namespace gutted.demangle
+
+priv fn microsoft_builtin(code: u8) -> Option<Builtin> {
+    match code {
+        'C' => .Some(.SignedChar),
+        'D' => .Some(.Char),
+        'E' => .Some(.UnsignedChar),
+        'F' => .Some(.Short),
+        'G' => .Some(.UnsignedShort),
+        'H' => .Some(.Int),
+        'I' => .Some(.UnsignedInt),
+        'J' => .Some(.Long),
+        'K' => .Some(.UnsignedLong),
+        'M' => .Some(.Float),
+        'N' => .Some(.Double),
+        'O' => .Some(.LongDouble),
+        'X' => .Some(.Void),
+        _ => .None,
+    }
+}
+
+priv fn microsoft_newer_builtin(code: u8) -> Option<Builtin> {
+    match code {
+        'D' => .Some(.Int8),
+        'E' => .Some(.UnsignedInt8),
+        'F' => .Some(.Int16),
+        'G' => .Some(.UnsignedInt16),
+        'H' => .Some(.Int32),
+        'I' => .Some(.UnsignedInt32),
+        'J' => .Some(.Int64),
+        'K' => .Some(.UnsignedInt64),
+        'L' => .Some(.Int128),
+        'M' => .Some(.UnsignedInt128),
+        'N' => .Some(.Bool),
+        'P' => .Some(.Auto),
+        'Q' => .Some(.Char8),
+        'S' => .Some(.Char16),
+        'T' => .Some(.DecltypeAuto),
+        'U' => .Some(.Char32),
+        'W' => .Some(.WideChar),
+        _ => .None,
+    }
+}
+
+/// Reads `A` to `D`, which stand for nothing, `const`, `volatile` or both. `Q` to `T` mean the same
+/// for what a pointer to a member points to, and the second result tells them apart.
+priv fn microsoft_qualifiers(mut p: Microsoft) -> (Qualifiers, bool) fails { Refused } {
+    let c = next_byte(mut p.s)?
+    let of_member = c >= 'Q' && c <= 'T'
+    let index = if of_member { c - 'Q' } else if c >= 'A' && c <= 'D' { c - 'A' } else { fail Refused {} }
+    (Qualifiers { constant: index & 1 != 0, volatile: index & 2 != 0 }, of_member)
+}
+
+/// The words of Microsoft's that stand between a pointer and its type.
+@derive(Copy)
+priv struct PointerWords {
+    wide: bool
+    restrict: bool
+    /// This one belongs to the type and not to the pointer.
+    unaligned: bool
+    /// What a `$` turns the pointer into.
+    managed: Managed
+}
+
+@derive(Copy)
+priv enum Managed {
+    No
+    Handle
+    Pinned
+    Tracked
+    /// An array of the common language runtime with this many dimensions.
+    Array { rank: u32 }
+}
+
+priv fn microsoft_pointer_words(mut p: Microsoft) -> PointerWords fails { Refused } {
+    let words = PointerWords { wide: false, restrict: false, unaligned: false, managed: .No }
+    loop {
+        match peek(p.s) {
+            'E' => words.wide = true,
+            'I' => words.restrict = true,
+            'F' => words.unaligned = true,
+            '$' => {
+                p.s.at += 1
+                let c = peek(p.s)
+                if c == 'A' {
+                    words.managed = .Handle
+                } else if c == 'B' {
+                    words.managed = .Pinned
+                } else if c == 'C' {
+                    words.managed = .Tracked
+                } else if is_digit(c) && is_digit(peek_at(p.s, 1)) {
+                    words.managed = .Array { rank: (c - '0').to_u32() * 10 + (peek_at(p.s, 1) - '0').to_u32() }
+                    p.s.at += 1
+                } else {
+                    fail Refused {}
+                }
+            },
+            _ => break,
+        }
+        p.s.at += 1
+    }
+    words
+}
+
+/// A type with the qualifiers that the place in front of it gives. For a pointer they replace the
+/// `const` and `volatile` of its own code, which says the same again or nothing.
+priv fn microsoft_qualify(mut p: Microsoft, to: NodeId, qualifiers: Qualifiers) -> NodeId fails { Refused } {
+    let rest = Qualifiers { constant: false, volatile: false, ..qualifiers }
+    let target = match p.s.tree.at(to) {
+        .Pointer { to: inner, sort, qualifiers: own } => {
+            let placed = Qualifiers { constant: qualifiers.constant, volatile: qualifiers.volatile, ..own }
+            if placed == own { to } else { add(mut p.s, .Pointer { to: inner, sort, qualifiers: placed })? }
+        },
+        .MemberPointer { class, to: inner, qualifiers: own } => {
+            let placed = Qualifiers { constant: qualifiers.constant, volatile: qualifiers.volatile, ..own }
+            if placed == own { to } else { add(mut p.s, .MemberPointer { class, to: inner, qualifiers: placed })? }
+        },
+        _ => return if qualifiers == UNQUALIFIED { to } else { add(mut p.s, .Qualified { to, qualifiers })? },
+    }
+    if rest == UNQUALIFIED { target } else { add(mut p.s, .Qualified { to: target, qualifiers: rest })? }
+}
+
+priv fn microsoft_type(mut p: Microsoft) -> NodeId fails { Refused } {
+    enter(mut p.s)?
+    let of = microsoft_type_inside(mut p)?
+    leave(mut p.s)
+    of
+}
+
+priv fn microsoft_type_inside(mut p: Microsoft) -> NodeId fails { Refused } {
+    let c = next_byte(mut p.s)?
+    if microsoft_builtin(c) is .Some(builtin) { return add(mut p.s, .Builtin(builtin))? }
+    match c {
+        // Managed code marks a value type, which the text of the type does not show.
+        '_' if peek(p.s) == '_' && peek_at(p.s, 1) == 'Z' => {
+            p.s.at += 2
+            microsoft_type(mut p)?
+        },
+        '_' => {
+            let .Some(builtin) = microsoft_newer_builtin(next_byte(mut p.s)?) else { fail Refused {} }
+            add(mut p.s, .Builtin(builtin))?
+        },
+        'T' => microsoft_tagged(mut p, .Union)?,
+        'U' => microsoft_tagged(mut p, .Struct)?,
+        'V' => microsoft_tagged(mut p, .Class)?,
+        'W' => microsoft_enumeration(mut p)?,
+        'Y' => microsoft_tagged(mut p, .Cointerface)?,
+        'A' => microsoft_pointer(mut p, .Reference, UNQUALIFIED)?,
+        'B' => microsoft_pointer(mut p, .Reference, Qualifiers { volatile: true })?,
+        'P' => microsoft_pointer(mut p, .Pointer, UNQUALIFIED)?,
+        'Q' => microsoft_pointer(mut p, .Pointer, Qualifiers { constant: true })?,
+        'R' => microsoft_pointer(mut p, .Pointer, Qualifiers { volatile: true })?,
+        'S' => microsoft_pointer(mut p, .Pointer, Qualifiers { constant: true, volatile: true })?,
+        '$' => {
+            expect(mut p.s, '$')?
+            microsoft_extended(mut p)?
+        },
+        // A type that Clang makes up, such as `<auto>` for the result of a lambda.
+        '?' if peek(p.s) == '<' => microsoft_type_name(mut p)?,
+        _ => fail Refused {},
+    }
+}
+
+priv fn microsoft_extended(mut p: Microsoft) -> NodeId fails { Refused } {
+    match next_byte(mut p.s)? {
+        'A' => microsoft_lone_function(mut p)?,
+        'B' => if eat(mut p.s, 'Y') { microsoft_array(mut p)? } else { microsoft_type(mut p)? },
+        'C' => {
+            let (qualifiers, _) = microsoft_qualifiers(mut p)?
+            let to = microsoft_type(mut p)?
+            microsoft_qualify(mut p, to, qualifiers)?
+        },
+        'Q' => microsoft_pointer(mut p, .RvalueReference, UNQUALIFIED)?,
+        'R' => microsoft_pointer(mut p, .RvalueReference, Qualifiers { volatile: true })?,
+        'T' => add(mut p.s, .Builtin(.NullPointer))?,
+        'Y' => microsoft_type_name(mut p)?,
+        _ => fail Refused {},
+    }
+}
+
+priv fn microsoft_lone_function(mut p: Microsoft) -> NodeId fails { Refused } {
+    if eat(mut p.s, '6') || eat(mut p.s, '7') { return microsoft_function(mut p, false)? }
+    if !eat_all(mut p.s, b"8@@") { fail Refused {} }
+    microsoft_function(mut p, true)?
+}
+
+priv fn microsoft_tagged(mut p: Microsoft, keyword: Keyword) -> NodeId fails { Refused } {
+    let name = microsoft_type_name(mut p)?
+    add(mut p.s, .Tagged { keyword, name })?
+}
+
+priv fn microsoft_enumeration(mut p: Microsoft) -> NodeId fails { Refused } {
+    let base: Option<Builtin> = match next_byte(mut p.s)? {
+        '0' => .Some(.Char),
+        '1' => .Some(.UnsignedChar),
+        '2' => .Some(.Short),
+        '3' => .Some(.UnsignedShort),
+        '4' => .None,
+        '5' => .Some(.UnsignedInt),
+        '6' => .Some(.Long),
+        '7' => .Some(.UnsignedLong),
+        _ => fail Refused {},
+    }
+    let name = microsoft_type_name(mut p)?
+    let .Some(values) = base else { return add(mut p.s, .Tagged { keyword: .Enum, name })? }
+    let of = add(mut p.s, .Builtin(values))?
+    add(mut p.s, .SizedEnum { of, name })?
+}
+
+priv fn microsoft_array(mut p: Microsoft) -> NodeId fails { Refused } {
+    let (rank, negative) = microsoft_number(mut p)?
+    if rank == 0 || negative { fail Refused {} }
+    let sizes: Vec<NodeId> = []
+    for _ in 0..rank {
+        let size = microsoft_integer(mut p)?
+        sizes.push(size)
+    }
+    let member = microsoft_type(mut p)?
+    let of = microsoft_qualify(mut p, member, UNQUALIFIED)?
+    while (try sizes.pop()).ok() is .Some(size) { of = add(mut p.s, .Array { of, size: .Some(size) })? }
+    of
+}
+
+priv fn microsoft_pointer(mut p: Microsoft, sort: PointerSort, own: Qualifiers) -> NodeId fails { Refused } {
+    let words = microsoft_pointer_words(mut p)?
+    let qualifiers = Qualifiers { wide: words.wide, restrict: words.restrict, ..own }
+    if peek(p.s) == '8' { return microsoft_member_function(mut p, qualifiers)? }
+    if eat(mut p.s, '6') || eat(mut p.s, '7') {
+        let to = microsoft_function(mut p, false)?
+        return add(mut p.s, .Pointer { to, sort, qualifiers })?
+    }
+    let (of_target, of_member) = microsoft_qualifiers(mut p)?
+    let target = Qualifiers { unaligned: words.unaligned, ..of_target }
+    if of_member {
+        let class = microsoft_type_name(mut p)?
+        let inner = microsoft_type(mut p)?
+        let to = microsoft_qualify(mut p, inner, target)?
+        return add(mut p.s, .MemberPointer { class, to, qualifiers })?
+    }
+    let inner = if eat(mut p.s, 'Y') { microsoft_array(mut p)? } else { microsoft_type(mut p)? }
+    let to = microsoft_qualify(mut p, inner, target)?
+    match words.managed {
+        .No => add(mut p.s, .Pointer { to, sort, qualifiers })?,
+        .Handle => {
+            let managed: PointerSort = if sort is .Pointer { .Handle } else { .TrackingReference }
+            add(mut p.s, .Pointer { to, sort: managed, qualifiers })?
+        },
+        .Tracked => add(mut p.s, .Pointer { to, sort: .TrackingReference, qualifiers })?,
+        .Pinned => microsoft_runtime_class(mut p, "cli::pin_ptr", to, 1)?,
+        .Array { rank } => {
+            let array = microsoft_runtime_class(mut p, "cli::array", to, rank)?
+            add(mut p.s, .Pointer { to: array, sort: .Handle, qualifiers })?
+        },
+    }
+}
+
+priv fn microsoft_runtime_class(mut p: Microsoft, class: str, of: NodeId, rank: u32) -> NodeId fails { Refused } {
+    let name = add_name(mut p.s.tree, class)?
+    let mark = start_list(p.s)
+    push_member(mut p.s, of)
+    if rank > 1 {
+        let digits = microsoft_decimal(mut p, rank.to_u64())?
+        let count = add(mut p.s, .Integer { of: .None, digits, negative: false })?
+        push_member(mut p.s, count)
+    }
+    let arguments = finish_list(mut p.s, mark)?
+    add(mut p.s, .Template { name, arguments })?
+}
+
+priv fn microsoft_member_function(mut p: Microsoft, qualifiers: Qualifiers) -> NodeId fails { Refused } {
+    expect(mut p.s, '8')?
+    let class = microsoft_type_name(mut p)?
+    let to = microsoft_function(mut p, true)?
+    add(mut p.s, .MemberPointer { class, to, qualifiers })?
+}
+
+priv fn microsoft_object(mut p: Microsoft, mut signature: Signature) fails { Refused } {
+    let words = Qualifiers {}
+    loop {
+        match peek(p.s) {
+            'E' => words.wide = true,
+            'I' => words.restrict = true,
+            'F' => words.unaligned = true,
+            'G' => signature.object = .Lvalue,
+            'H' => signature.object = .Rvalue,
+            // The object is a handle of the common language runtime.
+            '$' => p.s.at += 1,
+            _ => break,
+        }
+        p.s.at += 1
+    }
+    let (qualifiers, _) = microsoft_qualifiers(mut p)?
+    signature.qualifiers = Qualifiers { wide: words.wide, restrict: words.restrict, unaligned: words.unaligned, ..qualifiers }
+}
+
+priv fn microsoft_convention(code: u8) -> Option<Convention> fails { Refused } {
+    // Each convention has two letters. The second one was for functions that a library exports.
+    match code {
+        'A' | 'B' => .Some(.Cdecl),
+        'C' | 'D' => .Some(.PreserveNone),
+        'E' | 'F' => .Some(.Thiscall),
+        'G' | 'H' => .Some(.Stdcall),
+        'I' | 'J' => .Some(.Fastcall),
+        'K' | 'L' => .None,
+        'M' | 'N' => .Some(.Clrcall),
+        'O' | 'P' => .Some(.Eabi),
+        'Q' => .Some(.Vectorcall),
+        'S' => .Some(.Swift1),
+        'U' => .Some(.Swift2),
+        'W' => .Some(.Swift3),
+        'w' => .Some(.Regcall),
+        _ => fail Refused {},
+    }
+}
+
+priv fn microsoft_function(mut p: Microsoft, of_member: bool) -> NodeId fails { Refused } {
+    let signature = microsoft_signature(mut p, of_member, false)?
+    add(mut p.s, .Function(signature))?
+}
+
+priv fn microsoft_signature(mut p: Microsoft, of_member: bool, of_conversion: bool) -> Signature fails { Refused } {
+    let signature = Signature {}
+    if of_member { microsoft_object(mut p, mut signature)? }
+    let code = next_byte(mut p.s)?
+    signature.convention = microsoft_convention(code)?
+    // Constructors and destructors have no result.
+    if !eat(mut p.s, '@') { signature.result = .Some(microsoft_result(mut p, of_conversion)?) }
+    signature.parameters = microsoft_parameters(mut p)?
+    if eat_all(mut p.s, b"_E") { signature.exceptions = .None } else { expect(mut p.s, 'Z')? }
+    signature
+}
+
+/// Reads the type of a result or of a type descriptor, which can have qualifiers of its own. Without
+/// them, a pointer that says that it is constant is not, except as the type of a conversion.
+priv fn microsoft_result(mut p: Microsoft, of_conversion: bool) -> NodeId fails { Refused } {
+    if !eat(mut p.s, '?') {
+        let of = microsoft_type(mut p)?
+        return if of_conversion { of } else { microsoft_qualify(mut p, of, UNQUALIFIED)? }
+    }
+    let words = microsoft_pointer_words(mut p)?
+    let (qualifiers, of_member) = microsoft_qualifiers(mut p)?
+    if of_member { fail Refused {} }
+    let of = microsoft_type(mut p)?
+    microsoft_qualify(mut p, of, Qualifiers { unaligned: words.unaligned, ..qualifiers })?
+}
+
+/// Reads parameter types up to an `@`, or up to the `Z` of a variable number of arguments.
+priv fn microsoft_parameters(mut p: Microsoft) -> List fails { Refused } {
+    if eat(mut p.s, 'X') { return NOTHING }
+    let mark = start_list(p.s)
+    while !eat(mut p.s, '@') {
+        if eat(mut p.s, 'Z') {
+            let rest = add(mut p.s, .Builtin(.Ellipsis))?
+            push_member(mut p.s, rest)
+            break
+        }
+        if is_digit(peek(p.s)) {
+            let index = (next_byte(mut p.s)? - '0').to_u64()
+            if index >= p.types.len() { fail Refused {} }
+            push_member(mut p.s, p.types[index])
+            continue
+        }
+        let from = p.s.at
+        let of = microsoft_type(mut p)?
+        // A digit only saves space for a type of more than one letter.
+        if p.s.at - from > 1 && p.types.len() < MOST_REPEATED { p.types.push(of) }
+        push_member(mut p.s, of)
+    }
+    // A function without parameters has an `X`.
+    if count_members(p.s, mark) == 0 { fail Refused {} }
+    finish_list(mut p.s, mark)?
+}
