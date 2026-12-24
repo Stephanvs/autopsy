@@ -4,13 +4,32 @@ priv struct Dlang {
     s: Scan
     /// Where the names and types that a `Q` repeats lie. It counts back from the `Q`.
     furthest: u64
-    /// How often the reader looked for the parameters of an enclosing function. Each time can read
-    /// the same text again, at every level of nesting.
+    /// How often the reader tried one of several ways to read a part. Each try can read the same text
+    /// again, at every level of nesting.
     attempts: u32
     is_postblit: bool
 }
 
 priv const MOST_ATTEMPTS: u32 = 500
+
+/// What an attempt changes in the reader, to go back to when it fails.
+@derive(Copy)
+priv struct DlangPlace { at: u64, levels: u32, pending: u64, nodes: u64, furthest: u64, is_postblit: bool }
+
+priv fn d_place(p: Dlang) -> DlangPlace {
+    DlangPlace {
+        at: p.s.at, levels: p.s.levels, pending: p.s.pending.len(), nodes: p.s.tree.nodes.len(), furthest: p.furthest, is_postblit: p.is_postblit
+    }
+}
+
+priv fn d_go_back(mut p: Dlang, to: DlangPlace) {
+    p.s.at = to.at
+    p.s.levels = to.levels
+    p.s.pending.truncate(to.pending)
+    p.s.tree.nodes.truncate(to.nodes)
+    p.furthest = to.furthest
+    p.is_postblit = to.is_postblit
+}
 
 priv fn d_builtin(code: u8) -> str {
     match code {
@@ -74,13 +93,26 @@ priv fn d_mangled(mut p: Dlang) -> NodeId fails { Refused } {
             // Attributes such as `pure` only matter for the type of a pointer.
             if p.s.tree.at(function) is .ObjectWords { declaration, .. } { declaration } else { function }
         } else {
-            d_type(mut p)?
+            let repeats = peek(p.s) == 'Q'
+            let read = d_type(mut p)?
+            // The type of a function can repeat an earlier one, which is then no pointer.
+            if repeats { d_repeated_function(p.s.tree, read) } else { read }
         }
         let whole = add(mut p.s, .Declaration { name, of: .Some(of), access: .None, storage: .Normal })?
         if object is .Some(words) { add(mut p.s, .ObjectWords { declaration: whole, words })? } else { whole }
     }
     leave(mut p.s)
     root
+}
+
+/// The function type itself for a pointer to a function, or else `of`.
+priv fn d_repeated_function(t: Tree, of: NodeId) -> NodeId {
+    let .Pointer { to, .. } = t.at(of) else { return of }
+    match t.at(to) {
+        .Function(_) => to,
+        .ObjectWords { declaration, .. } => declaration,
+        _ => of,
+    }
 }
 
 /// Data about a class or a module, which ends the name.
@@ -142,27 +174,36 @@ priv fn d_qualified(mut p: Dlang) -> NodeId fails { Refused } {
     loop {
         // A scope without a name.
         while eat(mut p.s, '0') {}
+        if name.is_some() && !d_starts_name(p) { break }
         let own = d_name(mut p)?
+        if is_hidden_scope(p.s.tree, own) {
+            if !d_starts_name(p) { fail Refused {} }
+            continue
+        }
         name = .Some(if name is .Some(scope) { add(mut p.s, .Nested { scope, name: own })? } else { own })
         // The parameters of a function whose local names follow.
-        p.attempts += 1
-        if p.attempts > MOST_ATTEMPTS { fail Refused {} }
-        let start = p.s.at
-        let written = p.s.tree.nodes.len()
-        let is_postblit = p.is_postblit
-        if try_d_scope_parameters(mut p) is .Some((of, object)) && d_starts_name(p) {
+        let start = d_place(p)
+        if (try_d_scope_parameters(mut p)?) is .Some((of, object)) && d_starts_name(p) {
             let function = add(mut p.s, .Declaration { name: name ?? own, of: .Some(of), access: .None, storage: .Normal })?
             if object is .Some(words) { function = add(mut p.s, .ObjectWords { declaration: function, words })? }
             name = .Some(function)
         } else {
-            p.s.at = start
-            p.s.tree.nodes.truncate(written)
-            p.is_postblit = is_postblit
+            d_go_back(mut p, start)
         }
         if !d_starts_name(p) || is_d_special(p.s) { break }
     }
     let .Some(whole) = name else { fail Refused {} }
     whole
+}
+
+/// Whether the name is `__S` and a number, which the compiler puts around the declarations of a block
+/// to tell them apart.
+priv fn is_hidden_scope(t: Tree, id: NodeId) -> bool {
+    let .Name(text) = t.at(id) else { return false }
+    let bytes = t.bytes(text)
+    if bytes.len() < 4 || !bytes.starts_with(b"__S") { return false }
+    for c in bytes[3..] { if !is_digit(c) { return false } }
+    true
 }
 
 priv fn is_d_special(s: Scan) -> bool {
@@ -171,20 +212,19 @@ priv fn is_d_special(s: Scan) -> bool {
     false
 }
 
-/// The function type without a result that stands behind the name of an enclosing function.
-priv fn try_d_scope_parameters(mut p: Dlang) -> Option<(NodeId, Option<Text>)> {
-    let levels = p.s.levels
-    let pending = p.s.pending.len()
+/// The function type without a result that stands behind the name of an enclosing function. The
+/// caller goes back when there is none.
+priv fn try_d_scope_parameters(mut p: Dlang) -> Option<(NodeId, Option<Text>)> fails { Refused } {
+    if peek(p.s) != 'M' && !is_d_linkage(peek(p.s)) { return .None }
+    p.attempts += 1
+    if p.attempts > MOST_ATTEMPTS { fail Refused {} }
     let read = try {
         let object: Option<Text> = .None
         if eat(mut p.s, 'M') { object = d_object(mut p)? }
         let signature = d_signature(mut p)?
         (add(mut p.s, .Function(signature))?, object)
     }
-    if read is .Ok(found) { return .Some(found) }
-    p.s.levels = levels
-    p.s.pending.truncate(pending)
-    .None
+    if read is .Ok(found) { .Some(found) } else { .None }
 }
 
 priv fn d_name(mut p: Dlang) -> NodeId fails { Refused } {
@@ -202,7 +242,7 @@ priv fn d_name(mut p: Dlang) -> NodeId fails { Refused } {
     if peek(p.s) == '_' { return d_template(mut p, .None)? }
     let length = read_number(mut p.s)?
     let start = p.s.at
-    if length >= 5 && rest_of(p.s).starts_with(b"__T") { return d_template(mut p, .Some(start + length))? }
+    if length >= 5 && (rest_of(p.s).starts_with(b"__T") || rest_of(p.s).starts_with(b"__U")) { return d_template(mut p, .Some(start + length))? }
     let text = take(mut p.s, length)?
     let bytes = p.s.tree.bytes(text)
     if !is_d_name(bytes) { fail Refused {} }
@@ -260,18 +300,38 @@ priv fn d_template(mut p: Dlang, end: Option<u64>) -> NodeId fails { Refused } {
 
 priv fn d_symbol_argument(mut p: Dlang) -> NodeId fails { Refused } {
     if eat_all(mut p.s, b"_D") { return d_mangled(mut p)? }
-    if !is_digit(peek(p.s)) { return d_qualified(mut p)? }
-    // Older compilers give the length of the whole encoded name.
-    let start = p.s.at
-    let length = read_number(mut p.s)?
-    let end = p.s.at + length
-    if eat_all(mut p.s, b"_D") {
-        let symbol = d_mangled(mut p)?
-        if p.s.at != end { fail Refused {} }
-        return symbol
+    // Older compilers give the length of the whole symbol. The length of its first name follows, so
+    // only the length that fits tells where the one number ends and the other starts.
+    let start = d_place(p)
+    let _ = read_digits(mut p.s)
+    let split = p.s.at
+    while split > start.at {
+        d_go_back(mut p, start)
+        let length = d_number_up_to(p.s, split)
+        let end = split + length
+        if length > 0 && end <= p.s.name.len() {
+            p.attempts += 1
+            if p.attempts > MOST_ATTEMPTS { fail Refused {} }
+            p.s.at = split
+            let read = try {
+                if eat_all(mut p.s, b"_D") { d_mangled(mut p)? } else { d_qualified(mut p)? }
+            }
+            if read is .Ok(symbol) { if p.s.at == end { return symbol } }
+        }
+        split -= 1
     }
-    p.s.at = start
+    d_go_back(mut p, start)
     d_qualified(mut p)?
+}
+
+/// The number between the place of the reader and `end`, or 0 for one that is too large.
+priv fn d_number_up_to(s: Scan, end: u64) -> u64 {
+    let value: u64 = 0
+    for c in s.name[s.at..end] {
+        value = value * 10 + (c - '0').to_u64()
+        if value > LONGEST_NAME { return 0 }
+    }
+    value
 }
 
 /// The letter that decides how a value of the type is written, behind qualifiers.
@@ -349,6 +409,8 @@ priv fn d_integer(mut p: Dlang, kind: u8, negative: bool) -> NodeId fails { Refu
     let value = read_number(mut p.s)?
     if kind == 'b' { return add(mut p.s, .Boolean(value != 0))? }
     if kind == 'a' || kind == 'u' || kind == 'w' {
+        let largest: u64 = if kind == 'a' { 0xFF } else if kind == 'u' { 0xFFFF } else { 0xFFFF_FFFF }
+        if value > largest { fail Refused {} }
         let out = std.bytes.Bytes.new()
         if kind == 'a' && value >= 0x20 && value < 0x7F {
             out.push_byte('\'')
@@ -475,10 +537,17 @@ priv fn d_type(mut p: Dlang) -> NodeId fails { Refused } {
         },
         'D' => {
             let object = d_object(mut p)?
-            let linkage = next_byte(mut p.s)?
+            // The function type can be a repeated one.
+            let start = p.s.at
+            let after = start
+            if peek(p.s) == 'Q' { p.s.at = d_target(p, mut after)? }
+            let furthest = p.furthest
+            if after != start { p.furthest = start }
+            let linkage = peek(p.s)
             if !is_d_linkage(linkage) { fail Refused {} }
-            p.s.at -= 1
             let to = d_function(mut p)?
+            if after != start { p.s.at = after }
+            p.furthest = furthest
             let delegate = add(mut p.s, .Delegate(to))?
             let whole = d_with_linkage(mut p, linkage, delegate)?
             if object is .Some(words) { add(mut p.s, .ObjectWords { declaration: whole, words })? } else { whole }
