@@ -1,0 +1,417 @@
+namespace gutted.emulate
+
+priv const CODE: u64 = 0x1000
+priv const STACK: u64 = 0x8_0000
+
+priv fn load_processor(family: str, list: str, id: str) -> gutted.processors.Processor needs { std.sys.Fs } fails {
+    std.sys.IoError, gutted.processors.LoadError, NotFound,
+} {
+    let folder = "third_party/ghidra/Processors/$family/data/languages"
+    for variant in gutted.processors.read_variants(std.sys.Fs.read("$folder/$list")?)? {
+        if variant.id == id {
+            let definition = std.sys.Fs.read("$folder/${variant.definition_file}")?
+            return gutted.processors.Processor.load(variant, definition, std.sys.Fs.read("$folder/${variant.specification_file}")?)?
+        }
+    }
+    fail NotFound {}
+}
+
+priv fn load_x86() -> gutted.processors.Processor needs { std.sys.Fs } fails { std.sys.IoError, gutted.processors.LoadError, NotFound } {
+    load_processor("x86", "x86.ldefs", "x86:LE:64:default")?
+}
+
+priv fn memory_at(p: gutted.processors.Processor, offset: u64, size: u32) -> gutted.pcode.Varnode {
+    gutted.pcode.Varnode { space: p.code_space(), size, offset }
+}
+
+priv fn named(p: gutted.processors.Processor, name: str) -> gutted.pcode.Varnode fails { NotFound } {
+    let .Some(register) = find_register(p, name) else { fail NotFound {} }
+    register
+}
+
+/// An emulator with code at `CODE`, a stack, and 0 in the named registers.
+priv fn start(p: gutted.processors.Processor, hex: str, zeros: str, options: Options) -> Emulator fails { MemoryFull, NotFound, std.Malformed } {
+    let e = Emulator.new(p, options)
+    let code: Vec<u8> = []
+    let _ = code.push_hex_decoded(hex)?
+    e.state.write(memory_at(p, CODE, 0), code)?
+    for name in zeros.split(" ") { if name != "" { e.state.set(named(p, name)?, 0)? } }
+    e.jump(p, CODE)
+    e
+}
+
+priv fn number(e: Emulator, p: gutted.processors.Processor, name: str) -> Option<u64> { if find_register(p, name) is .Some(register) { e.state.get(register) } else { .None } }
+
+test "a loop runs until the address where it ends" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        // mov ecx, 10; loop: add eax, ecx; dec ecx; jnz loop
+        let e = start(p, "b90a00000001c8ffc975fa", "RAX", Options {})?
+        e.finish_at(CODE + 11)
+        assert e.run(p, 1000) == .Finished
+        assert number(e, p, "EAX") == .Some(55)
+        assert e.finished_instructions == 31
+        assert e.program_counter() == CODE + 11
+    }
+}
+
+test "a limit ends an endless loop, and the next run continues" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        // loop: inc eax; jmp loop
+        let e = start(p, "ffc0ebfc", "RAX", Options {})?
+        assert e.run(p, 1001) == .Limit
+        assert e.program_counter() == CODE + 2
+        assert e.run(p, 1) == .Limit
+        assert e.program_counter() == CODE
+        assert number(e, p, "EAX") == .Some(501)
+        assert e.run(p, 0) == .Limit
+        assert e.finished_instructions == 1002
+    }
+}
+
+test "code that changes itself runs as it is now" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        // loop: mov eax, 1; add ebx, eax; mov byte [loop + 1], 5; dec ecx; jnz loop
+        let e = start(p, "b80100000001c3c605f3ffffff05ffc975ee", "RBX", Options {})?
+        e.state.set(named(p, "RCX")?, 3)?
+        e.finish_at(CODE + 18)
+        assert e.run(p, 100) == .Finished
+        assert number(e, p, "EBX") == .Some(11)
+    }
+}
+
+test "a value that nothing set stops the run until the caller gives one" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        // mov eax, [rdi]
+        let e = start(p, "8b07", "", Options {})?
+        let rdi = named(p, "RDI")?
+        assert e.run(p, 1) == .Unset(rdi)
+        e.state.set(rdi, 0x5000)?
+        assert e.run(p, 1) == .Unset(memory_at(p, 0x5000, 4))
+        e.state.write(memory_at(p, 0x5000, 0), [1, 2, 3])?
+        assert e.run(p, 1) == .Unset(memory_at(p, 0x5000, 4))
+        e.state.write(memory_at(p, 0x5003, 0), [4])?
+        assert e.run(p, 1) == .Limit
+        assert number(e, p, "RAX") == .Some(0x0403_0201)
+        assert e.finished_instructions == 1
+        e.state.unset(rdi)?
+        e.jump(p, CODE)
+        assert e.run(p, 1) == .Unset(rdi)
+    }
+}
+
+test "breakpoints stop before the instruction at every arrival" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        // loop: inc eax; jmp loop
+        let e = start(p, "ffc0ebfc", "RAX", Options {})?
+        assert e.run(p, 10) == .Limit
+        e.set_breakpoints([CODE + 2])
+        assert e.run(p, 10) == .Breakpoint(CODE + 2)
+        assert number(e, p, "EAX") == .Some(6)
+        assert e.run(p, 10) == .Breakpoint(CODE + 2)
+        assert number(e, p, "EAX") == .Some(7)
+        e.set_breakpoints([])
+        assert e.run(p, 10) == .Limit
+    }
+}
+
+test "watches stop before the access, and only for their kind" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        // mov [rdi], eax; mov ecx, [rdi + 2]
+        let e = start(p, "89078b4f02", "RAX", Options {})?
+        e.state.set(named(p, "RDI")?, 0x5000)?
+        e.state.write(memory_at(p, 0x5000, 0), [9, 9, 9, 9, 9, 9])?
+        e.set_watches([Watch { space: p.code_space(), first: 0x5003, last: 0x5003, access: .Read }])
+        assert e.run(p, 10) == .Watch { access: .Read, place: memory_at(p, 0x5002, 4) }
+        assert e.state.read(memory_at(p, 0x5000, 6)) == .Some([0, 0, 0, 0, 9, 9])
+        assert number(e, p, "RCX") == .None
+        assert e.run(p, 1) == .Limit
+        assert number(e, p, "RCX") == .Some(0x0909_0000)
+        e.jump(p, CODE)
+        e.set_watches([Watch { space: p.code_space(), first: 0x5003, last: 0x5003, access: .Write }])
+        assert e.run(p, 1) == .Watch { access: .Write, place: memory_at(p, 0x5000, 4) }
+    }
+}
+
+test "the caller does what a replaced function does" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        // call 0x2000; inc eax
+        let e = start(p, "e8fb0f0000ffc0", "RAX", Options {})?
+        let stack = named(p, "RSP")?
+        e.state.set(stack, STACK)?
+        e.replace_calls([0x2000])
+        assert e.run(p, 10) == .ReplacedCall { address: 0x2000, return_to: CODE + 5 }
+        assert e.state.get(stack) == .Some(STACK - 8)
+        e.state.set(stack, STACK)?
+        e.state.set(named(p, "RAX")?, 41)?
+        e.jump(p, CODE + 5)
+        assert e.run(p, 1) == .Limit
+        assert number(e, p, "EAX") == .Some(42)
+    }
+}
+
+test "an operation without a model stops with its name, and the caller answers" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        // rdtsc
+        let e = start(p, "0f31", "", Options {})?
+        let .NoModel(operation) = e.run(p, 10) else { fail NotFound {} }
+        assert p.user_operation(operation.to_u64()) == .Some("rdtsc")
+        assert e.answer_size() == 8
+        assert e.answer([0x44, 0x33, 0x22, 0x11, 0x88])
+        assert e.run(p, 1) == .Limit
+        assert number(e, p, "EAX") == .Some(0x1122_3344)
+        assert number(e, p, "EDX") == .Some(0x88)
+        e.set_model(operation, .Constant(7))
+        e.jump(p, CODE)
+        assert e.run(p, 1) == .Limit
+        assert number(e, p, "EAX") == .Some(7)
+    }
+}
+
+test "a division by zero stops, and the caller can give the result" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        // div cl
+        let e = start(p, "f6f1", "RCX", Options {})?
+        e.state.set(named(p, "RAX")?, 100)?
+        assert e.run(p, 1) == .DivisionByZero
+        assert e.is_inside_instruction()
+        assert number(e, p, "RAX") == .Some(100)
+        assert e.answer([3, 0])
+        assert e.run(p, 1) == .DivisionByZero
+        assert e.answer([1, 0])
+        assert e.run(p, 1) == .Limit
+        assert number(e, p, "AX") == .Some(0x0103)
+        assert !e.answer([1])
+    }
+}
+
+test "code outside memory and bytes that are no instruction have their own reasons" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        // jmp rax
+        let e = start(p, "ffe0", "RAX", Options {})?
+        assert e.run(p, 10) == .NoCode(0)
+        assert e.program_counter() == 0
+        // The first two bytes of an instruction with five.
+        let cut = start(p, "90b801", "", Options {})?
+        assert cut.run(p, 10) == .NoCode(CODE + 3)
+        let bad = start(p, "9006060606060606060606060606060606060606", "", Options {})?
+        assert bad.run(p, 10) == .UnknownInstruction(.Unknown)
+        assert bad.program_counter() == CODE + 1
+    }
+}
+
+test "a program that fills the memory stops at the limit" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        // loop: mov [rdi], eax; add rdi, 0x1000; jmp loop
+        let e = start(p, "89074881c700100000ebf5", "RAX", Options { memory: 0x2_0000 })?
+        e.state.set(named(p, "RDI")?, 0x10_0000)?
+        assert e.run(p, 1_000_000) == .MemoryFull
+        // 128 KB hold 25 pages with their masks, and the code is in one of them.
+        assert number(e, p, "RDI") == .Some(0x10_0000 + 24 * 0x1000)
+        assert e.run(p, 1) == .MemoryFull
+    }
+}
+
+test "one operation at a time gives the same result as one instruction" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        // push rax
+        let e = start(p, "50", "", Options {})?
+        e.state.set(named(p, "RAX")?, 0x1122_3344_5566_7788)?
+        e.state.set(named(p, "RSP")?, STACK)?
+        let begin = e.checkpoint()
+        let operations: u64 = 0
+        loop {
+            assert e.run_operation(p) == .None
+            operations += 1
+            if !e.is_inside_instruction() { break }
+        }
+        assert operations == 3
+        assert e.program_counter() == CODE + 1
+        assert e.state.get(memory_at(p, STACK - 8, 8)) == .Some(0x1122_3344_5566_7788)
+        let slowly = e.state.clone()
+        assert e.go_back(p, begin)
+        assert e.program_counter() == CODE && e.finished_instructions == 0
+        assert e.run(p, 1) == .Limit
+        assert e.state.differences(slowly, 10) == []
+    }
+}
+
+test "a run stops when a condition holds" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        // loop: inc eax; jmp loop
+        let e = start(p, "ffc0ebfc", "RAX", Options {})?
+        let register = named(p, "EAX")?
+        assert e.run_until(p, 1000, { now => now.state.get(register) == .Some(17) }) == .Condition
+        assert e.finished_instructions == 33
+        assert e.run_until(p, 10, { now => now.state.get(register) == .Some(17) && now.program_counter() == CODE }) == .Condition
+        assert e.run_until(p, 10, { _ => false }) == .Limit
+    }
+}
+
+/// A number that depends on every byte with a value and on the position.
+@overflow(wrap)
+priv fn fingerprint(e: Emulator, p: gutted.processors.Processor) -> u64 {
+    let hash = e.program_counter() + e.finished_instructions * 0x100_0000_01B3
+    for index in 1..p.spaces().len() {
+        let space = gutted.pcode.SpaceId { index: index.to_u32() }
+        for run in e.state.known_ranges(space) {
+            hash = (hash ^ run.0) * 0x9E37_79B9_7F4A_7C15 + run.1
+            for byte in e.state.read(gutted.pcode.Varnode { space, size: run.1.to_u32(), offset: run.0 }) ?? [] {
+                hash = (hash ^ byte.to_u64()) * 0x100_0000_01B3
+            }
+        }
+    }
+    hash
+}
+
+test "going back gives every earlier state again after thousands of steps" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        // loop: imul eax, eax, 0x41C64E6D; add eax, 0x3039; movzx ecx, al; mov [rdi + rcx * 8], eax; push rcx; pop rbx; jmp loop
+        let code = "69c06d4ec64105393000000fb6c88904cf515bebeb"
+        let e = start(p, code, "RAX", Options { program_counter: find_register(p, "RIP") })?
+        e.state.set(named(p, "RDI")?, 0x5000)?
+        e.state.set(named(p, "RSP")?, STACK)?
+        let moments: Vec<Moment> = []
+        let prints: Vec<u64> = []
+        for step in 0u64..5000 {
+            moments.push(e.checkpoint())
+            if step % 50 == 0 { prints.push(fingerprint(e, p)) }
+            assert e.run(p, 1) == .Limit
+        }
+        let last = fingerprint(e, p)
+        for back in 1..=prints.len() {
+            let at = prints.len() - back
+            assert e.go_back(p, moments[at * 50])
+            assert fingerprint(e, p) == prints[at]
+        }
+        // From the first moment, the same run gives the same end again.
+        assert e.run(p, 5000) == .Limit
+        assert fingerprint(e, p) == last
+        // Going back ended the later moments, and the first one is still there.
+        assert !e.go_back(p, moments[1])
+        assert fingerprint(e, p) == last
+        assert e.go_back(p, moments[0])
+        assert fingerprint(e, p) == prints[0]
+    }
+}
+
+test "going back works in the middle of an instruction" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        // add [rdi], eax
+        let e = start(p, "0107", "", Options {})?
+        e.state.set(named(p, "RAX")?, 5)?
+        e.state.set(named(p, "RDI")?, 0x5000)?
+        e.state.set(memory_at(p, 0x5000, 4), 37)?
+        for _ in 0..3 { assert e.run_operation(p) == .None }
+        assert e.is_inside_instruction()
+        let middle = e.checkpoint()
+        assert e.run(p, 1) == .Limit
+        let expected = fingerprint(e, p)
+        assert e.state.get(memory_at(p, 0x5000, 4)) == .Some(42)
+        assert e.go_back(p, middle)
+        assert e.is_inside_instruction()
+        assert e.state.get(memory_at(p, 0x5000, 4)) == .Some(37)
+        assert e.run(p, 1) == .Limit
+        assert fingerprint(e, p) == expected
+    }
+}
+
+test "one start serves many runs" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        // loop: add eax, ecx; dec ecx; jnz loop
+        let e = start(p, "01c8ffc975fa", "RAX", Options {})?
+        e.finish_at(CODE + 6)
+        let begin = e.checkpoint()
+        for count in 1u64..300 {
+            assert e.go_back(p, begin)
+            e.state.set(named(p, "RCX")?, count)?
+            assert e.run(p, 10_000) == .Finished
+            assert number(e, p, "EAX") == .Some(count * (count + 1) / 2)
+        }
+    }
+}
+
+test "two states that ran differently show where" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        // mov [rdi], eax
+        let e = start(p, "8907", "RAX", Options {})?
+        e.state.set(named(p, "RDI")?, 0x5000)?
+        let before = e.state.clone()
+        assert e.state.differences(before, 10) == []
+        assert e.run(p, 1) == .Limit
+        assert e.state.differences(before, 10) == [Difference { space: p.code_space(), offset: 0x5000, length: 4 }]
+    }
+}
+
+test "operations that a caller made run on the state" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        let e = start(p, "90", "RAX", Options {})?
+        let eax = named(p, "EAX")?
+        let at = gutted.pcode.Address { space: p.code_space(), offset: CODE }
+        let one = gutted.pcode.Varnode { space: gutted.pcode.CONSTANT, size: 4, offset: 20 }
+        let code = gutted.pcode.Code.new()
+        code.push(.IntAdd, at, 0, .Some(eax), [eax, one])
+        code.push(.IntMult, at, 1, .Some(eax), [eax, eax])
+        assert e.run_code(p, code) == .None
+        assert e.state.get(eax) == .Some(400)
+        assert e.program_counter() == CODE
+        code.clear()
+        code.push(.IntDiv, at, 0, .Some(eax), [one, gutted.pcode.Varnode { offset: 0, ..one }])
+        assert e.run_code(p, code) == .Some(.DivisionByZero)
+        assert e.answer([9])
+        assert e.run(p, 1) == .Limit
+        assert e.state.get(eax) == .Some(9)
+    }
+}
+
+test "a jump to Thumb code changes how the processor decodes" {
+    provide { std.sys.Host } {
+        let p = load_processor("ARM", "ARM.ldefs", "ARM:LE:32:v8")?
+        // ARM: blx 0x1008. Thumb at 0x1008: movs r0, #7; bx lr
+        let e = start(p, "000000fa000000000720704700000000", "", Options {})?
+        assert e.run(p, 1) == .Limit
+        assert e.program_counter() == CODE + 8
+        assert number(e, p, "lr") == .Some(CODE + 4)
+        assert e.run(p, 2) == .Limit
+        assert number(e, p, "r0") == .Some(7)
+        assert e.program_counter() == CODE + 4
+        // Back in ARM code, four zero bytes are "andeq r0, r0, r0".
+        e.state.set(named(p, "ZR")?, 0)?
+        assert e.run(p, 1) == .Limit
+        assert e.program_counter() == CODE + 8
+    }
+}
+
+test "the instruction in a delay slot runs before the jump" {
+    provide { std.sys.Host } {
+        let p = load_processor("MIPS", "mips.ldefs", "MIPS:BE:32:default")?
+        // jal 0x1010; addiu a0, zero, 5; and at 0x1010: jr ra; addiu v0, a0, 1
+        let e = start(p, "0c00040424040005", "", Options {})?
+        e.state.write(memory_at(p, 0x1010, 0), [0x03, 0xE0, 0x00, 0x08, 0x24, 0x82, 0x00, 0x01])?
+        e.state.set(named(p, "zero")?, 0)?
+        e.finish_at(CODE + 8)
+        assert e.run(p, 1) == .Limit
+        assert number(e, p, "a0") == .Some(5)
+        assert number(e, p, "ra") == .Some(CODE + 8)
+        assert e.run(p, 5) == .Finished
+        assert number(e, p, "v0") == .Some(6)
+        assert e.finished_instructions == 2
+    }
+}
