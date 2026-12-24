@@ -78,10 +78,12 @@ priv fn shared_objects(f: gutted.ir.Function, order: [gutted.ir.BlockId], values
     }
     starts.sort()
     starts.dedup()
+    let extents = index_extents(f, order, values, starts)
     let objects: Vec<(i64, i64)> = []
     for at in 0..starts.len() {
         let end = if at + 1 < starts.len() { starts[at + 1] } else { std.i64.MAX }
         for other in [top, 0i64] { if other > starts[at] && other < end { end = other } }
+        if extents[at] is .Some(size) { end = std.num.min(end, starts[at] + size) }
         objects.push((starts[at], end))
     }
     objects
@@ -98,4 +100,69 @@ priv fn frame_end(f: gutted.ir.Function, convention: Convention) -> i64 {
         }
     }
     top
+}
+
+/// The size of each object that code only reaches with an index that has a known limit. For an object whose
+/// address goes to a call, or whose index can be anything, the answer is `None`.
+priv fn index_extents(f: gutted.ir.Function, order: [gutted.ir.BlockId], values: [gutted.ir.ValueId], starts: [i64]) -> Vec<Option<i64>> {
+    let extents: Vec<Option<i64>> = [.Some(0) for _ in starts]
+    let counters = rising_counters(f)
+    let parents = f.dominators(order)
+    // The blocks that read or write through each address.
+    let users: Map<gutted.ir.ValueId, Vec<(u32, u8)>> = Map.new()
+    for block in order {
+        for effect in f.blocks[block.index].effects {
+            if f.op(effect) is .Load { users.push_entry(f.arg(effect, 0), (block.index, f.width(effect))) }
+            if f.op(effect) is .Store { users.push_entry(f.arg(effect, 0), (block.index, f.width(f.arg(effect, 1)))) }
+        }
+    }
+    let others: Map<gutted.ir.ValueId, u64> = Map.new()
+    for id in values { for at in 0..f.args(id).len() { if !(f.op(id) is .Load | .Store && at == 0) { others.insert(f.args(id)[at], 1) } } }
+    for block in order { for phi in f.blocks[block.index].phis { for arg in f.args(phi) { others.insert(arg, 1) } } }
+    for id in values {
+        for at in 0..f.args(id).len() {
+            let .Some(offset) = frame_offset(f, f.args(id)[at]) else { continue }
+            let .Some(object) = starts.find_index({ s => s == offset }) else { continue }
+            if frame_offset(f, id).is_some() || (f.op(id) is .Load | .Store && at == 0) { continue }
+            let size: Option<i64> = if f.op(id) is .Add && !others.contains(id) { reach_with_index(f, parents, counters, f.arg(id, 1 - at.to_u32()), users.lookup(id) ?? []) } else { .None }
+            extents[object] = if extents[object] is .Some(old) && size is .Some(new) { .Some(std.num.max(old, new)) } else { .None }
+        }
+    }
+    for block in order {
+        for phi in f.blocks[block.index].phis {
+            for arg in f.args(phi) { if frame_offset(f, arg) is .Some(offset) { for at in 0..starts.len() { if starts[at] == offset { extents[at] = .None } } } }
+        }
+    }
+    extents
+}
+
+/// The bytes from the start of an object that accesses with this index can touch, if the index has a limit in all
+/// blocks that use it.
+priv fn reach_with_index(f: gutted.ir.Function, parents: [u32], counters: Set<gutted.ir.ValueId>, index: gutted.ir.ValueId, users: [(u32, u8)]) -> Option<i64> {
+    let scale: u64 = 1
+    let number = index
+    if f.op(number) is .Mul { scale = f.constant(f.arg(number, 1))? }
+    if f.op(number) is .Mul { number = f.arg(number, 0) }
+    if f.op(number) is .SignExtend | .ZeroExtend { number = f.arg(number, 0) }
+    let most: i64 = 0
+    for user in users {
+        let highest = if f.bits(number) <= 16 { (1u64 << f.bits(number)) - 1 } else if counters.contains(number) { limit_of(f, parents, user.0, number)? } else { return .None }
+        if highest > 0xFFFF || scale > 0xFFFF { return .None }
+        most = std.num.max(most, (highest * scale).to_i64() + user.1.to_i64())
+    }
+    .Some(most)
+}
+
+/// The highest value that a counter can have in a block, because a branch in front of it compares it.
+priv fn limit_of(f: gutted.ir.Function, parents: [u32], block: u32, number: gutted.ir.ValueId) -> Option<u64> {
+    let at = block
+    for _ in 0u32..64 {
+        let above = parents[at]
+        if above == at { return .None }
+        if f.blocks[above].end is .Branch { condition, yes, no } && yes != no && yes.index == at && f.blocks[at].before.len() == 1 && f.op(condition) is .SignedLess && f.arg(condition, 0) == number {
+            if f.constant(f.arg(condition, 1)) is .Some(end) && end > 0 && end < 0x1_0000 { return .Some(end - 1) }
+        }
+        at = above
+    }
+    .None
 }

@@ -29,6 +29,11 @@ priv fn join_returns(mut f: gutted.ir.Function) {
 /// as they like, so conditional moves, flags as numbers and short branches all become one form.
 priv fn choose_values(move f: gutted.ir.Function, rules: gutted.ir.Rules) -> gutted.ir.Function {
     let b = gutted.ir.Builder.adopt(move f, rules)
+    skip_stored_conditions(mut b)
+    join_conditions(mut b)
+    let clean = move b.f
+    clean = clean.simplify(rules)
+    b = gutted.ir.Builder.adopt(move clean, rules)
     let order = b.f.order()
     let parents = b.f.dominators(order)
     order.reverse()
@@ -97,6 +102,8 @@ priv fn free_division(
 priv fn is_never_zero(mut b: gutted.ir.Builder, parents: [u32], block: gutted.ir.BlockId, id: gutted.ir.ValueId) -> bool {
     let zero = b.constant(b.f.width(id), 0, gutted.ir.NOWHERE)
     if is_known(mut b, parents, block, b.make(.Ne, 1, [id, zero], 0, gutted.ir.NOWHERE)) { return true }
+    if b.f.op(id) is .Select { return is_never_zero(mut b, parents, block, b.f.arg(id, 1)) && is_never_zero(mut b, parents, block, b.f.arg(id, 2)) }
+    if b.f.op(id) is .Mul && b.f.constant(b.f.arg(id, 1)) == .Some(gutted.ir.mask_of(b.f.width(id))) { return is_never_zero(mut b, parents, block, b.f.arg(id, 0)) }
     if !(b.f.op(id) is .Phi) { return false }
     // It is enough that every way to the phi brings a value that is not 0.
     let .Some(home) = b.f.blocks.find_index({ x => x.phis.contains(id) }) else { return false }
@@ -106,6 +113,7 @@ priv fn is_never_zero(mut b: gutted.ir.Builder, parents: [u32], block: gutted.ir
         if b.f.constant(arg) is .Some(number) && number != 0 { continue }
         let holds = b.make(.Ne, 1, [arg, zero], 0, gutted.ir.NOWHERE)
         let is_not = b.opposite(holds, gutted.ir.NOWHERE)
+        if b.f.op(arg) is .Select | .Mul && is_never_zero(mut b, parents, from, arg) { continue }
         let is_direct = if b.f.blocks[from.index].end is .Branch { condition, yes, no } && yes != no {
             (yes.index == home && condition == holds) || (no.index == home && condition == is_not)
         } else {
@@ -114,6 +122,93 @@ priv fn is_never_zero(mut b: gutted.ir.Builder, parents: [u32], block: gutted.ir
         if !is_direct && !is_known(mut b, parents, from, holds) { return false }
     }
     true
+}
+
+/// Makes one branch of two that ask one after the other and have a way out in common, as `a && b` compiles to.
+priv fn join_conditions(mut b: gutted.ir.Builder) {
+    let order = b.f.order()
+    order.reverse()
+    for block in order {
+        for _ in 0u32..6 {
+            let .Branch { condition: first, yes, no } = b.f.blocks[block.index].end else { break }
+            let joined = false
+            for way in [(yes, no, true), (no, yes, false)] {
+                let (inner, other, on_yes) = way
+                let i = b.f.blocks[inner.index]
+                if yes == no || inner == block || !i.phis.is_empty() || !i.effects.is_empty() || i.before.len() != 1 { continue }
+                let .Branch { condition: second, yes: x, no: y } = i.end else { continue }
+                if x == y || (x != other && y != other) || !is_cheap(b.f, second, 0) || !has_same_values(b.f, other, block, inner) { continue }
+                let rest = if x == other { y } else { x }
+                if rest == other || rest == inner || b.f.blocks[rest.index].before.contains(block) { continue }
+                let origin = b.f.values[first.index].origin
+                // Both have to send control on to `rest`.
+                let a = if on_yes { first } else { b.opposite(first, origin) }
+                let c = if y == other { second } else { b.opposite(second, b.f.values[second.index].origin) }
+                let both = b.make(.And, 1, [a, c], 0, origin)
+                b.f.blocks[block.index].end = .Branch { condition: both, yes: rest, no: other }
+                b.f.drop_edge(inner, other)
+                for before in mut b.f.blocks[rest.index].before { if before == inner { before = block } }
+                b.f.move_divisions(inner, block)
+                b.f.blocks[inner.index] = gutted.ir.Block {}
+                joined = true
+                break
+            }
+            if !joined { break }
+        }
+    }
+}
+
+priv fn has_same_values(f: gutted.ir.Function, to: gutted.ir.BlockId, a: gutted.ir.BlockId, b: gutted.ir.BlockId) -> bool {
+    for phi in f.blocks[to.index].phis { if f.settled(f.arg(phi, edge_of(f, to, a))) != f.settled(f.arg(phi, edge_of(f, to, b))) { return false } } else { true }
+}
+
+/// Sends control on right away where a block only looks at a condition that the block before it has just worked
+/// out. Unoptimized code stores the result of `a && b` before it asks for it.
+priv fn skip_stored_conditions(mut b: gutted.ir.Builder) {
+    let order = b.f.order()
+    let place = Vec.filled(b.f.blocks.len(), gutted.ir.NOT_THERE)
+    for at in 0..order.len() { place[order[at].index] = at.to_u32() }
+    for block in order {
+        let .Branch { condition, yes, no } = b.f.blocks[block.index].end else { continue }
+        if yes == no || b.f.blocks[block.index].phis.len() != 1 || !b.f.blocks[block.index].effects.is_empty() { continue }
+        let phi = b.f.blocks[block.index].phis[0]
+        if b.f.op(condition) is .Phi && condition != phi || !is_only_for(b.f, phi, condition) { continue }
+        let before = b.f.blocks[block.index].before.clone()
+        let fits = true
+        for from in before { if place[from.index] >= place[block.index] || !(b.f.blocks[from.index].end is .Jump(_)) { fits = false } }
+        if !fits { continue }
+        for at in 0..before.len() {
+            let arg = b.f.settled(b.f.arg(phi, at.to_u32()))
+            let .Some(own) = substitute(mut b, condition, [phi], [arg], [], [], 0) else { continue }
+            let from = before[at]
+            b.f.blocks[from.index].end = .Branch { condition: own, yes, no }
+            for to in [yes, no] {
+                let edge = edge_of(b.f, to, block)
+                for other in b.f.blocks[to.index].phis.clone() {
+                    let args = b.f.args(other).to_vec()
+                    args.push(args[edge])
+                    b.f.set_args(other, args)
+                }
+                b.f.blocks[to.index].before.push(from)
+            }
+        }
+        b.f.drop_edge(block, yes)
+        b.f.drop_edge(block, no)
+        b.f.blocks[block.index] = gutted.ir.Block {}
+    }
+}
+
+/// Whether only `condition` needs the phi, and nothing but the end of one block needs the condition.
+priv fn is_only_for(f: gutted.ir.Function, phi: gutted.ir.ValueId, condition: gutted.ir.ValueId) -> bool {
+    let order = f.order()
+    let (values, _) = f.live_values(order)
+    let ends: u64 = 0
+    for id in values { if id != condition { for arg in f.args(id) { if arg == phi || arg == condition { return false } } } }
+    for block in order {
+        for other in f.blocks[block.index].phis { for arg in f.args(other) { if arg == phi || arg == condition { return false } } }
+        if f.blocks[block.index].end.reads() == .Some(condition) { ends += 1 }
+    }
+    ends == 1 && (condition == phi || f.args(condition).find_index({ a => a == phi }).is_some())
 }
 
 /// Where a block leads that does nothing and only follows `from`.
@@ -573,10 +668,21 @@ priv fn compare_with_sign(mut b: gutted.ir.Builder) {
         b.f.blocks[block.index].end = match b.f.blocks[block.index].end {
             .Branch { condition, yes, no } => .Branch { condition: refine(mut b, condition, facts, 0), yes, no },
             .Switch { index, table, other } => .Switch { index: refine(mut b, index, facts, 0), table, other },
-            .Return { value: .Some(id) } => .Return { value: .Some(refine(mut b, id, facts, 0)) },
+            .Return { value: .Some(id) } => .Return { value: .Some(known_number(mut b, id, facts) ?? refine(mut b, id, facts, 0)) },
             end => end,
         }
     }
+}
+
+/// The number that a value is where a branch has just asked for it.
+priv fn known_number(mut b: gutted.ir.Builder, id: gutted.ir.ValueId, facts: Known) -> Option<gutted.ir.ValueId> {
+    let whole = if b.f.op(id) is .Truncate { b.f.arg(id, 0) } else { id }
+    for fact in facts.conditions {
+        let op = b.f.op(fact.0)
+        if !(op is .Eq | .Ne) || (op is .Eq) != fact.1 || b.f.arg(fact.0, 0) != whole { continue }
+        if b.f.constant(b.f.arg(fact.0, 1)) is .Some(number) { return .Some(b.constant(b.f.width(id), number, b.f.values[id.index].origin)) }
+    }
+    .None
 }
 
 /// The same value for inputs that make every fact hold.
