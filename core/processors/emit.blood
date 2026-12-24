@@ -9,24 +9,27 @@ priv struct Emission {
     /// Keeps the temporaries of instructions in a delay slot apart.
     unique: u64
     in_delay_slot: bool
-    /// The operation that each label stands before, or `NONE`.
-    labels: Vec<u32>
     /// Labels before this one belong to constructors that are not finished.
     label_base: u64
+    work: u64
+    /// The operation that each label stands before, or `NONE`.
+    labels: Vec<u32>
     /// Operations that branch to a label.
     branches: Vec<u32>
     inputs: Vec<autopsy.pcode.Varnode>
-    budget: u64
 }
 
-/// No real instruction needs this many actions.
-priv const MOST_ACTIONS: u64 = 0x1_0000
-/// What decoding another instruction counts as.
-priv const CROSS_BUILD_COST: u64 = 1024
+priv fn new_emission() -> Emission {
+    Emission {
+        address: autopsy.pcode.Address { space: autopsy.pcode.CONSTANT, offset: 0 }, first: 0, here: Here { start: 0, next: 0 }
+        unique: 0, in_delay_slot: false, label_base: 0, work: 0, labels: [], branches: [], inputs: []
+    }
+}
 
-/// Appends the p-code of an instruction. When the definition does not describe the effect, that is
-/// one `Unimplemented` operation.
+/// Appends the p-code of an instruction. This is one `Unimplemented` operation when the definition does
+/// not describe the effect, and when the delay slot is missing or invalid. An empty instruction has no p-code.
 pub fn Processor.write_pcode(p: Processor, mut i: Instruction, mut out: autopsy.pcode.Code) {
+    if !owns(p, i) { return }
     let first = out.ops.len()
     let address = autopsy.pcode.Address { space: p.d.default_space, offset: i.address }
     if !(try emit_instruction(p.d, mut i, address, mut out)).is_ok() {
@@ -40,28 +43,39 @@ priv fn unique_offset(d: Definition, address: u64) -> u64 { (address & d.unique_
 priv fn emit_instruction(d: Definition, mut i: Instruction, address: autopsy.pcode.Address, mut out: autopsy.pcode.Code) fails { Refusal } {
     let template = d.constructors[i.nodes[0].constructor].template
     if template == NONE { fail .Unknown }
-    resolve_handles(d, mut i)?
-    let slots = decode_delay_slot(d, i)?
+    let work = MOST_WORK
+    resolve_handles(d, mut i, mut work)?
+    let bytes = delay_bytes(d, i, mut work)?
+    let slots = decode_delay_slot(d, i, bytes, mut work)?
     let here = here_of(d, i)
     for slot in slots { here.next = next_address(d, slot) }
-    let e = Emission {
-        address, first: out.ops.len(), here, unique: unique_offset(d, i.address)
-        in_delay_slot: false
-        labels: [], label_base: 0, branches: [], inputs: [], budget: MOST_ACTIONS
-    }
+    let e = std.mem.replace(mut i.emission, new_emission())
+    e.address = address
+    e.first = out.ops.len()
+    e.here = here
+    e.unique = unique_offset(d, i.address)
+    e.in_delay_slot = false
+    e.label_base = 0
+    e.work = work
+    e.labels.clear()
+    e.branches.clear()
     build(d, i, slots, 0, template, NONE, mut e, mut out)?
     resolve_labels(e, mut out)?
+    // The lists keep their memory for the next instruction.
+    i.emission = move e
 }
 
-/// The instructions that execute before control leaves `i`.
-priv fn decode_delay_slot(d: Definition, i: Instruction) -> Vec<Instruction> fails { Refusal } {
+/// The instructions that execute before control leaves `i`, for a slot of at least `bytes` bytes. It fails
+/// with `NoBytes` when some of them are missing.
+priv fn decode_delay_slot(d: Definition, i: Instruction, bytes: u32, mut work: u64) -> Vec<Instruction> fails { Refusal } {
     let slots: Vec<Instruction> = []
-    let bytes = delay_bytes(d, i)?
     let taken: u32 = 0
     while taken < bytes {
-        let slot = decode_near(d, i, code_space(d).wrap(i.address.wrapping_add((i.length + taken).to_u64())), i.before)?
-        if delay_bytes(d, slot)? > 0 { fail .Unknown }
-        resolve_handles(d, mut slot)?
+        let at = code_space(d).wrap(i.address.wrapping_add((i.length + taken).to_u64()))
+        let slot = decode_near(d, i, at, i.before, mut work)?
+        // An instruction with a delay slot of its own cannot be in one.
+        if delay_bytes(d, slot, mut work)? > 0 { fail .Unknown }
+        resolve_handles(d, mut slot, mut work)?
         taken += slot.length
         slots.push(move slot)
     }
@@ -91,10 +105,10 @@ priv fn build(
     let t = d.templates[template]
     let outer = e.label_base
     e.label_base = e.labels.len()
-    spend_many(mut e.budget, t.labels)?
+    spend_many(mut e.work, t.labels)?
     for _ in 0..t.labels { e.labels.push(NONE) }
     for index in t.actions.first..t.actions.first + t.actions.count {
-        spend(mut e.budget)?
+        spend(mut e.work)?
         match d.actions[index] {
             .Emit { opcode, output, inputs } => emit(d, i, node, opcode, output, inputs, mut e, mut out)?,
             .Build { operand } => build_operand(d, i, slots, node.first_child + operand, section, mut e, mut out)?,
@@ -102,10 +116,9 @@ priv fn build(
             .DelaySlot => emit_delay_slot(d, slots, mut e, mut out)?,
             .CrossBuild { target, section: wanted } => {
                 if section != NONE { fail .Unknown }
-                spend_many(mut e.budget, CROSS_BUILD_COST)?
-                let address = target_of(d, i, node, d.varnodes[target], e.here)?
-                let other = decode_near(d, i, address, i.before)?
-                resolve_handles(d, mut other)?
+                let address = target_of(d, i, node, d.varnodes[target], e.here, mut e.work)?
+                let other = decode_near(d, i, address, i.before, mut e.work)?
+                resolve_handles(d, mut other, mut e.work)?
                 let unique = e.unique
                 e.unique = unique_offset(d, address)
                 build_section(d, other, slots, 0, wanted, mut e, mut out)?
@@ -117,10 +130,10 @@ priv fn build(
 }
 
 /// The address that a cross-build names.
-priv fn target_of(d: Definition, i: Instruction, node: Node, target: VarnodeTemplate, here: Here) -> u64 fails { Refusal } {
+priv fn target_of(d: Definition, i: Instruction, node: Node, target: VarnodeTemplate, here: Here, mut work: u64) -> u64 fails { Refusal } {
     let space = space_of_part(d, i, target.space, node)?
     if space != d.default_space.index { fail .Unknown }
-    d.spaces[space].wrap(value_of_part(d, i, target.offset, node, here)?)
+    d.spaces[space].wrap(value_of_part(d, i, target.offset, node, here, mut work)?)
 }
 
 priv fn build_operand(
@@ -142,7 +155,7 @@ priv fn build_section(
     let node = i.nodes[at]
     let template = section_of(d, d.constructors[node.constructor], section)
     if template != NONE { return build(d, i, slots, at, template, section, mut e, mut out)? }
-    spend(mut e.budget)?
+    spend(mut e.work)?
     for child in node.first_child..node.first_child + node.visited {
         if i.nodes[child].constructor != NONE { build_section(d, i, slots, child, section, mut e, mut out)? }
     }
@@ -176,10 +189,10 @@ priv fn emit(
     mut e: Emission, mut out: autopsy.pcode.Code,
 ) fails { Refusal } {
     e.inputs.clear()
-    spend_many(mut e.budget, inputs.count.to_u64())?
+    spend_many(mut e.work, inputs.count.to_u64())?
     for index in inputs.first..inputs.first + inputs.count {
         let template = d.varnodes[index]
-        let place = locate(d, i, node, template, e)?
+        let place = locate(d, i, node, template, mut e)?
         if is_pointer(i, node, template) {
             let handle = i.handles[node.first_child + operand_in(template.offset)]
             let pointer = locate_pointer(d, handle, template.offset, e, mut out)?
@@ -193,7 +206,7 @@ priv fn emit(
     }
     if output == NONE { return append(e, opcode, .None, e.inputs, mut out) }
     let template = d.varnodes[output]
-    let place = locate(d, i, node, template, e)?
+    let place = locate(d, i, node, template, mut e)?
     append(e, opcode, .Some(place), e.inputs, mut out)
     if is_pointer(i, node, template) {
         let handle = i.handles[node.first_child + operand_in(template.offset)]
@@ -231,10 +244,10 @@ priv fn settle(d: Definition, space: u32, offset: u64, size: u32, e: Emission) -
 }
 
 /// The varnode of a template. For a pointer, this is the temporary that holds what it points to.
-priv fn locate(d: Definition, i: Instruction, node: Node, template: VarnodeTemplate, e: Emission) -> autopsy.pcode.Varnode fails { Refusal } {
+priv fn locate(d: Definition, i: Instruction, node: Node, template: VarnodeTemplate, mut e: Emission) -> autopsy.pcode.Varnode fails { Refusal } {
     let space = space_of_part(d, i, template.space, node)?
-    let size = value_of_part(d, i, template.size, node, e.here)?.to_u32()
-    let offset = value_of_part(d, i, template.offset, node, e.here)?
+    let size = value_of_part(d, i, template.size, node, e.here, mut e.work)?.to_u32()
+    let offset = value_of_part(d, i, template.offset, node, e.here, mut e.work)?
     autopsy.pcode.Varnode { space: autopsy.pcode.SpaceId { index: space }, size, offset: settle(d, space, offset, size, e)? }
 }
 
@@ -254,5 +267,6 @@ priv fn locate_pointer(d: Definition, handle: Handle, part: Part, e: Emission, m
     sum
 }
 
-/// Ghidra keeps the sum of a pointer and a distance this far after the temporaries of all templates.
+/// Ghidra keeps the sum of a pointer and a distance this far after the temporaries of all templates. The
+/// loader makes sure that the space has this offset.
 priv const POINTER_SUM: u64 = 0x100
