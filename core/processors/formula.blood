@@ -1,0 +1,153 @@
+namespace gutted.processors
+
+/// Where a formula is evaluated: the constructor that encloses it and the offset of its tokens.
+@derive(Copy)
+priv struct Point {
+    /// `NONE` when the point stands for an operand of `constructor` and not for a node of the tree.
+    node: u32
+    constructor: u32
+    offset: u32
+}
+
+@inline
+priv fn point_at(i: Instruction, node: u32) -> Point {
+    Point { node, constructor: i.nodes[node].constructor, offset: i.nodes[node].offset }
+}
+
+/// The value of a formula. It fails when the formula divides by zero or refers to an operand that is
+/// not around the point.
+priv fn evaluate(d: Definition, i: Instruction, formula: u32, at: Point, mut work: u64) -> i64 fails { Refusal } {
+    spend(mut work)?
+    match d.formulas[formula] {
+        .Token { from, size, shift, width, signed, big_endian } => {
+            let offset = (at.offset + from).to_u64()
+            if offset + 8 > i.window.len() { return token_near_end(i, offset, d.formulas[formula]) }
+            let unused = 64 - 8 * size
+            let raw = if big_endian {
+                std.bytes.load_u64_be(i.window, offset) >> unused
+            } else {
+                std.bytes.load_u64_le(i.window, offset) << unused >> unused
+            }
+            field_of(raw, shift, width, signed)
+        },
+        .Context { start, width, signed } => {
+            field_of(context_bits(i.context.words, start, width.to_u32()).to_u64(), 0, width, signed)
+        },
+        .Constant(value) => value,
+        .Operand { constructor, operand } => {
+            let inner = point_of_operand(d, i, constructor, operand, at)?
+            match d.operands[operand].meaning {
+                .Table => fail .Unknown,
+                .Start => start_word(d, i),
+                .Next => next_word(d, i),
+                .Next2 => word_of(d, after_next(d, i, mut work)),
+                meaning => match formula_of(meaning) {
+                    .Some(inside) => evaluate(d, i, inside, inner, mut work)?,
+                    .None => 0,
+                },
+            }
+        },
+        .Start => start_word(d, i),
+        .Next => next_word(d, i),
+        .Next2 => word_of(d, after_next(d, i, mut work)),
+        .Negate(inner) => evaluate(d, i, inner, at, mut work)?.wrapping_neg(),
+        .Not(inner) => ~evaluate(d, i, inner, at, mut work)?,
+        .Binary { how, left, right } => combine(how, evaluate(d, i, left, at, mut work)?, evaluate(d, i, right, at, mut work)?)?,
+    }
+}
+
+priv fn combine(how: Arithmetic, a: i64, b: i64) -> i64 fails { Refusal } {
+    match how {
+        .Add => a.wrapping_add(b),
+        .Subtract => a.wrapping_sub(b),
+        .Multiply => a.wrapping_mul(b),
+        .Divide => {
+            if b == 0 { fail .Unknown }
+            if b == -1 { a.wrapping_neg() } else { a / b }
+        },
+        .ShiftLeft => (a.to_u64() << (b.to_u64() & 63)).to_i64(),
+        .ShiftRight => a >> (b & 63),
+        .And => a & b,
+        .Or => a | b,
+        .Xor => a ^ b,
+    }
+}
+
+/// `width` bits of `raw` from bit `shift`, as a number with or without a sign.
+@inline
+priv fn field_of(raw: u64, shift: u8, width: u8, signed: bool) -> i64 {
+    let unused = 64 - width
+    let high = raw >> shift << unused
+    if signed { high.to_i64() >> unused.to_i64() } else { (high >> unused).to_i64() }
+}
+
+/// A token whose bytes run past the end of the window, where they are 0.
+@cold
+priv fn token_near_end(i: Instruction, offset: u64, token: Formula) -> i64 {
+    let .Token { size, shift, width, signed, big_endian, .. } = token else { return 0 }
+    let raw: u64 = 0
+    for step in 0..size.to_u64() {
+        let at = offset + if big_endian { step } else { size.to_u64() - 1 - step }
+        raw = raw << 8 | (if at < i.window.len() { i.window[at].to_u64() } else { 0 })
+    }
+    field_of(raw, shift, width, signed)
+}
+
+/// Finds the constructor that has the operand, from the point outwards, and moves to the operand.
+priv fn point_of_operand(d: Definition, i: Instruction, constructor: u32, operand: u32, from: Point) -> Point fails { Refusal } {
+    let at = from
+    while at.constructor != constructor {
+        if at.node == NONE || i.nodes[at.node].parent == NONE { fail .Unknown }
+        at = point_at(i, i.nodes[at.node].parent)
+    }
+    let offset = if d.operands[operand].base == NONE {
+        at.offset + d.operands[operand].offset
+    } else {
+        // Only a node of the tree knows where its operands are.
+        if at.node == NONE { fail .Unknown }
+        i.nodes[i.nodes[at.node].first_child + (operand - d.constructors[constructor].operands.first)].offset
+    }
+    Point { node: NONE, constructor, offset }
+}
+
+priv fn code_space(d: Definition) -> view gutted.pcode.Space { d.spaces[d.default_space.index] }
+
+/// Formulas count addresses in words.
+priv fn word_of(d: Definition, address: u64) -> i64 { code_space(d).word_of(address).to_i64() }
+
+priv fn start_word(d: Definition, i: Instruction) -> i64 { word_of(d, i.address) }
+
+priv fn next_word(d: Definition, i: Instruction) -> i64 { word_of(d, next_address(d, i)) }
+
+priv fn next_address(d: Definition, i: Instruction) -> u64 {
+    code_space(d).wrap(i.address.wrapping_add(i.length.to_u64()))
+}
+
+/// The address after the instruction that follows, or 0 when nothing decodes there. A neighbor does
+/// not look further, or the calls would nest once for every byte that is left.
+priv fn after_next(d: Definition, i: Instruction, mut work: u64) -> u64 {
+    if i.is_neighbor { return 0 }
+    let address = next_address(d, i)
+    match try decode_near(d, i, address, i.context, mut work) {
+        .Ok(following) => next_address(d, following),
+        .Err(_) => 0,
+    }
+}
+
+/// Decodes another instruction from the bytes that `i` still has, for delay slots and the like. It fails
+/// with `NoBytes` when `i` does not have all of them.
+priv fn decode_near(d: Definition, i: Instruction, address: u64, context: Context, mut work: u64) -> Instruction fails { Refusal } {
+    let distance = code_space(d).wrap(address.wrapping_sub(i.address))
+    if distance >= i.available { fail .NoBytes }
+    if address % d.alignment.to_u64() != 0 { fail .Misaligned }
+    spend_many(mut work, FIRST_WINDOW)?
+    let out = Instruction.new()
+    out.address = address
+    out.is_neighbor = true
+    copy_words(mut out.before.words, context.words, d.context_words)
+    fill_window(mut out, i.window.view_of()[distance..std.num.min(i.available, distance + FIRST_WINDOW)])
+    let outcome = try parse(d, mut out, mut work)
+    if reach(out) > out.available { fail .NoBytes }
+    outcome?
+    out
+}

@@ -1,0 +1,232 @@
+namespace gutted.processors
+
+// A definition is a set of tables that refer to each other by index. `load_definition` checks every
+// index once, so that decoding does not have to.
+
+/// Marks the absence of an index into a table.
+priv const NONE: u32 = 0xFFFF_FFFF
+
+@derive(Copy)
+priv struct Range { first: u32, count: u32 }
+
+priv const EMPTY: Range = Range { first: 0, count: 0 }
+
+@derive(Copy, Eq)
+priv enum Arithmetic { Add, Subtract, Multiply, Divide, ShiftLeft, ShiftRight, And, Or, Xor }
+
+/// A formula over the bits of the instruction, the context and the address. Its value is an `i64`.
+@derive(Copy)
+priv enum Formula {
+    /// `width` bits of the token that starts `from` bytes after the operand and takes `size` bytes.
+    Token { from: u32, size: u8, shift: u8, width: u8, signed: bool, big_endian: bool }
+    /// `width` bits of the context from bit `start`, where bit 0 is the highest of the first word.
+    Context { start: u32, width: u8, signed: bool }
+    Constant(i64)
+    /// The formula of an operand. `constructor` has to be the current one or enclose it.
+    Operand { constructor: u32, operand: u32 }
+    Start, Next, Next2
+    Binary { how: Arithmetic, left: u32, right: u32 }
+    Negate(u32)
+    Not(u32)
+}
+
+/// What an operand stands for. `entries` are looked up by the value of the formula.
+@derive(Copy)
+priv enum Meaning {
+    /// Another constructor, found with a decision tree.
+    Table { root: u32 }
+    /// A number that the constructor computes.
+    Computed { formula: u32 }
+    /// A number from a field.
+    Value { formula: u32 }
+    /// A field that selects one of `numbers`.
+    Mapped { formula: u32, entries: Range }
+    /// A field that selects one of `names`, which only affects the text.
+    Named { formula: u32, entries: Range }
+    /// A field that selects one of `choices`.
+    Selected { formula: u32, entries: Range }
+    /// One of `places`.
+    Fixed { place: u32 }
+    Epsilon, Start, Next, Next2
+}
+
+@derive(Copy)
+priv struct Operand {
+    meaning: Meaning
+    /// The earlier operand whose end `offset` counts from, or `NONE` for the start of the constructor.
+    base: u32
+    offset: u32
+    min_length: u32
+    /// Whether the constructor uses the operand as the target of a jump or a call.
+    is_code: bool
+}
+
+@derive(Copy)
+priv enum Print {
+    Text { name: u32 }
+    Operand { index: u32 }
+}
+
+@derive(Copy)
+priv enum Change {
+    Set { formula: u32, word: u32, shift: u32, mask: u32 }
+    /// Makes the bits in `mask` last from the address that `target` stands for.
+    Commit { target: CommitTarget, word: u32, mask: u32 }
+}
+
+@derive(Copy)
+priv enum CommitTarget {
+    Operand { index: u32 }
+    Symbol { meaning: Meaning }
+}
+
+@derive(Copy)
+priv struct Constructor {
+    operands: Range
+    min_length: u32
+    prints: Range
+    /// The position among the prints of the space after the mnemonic, or `NONE`.
+    mnemonic_end: u32
+    /// The operand that is the whole text, or `NONE`.
+    alias: u32
+    changes: Range
+    /// The main template, or `NONE` when the definition does not describe the effect.
+    template: u32
+    /// The templates of the named sections, in `sections`.
+    sections: Range
+}
+
+@derive(Copy)
+priv enum Decision {
+    /// Goes to one of `branches` by the value of up to 8 bits.
+    Instruction { byte: u32, skip: u8, bits: u8, first: u32 }
+    Context { start: u32, bits: u8, first: u32 }
+    /// Takes the first of `patterns` that matches.
+    Match { patterns: Range }
+}
+
+/// The bytes and the context that a constructor needs. Both ranges are in `words`.
+@derive(Copy)
+priv struct Pattern { constructor: u32, never: bool, bytes: Range, context: Range }
+
+/// Four bytes, highest first, that have to equal `value` where `mask` has ones.
+@derive(Copy)
+priv struct MaskWord { at: u32, mask: u32, value: u32 }
+
+/// A value that a template leaves open until the instruction is known.
+@derive(Copy)
+priv enum Part {
+    Real(u64)
+    HandleSpace { operand: u32 }
+    HandleOffset { operand: u32 }
+    HandleSize { operand: u32 }
+    /// The offset of an operand, `plus` bytes further, or a constant without its lowest bytes.
+    HandlePlus { operand: u32, plus: u32 }
+    Space(gutted.pcode.SpaceId)
+    Label(u64)
+    Start, Next, Next2
+    CurrentSpace, CurrentSpaceSize
+    /// Only code that the decompiler inserts has these, so no instruction can resolve them.
+    Injected
+}
+
+@derive(Copy)
+priv struct VarnodeTemplate { space: Part, offset: Part, size: Part }
+
+priv struct HandleTemplate {
+    space: Part, size: Part
+    pointer_space: Part, pointer_offset: Part, pointer_size: Part
+    temporary_space: Part, temporary_offset: Part
+}
+
+@derive(Copy)
+priv enum Action {
+    Emit { opcode: gutted.pcode.Opcode, output: u32, inputs: Range }
+    Build { operand: u32 }
+    DelaySlot { bytes: u32 }
+    Label { index: u64 }
+    CrossBuild { target: u32, section: u32 }
+}
+
+@derive(Copy)
+priv struct Template {
+    actions: Range
+    /// The actions that affect where control goes next, in `flow_actions`.
+    flow: Range
+    labels: u64
+    /// What it takes to write the operations of this template, without those of the operands it builds.
+    steps: u64
+    /// An index into `exports`, or `NONE`.
+    result: u32
+}
+
+priv struct Place { name: str, space: gutted.pcode.SpaceId, offset: u64, size: u32 }
+
+/// A named range of context bits, where bit 0 is the highest of the first word.
+@derive(Eq, Show)
+pub struct ContextVariable {
+    pub name: str
+    pub first_bit: u32
+    pub last_bit: u32
+    /// Whether the value carries over to the instructions that run after. Otherwise it holds for one
+    /// instruction only. When two variables have the same bits, the first one decides for both.
+    pub follows_flow: bool
+}
+
+priv struct Definition {
+    big_endian: bool
+    alignment: u32
+    /// The bits of an address that make the temporaries of an instruction unique.
+    unique_mask: u64
+    /// Where the offsets of temporaries start that no template uses.
+    unique_base: u64
+    section_count: u32
+    spaces: Vec<gutted.pcode.Space>
+    default_space: gutted.pcode.SpaceId
+    unique_space: gutted.pcode.SpaceId
+    /// Words of context that anything in the definition reads or writes.
+    context_words: u32
+    /// The bits of the context that hold for one instruction only and do not follow the flow.
+    passing_bits: Vec<u32>
+    root: u32
+    constructors: Vec<Constructor>
+    operands: Vec<Operand>
+    formulas: Vec<Formula>
+    decisions: Vec<Decision>
+    branches: Vec<u32>
+    patterns: Vec<Pattern>
+    words: Vec<MaskWord>
+    prints: Vec<Print>
+    names: Vec<str>
+    /// `None` for values that have no meaning.
+    numbers: Vec<Option<i64>>
+    /// Indexes into `names`, or `NONE` for values that have no meaning.
+    labels: Vec<u32>
+    /// Indexes into `places`, or `NONE` for values that have no meaning.
+    choices: Vec<u32>
+    places: Vec<Place>
+    changes: Vec<Change>
+    templates: Vec<Template>
+    sections: Vec<u32>
+    actions: Vec<Action>
+    flow_actions: Vec<Action>
+    varnodes: Vec<VarnodeTemplate>
+    exports: Vec<HandleTemplate>
+    user_operations: Vec<str>
+    context_variables: Vec<ContextVariable>
+}
+
+priv fn empty_definition() -> Definition {
+    Definition {
+        big_endian: false, alignment: 1, unique_mask: 0, unique_base: 0, section_count: 0
+        spaces: [], default_space: gutted.pcode.CONSTANT, unique_space: gutted.pcode.CONSTANT
+        context_words: 0, passing_bits: [], root: NONE
+        constructors: [], operands: [], formulas: [], decisions: [], branches: [], patterns: [], words: []
+        prints: [], names: [], numbers: [], labels: [], choices: [], places: []
+        changes: [], templates: [], sections: [], actions: [], flow_actions: [], varnodes: [], exports: []
+        user_operations: [], context_variables: []
+    }
+}
+
+/// The entries that were added to a table since it had `first` of them.
+priv fn since(first: u64, now: u64) -> Range { Range { first: first.to_u32(), count: (now - first).to_u32() } }
