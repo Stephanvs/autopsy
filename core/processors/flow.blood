@@ -41,14 +41,25 @@ pub enum FlowKind {
     Unclear
 }
 
-/// Where control goes after an instruction.
+/// The instructions behind a jump or a call that run before it takes effect.
+@derive(Copy, Eq, Show)
+pub enum DelaySlot {
+    None
+    /// This many bytes behind the instruction are its delay slot.
+    Bytes(u32)
+    /// The instruction has a delay slot, but `decode` did not get all of its bytes.
+    Missing
+    /// The bytes in the delay slot are no instruction, or one that cannot be there.
+    Invalid
+}
+
 @derive(Copy, Eq, Show)
 pub struct Flow {
     pub kind: FlowKind
-    /// The address of the instruction that runs next when no jump is taken, after any delay slot.
+    /// The address of the instruction that runs next when no jump is taken, after any delay slot. It is
+    /// `None` when control never gets there, when the delay slot is missing, and at the end of the space.
     pub next: Option<u64>
-    /// Bytes after the instruction that execute before a jump or a call takes effect.
-    pub delay_slot: u32
+    pub delay_slot: DelaySlot
 }
 
 /// Whether the instruction after this one can run next.
@@ -56,7 +67,6 @@ pub fn FlowKind.continues(kind: FlowKind) -> bool {
     !(kind is .Jump | .ComputedJump | .CallThenEnd | .ComputedCallThenEnd | .JumpOrEnd | .End)
 }
 
-/// Which kinds of operations an instruction has that change the flow.
 @derive(Copy)
 priv struct FlowScan {
     jumps: bool, calls: bool, jumps_computed: bool, calls_computed: bool, returns: bool
@@ -67,61 +77,62 @@ priv struct FlowScan {
     /// The last of them is a label at the end.
     ends_in_label: bool
     delay: u32
-    budget: u64
+    work: u64
 }
 
 priv fn new_scan() -> FlowScan {
     FlowScan {
         jumps: false, calls: false, jumps_computed: false, calls_computed: false, returns: false
-        skips: false, stops: false, ends_in_label: false, delay: 0, budget: MOST_ACTIONS
+        skips: false, stops: false, ends_in_label: false, delay: 0, work: MOST_WORK
     }
 }
 
 /// Says where control goes, and replaces `targets` by the known addresses that it can jump to or call.
+/// The flow of an empty instruction is `Unclear`, without a next address.
 pub fn Processor.flow(p: Processor, mut i: Instruction, mut targets: Vec<gutted.pcode.Address>) -> Flow {
     targets.clear()
+    if !owns(p, i) { return Flow { kind: .Unclear, next: .None, delay_slot: .None } }
     let scan = new_scan()
-    let next = next_address(p.d, i)
     let complete = (try scan_node(p.d, mut i, 0, NONE, mut scan, mut targets)).is_ok()
     let kind: FlowKind = if complete { kind_of(scan) } else { .Unclear }
-    let after = if scan.delay == 0 { next } else { after_delay_slot(p.d, i, scan.delay) }
-    Flow { kind, next: if kind.continues() { .Some(after) } else { .None }, delay_slot: after.wrapping_sub(next).to_u32() }
+    let (delay_slot, length) = measure_delay_slot(p.d, i, scan.delay, mut scan.work)
+    let next: Option<u64> = if kind.continues() && !(delay_slot is .Missing) { address_behind(p.d, i.address, i.length + length) } else { .None }
+    Flow { kind, next, delay_slot }
 }
 
-/// The address behind the instructions in the delay slot. A slot that does not decode, or that holds
-/// an instruction with a slot of its own, does not count.
-priv fn after_delay_slot(d: Definition, i: Instruction, bytes: u32) -> u64 {
-    let at = next_address(d, i)
-    let taken: u32 = 0
-    while taken < bytes {
-        match try decode_near(d, i, at, i.before) {
-            .Ok(slot) => {
-                if (delay_bytes(d, slot) ?? 1) > 0 { return next_address(d, i) }
-                at = next_address(d, slot)
-                taken += slot.length
-            },
-            .Err(_) => return next_address(d, i),
-        }
+/// The delay slot of an instruction, and how many bytes it takes.
+priv fn measure_delay_slot(d: Definition, i: Instruction, bytes: u32, mut work: u64) -> (DelaySlot, u32) {
+    if bytes == 0 { return (.None, 0) }
+    match try decode_delay_slot(d, i, bytes, mut work) {
+        .Ok(slots) => {
+            let length: u32 = 0
+            for slot in slots { length += slot.length }
+            (.Bytes(length), length)
+        },
+        .Err(.NoBytes) => (.Missing, 0),
+        .Err(_) => (.Invalid, 0),
     }
-    at
 }
 
-/// How many bytes the delay slot of an instruction has at least.
-priv fn delay_bytes(d: Definition, i: Instruction) -> u32 fails { Refusal } {
-    let budget = MOST_ACTIONS
-    delay_of_node(d, i, 0, mut budget)?
+/// The address `length` bytes after `address`, if the space goes on until there.
+priv fn address_behind(d: Definition, address: u64, length: u32) -> Option<u64> {
+    let behind = address.wrapping_add(length.to_u64())
+    let extent = code_space(d).extent
+    if behind < address || (extent != 0 && behind >= extent) { .None } else { .Some(behind) }
 }
 
-priv fn delay_of_node(d: Definition, i: Instruction, at: u32, mut budget: u64) -> u32 fails { Refusal } {
+priv fn delay_bytes(d: Definition, i: Instruction, mut work: u64) -> u32 fails { Refusal } { delay_of_node(d, i, 0, mut work)? }
+
+priv fn delay_of_node(d: Definition, i: Instruction, at: u32, mut work: u64) -> u32 fails { Refusal } {
     let node = i.nodes[at]
     if node.constructor == NONE || d.constructors[node.constructor].template == NONE { return 0 }
     let flow = d.templates[d.constructors[node.constructor].template].flow
     let most: u32 = 0
     for index in flow.first..flow.first + flow.count {
-        spend(mut budget)?
+        spend(mut work)?
         match d.flow_actions[index] {
             .DelaySlot { bytes } => most = std.num.max(most, bytes),
-            .Build { operand } => most = std.num.max(most, delay_of_node(d, i, node.first_child + operand, mut budget)?),
+            .Build { operand } => most = std.num.max(most, delay_of_node(d, i, node.first_child + operand, mut work)?),
             _ => {},
         }
     }
@@ -139,14 +150,14 @@ priv fn scan_node(
     if template == NONE {
         if section == NONE { return }
         for child in node.first_child..node.first_child + node.visited {
-            spend(mut scan.budget)?
+            spend(mut scan.work)?
             scan_node(d, mut i, child, section, mut scan, mut targets)?
         }
         return
     }
     let flow = d.templates[template].flow
     for index in flow.first..flow.first + flow.count {
-        spend(mut scan.budget)?
+        spend(mut scan.work)?
         match d.flow_actions[index] {
             .Build { operand } => scan_node(d, mut i, node.first_child + operand, section, mut scan, mut targets)?,
             .DelaySlot { bytes } => scan.delay = std.num.max(scan.delay, bytes),
@@ -156,10 +167,9 @@ priv fn scan_node(
             },
             .CrossBuild { target, section: wanted } => {
                 if section != NONE { fail .Unknown }
-                spend_many(mut scan.budget, CROSS_BUILD_COST)?
-                resolve_handles(d, mut i)?
-                let address = target_of(d, i, node, d.varnodes[target], here_of(d, i))?
-                let other = decode_near(d, i, address, i.before)?
+                resolve_handles(d, mut i, mut scan.work)?
+                let address = target_of(d, i, node, d.varnodes[target], here_of(d, i), mut scan.work)?
+                let other = decode_near(d, i, address, i.before, mut scan.work)?
                 scan_node(d, mut other, 0, wanted, mut scan, mut targets)?
             },
             .Emit { opcode, inputs, .. } => scan_operation(d, mut i, node, opcode, d.varnodes[inputs.first].offset, mut scan, mut targets)?,
@@ -186,12 +196,12 @@ priv fn scan_operation(
     }
     if !(opcode is .Branch | .BranchIf | .Call) { return }
     if target is .Next2 {
-        targets.push(gutted.pcode.Address { space: d.default_space, offset: after_next(d, i) })
+        targets.push(gutted.pcode.Address { space: d.default_space, offset: after_next(d, i, mut scan.work) })
         return
     }
     let operand = operand_in(target)
     if operand == NONE || !d.operands[i.nodes[node.first_child + operand].operand].is_code { return }
-    resolve_handles(d, mut i)?
+    resolve_handles(d, mut i, mut scan.work)?
     let handle = i.handles[node.first_child + operand]
     if handle.space == NONE || handle.pointer_space != NONE || d.spaces[handle.space].kind is .Unique { return }
     targets.push(gutted.pcode.Address {
@@ -207,8 +217,11 @@ priv fn kind_of(scan: FlowScan) -> FlowKind {
     match (scan.jumps, scan.calls, scan.jumps_computed, scan.calls_computed, scan.returns) {
         (false, false, false, false, false) => if stops { .End } else { .Next },
         (true, false, false, false, false) => if stops { .Jump } else { .ConditionalJump },
-        (false, false, true, false, false) | (true, false, true, false, false) => {
+        (false, false, true, false, false) => {
             if stops { .ComputedJump } else if conditional { .ConditionalComputedJump } else { .Unclear }
+        },
+        (true, false, true, false, false) => {
+            if !scan.stops { .Unclear } else if conditional { .ConditionalComputedJump } else { .ComputedJump }
         },
         (false, true, false, false, false) => {
             if scan.stops { .Unclear } else if conditional { .ConditionalCall } else { .Call }
