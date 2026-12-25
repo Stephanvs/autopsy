@@ -221,3 +221,79 @@ test "a name that stands for another place is refused, or a question back when t
         assert other.place("place_2000")? == gutted.model.Address.new(0x1000)
     }
 }
+
+priv fn field(name: str, offset: u64, move of: gutted.model.Type) -> gutted.model.Field { gutted.model.Field { name: name.clone(), offset, of: move of } }
+
+priv fn at(offset: u64) -> gutted.model.Address { gutted.model.Address.new(offset) }
+
+/// What a loader can say about a program, as edits.
+priv fn loaded_words() -> Vec<gutted.model.Edit> {
+    let printf = gutted.model.Space.external().at(1)
+    let word = gutted.model.Type.Integer { size: 4, signed: false }
+    let ready = gutted.model.Field { bits: .Some(.{ first: 0, count: 3 }), ..field("ready", 0, .Volatile { of: move word }) }
+    let device: gutted.model.Type = .Named { id: gutted.model.TypeId.of("device") }
+    [
+        .Say(.Type(.{ name: "device", shape: .Struct { size: 16, fields: [move ready, field("names", 8, .Array { of: .Pointer { to: .Const { of: .Character { size: 1 } } }, count: 4 })] } }))
+        .Say(.Type(.{ name: "level", shape: .Enum { size: 1, signed: true, members: [.{ name: "LOW", value: 0xFF }, .{ name: "HIGH", value: 1 }] } }))
+        .Say(.Property(.{ name: "subsystem", value: "console" })), .Say(.Property(.{ name: "compiler", value: "clang 18" }))
+        .Say(.Region { at: at(0x2000), mapped: .{ name: "data", size: 64, access: .{}, file_offset: 0, file_size: 64 } })
+        .Say(.Fixup { at: at(0x2000), fixup: gutted.model.Fixup.number(0x9000, 8, false, .Some(printf)) ?? return [] })
+        .Say(.Fixup { at: at(0x2010), fixup: gutted.model.Fixup.number(7, 2, false, .None) ?? return [] })
+        .Say(.Cover { at: at(0x2000), cover: .Data { size: 32, of: .Pointer { to: .Const { of: move device } } } })
+        .Say(.Mode { at: at(0x1000), mode: .{ variable: "TMode", value: 1 } }), .Say(.Mode { at: at(0x1000), mode: .{ variable: "LRset", value: 0 } })
+        .Say(.Name { at: printf, name: .{ text: "printf", role: .Import } })
+        .Say(.Import { at: printf, import: .{ library: "libc.so.6", version: .Some("GLIBC_2.2.5") } })
+        .Say(.Import { at: gutted.model.Space.external().at(2), import: .{ library: "KERNEL32.dll", ordinal: .Some(12) } })
+    ]
+}
+
+test "lists and places show what a loader says" {
+    provide { gutted.model.Library.Empty, gutted.analysis.Monitor.Silent, std.tasks.PoolTasks } {
+        let session = Session.open(tiny(), Saved { journal: journal_with(loaded_words()) })?
+        let wanted: Vec<(Listed, str)> = [
+            (.Imports, "external:0x1  printf            libc.so.6 GLIBC_2.2.5\nexternal:0x2  place_external_2  KERNEL32.dll number 12\n")
+            (.Fixups, "0x2000  0090000000000000  printf\n0x2010  0700\n")
+            (.Types, "device  struct { volatile uint32_t ready : 3; const char *names[4]; }  person\nlevel   enum : int8_t { LOW = -1, HIGH = 1 }                           person\n")
+            (.Properties, "compiler   clang 18  person\nsubsystem  console   person\n")
+        ]
+        for (kind, text) in wanted { assert session.ask(.List { kind, after: .None }, asker("1"))?.answer.to_text() == text }
+        assert session.ask(.Show("printf"), asker("1"))?.answer.to_text() == "address        external:0x1\nname           printf                 person\nimported from  libc.so.6 GLIBC_2.2.5  person\n"
+        let shown = session.ask(.Show("0x2007"), asker("1"))?.answer.to_text()
+        assert shown == "address  0x2007\nfixup    0090000000000000 to printf  person\ndata     0x2000 to 0x201f            person\ntype     const device *              person\nregion   data                        person\n"
+    }
+}
+
+test "a page that ends between two modes of one address goes on with the second" {
+    provide { gutted.model.Library.Empty, gutted.analysis.Monitor.Silent, std.tasks.PoolTasks } {
+        let session = Session.open(tiny(), Saved { journal: journal_with(loaded_words()) })?
+        let pages = ""
+        let after: Option<str> = .None
+        for _ in 0..2 {
+            let .Table(table) = session.ask(.List { kind: .Modes, limit: 1, after: after.clone() }, asker("1"))?.answer else { fail NotFound {} }
+            assert table.rows.len() == 1
+            pages.push("${table.rows[0].cells[1].text} = ${table.rows[0].cells[2].text}\n")
+            after = table.more.clone()
+        }
+        assert after.is_none() && pages.contains("TMode = 1\n") && pages.contains("LRset = 0\n")
+        assert session.ask(.Show("0x1000"), asker("1"))?.answer.to_text().contains("mode      TMode = 1")
+    }
+}
+
+test "types read as C writes them" {
+    let program = gutted.model.Program.new([], [])
+    let text = gutted.model.Type.Pointer { to: .Const { of: .Character { size: 1 } } }
+    let compare = gutted.model.Type.Function { prototype: .{ result: .Integer { size: 4, signed: true }, parameters: [.{ name: "a", of: text.clone() }], variadic: true } }
+    let deep = gutted.model.Type.Void
+    for _ in 0..40 { deep = .Pointer { to: move deep } }
+    let types: Vec<(gutted.model.Type, str, str)> = [
+        (text.clone(), "name", "const char *name")
+        (.Const { of: text.clone() }, "name", "const char *const name")
+        (.Volatile { of: text.clone() }, "", "const char *volatile")
+        (.Pointer { to: compare.clone() }, "compare", "int32_t (*compare)(const char *a, ...)")
+        (.Array { of: .Pointer { to: move compare }, count: 3 }, "table", "int32_t (*table[3])(const char *a, ...)")
+        (.Pointer { to: .Array { of: .Float { size: 8 }, count: 3 } }, "row", "double (*row)[3]")
+        (.Named { id: gutted.model.TypeId.of("gone") }, "x", "undeclared x")
+    ]
+    for (of, name, wanted) in types { assert type_text(program, of, name) == wanted }
+    assert type_text(program, deep, "").starts_with("... **")
+}
