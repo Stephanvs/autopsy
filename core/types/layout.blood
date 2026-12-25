@@ -1,0 +1,146 @@
+namespace gutted.types
+
+@derive(Copy, Eq)
+pub struct Layout { pub size: u64, pub alignment: u64 }
+
+@derive(Copy, Eq)
+pub struct Attributes {
+    /// Zero means no limit on a field's alignment.
+    pub pack: u64 = 0
+    pub aligned: u64 = 0
+    pub packed: bool = false
+}
+
+pub struct Member {
+    pub name: str
+    pub of: gutted.model.Type
+    pub width: Option<u64> = .None
+    pub attributes: Attributes = Attributes {}
+}
+
+pub struct Record {
+    pub fields: Vec<gutted.model.Field>
+    pub layout: Layout
+}
+
+pub struct Invalid { pub message: str }
+
+priv const MAX_SIZE: u64 = 0x0FFF_FFFF_FFFF_FFFF
+
+priv fn rounded(value: u64, alignment: u64) -> u64 {
+    if alignment == 0 { return value }
+    (value + alignment - 1) / alignment * alignment
+}
+
+priv fn natural(target: Target, size: u64) -> Layout {
+    let alignment = if size < target.alignments.len() { target.alignments[size].to_u64() } else { 1 }
+    Layout { size, alignment: std.num.max(1, alignment) }
+}
+
+pub struct Sizes {
+    pub target: Target
+    pub known: Map<gutted.model.TypeId, Layout> = Map.new()
+}
+
+pub fn Sizes.measure(sizes: Sizes, of: gutted.model.Type) -> Layout fails { Invalid } {
+    measure(sizes, of, 0)?
+}
+
+priv fn measure(sizes: Sizes, of: gutted.model.Type, depth: u64) -> Layout fails { Invalid } {
+    if depth > 64 { fail Invalid { message: "Too many nested types" } }
+    let target = sizes.target
+    match of {
+        .Integer { size, .. } | .Float(size) | .Character(size) => natural(target, size.to_u64()),
+        .Bool => natural(target, 1),
+        .Void | .Function(_) => fail Invalid { message: "This type has no object size" },
+        .Unknown(n) => Layout { size: n.to_u64(), alignment: 1 },
+        .Named(id) => sizes.known.lookup(id) ?? fail Invalid { message: "Incomplete type" },
+        .Pointer(_) => Layout { size: target.pointer.to_u64(), alignment: target.pointer_alignment.to_u64() },
+        .Const(inner) | .Volatile(inner) => measure(sizes, inner, depth + 1)?,
+        .Array { of: element, count } => {
+            let item = measure(sizes, element, depth + 1)?
+            if item.size > 0 && count > MAX_SIZE / item.size { fail Invalid { message: "Array is too large" } }
+            Layout { size: item.size * count, alignment: item.alignment }
+        }
+    }
+}
+
+priv fn valid_alignment(n: u64) -> bool { n == 0 || n <= 0x1000_0000 && n & (n - 1) == 0 }
+
+priv struct Position {
+    bits: u64 = 0
+    alignment: u64 = 1
+    unit: u64 = 0
+    used: u64 = 0
+}
+
+/// Bit positions count from the low bit of the storage unit, even on big-endian targets.
+pub fn Sizes.record(sizes: Sizes, members: [Member], union: bool, attrs: Attributes) -> Record fails { Invalid } {
+    if !valid_alignment(attrs.pack) || !valid_alignment(attrs.aligned) { fail Invalid { message: "Invalid record alignment" } }
+    let fields: Vec<gutted.model.Field> = []
+    let pos = Position { alignment: std.num.max(1, attrs.aligned) }
+    for i in 0..members.len() {
+        let member = members[i]
+        let item = sizes.measure(member.of)?
+        if item.size > MAX_SIZE || item.alignment == 0 || !valid_alignment(item.alignment) || !valid_alignment(member.attributes.aligned) {
+            fail Invalid { message: "Invalid member layout" }
+        }
+        let packed = attrs.packed || member.attributes.packed
+        let alignment = if packed { 1u64 } else { item.alignment }
+        if attrs.pack != 0 { alignment = std.num.min(alignment, attrs.pack) }
+        alignment = std.num.max(alignment, member.attributes.aligned)
+        let offset: u64 = 0
+        let bits: Option<gutted.model.Bits> = .None
+        if member.width is .Some(width) {
+            if item.size == 0 || item.size > 16 || width > item.size * 8 || width == 0 && !member.name.is_empty() || member.of is .Float(_) | .Array { .. } | .Pointer(_) {
+                fail Invalid { message: "Invalid bit-field width or base type" }
+            }
+            let ms = sizes.target.rules is .Microsoft
+            let unit = 8 * item.size
+            let first: u64 = 0
+            if width == 0 {
+                if !ms || pos.unit != 0 {
+                    pos.bits = rounded(pos.bits, 8 * (if ms { alignment } else { item.alignment }))
+                    if ms { pos.alignment = std.num.max(pos.alignment, alignment) }
+                }
+                pos.unit = 0
+                offset = pos.bits / 8
+            } else if ms {
+                if !union && (pos.unit != unit || pos.used + width > unit) {
+                    pos.bits = rounded(pos.bits, 8 * alignment) + unit
+                    pos.unit = unit
+                    pos.used = 0
+                }
+                if union { pos.bits = std.num.max(pos.bits, unit) } else {
+                    pos.alignment = std.num.max(pos.alignment, alignment)
+                    offset = (pos.bits - unit) / 8
+                    first = pos.used
+                    pos.used += width
+                }
+            } else {
+                if !member.name.is_empty() { pos.alignment = std.num.max(pos.alignment, alignment) }
+                let start = if union { 0u64 } else { rounded(pos.bits, 8 * member.attributes.aligned) }
+                if !packed && attrs.pack == 0 && start % (8 * alignment) + width > unit { start = rounded(start, 8 * alignment) }
+                offset = start / (8 * alignment) * alignment
+                first = start - offset * 8
+                if first + width > unit { offset = start / 8; first = start % 8 }
+                pos.bits = std.num.max(pos.bits, start + width)
+            }
+            if sizes.target.big_endian && width > 0 {
+                if first + width > unit { fail Invalid { message: "Bit field crosses the storage unit" } }
+                first = unit - first - width
+            }
+            bits = .Some(.{ first: first.to_u8(), count: width.to_u8() })
+        } else {
+            if member.of is .Array { count: 0, .. } && (union || i + 1 != members.len()) { fail Invalid { message: "Flexible array must be last" } }
+            pos.unit = 0
+            pos.alignment = std.num.max(pos.alignment, alignment)
+            offset = if union { 0 } else { rounded((pos.bits + 7) / 8, alignment) }
+            if offset + item.size > MAX_SIZE { fail Invalid { message: "Record is too large" } }
+            pos.bits = std.num.max(pos.bits, (offset + item.size) * 8)
+        }
+        if pos.bits > MAX_SIZE * 8 { fail Invalid { message: "Record is too large" } }
+        fields.push(.{ name: member.name.clone(), of: member.of.clone(), offset, bits })
+    }
+    Record { fields: move fields, layout: .{ size: rounded((pos.bits + 7) / 8, pos.alignment), alignment: pos.alignment } }
+}
