@@ -15,21 +15,28 @@ priv fn make_tree(mut lens: gutted.model.Lens, convention: Convention, shows_tex
         plan = new_plan(move copy, move copies)
         variables = find_variables(plan, parameters)
     }
-    let typing = infer_types(mut lens, plan, variables, [(p.0, p.1) for p in parameters if p.0.index != gutted.ir.NOT_THERE], readable.texts)
+    let slots = variable_slots(plan, variables)
+    let typing = infer_types(mut lens, plan, variables, slots, [(p.0, p.1) for p in parameters if p.0.index != gutted.ir.NOT_THERE], readable.texts)
     let tree = Tree { name: name_of(mut lens, plan.f.address) }
     let e = Expresser { plan: move plan, variables: move variables, typing: move typing, tree: move tree, names: [], objects: [], readable: move readable }
-    e.name_variables(mut lens, parameters, known)
-    e.name_objects(saved)
+    let edits = e.name_variables(mut lens, parameters, known, slots)
+    e.name_objects(mut lens, saved)
     e.tree.result = result_type(mut e, known)
     let origins = e.plan.f.clone()
     let made = shape(move e)
+    for index in 0..made.variables.len().to_u32() {
+        let variable = made.variables[index]
+        if variable.name == WAITING && variable.about is .Some(.LocalName(key)) && chosen_name(mut lens, LocalSlots { current: key }) is .Some(chosen) {
+            edits.push((index, identifier(chosen)))
+        }
+    }
     declare_variables(mut made)
-    number_names(mut made, origins.address)
+    number_names(mut made, origins.address, edits)
     (move made, move origins)
 }
 
 /// Numbers the variables without a name of their own in the order in which a reader meets them.
-priv fn number_names(mut tree: Tree, entry: u64) {
+priv fn number_names(mut tree: Tree, entry: u64, edits: [(u32, str)]) {
     let order: Vec<u32> = []
     // The first statement is on top.
     let open = tree.body.clone()
@@ -69,7 +76,7 @@ priv fn number_names(mut tree: Tree, entry: u64) {
         inner.reverse()
         open.append_copy(inner)
     }
-    assign_identifiers(mut tree, entry, order)
+    assign_identifiers(mut tree, entry, order, edits)
 }
 
 // What a variable is called until all of them get their numbers. No name has a space in it.
@@ -181,8 +188,12 @@ priv fn text_at(mut lens: gutted.model.Lens, address: u64) -> Option<str> {
     .None
 }
 
-/// Gives every variable a name and a type. What a person says comes first, and then what a prototype says.
-priv fn Expresser.name_variables(mut e: Expresser, mut lens: gutted.model.Lens, parameters: [(gutted.ir.ValueId, CType)], known: Option<gutted.model.Prototype>) {
+/// Returns edits to generated names so numbering can account for the original variables.
+priv fn Expresser.name_variables(
+    mut e: Expresser, mut lens: gutted.model.Lens, parameters: [(gutted.ir.ValueId, CType)],
+    known: Option<gutted.model.Prototype>, slots: [LocalSlots],
+) -> Vec<(u32, str)> {
+    let edits: Vec<(u32, str)> = []
     let given: Vec<Option<VariableId>> = Vec.filled(e.variables.values.len(), .None)
     for at in 0..parameters.len() {
         let (id, declared) = parameters[at]
@@ -191,13 +202,16 @@ priv fn Expresser.name_variables(mut e: Expresser, mut lens: gutted.model.Lens, 
         let of = if declared.size() > 0 && !(declared == ANY_POINTER) { declared } else if is_read { e.typing.type_of(e.plan.f, id, 0) } else if declared.size() > 0 { declared } else { CType.integer(8, true) }
         let given_name = if known is .Some(prototype) && at < prototype.parameters.len() { prototype.parameters[at].name.clone() } else { "" }
         let local = if is_read && e.variables.of[id.index] is .Some(variable) {
-            let slots = local_of(e.plan, e.variables.values[variable.index])
-            if chosen_name(mut lens, slots) is .Some(chosen) { given_name = move chosen }
-            Option.Some(slots.current)
-        } else { Option<gutted.model.Local>.None }
-        e.tree.variables.push(Variable { name: if given_name.is_empty() { "" } else { identifier(given_name) }, of, about: slot_of_local(local) })
+            given[variable.index] = .Some(name)
+            slots[variable.index].clone()
+        } else {
+            // An unused parameter has no value in the IR. Its position still belongs to the prototype.
+            let function = gutted.model.Address.new(e.plan.f.address)
+            LocalSlots { current: .{ function, storage: .{ at: gutted.model.Space.of("parameter").at(at), size: of.size().to_u32() }, set_at: function } }
+        }
+        if chosen_name(mut lens, local) is .Some(chosen) { given_name = move chosen }
+        e.tree.variables.push(Variable { name: if given_name.is_empty() { "" } else { identifier(given_name) }, of, about: .Some(.LocalName(local.current)) })
         e.tree.parameters.push(name)
-        if is_read && e.variables.of[id.index] is .Some(variable) { given[variable.index] = .Some(name) }
     }
     for index in 0..given.len() {
         if given[index] is .Some(name) {
@@ -213,14 +227,41 @@ priv fn Expresser.name_variables(mut e: Expresser, mut lens: gutted.model.Lens, 
         } else {
             OTHER.clone()
         }
-        let slots = local_of(e.plan, values)
-        if chosen_name(mut lens, slots) is .Some(chosen) { name = identifier(chosen) }
-        e.names.push(VariableId { index: e.tree.variables.len().to_u32() })
-        e.tree.variables.push(Variable { name: move name, of, about: .Some(.LocalName(slots.current)) })
+        let number = e.tree.variables.len().to_u32()
+        if chosen_name(mut lens, slots[index]) is .Some(chosen) { edits.push((number, identifier(chosen))) }
+        e.names.push(VariableId { index: number })
+        e.tree.variables.push(Variable { name: move name, of, about: .Some(.LocalName(slots[index].current)) })
     }
+    move edits
 }
 
-priv struct LocalSlots { current: gutted.model.Local, earlier: Option<gutted.model.Local> }
+priv struct LocalSlots {
+    current: gutted.model.Local
+    shared: Option<gutted.model.Local> = .None
+    earlier: Option<gutted.model.Local> = .None
+}
+
+/// A former slot can be shared by several phis, or be another variable's fallback. Keep it
+/// readable for old journals, but give each writer its own number at this instruction and width.
+priv fn variable_slots(plan: Plan, variables: Variables) -> Vec<LocalSlots> {
+    let slots = [local_of(plan, values) for values in variables.values]
+    let used: std.BTreeSet<gutted.model.Local> = std.BTreeSet.new()
+    let shared: std.BTreeSet<gutted.model.Local> = std.BTreeSet.new()
+    for slot in slots {
+        if !used.insert(slot.current) { let _ = shared.insert(slot.current) }
+        if slot.earlier is .Some(old) && !used.insert(old) { let _ = shared.insert(old) }
+    }
+    let numbers: Map<(gutted.model.Address, u32), u64> = Map.new()
+    for slot in mut slots {
+        if !shared.contains(slot.current) { continue }
+        let key = (slot.current.set_at, slot.current.storage.size)
+        let number = (numbers.lookup(key) ?? 0) + 1
+        numbers.insert(key, number)
+        slot.shared = .Some(slot.current)
+        slot.current.storage.at = gutted.model.Space.of("value").at(number)
+    }
+    move slots
+}
 
 /// Earlier journals used the first value even when an input shared its phi. Read that slot only as a fallback.
 priv fn local_of(plan: Plan, values: [gutted.ir.ValueId]) -> LocalSlots {
@@ -232,7 +273,7 @@ priv fn local_of(plan: Plan, values: [gutted.ir.ValueId]) -> LocalSlots {
         if plan.f.op(id) is .Input && !(plan.f.op(first) is .Input) { first = id }
         set_at = std.num.min(set_at, plan.f.first_address(plan.f.values[id.index].origin) ?? plan.f.address)
     }
-    // A variable that only phis set is known by the first instruction that uses it.
+    // Older journals anchor a variable set only by phis at the function entry.
     if set_at == std.u64.MAX { set_at = plan.f.address }
     let storage = if plan.f.op(first) is .Input {
         match plan.f.inputs[plan.f.values[first.index].number] {
@@ -253,16 +294,18 @@ priv fn local_of(plan: Plan, values: [gutted.ir.ValueId]) -> LocalSlots {
     LocalSlots { current, earlier: if earlier == current { .None } else { .Some(earlier) } }
 }
 
-priv fn slot_of_local(local: Option<gutted.model.Local>) -> Option<gutted.model.Slot> { if local is .Some(known) { .Some(.LocalName(known)) } else { .None } }
-
 priv fn chosen_name(mut lens: gutted.model.Lens, slots: LocalSlots) -> Option<str> {
-    let name = lens.local_name(slots.current) ?? lens.local_name(slots.earlier?)?
-    if name.is_empty() { .None } else { .Some(move name) }
+    for slot in [Option.Some(slots.current), slots.shared, slots.earlier] {
+        if slot is .Some(local) && lens.local_name(local) is .Some(name) { return if name.is_empty() { .None } else { .Some(move name) } }
+    }
+    .None
 }
 
 priv fn chosen_type(mut lens: gutted.model.Lens, slots: LocalSlots) -> Option<gutted.model.Type> {
-    if lens.local_type(slots.current) is .Some(chosen) { return .Some(move chosen) }
-    lens.local_type(slots.earlier?)
+    for slot in [Option.Some(slots.current), slots.shared, slots.earlier] {
+        if slot is .Some(local) && lens.local_type(local) is .Some(chosen) { return .Some(move chosen) }
+    }
+    .None
 }
 
 priv fn letter_name(at: u64) -> str { if at < 8 { "abcdefgh"[at..at + 1].clone() } else { "a${at + 1}" } }
@@ -293,7 +336,7 @@ priv struct FrameUse {
 }
 
 /// Makes variables for the objects in the frame that stayed in memory.
-priv fn Expresser.name_objects(mut e: Expresser, saved: [i64]) {
+priv fn Expresser.name_objects(mut e: Expresser, mut lens: gutted.model.Lens, saved: [i64]) {
     let (values, _) = e.plan.f.live_values(e.plan.order)
     let objects = shared_objects(e.plan.f, e.plan.order, values, saved)
     if objects.is_empty() { return }
@@ -322,6 +365,9 @@ priv fn Expresser.name_objects(mut e: Expresser, saved: [i64]) {
             uses[at].of = if own == BOOL { CType.integer(1, false) } else { own }
         }
     }
+    let function = gutted.model.Address.new(e.plan.f.address)
+    let inputs: std.BTreeSet<gutted.model.Local> = std.BTreeSet.new()
+    for v in e.tree.variables { if v.about is .Some(.LocalName(local)) { let _ = inputs.insert(local) } }
     for at in 0..objects.len() {
         let object = objects[at]
         let bytes = object.1.wrapping_sub(object.0).to_u64()
@@ -334,7 +380,12 @@ priv fn Expresser.name_objects(mut e: Expresser, saved: [i64]) {
         }
         let count = bytes / of.size().to_u64()
         let name = VariableId { index: e.tree.variables.len().to_u32() }
-        e.tree.variables.push(Variable { name: "local_${0u64.wrapping_sub(object.0.to_u64())}", of, count: if count == 1 { .None } else { .Some(count) } })
+        let offset = object.0.to_u64()
+        let size = if bytes <= std.u32.MAX.to_u64() { bytes.to_u32() } else { 0 }
+        let local = gutted.model.Local { function, storage: .{ at: gutted.model.Space.of("stack").at(offset), size }, set_at: function }
+        if inputs.contains(local) { local.storage.at = gutted.model.Space.of("frame").at(offset) }
+        let label = if chosen_name(mut lens, LocalSlots { current: local }) is .Some(chosen) { identifier(chosen) } else { "local_${0u64.wrapping_sub(offset)}" }
+        e.tree.variables.push(Variable { name: move label, of, count: if count == 1 { .None } else { .Some(count) }, about: .Some(.LocalName(local)) })
         e.objects.push((object.0, object.1, name))
     }
 }
