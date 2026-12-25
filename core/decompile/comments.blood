@@ -1,0 +1,115 @@
+namespace gutted.decompile
+
+priv struct CComment { remark: gutted.model.Remark, lines: Vec<str> }
+priv const HEADING: u32 = gutted.ir.NOT_THERE
+
+/// Keep every line inside its own C comment. Split overlapping delimiters too, as in `*/*`.
+priv fn comment_line(line: str) -> str {
+    let out = "/* "
+    let last: u8 = 0
+    for c in line.chars() {
+        if c == '/' && last == '*' || c == '*' && last == '/' || c == '?' && last == '?' { out.push(" ") }
+        if c < 0x20 || c >= 0x7F && c < 0xA0 {
+            out.push("\\x${std.enc.hex_str([c.to_u8()])}")
+        } else if c == 0x061C || c >= 0x200B && c <= 0x200F || c >= 0x2028 && c <= 0x202E || c >= 0x2060 && c <= 0x206F || c == 0xFEFF {
+            out.push("\\u{${std.enc.hex_str([(c >> 8).to_u8(), c.to_u8()])}}")
+        } else {
+            out.push_char(c)
+        }
+        last = if c < 128 { c.to_u8() } else { 0 }
+    }
+    out.push(" */")
+    out
+}
+
+priv fn read_comments(mut lens: gutted.model.Lens, mut notes: Vec<CComment>, at: u64, entry: bool) {
+    for place in [gutted.model.Place.Function, .Before, .Beside, .After] {
+        if !entry && place is .Function { continue }
+        let remark = gutted.model.Remark { at: gutted.model.Address.new(at), place }
+        let .Some(text) = lens.comment_at(remark) else { continue }
+        let lines = [comment_line(line) for line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n")]
+        notes.push(CComment { remark, lines: move lines })
+    }
+}
+
+/// Read each address once. Only look for the best statement when there actually are instruction comments.
+priv fn write_project_c(mut lens: gutted.model.Lens, tree: Tree, f: gutted.ir.Function) -> gutted.model.Text {
+    let notes: Vec<CComment> = []
+    read_comments(mut lens, mut notes, f.address, true)
+    let asked: Set<u64> = Set.new()
+    let _ = asked.insert(f.address)
+    let origins: Set<gutted.ir.OriginId> = Set.new()
+    let sources: Map<gutted.ir.OriginId, Vec<(u64, u64)>> = Map.new()
+    let best: Map<u64, (u64, u32)> = Map.new()
+    // The branch instruction can be separate from the comparison that supplies its condition.
+    let branches: Map<gutted.ir.OriginId, Vec<u64>> = Map.new()
+    for block in f.blocks {
+        if block.end_origin == gutted.ir.NOWHERE { continue }
+        let check = match block.end {
+            .Branch { condition, .. } => condition,
+            .Switch { index, .. } => index,
+            _ => continue,
+        }
+        let origin = f.values[check.index].origin
+        if origin == gutted.ir.NOWHERE || origin == block.end_origin { continue }
+        for at in f.addresses(block.end_origin) { branches.push_entry(origin, at) }
+    }
+    for expression in tree.expressions {
+        let origin = expression.origin
+        if origin == gutted.ir.NOWHERE || !origins.insert(origin) { continue }
+        let addresses = f.addresses(origin)
+        let count = addresses.len()
+        if branches.get_view(origin) is .Some(more) { for at in more.view_of() { addresses.push(at) } }
+        for at in addresses {
+            if asked.insert(at) {
+                let before = notes.len()
+                read_comments(mut lens, mut notes, at, false)
+                if notes.len() > before { best.insert(at, (std.u64.MAX, HEADING)) }
+            }
+            if best.contains(at) { sources.push_entry(origin, (at, count)) }
+        }
+    }
+    if notes.is_empty() { return tree.write_c(f) }
+    if !sources.is_empty() { place_comments(tree, sources, mut best) }
+    let placed: Map<u32, Vec<CComment>> = Map.new()
+    for note in move notes {
+        let at = note.remark.at.offset()
+        let (_, owner) = best.lookup(at) ?? (0, HEADING)
+        if owner != HEADING || at == f.address { placed.push_entry(owner, move note) }
+    }
+    print_c(tree, f, placed)
+}
+
+/// A shared constant may come from dozens of instructions. Prefer a more specific origin, then a direct
+/// expression of the statement, then the first use in reading order. Ignore unused layout alternatives.
+priv fn place_comments(tree: Tree, sources: Map<gutted.ir.OriginId, Vec<(u64, u64)>>, mut best: Map<u64, (u64, u32)>) {
+    let seen = Vec.filled(tree.expressions.len(), false)
+    let open = tree.body.clone()
+    open.reverse()
+    let own: Vec<ExpressionId> = []
+    let inner: Vec<StatementId> = []
+    while open.try_pop() is .Some(id) {
+        inner.clear()
+        statement_parts(tree, id, mut own, mut inner)
+        // The initializer and step share the line of the test.
+        if tree.statements[id.index] is .For { first, step, .. } {
+            statement_parts(tree, first, mut own, mut inner)
+            statement_parts(tree, step, mut own, mut inner)
+        }
+        inner.reverse()
+        open.append_copy(inner)
+        let direct = own.clone()
+        while own.try_pop() is .Some(expression) {
+            if !seen[expression.index] {
+                seen[expression.index] = true
+                expression_parts(tree, expression, mut own)
+            }
+            let origin = tree.expressions[expression.index].origin
+            let .Some(hits) = sources.get_view(origin) else { continue }
+            for (at, count) in hits.view_of() {
+                let score = count * 2 + (if direct.contains(expression) { 0 } else { 1 })
+                if best.lookup(at) is .Some((old, _)) && score < old { best.insert(at, (score, id.index)) }
+            }
+        }
+    }
+}

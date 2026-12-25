@@ -72,7 +72,7 @@ priv struct Lifter {
 }
 
 /// The function at `address` with registers as values, and memory still as loads and stores.
-priv fn lift(mut lens: gutted.model.Lens, p: gutted.processors.Processor, convention: Convention, address: u64, jumps: Map<u64, Vec<u64>>, mut troubles: Vec<Trouble>) -> gutted.ir.Function {
+priv fn lift(mut lens: gutted.model.Lens, p: gutted.processors.Processor, convention: Convention, address: u64, jumps: Map<u64, Vec<u64>>, mut troubles: Vec<Trouble>) -> Option<gutted.ir.Function> {
     let listing = list_code(mut lens, p, address, jumps)
     let l = Lifter {
         f: gutted.ir.Function.new(address), places: new_places([], false, 0), listing: move listing, blocks: Map.new(), points: []
@@ -83,11 +83,16 @@ priv fn lift(mut lens: gutted.model.Lens, p: gutted.processors.Processor, conven
     l.points.push(Point { instruction: 0, operation: 0 })
     if l.listing.instructions.is_empty() {
         troubles.append_cloned(l.listing.troubles)
-        return move l.f
+        return .Some(move l.f)
     }
     let first = l.block_at(Point { instruction: l.listing.by_address.lookup(address) ?? 0, operation: 0 })
     l.f.blocks[0].end = .Jump(first)
     l.find_blocks()
+    let stack_pointer = l.f.input(.StackPointer, 8)
+    let origin = l.f.one_origin(address)
+    l.find_ends(mut lens)
+    let order = l.f.order()
+    let (passed, result) = l.call_sizes(order, mut lens, mut troubles)?
     let accesses: Vec<(u32, i64, u32)> = []
     for op in l.listing.code.ops {
         if op.output is .Some(output) && l.is_value(output) { accesses.push((output.space.index, output.offset.to_i64(), output.size)) }
@@ -95,20 +100,16 @@ priv fn lift(mut lens: gutted.model.Lens, p: gutted.processors.Processor, conven
     }
     let registers = l.convention.registers.index
     // A function can pass an argument on without looking at it.
-    let passed = l.widths_passed(mut lens)
     for at in 0..l.convention.arguments.len() { accesses.push((registers, l.convention.arguments[at].to_i64(), passed[at])) }
-    accesses.push((registers, l.convention.result.to_i64(), l.result_room(mut lens)))
+    accesses.push((registers, l.convention.result.to_i64(), result))
     accesses.push((registers, l.convention.stack_pointer.to_i64(), 8))
     l.places = new_places(accesses, p.id.contains(":BE:"), l.points.len())
     for place in mut l.places.ranges { place.lost = place.space == registers && !l.convention.kept.contains((place.offset - place.offset % 8).to_u64()) }
-    let stack_pointer = l.f.input(.StackPointer, 8)
-    let origin = l.f.one_origin(address)
     write_place(mut l.places, mut l.f, gutted.ir.ENTRY, registers, l.convention.stack_pointer.to_i64(), 8, stack_pointer, origin)
-    l.find_ends(mut lens)
-    for block in l.f.order() { if block != gutted.ir.ENTRY { l.fill(mut lens, p, block) } }
+    for block in order { if block != gutted.ir.ENTRY { l.fill(mut lens, p, block) } }
     close_places(mut l.places, mut l.f)
     troubles.append_cloned(l.listing.troubles)
-    move l.f
+    .Some(move l.f)
 }
 
 priv fn Lifter.is_value(l: Lifter, v: gutted.pcode.Varnode) -> bool { l.spaces[v.space.index].kind is .Register | .Unique }
@@ -383,43 +384,32 @@ priv fn Lifter.lift_op(mut l: Lifter, mut lens: gutted.model.Lens, p: gutted.pro
     if op.output is .Some(output) && size > 0 { l.write(block, gutted.pcode.Varnode { size, ..output }, value, origin) }
 }
 
-/// Bytes that a value of this type takes in a register, or 0 for no value.
-pub fn size_of(of: gutted.model.Type) -> u8 {
-    match of {
-        .Void => 0,
-        .Bool => 1,
-        .Integer { size, .. } => size,
-        .Character { size } | .Float { size } => size,
-        .Unknown { size } => std.num.min(size, 8).to_u8(),
-        _ => 8,
-    }
-}
-
-/// The most bytes of each argument register that any call takes.
-priv fn Lifter.widths_passed(l: Lifter, mut lens: gutted.model.Lens) -> Vec<u32> {
+/// Validate only reachable calls, before any prototype can size a register or a stack load.
+priv fn Lifter.call_sizes(l: Lifter, order: [gutted.ir.BlockId], mut lens: gutted.model.Lens, mut troubles: Vec<Trouble>) -> Option<(Vec<u32>, u32)> {
     let widths: Vec<u32> = Vec.filled(l.convention.arguments.len(), 1)
-    for op in l.listing.code.ops {
-        if !(op.opcode is .Call | .Branch) { continue }
-        let target = l.listing.code.inputs(op)[0].offset
-        if op.opcode is .Branch && l.listing.by_address.contains(target) { continue }
-        let .Some(known) = prototype_at(mut lens, gutted.model.Address.new(target)) else { continue }
-        for at in 0..std.num.min(widths.len(), known.parameters.len()) { widths[at] = std.num.max(widths[at], std.num.min(size_of(known.parameters[at].of).to_u32(), 8)) }
-    }
-    widths
-}
-
-/// The most bytes of the result register that a call fills, or 1 without calls.
-priv fn Lifter.result_room(l: Lifter, mut lens: gutted.model.Lens) -> u32 {
     let most: u32 = 1
-    for op in l.listing.code.ops {
-        if op.opcode is .CallIndirect | .BranchIndirect { most = 8 }
-        if !(op.opcode is .Call | .Branch) { continue }
-        let to = l.listing.code.inputs(op)[0]
-        if op.opcode is .Branch && (to.space == gutted.pcode.CONSTANT || l.listing.by_address.contains(to.offset)) { continue }
-        let size = if prototype_at(mut lens, gutted.model.Address.new(to.offset)) is .Some(known) { size_of(known.result).to_u32() } else { 8 }
-        most = std.num.max(most, std.num.min(size, 8))
+    let ops: Vec<(u32, u32)> = []
+    for block in order {
+        if block == gutted.ir.ENTRY || block.index >= l.points.len() { continue }
+        if l.walk(block, mut ops, mut lens) is .Leaves { op } { ops.push((0, op)) }
+        for (_, index) in ops {
+            let op = l.listing.code.ops[index]
+            if op.opcode is .CallIndirect | .BranchIndirect { most = 8 }
+            if !(op.opcode is .Call | .Branch) { continue }
+            let target = gutted.model.Address.new(l.listing.code.inputs(op)[0].offset)
+            let .Some(known) = prototype_at(mut lens, target) else {
+                most = 8
+                continue
+            }
+            if prototype_problem(known) is .Some(reason) {
+                troubles.push(Trouble { at: op.address.offset, what: "in the call to ${target.offset_text()}, $reason" })
+                return .None
+            }
+            for at in 0..std.num.min(widths.len(), known.parameters.len()) { widths[at] = std.num.max(widths[at], size_of(known.parameters[at].of).to_u32()) }
+            most = std.num.max(most, size_of(known.result).to_u32())
+        }
     }
-    most
+    .Some((move widths, most))
 }
 
 /// Adds a call. Without a prototype it gets every argument that the convention has room for, and
