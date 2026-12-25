@@ -1,0 +1,246 @@
+/// Compares what the analyses find in stripped programs with what the symbols say.
+///
+/// The truth of a program is a text file with a line for each thing: its kind, its address in hexadecimal, its
+/// size and its name, with tabs between them.
+///
+/// | Kind | What is there |
+/// |---|---|
+/// | `F` | A function |
+/// | `L` | A label in code, such as a part of a function. Finding a function there is neither right nor wrong. |
+/// | `B` | A label inside a function. It is no surprise when code calls it, as Microsoft's compiler does with `__finally`. |
+/// | `P` | Stubs of the linker, which have no symbols |
+/// | `S` | A string literal, with the size of a letter as its name. The size is that of the text without its end. |
+/// | `T` | A string that is the end of another one |
+namespace gutted.tools.coverage
+
+/// Found, missed and made up.
+@derive(Copy, Eq, Show)
+priv struct Score { found: u64 = 0, missed: u64 = 0, invented: u64 = 0 }
+
+priv fn add(mut total: Score, score: Score) {
+    total.found += score.found
+    total.missed += score.missed
+    total.invented += score.invented
+}
+
+priv fn percent(part: u64, whole: u64) -> str {
+    if whole == 0 { return "-" }
+    let tenths = (part * 2000 + whole) / (2 * whole)
+    "${tenths / 10}.${tenths % 10}"
+}
+
+/// How much of what is there was found, and how much of what was found is there, in percent.
+priv fn Score.to_text(score: Score) -> str {
+    "${score.found}\t${score.missed}\t${score.invented}\t${percent(score.found, score.found + score.missed)}\t${percent(score.found, score.found + score.invented)}"
+}
+
+priv struct Truth {
+    /// The size of each function, by its start.
+    functions: std.BTreeMap<u64, u64>
+    /// Places in code where a function is no surprise.
+    labels: std.BTreeSet<u64>
+    blocks: std.BTreeSet<u64>
+    stubs: Vec<(u64, u64)>
+    /// The bytes of each string literal without its end.
+    strings: std.BTreeMap<u64, u64>
+    ends_of_strings: std.BTreeSet<u64>
+}
+
+priv fn read_truth(text: str) -> Truth {
+    let truth = Truth { functions: std.BTreeMap.new(), labels: std.BTreeSet.new(), blocks: std.BTreeSet.new(), stubs: [], strings: std.BTreeMap.new(), ends_of_strings: std.BTreeSet.new() }
+    for line in text.lines() {
+        let cells = line.split("\t")
+        if cells.len() < 3 { continue }
+        let at = (try gutted.model.hex_number(cells[1])).ok() ?? continue
+        let size = (try std.num.parse_u64(cells[2])).ok() ?? continue
+        match cells[0] {
+            "F" => truth.functions.insert(at, std.num.max(size, truth.functions.get_cloned(at) ?? 0)),
+            "L" => { let _ = truth.labels.insert(at) }
+            "B" => { let _ = truth.blocks.insert(at) }
+            "P" => truth.stubs.push((at, size)),
+            "S" => truth.strings.insert(at, size),
+            "T" => { let _ = truth.ends_of_strings.insert(at) }
+            _ => (),
+        }
+    }
+    truth
+}
+
+/// What was found in one program.
+priv struct Findings {
+    functions: Score
+    /// The bytes of functions that belong to a function for us, and those that do not.
+    code: Score
+    strings: Score
+    /// The functions of each analysis or loader that says them first.
+    by_author: std.BTreeMap<str, Score>
+    seconds: u64
+    examples: Vec<str>
+    limits: u64 = 0
+}
+
+priv fn new_findings() -> Findings {
+    Findings { functions: Score {}, code: Score {}, strings: Score {}, by_author: std.BTreeMap.new(), seconds: 0, examples: [] }
+}
+
+priv fn count_functions(session: gutted.Session, truth: Truth, show: u64, mut found: Findings) {
+    let program = session.program()
+    let ours: std.BTreeSet<u64> = std.BTreeSet.new()
+    let next = program.function_from(gutted.model.Address.new(0))
+    let shown: u64 = 0
+    while next is .Some(at) && at.space == gutted.model.Space.main() {
+        let place = at.offset()
+        let _ = ours.insert(place)
+        let author = if program.function_at(at) is .Some(known) { program.layer(known.by).author.clone() } else { "" }
+        let score = found.by_author.get_cloned(author) ?? Score {}
+        if truth.functions.contains(place) {
+            found.functions.found += 1
+            score.found += 1
+        } else if !truth.labels.contains(place) && !(truth.blocks.contains(place) && program.links_to(at).any({ link => link.1 is .Call })) && !truth.stubs.any({ stub => place >= stub.0 && place - stub.0 < stub.1 }) {
+            found.functions.invented += 1
+            score.invented += 1
+            shown += 1
+            if shown <= show { found.examples.push("  + function ${at.offset_text()} $author") }
+        }
+        found.by_author.insert(author, score)
+        next = program.function_from(gutted.model.next_address(at) ?? break)
+    }
+    shown = 0
+    truth.functions.for_each { place, size =>
+        if !ours.contains(place) {
+            found.functions.missed += 1
+            shown += 1
+            if shown <= show { found.examples.push("  - function ${gutted.model.Address.new(place).offset_text()} $size bytes") }
+        }
+        // One byte in each group of 16 stands for all of them.
+        for i in 0..(std.num.min(size, program.file.len()) + 15) / 16 {
+            let at = gutted.model.Address.new(place).plus(16 * i) ?? break
+            let is_ours = if gutted.model.Extent.new(at, 1) is .Some(byte) { !program.functions_in(byte).is_empty() } else { false }
+            if is_ours { found.code.found += 1 } else { found.code.missed += 1 }
+        }
+    }
+}
+
+priv fn count_strings(session: gutted.Session, truth: Truth, show: u64, mut found: Findings) {
+    let ours: std.BTreeSet<u64> = std.BTreeSet.new()
+    let shown: u64 = 0
+    if truth.strings.is_empty() { return }
+    for string in gutted.strings_of(session) {
+        let place = string.start.offset()
+        if string.start.space != gutted.model.Space.main() || !ours.insert(place) { continue }
+        if truth.strings.contains(place) {
+            found.strings.found += 1
+        } else if !truth.ends_of_strings.contains(place) {
+            found.strings.invented += 1
+            shown += 1
+            if shown <= show { found.examples.push("  + string ${string.start.offset_text()}") }
+        }
+    }
+    shown = 0
+    truth.strings.for_each { place, size => if !ours.contains(place) {
+        found.strings.missed += 1
+        shown += 1
+        if shown <= show { found.examples.push("  - string ${gutted.model.Address.new(place).offset_text()} $size bytes") }
+    } }
+}
+
+/// Measure how much of stripped programs the analyses find
+@derive(cli.Command)
+@cli.Command(name: "coverage")
+priv struct Args {
+    @cli.Command(positional: true, help: "A folder with a folder of stripped programs for each group")
+    programs: str
+    @cli.Command(positional: true, help: "The folder with the truth, as <group>/<program>.tsv")
+    truth: str
+    @cli.Command(default: "", help: "Only programs whose path contains this")
+    only: str
+    @cli.Command(default: "0", help: "How many examples of each kind to show for each program")
+    show: u64
+}
+
+priv fn measure(path: str, truth: Truth, show: u64) -> Findings needs { std.sys.Fs, gutted.model.Library, std.tasks.Tasks } fails { std.sys.IoError, gutted.Refusal } {
+    let start = std.perf.now_ns()
+    let session = gutted.Session.open(std.sys.Fs.read(path)?, gutted.Saved {})?
+    provide { gutted.analysis.Monitor.Silent } { let _ = session.analyze() }
+    let found = new_findings()
+    found.seconds = (std.perf.now_ns() - start) / 10_000_000
+    session.program().for_each_problem { _, at, problem =>
+        if problem.cause is .GaveUp | .Unstable | .TooMany {
+            found.limits += 1
+            if found.limits <= show { found.examples.push("  ! $at ${problem.cause.name()} ${problem.subject}") }
+        }
+    }
+    count_functions(session, truth, show, mut found)
+    count_strings(session, truth, show, mut found)
+    found
+}
+
+priv fn row(name: str, found: Findings) -> str {
+    "$name\t${found.functions.to_text()}\t${percent(found.code.found, found.code.found + found.code.missed)}\t${found.strings.to_text()}\t${found.seconds / 100}.${found.seconds % 100 / 10}\t${found.limits}"
+}
+
+priv fn join(mut total: Findings, found: Findings) {
+    add(mut total.functions, found.functions)
+    add(mut total.code, found.code)
+    add(mut total.strings, found.strings)
+    total.seconds += found.seconds
+    total.limits += found.limits
+    found.by_author.for_each { author, score =>
+        let sum = total.by_author.get_cloned(author) ?? Score {}
+        add(mut sum, score)
+        total.by_author.insert(author.clone(), sum)
+    }
+}
+
+priv fn run(args: Args) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+    let all = new_findings()
+    std.sys.Stdio.write_out("program\tfunctions: found\tmissed\tinvented\tfound %\tright %\tcode %\tstrings: found\tmissed\tinvented\tfound %\tright %\tseconds\tlimits\n")?
+    let folder = gutted.host.library_folder()
+    provide { gutted.host.Library.Folder(move folder) } {
+        for group in std.sys.Fs.list(args.programs)? {
+            let total = new_findings()
+            let count: u64 = 0
+            for program in std.sys.Fs.list("${args.programs}/${group.name}")? {
+                let name = "${group.name}/${program.name}"
+                if !name.contains(args.only) || !std.sys.Fs.exists("${args.truth}/$name.tsv")? { continue }
+                let truth = read_truth(std.sys.Fs.read_text("${args.truth}/$name.tsv")?)
+                let report = ""
+                let found = measure("${args.programs}/$name", truth, args.show) catch {
+                    gutted.Refusal { message, .. } => {
+                        std.sys.Stdio.write_out("$name\t$message\n")?
+                        continue
+                    }
+                    _ => ?,
+                }
+                report.push("${row(name, found)}\n")
+                for example in found.examples { report.push("$example\n") }
+                std.sys.Stdio.write_out(report)?
+                join(mut total, found)
+                count += 1
+            }
+            if count > 0 { std.sys.Stdio.write_out("${row("== ${group.name}, $count programs", total)}\n")? }
+            join(mut all, total)
+        }
+    }
+    let last = "${row("== all", all)}\n"
+    all.by_author.for_each { author, score => last.push("$author\t${score.found} right\t${score.invented} invented\n") }
+    std.sys.Stdio.write_out(last)?
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    try {
+        let args = cli.parse<Args>(std.os.args())?
+        provide { std.tasks.PoolTasks } { run(args)? }
+    } catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("coverage: $path: $kind")
+            1
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("coverage: a file is not valid UTF-8")
+            1
+        },
+        usage => cli.report(usage),
+    }
+}
