@@ -35,6 +35,8 @@ These rows test each entry of the tables in `core/emulate/lanes`, and which NaN 
 
 The rows of Arm have the inputs that Ghidra's definitions give an operation after the patches in `core/sleigh/corrections`. `r1:8` stands for the first eight bytes of register 1, `#5:4` for a constant with four bytes, and the bytes after `=` are those for each of the three results.
 
-## Rows for rounding
+## Rows for rounding and for the x87
 
-`x86-rounding.tsv` has arithmetic in all rounding directions, and for the x87 also with a shorter precision. The results come from an x86-64 processor. The columns are the instruction, `sse` or `x87`, the bytes, the control register, three inputs, and the result.
+`x86-rounding.tsv` has arithmetic in all rounding directions, and for the x87 also with a shorter precision. `x86-x87.tsv` has the functions of the x87, such as `fpatan`, and what its instructions do with NaN, infinity and 0. The results come from an x86-64 processor. The columns are the instruction, `sse` or `x87`, the bytes, the control register, three inputs, and the result.
+
+Two kinds of rows are missing on purpose. `f2xm1` is not defined for numbers beyond 1 and -1, and the emulator stops there. The definition of `fyl2x` has two operations, so of two NaN it can choose the other one.
