@@ -1,0 +1,196 @@
+namespace gutted
+
+/// Return the nodes and edges before the caller chooses a layout or file format.
+pub fn Session.graph_of(session: Session, kind: GraphKind, place: str) -> gutted.graph.Graph fails { Refusal } {
+    let at = session.place(place)?
+    let entry = if kind is .Callers && session.program.import_at(at).is_some() { at } else { function_containing(session, at)? }
+    match kind {
+        .Flow => flow_graph(session, entry, false)?,
+        .Calls | .Callers => call_graph(session, entry, kind is .Callers)?,
+    }
+}
+
+priv fn graph_key(at: gutted.model.Address) -> gutted.graph.Key {
+    gutted.graph.Key { space: at.space.number(), value: at.offset() }
+}
+
+priv fn GraphLayout.method(layout: GraphLayout) -> gutted.graph.Method {
+    match layout {
+        .Layered => .Layered,
+        .Tree => .Tree,
+        .Radial => .Radial,
+        .Circle => .Circle,
+        .Force => .Force,
+    }
+}
+
+priv fn draw_graph(session: Session, kind: GraphKind, place: str, format: GraphFormat, layout: Option<GraphLayout>, split_calls: bool) -> Answer fails { Refusal } {
+    if layout.is_some() && !(format is .Svg | .Json) {
+        fail Refusal.bad_input("--layout requires --format svg or --format json.", "Omit --layout for other formats.")
+    }
+    if split_calls && !(kind is .Flow) {
+        fail Refusal.bad_input("--split-calls requires a flow graph.", "Use 'gut graph flow' or omit --split-calls.")
+    }
+    let graph = if split_calls {
+        flow_graph(session, function_containing(session, session.place(place)?)?, true)?
+    } else { session.graph_of(kind, place)? }
+    let out = std.bytes.Bytes.new()
+    match format {
+        .Dot => graph.write_dot(mut out),
+        .Json if layout.is_none() => graph.write_json(.None, mut out),
+        .Graphml => graph.write_graphml(mut out),
+        .Gml => graph.write_gml(mut out),
+        .Gdl => graph.write_gdl(mut out),
+        .Csv => graph.write_csv_edges(.Safe, mut out),
+        .Adjacency => graph.write_csv_adjacency(.Safe, mut out),
+        .Text => graph.write_text(mut out),
+        .Svg | .Json => {
+            let picture = graph.layout((layout ?? .Layered).method(), gutted.graph.LayoutOptions {})
+            if picture.stopped is .Some(limit) {
+                fail Refusal.bad_input("The graph layout reached its limit ($limit).", "Use --format dot or --format json without --layout for the full graph.")
+            }
+            if format is .Svg { graph.write_svg(picture, mut out) } else { graph.write_json(.Some(picture), mut out) }
+        },
+    }
+    let text = out.to_str() ?? fail Refusal.bad_input("The graph contains invalid UTF-8.", "")
+    if format is .Csv | .Adjacency { text = text.replace("\r\n", "\n") }
+    // The terminal adds its own newline. Spaces before it may be part of the last label.
+    .Page(.{ text: text.strip_suffix("\n") ?? text })
+}
+
+priv struct FlowLine {
+    at: gutted.model.Address
+    text: str
+    next: Option<gutted.model.Address>
+    jumps: Vec<gutted.model.Address>
+    kind: gutted.processors.FlowKind
+    labeled: bool
+}
+
+priv fn cannot_draw(at: gutted.model.Address, reason: str) -> Refusal {
+    Refusal.bad_input("Cannot draw the flow at $at. $reason", "Use 'gut disassemble $at' to inspect the instructions.")
+}
+
+/// Reuse the listing's decoder, instruction context and name substitutions. Only one instruction is live
+/// in the reader, so collect its successors before decoding the next one.
+priv fn flow_lines(session: Session, entry: gutted.model.Address) -> Vec<FlowLine> fails { Refusal } {
+    let .Some(processor) = session.knowledge.processor else { fail cannot_draw(entry, "The processor is unknown.") }
+    let page = new_listing(false)
+    let lines: Vec<FlowLine> = []
+    let targets: Vec<gutted.pcode.Address> = []
+    let remaining: u64 = 16 * 1024 * 1024
+    let edges: u64 = 0
+    for part in body_of(session, entry) {
+        let at = part.start
+        while part.contains(at) {
+            if lines.len() >= MOST_LINES { fail cannot_draw(at, "The function has more than $MOST_LINES instructions.") }
+            let context = default_context(session, at)
+            if session.program.cover_at(at) is .Some(found) {
+                let .Code { context: words, .. } = found.value else { fail cannot_draw(at, "The function body contains data.") }
+                if !words.is_empty() { context = gutted.processors.Context.from_words(words) }
+            }
+            page.text = gutted.model.Text {}
+            let size = print_instruction(session, mut page, at, context) ?? fail cannot_draw(at, "The instruction cannot be decoded.")
+            if size == 0 || size - 1 > (part.last().since(at) ?? 0) { fail cannot_draw(at, "The function ends inside an instruction.") }
+            let flow = processor.flow(mut page.reader.instruction, mut targets)
+            if !(flow.delay_slot is .None) { fail cannot_draw(at, "The graph does not support delay slots yet.") }
+            if flow.kind is .Unclear { fail cannot_draw(at, "The instruction has no known flow.") }
+            let next: Option<gutted.model.Address> = if flow.next is .Some(offset) { .Some(at.space.at(offset)) } else { .None }
+            let jumps: Vec<gutted.model.Address> = []
+            if flow.kind is .Jump | .ConditionalJump | .JumpOrEnd {
+                for target in targets { jumps.push(at.space.at(target.offset)) }
+            }
+            let saw_call = false
+            let may_return = false
+            for (link, kind) in session.program.links_from(at) {
+                if kind is .Jump { jumps.push(link.to) }
+                if kind is .Call && flow.kind is .Call | .ComputedCall {
+                    saw_call = true
+                    if !(session.program.returns_at(link.to) is .Some(known) && !known.value.to_owned()) { may_return = true }
+                }
+            }
+            if saw_call && !may_return { next = .None }
+            jumps.sort()
+            jumps.dedup()
+            let text = "${escape_control_characters(session.address_text(at))}  ${escape_control_characters(page.text.text)}"
+            edges += jumps.len()
+            if text.len() > remaining || edges > MOST_LINES { fail cannot_draw(at, "The graph exceeds the limit for labels or branches.") }
+            remaining -= text.len()
+            lines.push(FlowLine { at, text: move text, next, jumps: move jumps, kind: flow.kind, labeled: session.program.name_at(at).is_some() })
+            at = at.plus(size) ?? break
+        }
+    }
+    if lines.is_empty() { fail cannot_draw(entry, "The analysis found no instructions in this function.") }
+    lines
+}
+
+/// Each block ends at a transfer or just before another block's entry. A call returning to its
+/// immediate successor can stay inside the block.
+priv fn block_starts(lines: [FlowLine], entry: gutted.model.Address, split_calls: bool) -> Vec<u64> {
+    let leaders: Set<gutted.model.Address> = Set.new()
+    let _ = leaders.insert(entry)
+    for line in lines {
+        for target in line.jumps { let _ = leaders.insert(target) }
+    }
+    let starts: Vec<u64> = [0]
+    for i in 1..lines.len() {
+        let previous = lines[i - 1]
+        let continues = previous.kind is .Next || (!split_calls && previous.kind is .Call | .ComputedCall)
+        if !continues || previous.next != .Some(lines[i].at) || !previous.jumps.is_empty() || lines[i].labeled || leaders.contains(lines[i].at) { starts.push(i) }
+    }
+    starts.push(lines.len())
+    starts
+}
+
+priv fn flow_graph(session: Session, entry: gutted.model.Address, split_calls: bool) -> gutted.graph.Graph fails { Refusal } {
+    let lines = flow_lines(session, entry)?
+    let starts = block_starts(lines, entry, split_calls)
+    if lines.find_index({ line => line.at == entry }).is_none() { fail cannot_draw(entry, "The function body does not contain its entry point.") }
+    assemble_flow(session, entry, lines, starts) catch {
+        _ => fail cannot_draw(entry, "A control transfer has no block.")
+    }
+}
+
+priv fn assemble_flow(session: Session, entry: gutted.model.Address, lines: [FlowLine], starts: [u64]) -> gutted.graph.Graph fails { gutted.graph.Error } {
+    let graph = gutted.graph.Graph.new("Control flow of ${escape_control_characters(session.name_of(entry))}")
+    let nodes: Map<gutted.model.Address, gutted.graph.NodeId> = Map.new()
+    for i in 1..starts.len() {
+        let first = lines[starts[i - 1]].at
+        let last = lines[starts[i] - 1]
+        let kind: gutted.graph.NodeKind = if first == entry { .Entry } else if last.kind is .End { .Return } else if last.jumps.len() > 1 { .Switch } else { .Block }
+        let text = std.text.join([line.text.clone() for line in lines[starts[i - 1]..starts[i]]], "\n")
+        let node = graph.add_node(.{ kind, text: move text, key: .Some(graph_key(first)) })?
+        nodes.insert(first, node)
+        if first == entry { graph.add_entry(node)? }
+    }
+    for i in 1..starts.len() {
+        let from = gutted.graph.NodeId { index: i - 1 }
+        let last = lines[starts[i] - 1]
+        let computed = last.kind is .ComputedJump | .ConditionalComputedJump
+        let branch: gutted.graph.EdgeKind = if computed { .Computed } else if last.next.is_some() || last.kind is .JumpOrEnd { .Branch } else { .Jump }
+        for target in last.jumps { link_block(session, mut graph, mut nodes, from, last.at, target, branch)? }
+        if (computed || last.kind is .JumpOrEnd) && last.jumps.is_empty() {
+            let unknown = graph.add_node(.{ kind: .External, text: "Unknown target at ${last.at}" })?
+            let _ = graph.add_edge(.{ from, to: unknown, kind: .Computed, key: .Some(graph_key(last.at)) })?
+        }
+        if last.kind is .ConditionalEnd | .JumpOrEnd {
+            let exit = graph.add_node(.{ kind: .Return, text: "Exit at ${last.at}" })?
+            let _ = graph.add_edge(.{ from, to: exit, kind: .Branch, key: .Some(graph_key(last.at)) })?
+        }
+        if last.next is .Some(next) { link_block(session, mut graph, mut nodes, from, last.at, next, .FallThrough)? }
+    }
+    graph
+}
+
+priv fn link_block(
+    session: Session, mut graph: gutted.graph.Graph, mut nodes: Map<gutted.model.Address, gutted.graph.NodeId>,
+    from: gutted.graph.NodeId, source: gutted.model.Address, target: gutted.model.Address, kind: gutted.graph.EdgeKind,
+) fails { gutted.graph.Error } {
+    let to = if nodes.lookup(target) is .Some(existing) { existing } else {
+        let text = "${escape_control_characters(session.address_text(target))}  ${escape_control_characters(session.name_of(target))}"
+        let node = graph.add_node(.{ kind: .External, text, key: .Some(graph_key(target)) })?
+        nodes.insert(target, node)
+        node
+    }
+    let _ = graph.add_edge(.{ from, to, kind, key: .Some(graph_key(source)) })?
+}

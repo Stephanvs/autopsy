@@ -1,0 +1,67 @@
+namespace gutted
+
+priv const MOST_CALL_EDGES: u64 = 10_000
+priv const MOST_CALL_NAME_BYTES: u64 = 4 * 1024 * 1024
+
+priv struct CallGraph {
+    graph: gutted.graph.Graph = gutted.graph.Graph {}
+    nodes: Map<gutted.model.Address, gutted.graph.NodeId>
+    sites: Set<(gutted.model.Address, gutted.model.Address)>
+    bytes: u64 = 0
+}
+
+priv fn CallGraph.node(mut calls: CallGraph, session: Session, at: gutted.model.Address) -> gutted.graph.NodeId fails { Refusal } {
+    if calls.nodes.lookup(at) is .Some(id) { return id }
+    // A terminal escape inserted after serialization can be invalid JSON.
+    let name = escape_control_characters(session.name_of(at))
+    if name.len() > MOST_CALL_NAME_BYTES - calls.bytes {
+        fail Refusal.bad_input("The names in the call graph exceed $MOST_CALL_NAME_BYTES bytes.", "Use 'gut references' to list the calls in pages.")
+    }
+    calls.bytes += name.len()
+    let kind: gutted.graph.NodeKind = if session.program.import_at(at).is_some() { .External }
+        else if session.program.thunk_at(at).is_some() { .Thunk }
+        else if session.program.function_at(at).is_some() { .Function }
+        else { .Other }
+    let id = gutted.graph.NodeId { index: calls.graph.nodes.len() }
+    calls.graph.nodes.push(.{ kind, text: move name, key: .Some(graph_key(at)) })
+    calls.nodes.insert(at, id)
+    id
+}
+
+/// Two operands can describe one call. Two instructions calling the same function are distinct.
+priv fn CallGraph.connect(mut calls: CallGraph, session: Session, site: gutted.model.Address, other: gutted.model.Address, callers: bool) fails { Refusal } {
+    if !calls.sites.insert((site, other)) { return }
+    if calls.graph.edges.len() >= MOST_CALL_EDGES {
+        fail Refusal.bad_input("The call graph exceeds $MOST_CALL_EDGES edges.", "Use 'gut references' to list the calls in pages.")
+    }
+    let center = gutted.graph.NodeId { index: 0 }
+    let neighbor = calls.node(session, other)?
+    let (from, to) = if callers { (neighbor, center) } else { (center, neighbor) }
+    calls.graph.edges.push(.{ from, to, kind: .Call, key: .Some(graph_key(site)), text: escape_control_characters(session.address_text(site)) })
+}
+
+priv fn call_graph(session: Session, entry: gutted.model.Address, callers: bool) -> gutted.graph.Graph fails { Refusal } {
+    let calls = CallGraph { nodes: Map.new(), sites: Set.new() }
+    let center = calls.node(session, entry)?
+    let name = calls.graph.nodes[center.index].text
+    calls.graph.title = if callers { "Callers of $name" } else { "Calls from $name" }
+    if !callers { calls.graph.entries.push(center) }
+    let links = if callers { links_in(session, entry) } else { links_out(session, entry) }
+    for (link, kind) in links {
+        if !(kind is .Call) { continue }
+        if callers {
+            let byte = gutted.model.Extent.new(link.from, 1) ?? fail Refusal.not_found("${link.from}")
+            let owners = session.program.functions_in(byte)
+            // A shared instruction belongs to every caller. If no body owns it, keep the site itself.
+            if owners.is_empty() { calls.connect(session, link.from, link.from, true)? }
+            for owner in owners { calls.connect(session, link.from, owner, true)? }
+        } else {
+            // The import's incoming references already include calls through its stub.
+            let target = if session.program.thunk_at(link.to) is .Some(stub) && session.program.import_at(stub.value.to_owned()).is_some() {
+                stub.value.to_owned()
+            } else { link.to }
+            calls.connect(session, link.from, target, false)?
+        }
+    }
+    move calls.graph
+}
