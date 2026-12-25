@@ -62,6 +62,7 @@ priv fn findings(s: Subject) -> str {
         let facts = s.program.layer(by).facts
         facts.functions.for_each { place, unit, _ => if unit is .Function(claimant) && claimant != place { out.push("function ${short(place)}") } }
         facts.names.for_each { place, _, name => out.push("name ${short(place)} ${name.text}") }
+        facts.modes.for_each { item, _, mode => out.push("mode ${short(item.at)} ${mode.variable}=${mode.value}") }
         facts.returns.for_each { place, _, returns => if !returns { out.push("endless ${short(place)}") } }
         facts.thunks.for_each { place, _, to => out.push("stub ${short(place)} ${short(to)}") }
         facts.bodies.for_each { part, _, size => out.push("body ${short(part.function)} ${short(part.at)}+$size") }
@@ -72,6 +73,8 @@ priv fn findings(s: Subject) -> str {
     out.dedup()
     std.text.join(out, "\n")
 }
+
+priv fn lines(text: Vec<str>) -> str { std.text.join(text, "\n") }
 
 priv fn short(place: gutted.model.Address) -> str { "$place".replace("0x", "") }
 
@@ -204,6 +207,59 @@ test "the context goes along with the flow" {
     } }
 }
 
+test "a function runs in the mode of its caller, or in the one that the call or the pointer sets" {
+    provide { Real } { provide { Files } {
+        // ARM: blx 1008; bx lr. Thumb: movs r0,#1; bl 1010; bx lr; bx lr
+        let calls = found("ARM:LE:32:v8", "000000fa 1eff2fe1 0120 00f001f8 7047 7047", [(0x1000, "")])?
+        assert calls == lines([
+            "body 1000 1000+8", "body 1008 1008+8", "body 1010 1010+2", "call 1000 1008", "call 100a 1010", "function 1008", "function 1010"
+            "mode 1008 TMode=1", "mode 1010 TMode=1"
+        ])
+        // ldr r0,[1008]; bl 100c; 1008: 1011; 100c: bx lr; and Thumb code at 1010: bx lr
+        let handed = found("ARM:LE:32:v8", "00009fe5 000000eb 11100000 1eff2fe1 7047", [(0x1000, "_start"), (0x100C, "__libc_start_main")])?
+        assert handed.contains("function 1010\n") && handed.contains("mode 1010 TMode=1") && handed.contains("body 1010 1010+2")
+        assert !handed.contains("problem")
+    } }
+}
+
+test "a mode that somebody says holds from there on" {
+    provide { Real } { provide { Files } {
+        // The same bytes are one ARM instruction or two Thumb ones: movs r0,#1; bx lr
+        let s = subject(code_of("0120 7047"))
+        describe_file(mut s, [(0x1000, "")])
+        let draft = gutted.model.Draft.new()
+        draft.say(.Mode { at: at(0x1000), mode: .{ variable: "TMode", value: 1 } })
+        tell_subject(mut s, "person", move draft)
+        provide { Monitor.Silent } { let _ = s.engine.run(mut s.program, knowledge_of("ARM:LE:32:v8")?) }
+        assert findings(s) == "body 1000 1000+4"
+        let .Some(cover) = s.program.cover_at(at(0x1002)) else { fail NotFound {} }
+        assert cover.extent.start == at(0x1000) && cover.value is .Code { context, .. } && !context.is_empty()
+    } }
+}
+
+test "a pointer that the system fills in leads to its target" {
+    provide { Real } { provide { Files } {
+        // call [2000]; ret; and jmp [2008], where the system writes the addresses of puts and exit.
+        let s = subject(code_of("ff15fa0f0000 c3 ff25fb0f0000"))
+        let draft = gutted.model.Draft.new()
+        draft.say(.Region { at: at(START), mapped: .{ name: "code", size: 13, access: .{ execute: true }, file_offset: 0, file_size: 13 } })
+        draft.say(.Region { at: at(0x2000), mapped: .{ name: "data", size: 16, access: .{ write: true }, file_offset: 0, file_size: 0 } })
+        for offset in [START, 0x1007] { draft.say(.Function(at(offset))) }
+        for (number, name) in [(1u64, "puts"), (2, "exit")] {
+            let to = gutted.model.Space.external().at(number)
+            draft.say(.Function(to))
+            draft.say(.Name { at: to, name: .{ text: name.clone(), role: .Import } })
+            if gutted.model.Fixup.number(0, 8, false, .Some(to)) is .Some(fixup) { draft.say(.Fixup { at: at(0x1FF8 + 8 * number), fixup }) }
+        }
+        tell_subject(mut s, "file", move draft)
+        provide { Monitor.Silent } { let _ = s.engine.run(mut s.program, knowledge_of(X64)?) }
+        assert findings(s) == lines([
+            "body 1000 1000+7", "body 1007 1007+6", "call 1000 external:1", "endless 1007", "endless external:2", "jump 1007 external:2"
+            "read 1000 2000", "read 1007 2008", "stub 1007 external:2"
+        ])
+    } }
+}
+
 test "a stub shows where it leads" {
     provide { Real } { provide { Files } {
         // jmp [1006], where 1006 holds 100e, which returns. Nothing writes that memory.
@@ -226,6 +282,14 @@ test "known numbers become references" {
         // Two ways lead to the read, with different numbers in rax: lea rax,[1020]; je 1010; lea rax,[1028]; mov ecx,[rax]; ret
         let two = found(X64, "488d0519000000 7407 488d0518000000 8b08 c3 ${"00".repeat(40)}", [(0x1000, "")])?
         assert two.contains("point 1000 1020") && two.contains("point 1009 1028") && !two.contains("read")
+    } }
+}
+
+test "a call through a pointer that nothing changes finds a function" {
+    provide { Real } { provide { Files } {
+        // call [1008]; ret; nop; 1008: 1010; 1010: ret
+        let code = found(X64, "ff1502000000 c3 90 1010000000000000 c3", [(0x1000, "")])?
+        assert code == "body 1000 1000+7\nbody 1010 1010+1\ncall 1000 1010\nfunction 1010\nread 1000 1008"
     } }
 }
 
