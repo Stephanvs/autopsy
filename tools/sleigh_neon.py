@@ -53,10 +53,12 @@ def sample(seed, count, broad):
 
 def normalize(text):
     text = re.sub(r"[\s#]", "", text.lower())
-    if text.startswith("fmov") and ",0x" in text:
-        target, bits = text.split(",0x")
+    if text.startswith("fmov") and re.search(r",-?0x", text):
+        target, bits = text.split(",")
         fmt = ">d" if ".2d" in target or target.startswith("fmovd") else ">f"
-        value, = struct.unpack(fmt, int(bits, 16).to_bytes(struct.calcsize(fmt), "big"))
+        size = struct.calcsize(fmt)
+        raw = int(bits, 16) % (1 << (size * 8))
+        value, = struct.unpack(fmt, raw.to_bytes(size, "big"))
         return f"{target},{value:.8f}"
     if re.match(r"[su]xtl", text):
         text = text[0] + "shll" + text[4:] + ",0"
@@ -77,7 +79,7 @@ def operands(folder, sleigh, rows):
             errors += 1
             if errors <= 25:
                 print(f"{code}   LLVM {expected}   SLEIGH {text}")
-    print(f"{len(rows)} operand comparisons, {errors} differences")
+    print(f"{len(rows)} operand comparisons, {errors} differences", flush=True)
     return errors
 
 
@@ -203,10 +205,9 @@ def main():
                 print(f"{LANGUAGE} | {code} | | {inputs} | q0={result:x}", file=output)
 
         ldefs = DEFINITIONS / "AARCH64/data/languages/AARCH64.ldefs"
-        result = subprocess.run([sleigh, "test", ldefs.as_posix(), tests], timeout=90)
+        result = subprocess.run([sleigh, "test", ldefs, tests], timeout=90)
         return int(errors != 0 or result.returncode != 0)
 
 
 if __name__ == "__main__":
     raise SystemExit(main())
-
