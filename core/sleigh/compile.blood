@@ -1,0 +1,178 @@
+/// Compiles SLEIGH, the language in which Ghidra describes processors, to the form that
+/// `gutted.processors.Processor.load` reads.
+namespace gutted.sleigh
+
+/// The settings of a compilation. The ones that list something turn a warning with a count, or no
+/// warning, into one for each place.
+pub struct Options {
+    /// Macros for the preprocessor, as in `("DATA_ENDIAN", "big")`.
+    pub macros: Vec<(str, str)>
+    /// Texts to put behind the names of source files in the definition, by the path that `read` gets. A
+    /// licence can ask for such a text in a file that somebody changed.
+    pub notes: Vec<(str, str)>
+    /// Leave out at which line each constructor is. Definitions that only differ in that become the same.
+    pub omit_lines: bool = false
+    /// Only warn about two constructors that match the same bits where neither is a special case of the
+    /// other. The first one in the source then counts.
+    pub allow_conflicts: bool = false
+    /// Accept registers whose names differ only in upper and lower case.
+    pub allow_similar_names: bool = false
+    /// Report temporaries that are declared without `local`.
+    pub require_local: bool = false
+    /// Extensions and cuts that change nothing.
+    pub list_needless_operations: bool = false
+    /// Temporaries that nothing reads.
+    pub list_dead_temporaries: bool = false
+    /// Constructors without an effect.
+    pub list_empty_effects: bool = false
+    /// Constructors with two operands that may use the same temporary for their values.
+    pub list_collisions: bool = false
+    /// Fields of tokens that nothing uses.
+    pub list_unused_fields: bool = false
+}
+
+pub fn Options.new() -> Options { Options { macros: [], notes: [] } }
+
+pub struct Compiled {
+    /// The contents of a `.sla` file in version 4 of Ghidra's format, or `None` when there are errors.
+    pub definition: Option<Vec<u8>>
+    /// What is wrong, in the order in which the compiler found it. After 1000 messages it only counts.
+    pub messages: Vec<Message>
+    pub errors: u64
+    pub warnings: u64
+}
+
+/// Compiles the definition at `path`. `read` returns the contents of a file, or `None` when there is no
+/// such file. It gets `path` first, and then the path of each included file, which is relative to the
+/// same folder as `path`.
+///
+/// This never traps. A definition that would take too much time or memory is refused with an error.
+pub fn compile<E>(path: str, options: Options, read: str -> Option<Vec<u8>> fails E) -> Compiled fails E {
+    let report = new_report()
+    let records: Option<Vec<u8>> = try {
+        let source = preprocess<E>(path, options.macros, mut report, read)?
+        let c = new_compiler(options, move source, std.mem.replace(mut report, new_report()))
+        let records = run(mut c) catch { Stopped { .. } => .None }
+        report = std.mem.replace(mut c.report, new_report())
+        records
+    } catch {
+        Stopped { .. } => .None,
+        _ => ?,
+    }
+    let Report { messages, errors, warnings, .. } = move report
+    Compiled { definition: if records is .Some(found) { .Some(pack(found)) } else { .None }, messages: move messages, errors, warnings }
+}
+
+/// Puts records into the file format.
+priv fn pack(records: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = b"sla"
+    out.push(FORMAT_VERSION)
+    let _ = std.compress.deflate.deflate_zlib_into(records, mut out)
+    out
+}
+
+priv fn new_compiler(options: Options, move source: Source, move report: Report) -> Compiler {
+    Compiler {
+        options: options.clone(), report: move report, source: move source, mode: .Plain
+        token: Token { kind: .End, from: 0, to: 0, line: 0 }, nesting: 0, work: MOST_WORK
+        big_endian: false, alignment: 1, spaces: [], default_space: NONE, tokens: [], token_sizes: [], names: []
+        numbers: [], labels: [], choices: [], formulas: [], equations: [], depths: [], symbols: [], operands: []
+        constructors: [], tables: [], macros: [], sections: [], user_operations: 0
+        context_fields: [], is_context_laid_out: false, first_context_field: NONE
+        scope_parents: [], scopes: [], with_blocks: [], constructor_files: []
+        constructor: NONE, section_labels: [], next_temporary: 0, steps: 0, has_cross_build: false, longest_delay_slot: 0
+        empty_effects: 0, needless_operations: 0, dead_temporaries: 0
+    }
+}
+
+/// Goes on only when there is no error so far, because the next stage relies on what came before.
+priv fn stop_on_errors(c: Compiler) fails { Stopped } { if c.report.errors > 0 { fail Stopped {} } }
+
+/// The highest offset of the space of temporaries that the engine may still need for itself.
+priv const LAST_TEMPORARY: u64 = 0xFFFF_0000
+
+priv fn run(mut c: Compiler) -> Option<Vec<u8>> fails { Stopped } {
+    read_specification(mut c)?
+    if c.empty_effects > 0 && !c.options.list_empty_effects { warn(mut c.report, EVERYWHERE, if c.empty_effects == 1 { "1 constructor has no effect" } else { "${c.empty_effects} constructors have no effect" }) }
+    if c.default_space == NONE { error_at(mut c, EVERYWHERE, "no space is the default, add \"default\" to the definition of the one that holds instructions") }
+    check_names(mut c)
+    stop_on_errors(c)?
+
+    let order = tables_in_order(mut c)?
+    for table in order { check_table(mut c, table)? }
+    stop_on_errors(c)?
+    for table in order { for constructor in c.tables[table].constructors.clone() { settle_cuts(mut c, constructor)? } }
+    stop_on_errors(c)?
+    for table in order { for constructor in c.tables[table].constructors.clone() { tidy_constructor(mut c, constructor)? } }
+    stop_on_errors(c)?
+    if c.needless_operations > 0 && !c.options.list_needless_operations {
+        warn(mut c.report, EVERYWHERE, if c.needless_operations == 1 { "1 extension or cut changes nothing" } else { "${c.needless_operations} extensions and cuts change nothing" })
+    }
+    if c.dead_temporaries > 0 && !c.options.list_dead_temporaries {
+        warn(mut c.report, EVERYWHERE, "nothing reads ${if c.dead_temporaries == 1 { "1 temporary" } else { "${c.dead_temporaries} temporaries" }}")
+    }
+    find_collisions(mut c, order)?
+
+    build_patterns(mut c)?
+    check_formulas(mut c)
+    stop_on_errors(c)?
+    let tree = Tree { nodes: [], candidates: [], leaves: [] }
+    for table in 0..c.tables.len() { if c.tables[table].progress is .Done { build_tree(mut c, mut tree, table.to_u32())? } }
+    check_storage(mut c)
+    if c.options.list_unused_fields { list_unused_fields(mut c) }
+    if unique_base(c) > LAST_TEMPORARY { error_at(mut c, EVERYWHERE, "the definition has too many temporaries") }
+    stop_on_errors(c)?
+    let records = write_definition(c, tree)
+    if records.len() > MOST_OUTPUT {
+        error_at(mut c, EVERYWHERE, "the definition is larger than the compiler can handle")
+        fail Stopped {}
+    }
+    .Some(move records)
+}
+
+/// Reports registers whose names only differ in upper and lower case.
+priv fn check_names(mut c: Compiler) {
+    if c.options.allow_similar_names { return }
+    let names: std.SecureMap<str, u32> = std.SecureMap.with_key(name_key(c.source.text))
+    for at in 0..c.symbols.len() {
+        let .Varnode { space, .. } = c.symbols[at].meaning else { continue }
+        if c.symbols[at].scope != 0 || c.spaces[space].kind is .Constant | .Unique { continue }
+        let name = std.text.ascii_upper_str(c.symbols[at].name)
+        if names.get_cloned_str(name) is .Some(before) {
+            if c.symbols[before].name != c.symbols[at].name {
+                error_at(mut c, c.symbols[at].place, "\"${c.symbols[at].name}\" differs from \"${c.symbols[before].name}\" only in upper and lower case")
+            }
+        } else {
+            names.insert(move name, at.to_u32())
+        }
+    }
+}
+
+/// Reports two registers for the same bytes, because then the bytes have no certain name.
+priv fn check_storage(mut c: Compiler) {
+    let order = [at for at in 0..c.symbols.len() if c.symbols[at].scope == 0 && c.symbols[at].meaning is .Varnode { .. }]
+    order.sort_by { a, b => compare_storage(storage_key(c, a), storage_key(c, b)).then(a.cmp(b)) }
+    for at in 1..std.num.max(order.len(), 1) {
+        let before = order[at - 1]
+        let own = order[at]
+        if storage_key(c, before) != storage_key(c, own) { continue }
+        error_at(mut c, c.symbols[own].place, "\"${c.symbols[own].name}\" is the same varnode as \"${c.symbols[before].name}\", defined at ${describe_place(c.report, c.symbols[before].place)}")
+    }
+}
+
+priv fn storage_key(c: Compiler, symbol: u64) -> (u32, u64, u32) {
+    if c.symbols[symbol].meaning is .Varnode { space, offset, size } { (space, offset, size) } else { (0, 0, 0) }
+}
+
+priv fn compare_storage(a: (u32, u64, u32), b: (u32, u64, u32)) -> Ordering {
+    a.0.cmp(b.0).then(a.1.cmp(b.1)).then(a.2.cmp(b.2))
+}
+
+priv fn list_unused_fields(mut c: Compiler) {
+    for at in 0..c.symbols.len() {
+        if c.symbols[at].used { continue }
+        let .Some(formula) = field_of(c.symbols[at].meaning) else { continue }
+        if !(c.formulas[formula] is .Field { .. }) { continue }
+        warn(mut c.report, c.symbols[at].place, "nothing uses the field \"${c.symbols[at].name}\"")
+    }
+}

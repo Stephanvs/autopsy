@@ -2,7 +2,7 @@
 
 ## Rows of Ghidra
 
-Ghidra 12.2 ran all of the instructions in `<language>.tsv` in its p-code emulator, one at a time and at address 0x1000.
+Ghidra 12.2 ran all of the instructions in `<language>.tsv` in its p-code emulator, one at a time and at address 0x1000. A row that ends in `corrected by` and the name of a patch in `library/corrections` has what is right instead, because Ghidra's definition is wrong there.
 
 Each row of `<language>.tsv` has the bytes, the number of the row in the larger file, the filling, the address of the next instruction, the context variables that differ from the default there, and the bytes that differ from the start. A context variable goes by its first and last bit.
 
@@ -19,7 +19,7 @@ Registers and memory start with bytes that `Filling` in `tools/emulate.blood` co
 The rows are a selection from larger files. It has every operation with every size of its operands that these files have for a language, as far as 30 KB allow. This command writes it again:
 
 ```bash
-blood run gutted.tools.emulate.main -- compare <Ghidra's Processors folder> <folder with the larger files> --sample core/emulate/testdata
+blood run gutted.tools.emulate.main -- compare library/Processors <folder with the larger files> --sample core/emulate/testdata
 ```
 
 ## Rows for vector operations
@@ -33,7 +33,7 @@ These rows test each entry of the tables in `core/emulate/lanes`, and which NaN 
 
 `vector_input` in `core/emulate/vectors_tests.blood` computes the values of registers from the number of the result, the number of the register and the kind. Kind 16 of x86 means a result in `EAX`.
 
-The rows of Arm have the inputs that Ghidra's definitions give an operation after the patches in `core/sleigh/corrections`. `r1:8` stands for the first eight bytes of register 1, `#5:4` for a constant with four bytes, and the bytes after `=` are those for each of the three results.
+The rows of Arm have the inputs that Ghidra's definitions give an operation after the patches in `library/corrections`. `r1:8` stands for the first eight bytes of register 1, `#5:4` for a constant with four bytes, and the bytes after `=` are those for each of the three results.
 
 ## Rows for rounding and for the x87
 

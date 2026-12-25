@@ -1,0 +1,504 @@
+namespace gutted.sleigh
+
+priv fn read_endian(mut c: Compiler) fails { Broken } {
+    expect_word(mut c, "define")?
+    expect_word(mut c, "endian")?
+    expect(mut c, .Assign, "\"=\"")?
+    c.big_endian = read_order(mut c)?
+    expect(mut c, .Semicolon, "\";\"")?
+}
+
+/// Whether `big` or `little` comes next.
+priv fn read_order(mut c: Compiler) -> bool fails { Broken } {
+    if takes_word(mut c, "big") { return true }
+    if takes_word(mut c, "little") { return false }
+    fail unexpected(mut c, "\"big\" or \"little\"")
+}
+
+priv fn add_space(mut c: Compiler, move name: str, place: Place, kind: gutted.pcode.SpaceKind, size: u32, word_size: u32) {
+    let index = c.spaces.len().to_u32()
+    c.spaces.push(SpaceEntry { kind, size, word_size, name: c.names.len().to_u32() })
+    c.names.push(name.clone())
+    let _ = add_symbol(mut c, move name, place, .Space(index))
+}
+
+/// Adds what every definition has. The order decides the numbers of the symbols in the output.
+priv fn add_predefined(mut c: Compiler) {
+    open_scope(mut c)
+    let _ = new_table(mut c, "instruction", EVERYWHERE)
+    add_space(mut c, "const", EVERYWHERE, .Constant, 8, 1)
+    add_space(mut c, "OTHER", EVERYWHERE, .Memory, 8, 1)
+    add_space(mut c, "unique", EVERYWHERE, .Unique, 4, 1)
+    let _ = add_symbol(mut c, "inst_start", EVERYWHERE, .Start)
+    let _ = add_symbol(mut c, "inst_next", EVERYWHERE, .Next)
+    let _ = add_symbol(mut c, "inst_next2", EVERYWHERE, .Next2)
+    let _ = add_symbol(mut c, "epsilon", EVERYWHERE, .Epsilon)
+}
+
+priv fn read_definition(mut c: Compiler) fails { Broken } {
+    if takes_word(mut c, "attach") {
+        lay_out_context(mut c)
+        if takes_word(mut c, "values") {
+            attach_numbers(mut c)?
+        } else if takes_word(mut c, "names") {
+            attach_labels(mut c)?
+        } else if takes_word(mut c, "variables") {
+            attach_registers(mut c)?
+        } else {
+            fail unexpected(mut c, "\"values\", \"names\" or \"variables\"")
+        }
+        expect(mut c, .Semicolon, "\";\"")?
+        return
+    }
+    expect_word(mut c, "define")?
+    let place = place_of(c, c.token)
+    if takes_word(mut c, "alignment") {
+        expect(mut c, .Assign, "\"=\"")?
+        c.alignment = read_small(mut c, "a number of bytes")?
+        if c.alignment == 0 || c.alignment > LAST_PATTERN_BYTE { error_at(mut c, place, "the alignment has to be between 1 and $LAST_PATTERN_BYTE") }
+    } else if takes_word(mut c, "token") {
+        define_token(mut c)?
+    } else if takes_word(mut c, "context") {
+        define_context(mut c)?
+    } else if takes_word(mut c, "space") {
+        define_space(mut c)?
+    } else if takes_word(mut c, "bitrange") {
+        while c.token.kind is .Word { define_bit_range(mut c)? }
+    } else if takes_word(mut c, "pcodeop") {
+        for name in read_names(mut c, "the name of a pcodeop")? {
+            if name.text != "_" { define_user_operation(mut c, name) }
+        }
+    } else if sees(c, "endian") {
+        error_at(mut c, place, "the byte order is already defined")
+        fail Broken {}
+    } else {
+        define_varnodes(mut c)?
+    }
+    expect(mut c, .Semicolon, "\";\"")?
+}
+
+/// One name, or several in brackets. An underscore skips a place.
+priv fn read_names(mut c: Compiler, wanted: str) -> Vec<Name> fails { Broken } {
+    let names: Vec<Name> = []
+    let is_list = takes_kind(mut c, .LeftBracket)
+    loop {
+        if c.token.kind is .Underscore {
+            names.push(Name { text: "_", place: place_of(c, c.token) })
+            advance(mut c)
+        } else {
+            names.push(read_name(mut c, wanted)?)
+        }
+        if !is_list { break }
+        if takes_kind(mut c, .RightBracket) { break }
+    }
+    names
+}
+
+/// Reports a name that is taken. It returns whether the name is free.
+priv fn is_free(mut c: Compiler, name: Name) -> bool {
+    let symbol = find(mut c, name.text)
+    if symbol == NONE { return true }
+    let kind = kind_name(c.symbols[symbol].meaning)
+    let origin = describe_place(c.report, c.symbols[symbol].place)
+    error_at(mut c, name.place, "\"${name.text}\" is already $kind, defined at $origin")
+    false
+}
+
+priv fn define_token(mut c: Compiler) fails { Broken } {
+    let name = read_name(mut c, "the name of a token")?
+    expect(mut c, .LeftParen, "\"(\"")?
+    let bits = read_number(mut c, "a number of bits")?
+    expect(mut c, .RightParen, "\")\"")?
+    let big_endian = c.big_endian
+    if takes_word(mut c, "endian") {
+        expect(mut c, .Assign, "\"=\"")?
+        big_endian = read_order(mut c)?
+    }
+    if bits % 8 != 0 { error_at(mut c, name.place, "the token \"${name.text}\" has ${counted(bits, "bit")}, expected a multiple of 8") }
+    if bits > 8 * LONGEST_TOKEN {
+        error_at(mut c, name.place, "the token \"${name.text}\" has $bits bits, and a token can have at most ${8 * LONGEST_TOKEN}")
+        fail Broken {}
+    }
+    let token = c.tokens.len().to_u32()
+    if is_free(mut c, name) { let _ = add_symbol(mut c, name.text.clone(), name.place, .Token(token)) }
+    c.tokens.push(TokenEntry { name: name.text.clone(), big_endian })
+    c.token_sizes.push(((bits + 7) / 8).to_u32())
+    while c.token.kind is .Word {
+        let field = read_field(mut c, false)?
+        if field.high >= bits { error_at(mut c, field.name.place, "\"${field.name.text}\" ends at bit ${field.high}, but \"${name.text}\" has only $bits bits") }
+        if !is_free(mut c, field.name) { continue }
+        let formula = add_formula(mut c, .Field { token, low: field.low, high: field.high, signed: field.signed })
+        let _ = add_symbol(mut c, field.name.text.clone(), field.name.place, .Value { formula })
+    }
+}
+
+priv struct Field { name: Name, low: u32, high: u32, signed: bool, follows_flow: bool }
+
+/// Reads `name=(low,high)` with the words that may follow.
+priv fn read_field(mut c: Compiler, in_context: bool) -> Field fails { Broken } {
+    let name = read_name(mut c, "the name of a field")?
+    expect(mut c, .Assign, "\"=\"")?
+    expect(mut c, .LeftParen, "\"(\"")?
+    let low = read_small(mut c, "the first bit")?
+    expect(mut c, .Comma, "\",\"")?
+    let high = read_small(mut c, "the last bit")?
+    expect(mut c, .RightParen, "\")\"")?
+    if high < low {
+        error_at(mut c, name.place, "\"${name.text}\" starts at bit $low and ends at bit $high, and the lower bit comes first")
+        high = low
+    } else if high - low >= 64 {
+        error_at(mut c, name.place, "\"${name.text}\" has more than 64 bits")
+        high = low
+    }
+    let field = Field { name: move name, low, high, signed: false, follows_flow: true }
+    loop {
+        if takes_word(mut c, "signed") {
+            field.signed = true
+        } else if in_context && takes_word(mut c, "noflow") {
+            field.follows_flow = false
+        } else if !takes_word(mut c, "hex") && !takes_word(mut c, "dec") {
+            break
+        }
+    }
+    field
+}
+
+/// The symbol of a varnode that a definition names.
+priv fn read_varnode_symbol(mut c: Compiler) -> u32 fails { Broken } {
+    let name = read_name(mut c, "the name of a varnode")?
+    let symbol = find(mut c, name.text)
+    if symbol != NONE && c.symbols[symbol].meaning is .Varnode { .. } { return symbol }
+    wrong_symbol(mut c, name.place, name.text, symbol, "a varnode")
+    fail Broken {}
+}
+
+priv fn define_context(mut c: Compiler) fails { Broken } {
+    let register = read_varnode_symbol(mut c)?
+    let bits = if c.symbols[register].meaning is .Varnode { size, .. } { size.to_u64() * 8 } else { 0 }
+    while c.token.kind is .Word {
+        let field = read_field(mut c, true)?
+        let place = field.name.place
+        if field.high >= bits { error_at(mut c, place, "\"${field.name.text}\" ends at bit ${field.high}, but the register has only $bits bits") }
+        if !is_free(mut c, field.name) { continue }
+        if c.is_context_laid_out {
+            error_at(mut c, place, "context has to be defined before the first constructor, \"with\" block or \"attach\"")
+            continue
+        }
+        c.context_fields.push(ContextField {
+            register, name: c.names.len().to_u32(), place, low: field.low, high: field.high, signed: field.signed
+            follows_flow: field.follows_flow
+        })
+        c.names.push(field.name.text.clone())
+    }
+}
+
+/// Gives every context field its place, once all of them are known. Fields that overlap in the register
+/// stay together, and no group crosses the end of a word.
+priv fn lay_out_context(mut c: Compiler) {
+    if c.is_context_laid_out { return }
+    c.is_context_laid_out = true
+    let order = [at for at in 0..c.context_fields.len()]
+    order.sort_by { a, b =>
+        let x = c.context_fields[a]
+        let y = c.context_fields[b]
+        c.symbols[x.register].name.cmp(c.symbols[y.register].name).then(x.low.cmp(y.low)).then(a.cmp(b))
+    }
+    let fields = [c.context_fields[at] for at in order]
+    let used: u32 = 0
+    let at: u64 = 0
+    while at < fields.len() {
+        let first = fields[at]
+        let last_bit = first.high
+        let end = at + 1
+        while end < fields.len() && fields[end].register == first.register && fields[end].low <= last_bit {
+            last_bit = std.num.max(last_bit, fields[end].high)
+            end += 1
+        }
+        let count = last_bit - first.low + 1
+        if count > 32 {
+            error_at(mut c, first.place, "context fields that overlap with \"${c.names[first.name]}\" take $count bits together, and they can take at most 32")
+            count = 32
+        }
+        if used / 32 != (used + count - 1) / 32 { used = (used + 31) / 32 * 32 }
+        for field in fields.slice(at, end) {
+            let from = used + (field.low - first.low)
+            let formula = add_formula(mut c, .Context { first: from, last: from + (field.high - field.low), signed: field.signed })
+            let symbol = add_symbol_to(mut c, 0, c.names[field.name].clone(), field.place, .Context {
+                formula, register: field.register, low: field.low, high: field.high, follows_flow: field.follows_flow
+            })
+            if c.first_context_field == NONE { c.first_context_field = symbol }
+        }
+        used += count
+        if used > 32 * MOST_CONTEXT_WORDS {
+            error_at(mut c, first.place, "the context takes more than ${32 * MOST_CONTEXT_WORDS} bits")
+            break
+        }
+        at = end
+    }
+    for field in fields {
+        if c.symbols[field.register].meaning is .Varnode { size, .. } && size % 4 != 0 {
+            error_at(mut c, field.place, "the size of a register that holds context has to be a multiple of 4 bytes, and \"${c.symbols[field.register].name}\" has $size")
+            break
+        }
+    }
+}
+
+priv fn define_space(mut c: Compiler) fails { Broken } {
+    let name = read_name(mut c, "the name of a space")?
+    let free = is_free(mut c, name)
+    let is_register = false
+    let is_default = false
+    let size: u32 = 0
+    let word_size: u32 = 1
+    while c.token.kind is .Word {
+        if takes_word(mut c, "default") {
+            is_default = true
+        } else if takes_word(mut c, "type") {
+            expect(mut c, .Assign, "\"=\"")?
+            if takes_word(mut c, "register_space") {
+                is_register = true
+            } else if !takes_word(mut c, "ram_space") {
+                fail unexpected(mut c, "\"ram_space\" or \"register_space\"")
+            }
+        } else if takes_word(mut c, "size") {
+            expect(mut c, .Assign, "\"=\"")?
+            size = read_small(mut c, "a number of bytes")?
+        } else if takes_word(mut c, "wordsize") {
+            expect(mut c, .Assign, "\"=\"")?
+            word_size = read_small(mut c, "a number of bytes")?
+        } else {
+            fail unexpected(mut c, "\"type\", \"size\", \"wordsize\" or \"default\"")
+        }
+    }
+    if size == 0 || size > 8 {
+        error_at(mut c, name.place, "the space \"${name.text}\" needs a size between 1 and 8 bytes")
+        size = 4
+    }
+    if word_size == 0 || word_size > 8 {
+        error_at(mut c, name.place, "the words of the space \"${name.text}\" need between 1 and 8 bytes")
+        word_size = 1
+    }
+    if size == 8 && word_size > 1 {
+        error_at(mut c, name.place, "the addresses of the space \"${name.text}\" need more than 64 bits")
+        word_size = 1
+    }
+    if c.spaces.len() >= MOST_SPACES {
+        error_at(mut c, name.place, "a definition can have at most $MOST_SPACES spaces")
+        fail Broken {}
+    }
+    if is_default {
+        if c.default_space != NONE {
+            let other = c.names[c.spaces[c.default_space].name].clone()
+            error_at(mut c, name.place, "\"${name.text}\" cannot be the default space because \"$other\" already is")
+        } else {
+            c.default_space = c.spaces.len().to_u32()
+        }
+    }
+    if free { add_space(mut c, name.text.clone(), name.place, if is_register { .Register } else { .Memory }, size, word_size) }
+}
+
+/// The highest offset in a space, counted in bytes.
+priv fn last_offset(space: SpaceEntry) -> u64 {
+    if space.size == 8 { std.u64.MAX } else { (space.word_size.to_u64() << (8 * space.size)) - 1 }
+}
+
+/// Reports a varnode that does not fit in its space.
+priv fn check_extent(mut c: Compiler, place: Place, name: str, space: u32, offset: u64, size: u32) {
+    let last = last_offset(c.spaces[space])
+    if size > 0 && (offset > last || size.to_u64() - 1 > last - offset) {
+        error_at(mut c, place, "\"$name\" does not fit in the space \"${c.names[c.spaces[space].name]}\", whose last offset is $last")
+    }
+}
+
+priv fn define_varnodes(mut c: Compiler) fails { Broken } {
+    let space_name = read_name(mut c, "\"endian\", \"alignment\", \"token\", \"context\", \"space\", \"bitrange\", \"pcodeop\" or the name of a space")?
+    let symbol = find(mut c, space_name.text)
+    let space = if symbol != NONE && c.symbols[symbol].meaning is .Space(space) {
+        space
+    } else {
+        wrong_symbol(mut c, space_name.place, space_name.text, symbol, "an address space")
+        fail Broken {}
+    }
+    expect_word(mut c, "offset")?
+    expect(mut c, .Assign, "\"=\"")?
+    let offset = read_number(mut c, "an offset")?
+    expect_word(mut c, "size")?
+    expect(mut c, .Assign, "\"=\"")?
+    let size = read_small(mut c, "a number of bytes")?
+    if size > 0xFF_FFFF {
+        error_at(mut c, space_name.place, "a varnode cannot have $size bytes")
+        size = 1
+    }
+    for name in read_names(mut c, "the name of a varnode")? {
+        if name.text != "_" {
+            check_extent(mut c, name.place, name.text, space, offset, size)
+            let _ = add_symbol(mut c, name.text.clone(), name.place, .Varnode { space, offset, size })
+        }
+        offset = offset.wrapping_add(size.to_u64())
+    }
+}
+
+priv fn define_bit_range(mut c: Compiler) fails { Broken } {
+    let name = read_name(mut c, "the name of a bit range")?
+    expect(mut c, .Assign, "\"=\"")?
+    let register = read_varnode_symbol(mut c)?
+    expect(mut c, .LeftBracket, "\"[\"")?
+    let first = read_small(mut c, "the first bit")?
+    expect(mut c, .Comma, "\",\"")?
+    let count = read_small(mut c, "a number of bits")?
+    expect(mut c, .RightBracket, "\"]\"")?
+    let .Varnode { space, offset, size } = c.symbols[register].meaning else { return }
+    let bits = size * 8
+    if count == 0 || first >= bits || count > bits - first {
+        error_at(mut c, name.place, "\"${name.text}\" has ${counted(count.to_u64(), "bit")} from bit $first, and \"${c.symbols[register].name}\" has $bits bits")
+        return
+    }
+    let meaning: Meaning = if first % 8 == 0 && count % 8 == 0 {
+        let skipped = if c.big_endian { (bits - first - count) / 8 } else { first / 8 }
+        .Varnode { space, offset: offset.wrapping_add(skipped.to_u64()), size: count / 8 }
+    } else {
+        if bits > 64 { error_at(mut c, name.place, "\"${name.text}\" does not start and end at a byte, which only works in varnodes of up to 64 bits") }
+        .BitRange { register, first, count }
+    }
+    let _ = add_symbol(mut c, name.text.clone(), name.place, meaning)
+}
+
+priv fn define_user_operation(mut c: Compiler, name: Name) {
+    if built_in(name.text) is .Some(_) || name.text is "delayslot" | "cpool" | "newobject" {
+        error_at(mut c, name.place, "\"${name.text}\" is an operation of the language and cannot be a pcodeop")
+    }
+    let index = c.user_operations
+    c.user_operations += 1
+    let _ = add_symbol(mut c, name.text.clone(), name.place, .UserOperation(index))
+}
+
+/// A field that gets a list, with its symbol.
+@derive(Copy)
+priv struct Target { symbol: u32, place: Place }
+
+/// Reads the fields of an `attach`.
+priv fn read_targets(mut c: Compiler) -> Vec<Target> fails { Broken } {
+    let targets: Vec<Target> = []
+    let is_listed: Set<u32> = Set.new()
+    for name in read_names(mut c, "the name of a field")? {
+        let symbol = find(mut c, name.text)
+        if symbol == NONE || !(c.symbols[symbol].meaning is .Value { .. } | .Context { .. }) {
+            wrong_symbol(mut c, name.place, name.text, symbol, "a token field or context field without a list")
+            continue
+        }
+        if !is_listed.insert(symbol) {
+            warn(mut c.report, name.place, "\"${name.text}\" is twice in this list")
+            continue
+        }
+        targets.push(Target { symbol, place: name.place })
+    }
+    targets
+}
+
+/// Bits of a field that gets a list (10).
+priv const WIDEST_LIST: u32 = 16
+
+/// How many values a field can have, or `None` when there are too many for a list.
+priv fn value_count(c: Compiler, formula: u32) -> Option<u64> {
+    let width = match c.formulas[formula] {
+        .Field { low, high, .. } => high - low + 1,
+        .Context { first, last, .. } => last - first + 1,
+        _ => 64,
+    }
+    if width > WIDEST_LIST { .None } else { .Some(1u64 << width) }
+}
+
+/// Turns the fields into ones with a list. `list` makes the meaning from the formula of a field.
+priv fn attach(mut c: Compiler, targets: Vec<Target>, count: u64, list: u32 -> Meaning) {
+    for target in targets {
+        let .Some(formula) = field_of(c.symbols[target.symbol].meaning) else { continue }
+        let wanted = value_count(c, formula)
+        if wanted != .Some(count) {
+            let name = c.symbols[target.symbol].name.clone()
+            let expected = if wanted is .Some(values) { "$values" } else { "too many" }
+            error_at(mut c, target.place, "\"$name\" has $expected values, but the list has $count entries")
+        }
+        c.symbols[target.symbol].meaning = list(formula)
+        c.symbols[target.symbol].place = target.place
+        c.symbols[target.symbol].used = false
+    }
+}
+
+/// Ghidra writes this number for a value without a meaning, so nobody can use it as a value.
+priv const NO_VALUE: i64 = 0xBAD_BEEF
+
+priv fn attach_numbers(mut c: Compiler) fails { Broken } {
+    let targets = read_targets(mut c)?
+    let first = c.numbers.len().to_u32()
+    let is_list = takes_kind(mut c, .LeftBracket)
+    loop {
+        if is_list && c.token.kind is .Underscore {
+            advance(mut c)
+            c.numbers.push(.None)
+        } else {
+            let is_negative = takes_kind(mut c, .Minus)
+            let value = read_number(mut c, "a number")?.to_i64()
+            c.numbers.push(.Some(if is_negative { value.wrapping_neg() } else { value }))
+        }
+        if !is_list || takes_kind(mut c, .RightBracket) { break }
+    }
+    let entries = Range { first, count: c.numbers.len().to_u32() - first }
+    attach(mut c, targets, entries.count.to_u64()) { formula => .Numbers { formula, entries } }
+}
+
+priv fn attach_labels(mut c: Compiler) fails { Broken } {
+    let targets = read_targets(mut c)?
+    let first = c.labels.len().to_u32()
+    let is_list = takes_kind(mut c, .LeftBracket)
+    loop {
+        if c.token.kind is .Underscore {
+            c.labels.push(.None)
+        } else if c.token.kind is .Quoted {
+            c.labels.push(.Some(quoted_text(c, c.token)))
+        } else if c.token.kind is .Word {
+            c.labels.push(.Some(text_of(c, c.token)))
+        } else {
+            fail unexpected(mut c, "a name")
+        }
+        if c.token.to - c.token.from > LONGEST_NAME {
+            let place = place_of(c, c.token)
+            error_at(mut c, place, "a name can have at most $LONGEST_NAME bytes")
+        }
+        advance(mut c)
+        if !is_list || takes_kind(mut c, .RightBracket) { break }
+    }
+    let entries = Range { first, count: c.labels.len().to_u32() - first }
+    attach(mut c, targets, entries.count.to_u64()) { formula => .Labels { formula, entries } }
+}
+
+priv fn attach_registers(mut c: Compiler) fails { Broken } {
+    let targets = read_targets(mut c)?
+    let first = c.choices.len().to_u32()
+    let common: Option<u32> = .None
+    for name in read_names(mut c, "the name of a varnode")? {
+        if name.text == "_" {
+            c.choices.push(NONE)
+            continue
+        }
+        let symbol = find(mut c, name.text)
+        if symbol == NONE || !(c.symbols[symbol].meaning is .Varnode { .. }) {
+            wrong_symbol(mut c, name.place, name.text, symbol, "a varnode")
+            c.choices.push(NONE)
+            continue
+        }
+        let size = if c.symbols[symbol].meaning is .Varnode { size, .. } { size } else { 0 }
+        if common is .Some(other) && other != size {
+            error_at(mut c, name.place, "\"${name.text}\" has ${counted(size.to_u64(), "byte")}, but the varnodes before it in the list have $other")
+        } else {
+            common = .Some(size)
+        }
+        c.choices.push(symbol)
+    }
+    let entries = Range { first, count: c.choices.len().to_u32() - first }
+    for target in targets {
+        if target.symbol == c.first_context_field {
+            error_at(mut c, target.place, "\"${c.symbols[target.symbol].name}\" has the first bits of the context, where registers cannot be attached")
+        }
+    }
+    attach(mut c, targets, entries.count.to_u64()) { formula => .Registers { formula, entries } }
+}

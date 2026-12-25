@@ -1,0 +1,391 @@
+namespace gutted.sleigh
+
+// Checks what only shows when all tables are known: whether the sizes in every operation fit together.
+
+/// The tables that instructions use, each after the ones that its operands stand for.
+priv fn tables_in_order(mut c: Compiler) -> Vec<u32> fails { Stopped } {
+    let order: Vec<u32> = []
+    let is_seen: Vec<bool> = Vec.filled(c.tables.len(), false)
+    // The open tables, with the constructor and the operand that come next.
+    let path: Vec<(u32, u64, u64)> = [(0, 0, 0)]
+    is_seen[0] = true
+    while !path.is_empty() {
+        let last = path.len() - 1
+        let (table, at, operand) = path[last]
+        spend(mut c, 1)?
+        if at == c.tables[table].constructors.len() {
+            order.push(table)
+            path.truncate(last)
+            continue
+        }
+        let constructor = c.tables[table].constructors[at]
+        if operand == c.constructors[constructor].operands.len() {
+            path[last] = (table, at + 1, 0)
+            continue
+        }
+        path[last] = (table, at, operand + 1)
+        let next = table_of(c, c.constructors[constructor].operands[operand])
+        if next != NONE && !is_seen[next] {
+            is_seen[next] = true
+            path.push((next, 0, 0))
+        }
+    }
+    order
+}
+
+/// The bytes that an operand has when it is decoded. It is 0 when that is open, and `None` when the
+/// operand is a table that exports nothing.
+priv fn operand_size(c: Compiler, operand: u32) -> Option<u64> {
+    let .Symbol(symbol) = c.operands[operand].definition else { return .Some(0) }
+    match c.symbols[symbol].meaning {
+        .Varnode { size, .. } => .Some(size.to_u64()),
+        .Table(table) => if c.tables[table].export_size == NONE { .None } else { .Some(c.tables[table].export_size.to_u64()) },
+        .Registers { entries, .. } => {
+            for at in entries.first..entries.first + entries.count {
+                if c.choices[at] != NONE && c.symbols[c.choices[at]].meaning is .Varnode { size, .. } { return .Some(size.to_u64()) }
+            }
+            .Some(0)
+        },
+        _ => .Some(0),
+    }
+}
+
+priv fn part_size(c: Compiler, size: Part) -> Option<u64> {
+    match size {
+        .Real(bytes) => .Some(bytes),
+        .Handle { operand, .. } => operand_size(c, operand),
+        _ => .Some(0),
+    }
+}
+
+/// What kinds of sizes an operation needs, for messages.
+@derive(Copy, Eq)
+priv enum Misfit { NoExport, Different, NotBoolean, NotLarger, NotSmaller, CutTooMuch, Pointer }
+
+priv fn misfit_text(misfit: Misfit) -> str {
+    match misfit {
+        .NoExport => "uses a table that exports nothing",
+        .Different => "needs the same size on both sides",
+        .NotBoolean => "needs a truth value, which has 1 byte",
+        .NotLarger => "needs a result that is larger than its operand",
+        .NotSmaller => "needs a result that is smaller than its operand",
+        .CutTooMuch => "cuts off so many bytes that not enough are left",
+        .Pointer => "needs an address with the size of the space",
+    }
+}
+
+/// How the author writes an operation.
+priv fn operator_text(opcode: gutted.pcode.Opcode) -> str {
+    for entry in BUILT_IN { if entry.1 == opcode { return "\"${entry.0}\"" } }
+    let spellings: Vec<str> = []
+    for entry in SYMBOLS { if operator_of(entry.1) is .Some(found) && found.opcode == opcode { spellings.push("\"${entry.0}\"") } }
+    for entry in LETTER_SYMBOLS { if operator_of(entry.1) is .Some(found) && found.opcode == opcode { spellings.push("\"${entry.0}\"") } }
+    if !spellings.is_empty() { return std.text.join(spellings, " or ") }
+    match opcode {
+        .Copy => "the assignment",
+        .Load => "reading memory with \"*\"",
+        .Store => "writing memory with \"*\"",
+        .BranchIf => "\"if\"",
+        .SubPiece => "cutting a varnode",
+        .IntNegate => "the sign \"-\"",
+        .IntNot => "\"~\"",
+        .BoolNot => "\"!\"",
+        .FloatNegate => "the sign \"f-\"",
+        _ => "\"${opcode.name()}\"",
+    }
+}
+
+/// The operand that decides a size, for messages.
+priv fn size_text(c: Compiler, v: Option<Varnode>) -> str {
+    let .Some(varnode) = v else { return "nothing" }
+    let size = part_size(c, varnode.size)
+    let bytes = if size is .Some(found) { counted(found, "byte") } else { "no value" }
+    if varnode.size is .Handle { operand, .. } { "\"${operand_name(c, operand)}\" has $bytes" } else { bytes }
+}
+
+/// Reports that `a` and `b`, which are slots of the step, do not fit.
+priv fn report_misfit(mut c: Compiler, constructor: u32, step: Step, misfit: Misfit, a: u64, b: u64) {
+    let .Operation(opcode) = step.action else { return }
+    let sizes = if a == b {
+        size_text(c, slot_of(step, a))
+    } else {
+        "${size_text(c, slot_of(step, a))} and ${size_text(c, slot_of(step, b))}"
+    }
+    // The line may be that of a macro, so it does not say which constructor has the problem.
+    let own = c.constructors[constructor].place
+    let user = if step.place == own { "" } else { ", in ${describe_constructor(c, constructor)}" }
+    error_at(mut c, step.place, "${operator_text(opcode)} ${misfit_text(misfit)}, but here $sizes$user")
+}
+
+/// The sizes of the output and of the first two inputs. Slots without a varnode count as open.
+priv fn check_step(mut c: Compiler, constructor: u32, mut step: Step) {
+    let .Operation(opcode) = step.action else { return }
+    let rule = rule_of(opcode)
+    let is_extension = opcode is .IntZeroExtend | .IntSignExtend
+    let is_memory = opcode is .Load | .Store
+    if rule is .Pool | .Open && !is_extension && !is_memory && !(opcode is .BranchIf) { return }
+    let slots: [u64; 3] = [OUTPUT, 0, 1]
+    let sizes: [u64; 3] = [0, 0, 0]
+    for at in 0..slots.len() {
+        let slot = slots[at]
+        // These inputs are no numbers that have to fit, or Ghidra does not look at them.
+        let is_ignored = (rule is .Shift | .Cut && slot == 1) || (opcode is .BranchIf | .Load | .Store && slot != 1)
+            || (opcode is .FloatIsNan && slot == 0) || (opcode is .BoolAnd | .BoolOr | .BoolXor && slot == 1)
+        if is_ignored { continue }
+        let .Some(v) = slot_of(step, slot) else { continue }
+        if part_size(c, v.size) is .Some(size) {
+            sizes[at] = size
+        } else {
+            report_misfit(mut c, constructor, step, .NoExport, slot, slot)
+            return
+        }
+    }
+    let out = sizes[0]
+    let first = sizes[1]
+    let second = sizes[2]
+    let misfit: Option<(Misfit, u64, u64)> = match rule {
+        .Same => if out != 0 && first != 0 && out != first {
+            .Some((.Different, OUTPUT, 0))
+        } else if out != 0 && second != 0 && out != second {
+            .Some((.Different, OUTPUT, 1))
+        } else if first != 0 && second != 0 && first != second {
+            .Some((.Different, 0, 1))
+        } else {
+            .None
+        },
+        .Test => if out != 1 {
+            .Some((.NotBoolean, OUTPUT, OUTPUT))
+        } else if opcode is .BoolNot | .BoolAnd | .BoolOr | .BoolXor && first != 1 {
+            .Some((.NotBoolean, 0, 0))
+        } else if first != 0 && second != 0 && first != second {
+            .Some((.Different, 0, 1))
+        } else {
+            .None
+        },
+        .Shift => if out != 0 && first != 0 && out != first { .Some((.Different, OUTPUT, 0)) } else { .None },
+        .Cut => {
+            let skipped = if step.inputs[1].offset is .Real(bytes) { bytes } else { 0 }
+            if out == 0 || first == 0 {
+                .None
+            } else if out == first && skipped == 0 {
+                step.inputs.truncate(1)
+                simplify_step(mut c, mut step)
+                .None
+            } else if out >= first {
+                .Some((.NotSmaller, OUTPUT, 0))
+            } else if skipped > first || out > first - skipped {
+                .Some((.CutTooMuch, OUTPUT, 0))
+            } else {
+                .None
+            }
+        },
+        .Pool | .Open => if is_extension {
+            if out == 0 || first == 0 || out > first {
+                .None
+            } else if out == first {
+                simplify_step(mut c, mut step)
+                .None
+            } else {
+                .Some((.NotLarger, OUTPUT, 0))
+            }
+        } else if opcode is .BranchIf {
+            if second != 1 { .Some((.NotBoolean, 1, 1)) } else { .None }
+        } else {
+            let space = if step.inputs[0].offset is .Space(space) { space } else { CONSTANT_SPACE }
+            if second != 0 && second != c.spaces[space].size { .Some((.Pointer, 1, 1)) } else { .None }
+        },
+    }
+    if misfit is .Some(found) { report_misfit(mut c, constructor, step, found.0, found.1, found.2) }
+    if opcode is .IntLess | .IntLessEqual { check_comparison(mut c, step, opcode is .IntLess) }
+}
+
+/// An extension or a cut that changes nothing becomes a copy.
+priv fn simplify_step(mut c: Compiler, mut step: Step) {
+    let .Operation(opcode) = step.action else { return }
+    c.needless_operations += 1
+    if c.options.list_needless_operations { warn(mut c.report, step.place, "${operator_text(opcode)} changes nothing here, because the size stays the same") }
+    step.action = .Operation(.Copy)
+}
+
+/// Comparisons without a sign that always have the same result are often meant to have a sign.
+priv fn check_comparison(mut c: Compiler, step: Step, is_strict: bool) {
+    let left = step.inputs[0]
+    let right = step.inputs[1]
+    let is_left_zero = is_constant(left) && left.offset == ZERO
+    let is_right_zero = is_constant(right) && right.offset == ZERO
+    let hint = "or does it need a comparison with a sign, as in \"s<\"?"
+    let text: view str = if is_strict && is_right_zero {
+        "no number without a sign is less than 0, so this is always false"
+    } else if !is_strict && is_left_zero {
+        "0 is never greater than a number without a sign, so this is always true"
+    } else if is_strict && is_left_zero && !is_constant(right) {
+        "this is the same as \"!= 0\""
+    } else if !is_strict && is_right_zero && !is_constant(left) {
+        "this is the same as \"== 0\""
+    } else if is_constant(left) && is_constant(right) {
+        "this compares two constants, so it always has the same result"
+    } else {
+        return
+    }
+    warn(mut c.report, step.place, "$text, $hint")
+}
+
+/// Runs `check_step` on each step of a constructor. The steps leave the constructor for that time.
+priv fn check_constructor(mut c: Compiler, constructor: u32) fails { Stopped } {
+    for section in 0..=c.constructors[constructor].sections.len() {
+        let .Some(template) = take_template(mut c, constructor, section) else { continue }
+        spend(mut c, 8 * template.steps.len())?
+        for step in mut template.steps { check_step(mut c, constructor, mut step) }
+        put_template(mut c, constructor, section, move template)
+    }
+}
+
+/// Section 0 is the main effect, and the named ones follow.
+priv fn take_template(mut c: Compiler, constructor: u32, section: u64) -> Option<Template> {
+    if section == 0 { return std.mem.replace(mut c.constructors[constructor].effect, .None) }
+    std.mem.replace(mut c.constructors[constructor].sections[section - 1], .None)
+}
+
+priv fn put_template(mut c: Compiler, constructor: u32, section: u64, move template: Template) {
+    if section == 0 {
+        c.constructors[constructor].effect = .Some(move template)
+    } else {
+        c.constructors[constructor].sections[section - 1] = .Some(move template)
+    }
+}
+
+/// Checks the sizes of all operations, and that all constructors of a table export the same size.
+priv fn check_table(mut c: Compiler, table: u32) fails { Stopped } {
+    let first: Option<u32> = .None
+    let has_empty = false
+    for constructor in c.tables[table].constructors.clone() {
+        check_constructor(mut c, constructor)?
+        let place = c.constructors[constructor].place
+        let export = if c.constructors[constructor].effect is .Some(template) { template.result } else { continue }
+        let .Some(result) = export else {
+            if first is .Some(_) && !has_empty {
+                error_at(mut c, place, "this constructor of \"${table_name(c, table)}\" exports nothing, but the ones before it do")
+            }
+            has_empty = true
+            continue
+        }
+        if has_empty && first is .None {
+            error_at(mut c, place, "this constructor of \"${table_name(c, table)}\" has an export, but the ones before it have none")
+        }
+        let size = if part_size(c, result.size) is .Some(bytes) { bytes.to_u32() } else { NONE }
+        if first is .Some(before) && before != size {
+            error_at(mut c, place, "this constructor of \"${table_name(c, table)}\" exports ${counted(size.to_u64(), "byte")}, but the ones before it export $before")
+        }
+        if first is .None { first = .Some(size) }
+    }
+    if first is .Some(size) && size != NONE {
+        c.tables[table].export_size = size
+        if size == 0 {
+            let place = c.symbols[c.tables[table].symbol].place
+            warn(mut c.report, place, "what the table \"${table_name(c, table)}\" exports has no size, so its use has to give one")
+        }
+    }
+}
+
+/// Works out where the parts of operands are, now that the sizes of the operands are known.
+priv fn settle_cuts(mut c: Compiler, constructor: u32) fails { Stopped } {
+    for section in 0..=c.constructors[constructor].sections.len() {
+        let .Some(template) = take_template(mut c, constructor, section) else { continue }
+        spend(mut c, 8 * template.steps.len())?
+        for step in mut template.steps {
+            let place = step.place
+            if step.output is .Some(output) { step.output = .Some(settle_cut(mut c, output, place)) }
+            for input in mut step.inputs { input = settle_cut(mut c, input, place) }
+        }
+        put_template(mut c, constructor, section, move template)
+    }
+}
+
+/// The engine needs the first byte of a part counted from both ends, in the upper and the lower 16 bits.
+priv fn settle_cut(mut c: Compiler, v: Varnode, place: Place) -> Varnode {
+    let .Handle { operand, field: .OffsetPlus, plus } = v.offset else { return v }
+    let whole = operand_size(c, operand) ?? 0
+    if whole == 0 {
+        error_at(mut c, place, "the size of \"${operand_name(c, operand)}\" is not known, so it has no parts")
+        return v
+    }
+    let .Real(bytes) = v.size else {
+        error_at(mut c, place, "a part of \"${operand_name(c, operand)}\" needs a fixed size")
+        return v
+    }
+    if plus > whole || bytes > whole - plus || whole > 0xFFFF {
+        error_at(mut c, place, "the part ends after byte ${plus + bytes}, but \"${operand_name(c, operand)}\" has only ${counted(whole, "byte")}")
+        return v
+    }
+    let start = if c.big_endian { whole - plus - bytes } else { plus }
+    Varnode { offset: .Handle { operand, field: .OffsetPlus, plus: plus << 16 | start }, ..v }
+}
+
+/// Temporaries of a table that the search for collisions looks at.
+priv const MOST_EXPORTED: u64 = 256
+
+/// Finds constructors with two operands that may export the same temporary. Building one of them then
+/// overwrites the value of the other. `order` has each table after the ones that it uses.
+priv fn find_collisions(mut c: Compiler, order: Vec<u32>) fails { Stopped } {
+    let found: u64 = 0
+    for table in order {
+        gather_exports(mut c, table)?
+        for constructor in c.tables[table].constructors.clone() {
+            let is_active = if c.constructors[constructor].effect is .Some(template) {
+                template.steps.any({ step => !(step.action is .Build(_)) })
+            } else {
+                false
+            }
+            if !is_active { continue }
+            let .Some(pair) = colliding_operands(mut c, constructor)? else { continue }
+            found += 1
+            if c.options.list_collisions {
+                warn(mut c.report, c.constructors[constructor].place, "\"${operand_name(c, pair.0)}\" and \"${operand_name(c, pair.1)}\" may use the same temporary for their values")
+            }
+        }
+    }
+    if found > 0 && !c.options.list_collisions {
+        warn(mut c.report, EVERYWHERE, "${counted(found, "constructor")} with operands that may use the same temporary for their values")
+    }
+}
+
+priv fn colliding_operands(mut c: Compiler, constructor: u32) -> Option<(u32, u32)> fails { Stopped } {
+    let owners: Map<u64, u32> = Map.new()
+    for operand in c.constructors[constructor].operands.clone() {
+        let table = table_of(c, operand)
+        if table == NONE { continue }
+        spend(mut c, 8 * c.tables[table].exported.len())?
+        for temporary in c.tables[table].exported {
+            if owners.lookup(temporary) is .Some(owner) && owner != operand { return .Some((owner, operand)) }
+            owners.insert(temporary, operand)
+        }
+    }
+    .None
+}
+
+/// Notes the temporaries that hold what a table exports, its own and those of the tables that it passes on.
+priv fn gather_exports(mut c: Compiler, table: u32) fails { Stopped } {
+    let unique = Part.Space(UNIQUE_SPACE)
+    let all: Vec<u64> = []
+    for constructor in c.tables[table].constructors {
+        let .Some(result) = exported_by(c, constructor) else { continue }
+        if result.space == Part.Space(CONSTANT_SPACE) { continue }
+        if !(result.pointer_space is .Real(_)) {
+            if result.temporary_space == unique && result.temporary_offset is .Real(offset) { all.push(offset) }
+        } else if result.space == unique {
+            if result.pointer_offset is .Real(offset) { all.push(offset) }
+        } else if result.space is .Handle { operand, .. } {
+            let inner = table_of(c, operand)
+            if inner != NONE { all.append_copy(c.tables[inner].exported) }
+        }
+    }
+    spend(mut c, 16 * all.len())?
+    all.sort()
+    all.dedup()
+    all.truncate(MOST_EXPORTED)
+    c.tables[table].exported = move all
+}
+
+priv fn exported_by(c: Compiler, constructor: u32) -> Option<Export> {
+    if c.constructors[constructor].effect is .Some(template) { template.result } else { .None }
+}

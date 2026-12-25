@@ -1,0 +1,431 @@
+namespace gutted.sleigh
+
+/// A pattern that a constructor cannot have.
+priv struct BadPattern { text: str }
+
+/// Bits that a run of bytes must have. Word 0 starts at byte `at` and holds eight bytes, highest first.
+/// Unless the mask is empty, byte `at` has a bit of the mask. Values are 0 where the mask is.
+@derive(Copy, Eq)
+priv struct Bits {
+    never: bool
+    at: u32
+    mask: [u64; 4]
+    value: [u64; 4]
+}
+
+priv const ANYTHING: Bits = Bits { never: false, at: 0, mask: [0, 0, 0, 0], value: [0, 0, 0, 0] }
+priv const NOTHING: Bits = Bits { never: true, at: 0, mask: [0, 0, 0, 0], value: [0, 0, 0, 0] }
+
+priv const TOO_WIDE: str = "the pattern looks at bytes that are too far apart"
+
+priv fn is_zero(words: [u64; 4]) -> bool { words[0] | words[1] | words[2] | words[3] == 0 }
+
+priv fn always(b: Bits) -> bool { !b.never && is_zero(b.mask) }
+
+/// The place after the last byte with a bit in the mask.
+priv fn end_of(b: Bits) -> u32 {
+    let word: u64 = 4
+    while word > 0 && b.mask[word - 1] == 0 { word -= 1 }
+    if word == 0 { return b.at }
+    b.at + 8 * word.to_u32() - (b.mask[word - 1].trailing_zeros() / 8).to_u32()
+}
+
+/// Moves the bytes `count` places to the end. Bytes that would fall off have to be 0.
+priv fn move_back(words: [u64; 4], count: u32) -> [u64; 4] {
+    let skip = (count / 8).to_u64()
+    let bits = (count % 8 * 8).to_u64()
+    let out: [u64; 4] = [0, 0, 0, 0]
+    for word in skip..PATTERN_WORDS {
+        out[word] = words[word - skip] >> bits
+        if bits > 0 && word > skip { out[word] = out[word] | words[word - skip - 1] << (64 - bits) }
+    }
+    out
+}
+
+/// Moves the bytes `count` places to the front.
+priv fn move_forward(words: [u64; 4], count: u32) -> [u64; 4] {
+    let skip = (count / 8).to_u64()
+    let bits = (count % 8 * 8).to_u64()
+    let out: [u64; 4] = [0, 0, 0, 0]
+    for word in 0..PATTERN_WORDS - std.num.min(skip, PATTERN_WORDS) {
+        out[word] = words[word + skip] << bits
+        if bits > 0 && word + skip + 1 < PATTERN_WORDS { out[word] = out[word] | words[word + skip + 1] >> (64 - bits) }
+    }
+    out
+}
+
+/// Drops empty bytes at the front.
+priv fn trimmed(b: Bits) -> Bits {
+    if b.never { return NOTHING }
+    if is_zero(b.mask) { return ANYTHING }
+    let empty: u32 = 0
+    for word in b.mask {
+        if word != 0 {
+            empty += (word.leading_zeros() / 8).to_u32()
+            break
+        }
+        empty += 8
+    }
+    if empty == 0 { return b }
+    Bits { never: false, at: b.at + empty, mask: move_forward(b.mask, empty), value: move_forward(b.value, empty) }
+}
+
+priv fn shifted(b: Bits, bytes: u32) -> Bits {
+    if b.never || is_zero(b.mask) { b } else { Bits { at: b.at + bytes, ..b } }
+}
+
+/// `b` with word 0 at the earlier byte `at`.
+priv fn starting_at(b: Bits, at: u32) -> Bits {
+    Bits { never: false, at, mask: move_back(b.mask, b.at - at), value: move_back(b.value, b.at - at) }
+}
+
+/// What both `a` and `b` ask for.
+priv fn both(a: Bits, b: Bits) -> Bits fails { BadPattern } {
+    if a.never || b.never { return NOTHING }
+    if is_zero(a.mask) { return b }
+    if is_zero(b.mask) { return a }
+    let at = std.num.min(a.at, b.at)
+    let end = std.num.max(end_of(a), end_of(b))
+    if end - at > 8 * PATTERN_WORDS || end > LAST_PATTERN_BYTE { fail BadPattern { text: TOO_WIDE.clone() } }
+    let x = starting_at(a, at)
+    let y = starting_at(b, at)
+    let out = Bits { never: false, at, mask: x.mask, value: x.value }
+    for word in 0..PATTERN_WORDS {
+        if (x.value[word] ^ y.value[word]) & x.mask[word] & y.mask[word] != 0 { return NOTHING }
+        out.mask[word] = x.mask[word] | y.mask[word]
+        out.value[word] = x.value[word] | y.value[word]
+    }
+    out
+}
+
+/// The bits that `a` and `b` agree on.
+priv fn shared(a: Bits, b: Bits) -> Bits {
+    if a.never && b.never { return NOTHING }
+    if a.never || b.never || is_zero(a.mask) || is_zero(b.mask) { return ANYTHING }
+    let at = std.num.max(a.at, b.at)
+    let x = Bits { at, mask: move_forward(a.mask, at - a.at), value: move_forward(a.value, at - a.at), ..a }
+    let y = Bits { at, mask: move_forward(b.mask, at - b.at), value: move_forward(b.value, at - b.at), ..b }
+    let out = Bits { never: false, at, mask: ANYTHING.mask, value: ANYTHING.value }
+    for word in 0..PATTERN_WORDS {
+        out.mask[word] = x.mask[word] & y.mask[word] & ~(x.value[word] ^ y.value[word])
+        out.value[word] = x.value[word] & out.mask[word]
+    }
+    trimmed(out)
+}
+
+/// Whether everything that matches `a` also matches `b`.
+priv fn is_within(a: Bits, b: Bits) -> bool {
+    if is_zero(b.mask) { return true }
+    if is_zero(a.mask) || a.at > b.at { return false }
+    let mask = move_forward(a.mask, b.at - a.at)
+    let value = move_forward(a.value, b.at - a.at)
+    for word in 0..PATTERN_WORDS {
+        if mask[word] & b.mask[word] != b.mask[word] || value[word] & b.mask[word] != b.value[word] { return false }
+    }
+    true
+}
+
+/// Up to 32 bits of `words` from bit `start`, where bit 0 is the highest one at byte `at`.
+@inline
+priv fn bits_at(words: [u64; 4], at: u32, start: u32, count: u32) -> u32 {
+    let first = 8 * at
+    if start + count <= first { return 0 }
+    let wanted = count
+    let from: u32 = 0
+    if start < first {
+        wanted = start + count - first
+    } else {
+        from = start - first
+    }
+    let word = (from / 64).to_u64()
+    if word >= PATTERN_WORDS { return 0 }
+    let skip = from % 64
+    let found = words[word] << skip
+    if skip + wanted > 64 && word + 1 < PATTERN_WORDS { found = found | words[word + 1] >> (64 - skip) }
+    (found >> (64 - wanted)).to_u32()
+}
+
+/// `value` in the bits `first..=last`, where bit 0 is the highest one of byte 0.
+priv fn bits_of(first: u32, last: u32, value: u64) -> Bits fails { BadPattern } {
+    let out = Bits { at: first / 8, ..ANYTHING }
+    if last > 8 * LAST_PATTERN_BYTE { fail BadPattern { text: TOO_WIDE.clone() } }
+    for bit in first..=last {
+        let place = bit - 8 * out.at
+        let one = 0x8000_0000_0000_0000u64 >> (place % 64)
+        out.mask[place / 64] = out.mask[place / 64] | one
+        if last - bit < 64 && value >> (last - bit) & 1 == 1 { out.value[place / 64] = out.value[place / 64] | one }
+    }
+    out
+}
+
+/// `value` in the bits `low..=high` of a little-endian token, where bit 0 is the lowest one of byte 0.
+priv fn little_bits_of(low: u32, high: u32, value: u64) -> Bits fails { BadPattern } {
+    let out = Bits { at: low / 8, ..ANYTHING }
+    if high > 8 * LAST_PATTERN_BYTE { fail BadPattern { text: TOO_WIDE.clone() } }
+    for bit in low..=high {
+        let place = 8 * (bit / 8 - out.at) + 7 - bit % 8
+        let one = 0x8000_0000_0000_0000u64 >> (place % 64)
+        out.mask[place / 64] = out.mask[place / 64] | one
+        if bit - low < 64 && value >> (bit - low) & 1 == 1 { out.value[place / 64] = out.value[place / 64] | one }
+    }
+    out
+}
+
+/// What a match looks at. Compiled definitions keep the three apart.
+@derive(Copy, Eq)
+priv enum Sight { Bytes, Context, Both }
+
+/// One way to match a constructor.
+@derive(Copy, Eq)
+priv struct Match { sight: Sight, bytes: Bits, context: Bits }
+
+priv fn match_bytes(bytes: Bits) -> Match { Match { sight: .Bytes, bytes, context: ANYTHING } }
+
+priv fn match_context(context: Bits) -> Match { Match { sight: .Context, bytes: ANYTHING, context } }
+
+priv fn matches_nothing(m: Match) -> bool { m.bytes.never || m.context.never }
+
+priv fn matches_all(m: Match) -> bool { always(m.bytes) && always(m.context) }
+
+priv fn simplified(m: Match) -> Match {
+    if !(m.sight is .Both) { return m }
+    if always(m.context) { return match_bytes(m.bytes) }
+    if always(m.bytes) { return match_context(m.context) }
+    if matches_nothing(m) { match_bytes(NOTHING) } else { m }
+}
+
+/// `b` starts `shift` bytes after `a`, or before it when `shift` is negative.
+priv fn match_both(a: Match, b: Match, shift: i64) -> Match fails { BadPattern } {
+    let first = if shift < 0 { shifted(a.bytes, (-shift).to_u32()) } else { a.bytes }
+    let second = if shift > 0 { shifted(b.bytes, shift.to_u32()) } else { b.bytes }
+    Match {
+        sight: if a.sight == b.sight { a.sight } else { .Both }
+        bytes: both(first, second)?
+        context: both(a.context, b.context)?
+    }
+}
+
+priv fn match_shared(a: Match, b: Match) -> Match {
+    let on_bytes = a.sight is .Bytes || b.sight is .Bytes
+    let on_context = a.sight is .Context || b.sight is .Context
+    if on_bytes && on_context { return match_bytes(ANYTHING) }
+    if on_bytes { return match_bytes(shared(a.bytes, b.bytes)) }
+    if on_context { return match_context(shared(a.context, b.context)) }
+    Match { sight: .Both, bytes: shared(a.bytes, b.bytes), context: shared(a.context, b.context) }
+}
+
+/// Whether everything that matches `a` also matches `b`.
+priv fn is_special_case(a: Match, b: Match) -> bool { is_within(a.bytes, b.bytes) && is_within(a.context, b.context) }
+
+priv fn is_same_match(a: Match, b: Match) -> bool { a.bytes == b.bytes && a.context == b.context }
+
+/// Whether `m` matches exactly what both `a` and `b` match.
+priv fn is_overlap(m: Match, a: Match, b: Match) -> bool {
+    let bytes = both(a.bytes, b.bytes) ?? NOTHING
+    let context = both(a.context, b.context) ?? NOTHING
+    let sees_bytes = !(a.sight is .Context && b.sight is .Context)
+    let sees_context = !(a.sight is .Bytes && b.sight is .Bytes)
+    if sees_bytes == (m.sight is .Context) || sees_context == (m.sight is .Bytes) { return false }
+    m.bytes == bytes && m.context == context
+}
+
+/// The pattern in the style of the manuals: `0`, `1`, and `.` for bits that do not matter.
+priv fn describe_match(m: Match) -> str {
+    let out = describe_bits(m.bytes)
+    if !(m.sight is .Bytes) { out.push(" with context ${describe_bits(m.context)}") }
+    out
+}
+
+priv fn describe_bits(b: Bits) -> str {
+    if b.never { return "nothing" }
+    let end = end_of(b)
+    if end == 0 { return "anything" }
+    let out = ""
+    for bit in 0..8 * std.num.min(end, 32) {
+        if bit > 0 && bit % 8 == 0 { out.push(" ") }
+        let matters = bits_at(b.mask, b.at, bit, 1) == 1
+        out.push(if !matters { "." } else if bits_at(b.value, b.at, bit, 1) == 1 { "1" } else { "0" })
+    }
+    out
+}
+
+/// What an instruction, or a part of one, looks like.
+priv struct Pattern {
+    /// It matches when one of these does. There is always at least one.
+    matches: Vec<Match>
+    /// The tokens that it covers.
+    tokens: Vec<u32>
+    /// Whether more tokens may come before or after.
+    open_before: bool
+    open_after: bool
+}
+
+priv fn pattern_of(only: Match) -> Pattern {
+    Pattern { matches: [only], tokens: [], open_before: false, open_after: false }
+}
+
+priv fn is_open(p: Pattern) -> bool { p.open_before || p.open_after }
+
+priv fn simplify(mut matches: Vec<Match>) {
+    if matches.len() == 1 {
+        matches[0] = simplified(matches[0])
+        return
+    }
+    for m in matches {
+        if matches_all(m) {
+            matches = [match_bytes(ANYTHING)]
+            return
+        }
+    }
+    matches.retain { m => !matches_nothing(m) }
+    for m in mut matches { m = simplified(m) }
+    if matches.is_empty() { matches.push(match_bytes(NOTHING)) }
+}
+
+/// How two patterns for the same bytes fit together.
+priv struct Fit {
+    tokens: Vec<u32>
+    open_before: bool
+    open_after: bool
+    /// How many bytes after the first pattern the second one starts.
+    shift: i64
+}
+
+priv fn bytes_of(sizes: [u32], tokens: [u32]) -> u32 {
+    let total: u32 = 0
+    for token in tokens { total += sizes[token] }
+    total
+}
+
+/// `sizes` are the bytes of each token.
+priv fn fit(sizes: [u32], a: Pattern, b: Pattern) -> Fit fails { BadPattern } {
+    if a.tokens.is_empty() && !is_open(a) {
+        return Fit { tokens: b.tokens.clone(), open_before: b.open_before, open_after: b.open_after, shift: 0 }
+    }
+    if b.tokens.is_empty() && !is_open(b) {
+        return Fit { tokens: a.tokens.clone(), open_before: a.open_before, open_after: a.open_after, shift: 0 }
+    }
+    let from_end = a.open_before || b.open_before
+    if from_end && (a.open_after || b.open_after) {
+        fail BadPattern { text: "one part of the pattern has \"...\" before it, and the other has it after" }
+    }
+    let first = a.tokens.len()
+    let second = b.tokens.len()
+    let fits = if is_open(a) == is_open(b) { is_open(a) || first == second } else if is_open(a) { first < second } else { second < first }
+    if !fits {
+        let hint = if first == second { "\"...\" is not needed where both parts have the same tokens" } else { "perhaps \"...\" or \";\" is missing" }
+        fail BadPattern { text: "a part of the pattern has ${counted(first, "token")}, and another part for the same bytes has $second, $hint" }
+    }
+    let common = std.num.min(first, second)
+    for at in 0..common {
+        let same = if from_end { a.tokens[first - 1 - at] == b.tokens[second - 1 - at] } else { a.tokens[at] == b.tokens[at] }
+        if !same { fail BadPattern { text: "two parts of the pattern for the same bytes use different tokens, perhaps \";\" is missing" } }
+    }
+    let extra = if !from_end {
+        0
+    } else {
+        bytes_of(sizes, a.tokens).to_i64() - bytes_of(sizes, b.tokens).to_i64()
+    }
+    Fit {
+        tokens: if first > second { a.tokens.clone() } else { b.tokens.clone() }
+        open_before: a.open_before && b.open_before
+        open_after: a.open_after && b.open_after
+        shift: extra
+    }
+}
+
+priv fn combine(a: Vec<Match>, b: Vec<Match>, shift: i64) -> Vec<Match> fails { BadPattern } {
+    let out: Vec<Match> = []
+    for x in a {
+        for y in b {
+            let found = match_both(x, y, shift)?
+            // Alternatives that contradict each other never match, so only the others count.
+            if a.len() * b.len() > 1 && matches_nothing(found) { continue }
+            out.push(found)
+        }
+        if out.len() > MOST_ALTERNATIVES { fail BadPattern { text: "the pattern has too many alternatives" } }
+    }
+    if out.is_empty() { out.push(match_bytes(NOTHING)) }
+    out
+}
+
+/// What matches both patterns, which start or end at the same byte.
+priv fn pattern_and(sizes: [u32], a: Pattern, b: Pattern) -> Pattern fails { BadPattern } {
+    let Fit { tokens, open_before, open_after, shift } = move fit(sizes, a, b)?
+    let matches = combine(a.matches, b.matches, shift)?
+    simplify(mut matches)
+    Pattern { matches: move matches, tokens: move tokens, open_before, open_after }
+}
+
+/// What matches one of the patterns, which start or end at the same byte.
+priv fn pattern_or(sizes: [u32], a: Pattern, b: Pattern) -> Pattern fails { BadPattern } {
+    let Fit { tokens, open_before, open_after, shift } = move fit(sizes, a, b)?
+    if a.matches.len() + b.matches.len() > MOST_ALTERNATIVES { fail BadPattern { text: "the pattern has too many alternatives" } }
+    let first = [Match { bytes: shifted(m.bytes, std.num.max(-shift, 0).to_u32()), ..m } for m in a.matches]
+    let second = [Match { bytes: shifted(m.bytes, std.num.max(shift, 0).to_u32()), ..m } for m in b.matches]
+    // The order decides between constructors that no rule tells apart, so it is the same as in Ghidra.
+    let is_swapped = a.matches.len() == 1 && (b.matches.len() > 1 || match a.matches[0].sight {
+        .Bytes => b.matches[0].sight is .Both,
+        .Context => !(b.matches[0].sight is .Context),
+        .Both => false,
+    })
+    let matches = if is_swapped { second.append_copy(first); move second } else { first.append_copy(second); move first }
+    simplify(mut matches)
+    Pattern { matches: move matches, tokens: move tokens, open_before, open_after }
+}
+
+/// `a` with `b` behind it.
+priv fn pattern_then(sizes: [u32], a: Pattern, b: Pattern) -> Pattern fails { BadPattern } {
+    for m in b.matches {
+        if a.open_after && !always(m.bytes) { fail BadPattern { text: "\"...\" can only be at the start or the end of a pattern" } }
+    }
+    for m in a.matches {
+        if b.open_before && !always(m.bytes) { fail BadPattern { text: "\"...\" can only be at the start or the end of a pattern" } }
+    }
+    let is_split = a.open_after || b.open_before
+    let out = Pattern { matches: [], tokens: a.tokens.clone(), open_before: a.open_before || b.open_before, open_after: a.open_after }
+    if !is_split {
+        out.tokens.append_copy(b.tokens)
+        out.open_after = b.open_after
+    }
+    if out.open_before && out.open_after { fail BadPattern { text: "a pattern cannot have \"...\" on both sides" } }
+    let shift = if is_split { 0 } else { bytes_of(sizes, a.tokens).to_i64() }
+    out.matches = combine(a.matches, b.matches, shift)?
+    simplify(mut out.matches)
+    out
+}
+
+/// What any match of `a` and any match of `b` have in common.
+priv fn pattern_shared(a: Pattern, b: Pattern) -> Pattern fails { BadPattern } {
+    let from_end = a.open_before || b.open_before
+    let after = a.open_after || b.open_after
+    if from_end && after {
+        fail BadPattern { text: "some constructors of the table have \"...\" at the start of the pattern, and others at the end" }
+    }
+    let first = a.tokens.len()
+    let second = b.tokens.len()
+    let common: u64 = 0
+    while common < std.num.min(first, second) {
+        let same = if from_end {
+            a.tokens[first - 1 - common] == b.tokens[second - 1 - common]
+        } else {
+            a.tokens[common] == b.tokens[common]
+        }
+        if !same { break }
+        common += 1
+    }
+    let differs = common < std.num.max(first, second)
+    let last = match_shared(a.matches[0], b.matches[0])
+    if a.matches.len() > 1 {
+        for m in b.matches { last = match_shared(m, last) }
+        for m in a.matches { last = match_shared(m, last) }
+    } else {
+        for m in b.matches { last = match_shared(m, last) }
+    }
+    Pattern {
+        matches: [simplified(last)]
+        tokens: if from_end { a.tokens.slice(first - common, first) } else { a.tokens.slice(0, common) }
+        open_before: from_end
+        open_after: after || (!from_end && differs)
+    }
+}

@@ -1,0 +1,249 @@
+namespace gutted.sleigh
+
+// The preprocessor turns a definition and the files that it includes into one text. Each line of a file
+// becomes one line, which is empty when it holds a directive or belongs to a branch that does not count.
+
+priv struct Source {
+    text: str
+    /// Where each line of `text` comes from.
+    lines: Vec<Place>
+}
+
+/// An `@if` with its other branches.
+@derive(Copy)
+priv struct Branch {
+    place: Place
+    /// Whether the lines of the current branch count.
+    counts: bool
+    /// Whether some branch counted before.
+    decided: bool
+    in_else: bool
+}
+
+priv struct Preprocessor {
+    source: Source
+    macros: Map<str, str>
+    includes: u32
+}
+
+/// Stops a compilation. The report says why.
+@derive(Copy)
+priv struct Stopped {}
+
+/// Reads a definition with everything that it includes. `read` returns the contents of a file, or `None`
+/// when there is no such file. Paths in `@include` are relative to the file that has them.
+priv fn preprocess<E>(
+    path: str, macros: Vec<(str, str)>, mut report: Report, read: str -> Option<Vec<u8>> fails E,
+) -> Source fails { Stopped, E } {
+    let p = Preprocessor { source: Source { text: "", lines: [] }, macros: Map.new(), includes: 0 }
+    for macro in macros { p.macros.insert(macro.0.clone(), macro.1.clone()) }
+    read_file<E>(mut p, path, EVERYWHERE, 0, mut report, read)?
+    if report.errors > 0 { fail Stopped {} }
+    let Preprocessor { source, .. } = move p
+    source
+}
+
+priv fn read_file<E>(
+    mut p: Preprocessor, path: str, from: Place, depth: u32, mut report: Report, read: str -> Option<Vec<u8>> fails E,
+) fails { Stopped, E } {
+    let file = report.files.len().to_u32()
+    let contents = read(path)?
+    if contents is .None {
+        if file == 0 { report.files.push(path.clone()) }
+        complain(mut report, from, "cannot read \"$path\"")
+        fail Stopped {}
+    }
+    report.files.push(path.clone())
+    let text = to_text(contents ?? [])
+    let branches: Vec<Branch> = []
+    let line: u32 = 0
+    let start: u64 = 0
+    while start < text.len() {
+        let end = text.find_from("\n", start) ?? text.len()
+        let last = if end > start && text.byte(end - 1) == '\r' { end - 1 } else { end }
+        line += 1
+        let place = Place { file, line }
+        let content: view str = text[start..last]
+        start = end + 1
+        if content.starts_with("@") {
+            add_line(mut p, place, "", mut report)?
+            let directive = directive_of(content)
+            if directive.name == "include" {
+                if !all_count(branches) { continue }
+                let .Some(name) = quoted(directive.rest) else {
+                    complain(mut report, place, "@include needs the name of a file in double quotes")
+                    continue
+                }
+                p.includes += 1
+                if depth == DEEPEST_INCLUDE || p.includes > MOST_INCLUDES {
+                    complain(mut report, place, "too many files are included, perhaps because a file includes itself")
+                    fail Stopped {}
+                }
+                let target = expand(p, place, name, mut report).replace(SEAM, "")
+                read_file<E>(mut p, resolve(path, target), place, depth + 1, mut report, read)?
+            } else {
+                follow_directive(mut p, directive, place, mut branches, mut report)
+            }
+        } else if !all_count(branches) || content.trim().starts_with("#") {
+            add_line(mut p, place, "", mut report)?
+        } else if content.contains("$$(") {
+            let expanded = expand(p, place, content, mut report)
+            add_line(mut p, place, expanded, mut report)?
+        } else {
+            add_line(mut p, place, content, mut report)?
+        }
+    }
+    for branch in branches { warn(mut report, branch.place, "no @endif follows before the end of the file") }
+}
+
+priv fn add_line(mut p: Preprocessor, place: Place, content: str, mut report: Report) fails { Stopped } {
+    if p.source.text.len() + content.len() >= MOST_TEXT {
+        complain(mut report, place, "the definition is longer than $MOST_TEXT bytes")
+        fail Stopped {}
+    }
+    p.source.text.push(content)
+    p.source.text.push("\n")
+    p.source.lines.push(place)
+}
+
+/// UTF-8 text. Files that are not valid UTF-8 are taken for Latin-1.
+priv fn to_text(bytes: [u8]) -> str {
+    std.bytes.to_str(bytes) catch {
+        std.Malformed => {
+            let out = std.bytes.Bytes.with_capacity(bytes.len() + bytes.len() / 8)
+            for byte in bytes {
+                if byte < 0x80 {
+                    out.push_byte(byte)
+                } else {
+                    out.push_byte(0xC0 | byte >> 6)
+                    out.push_byte(0x80 | byte & 0x3F)
+                }
+            }
+            out.to_str() ?? ""
+        },
+    }
+}
+
+/// `target` as seen from the folder of `path`.
+priv fn resolve(path: str, target: str) -> str {
+    let is_absolute = target.starts_with("/") || target.starts_with("\\") || target.contains(":")
+    let folder = path.len() - file_name(path).len()
+    if is_absolute || folder == 0 { target.clone() } else { "${path[0..folder]}$target" }
+}
+
+priv fn all_count(branches: Vec<Branch>) -> bool {
+    for branch in branches { if !branch.counts { return false } }
+    true
+}
+
+priv struct Directive { name: str, rest: str }
+
+/// Splits `@name rest # comment`.
+priv fn directive_of(line: str) -> Directive {
+    let end = line.find("#") ?? line.len()
+    let from = std.num.min(1, end)
+    let to = from
+    while to < end && is_name_byte(line.byte(to)) { to += 1 }
+    Directive { name: line[from..to].clone(), rest: line[to..end].trim().clone() }
+}
+
+priv fn is_name_byte(c: u8) -> bool {
+    c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_'
+}
+
+priv fn is_name(text: str) -> bool {
+    for at in 0..text.len() { if !is_name_byte(text.byte(at)) { return false } }
+    !text.is_empty()
+}
+
+/// The text between double quotes that enclose all of `text`.
+priv fn quoted(text: str) -> Option<str> {
+    if text.len() < 2 || !text.starts_with("\"") || !text.ends_with("\"") { return .None }
+    .Some(text[1..text.len() - 1].clone())
+}
+
+/// Comes before the value of a macro, so that it never continues a word before it, as in `export$(SIZE)`.
+priv const SEAM: str = "\x08"
+
+/// Replaces each `$(NAME)` by the value of the macro.
+priv fn expand(p: Preprocessor, place: Place, text: str, mut report: Report) -> str {
+    let out = ""
+    let at: u64 = 0
+    while out.len() <= MOST_TEXT {
+        let start = text.find_from("$$(", at) catch { NotFound => break }
+        let end = start + 2
+        while end < text.len() && is_name_byte(text.byte(end)) { end += 1 }
+        out.push(text[at..start])
+        at = end
+        if end == start + 2 || end == text.len() || text.byte(end) != ')' {
+            out.push(text[start..end])
+            continue
+        }
+        at = end + 1
+        let name: view str = text[start + 2..end]
+        if p.macros.get_view_str(name) is .Some(value) {
+            out.push(SEAM)
+            out.push(value)
+        } else {
+            complain(mut report, place, "the macro \"$name\" is not defined")
+        }
+    }
+    out.push(text[at..])
+    out
+}
+
+priv fn follow_directive(mut p: Preprocessor, directive: Directive, place: Place, mut branches: Vec<Branch>, mut report: Report) {
+    let rest: view str = directive.rest
+    let counts = all_count(branches)
+    match directive.name {
+        "define" => {
+            let end: u64 = 0
+            while end < rest.len() && is_name_byte(rest.byte(end)) { end += 1 }
+            let value = rest[end..].trim()
+            let is_separate = end > 0 && (end == rest.len() || rest.byte(end) is ' ' | '\t')
+            let plain = quoted(value) ?? value.clone()
+            if !is_separate || (quoted(value) is .None && (value.contains(" ") || value.contains("\t"))) {
+                complain(mut report, place, "expected @define NAME, @define NAME value or @define NAME \"value\"")
+            } else if counts {
+                p.macros.insert(rest[0..end].clone(), move plain)
+            }
+        },
+        "undef" => {
+            if !is_name(rest) {
+                complain(mut report, place, "@undef needs the name of a macro")
+            } else if counts {
+                let _ = p.macros.remove(rest)
+            }
+        },
+        "ifdef" | "ifndef" => {
+            if !is_name(rest) { complain(mut report, place, "@${directive.name} needs the name of a macro") }
+            let holds = (p.macros.get_view_str(rest) is .Some(_)) == (directive.name == "ifdef")
+            branches.push(Branch { place, counts: holds, decided: holds, in_else: false })
+        },
+        "if" => {
+            let holds = condition_holds(p, place, rest, mut report)
+            branches.push(Branch { place, counts: holds, decided: holds, in_else: false })
+        },
+        "elif" | "else" => {
+            let last = branches.len()
+            if last == 0 {
+                complain(mut report, place, "@${directive.name} has no @if before it")
+                return
+            }
+            let branch = branches[last - 1]
+            if branch.in_else { complain(mut report, place, "@${directive.name} follows the @else of the same @if") }
+            let holds = !branch.decided && (directive.name == "else" || condition_holds(p, place, rest, mut report))
+            branches[last - 1] = Branch {
+                place: branch.place, counts: holds, decided: branch.decided || holds, in_else: directive.name == "else"
+            }
+        },
+        "endif" => {
+            if branches.is_empty() { complain(mut report, place, "@endif has no @if before it") }
+            if !branches.is_empty() { branches.truncate(branches.len() - 1) }
+        },
+        _ => complain(mut report, place, "\"@${directive.name}\" is not a directive"),
+    }
+    if directive.name is "else" | "endif" && !rest.is_empty() {
+        complain(mut report, place, "nothing may follow @${directive.name}")
+    }
+}

@@ -1,0 +1,223 @@
+namespace gutted.sleigh
+
+// Expressions make many temporaries that are written once and read once. When one of the two operations
+// only copies, it can go away.
+
+/// What happens to some bytes of the temporaries in all sections of a constructor.
+@derive(Copy)
+priv struct Usage {
+    offset: u64
+    size: u64
+    writes: u32
+    reads: u32
+    /// The last write and the last read: the section, the step and the slot.
+    writer: (u64, u64)
+    reader: (u64, u64, u64)
+}
+
+priv fn unused(offset: u64, size: u64) -> Usage { Usage { offset, size, writes: 0, reads: 0, writer: (0, 0), reader: (0, 0, 0) } }
+
+/// Puts a value before the one with the number `at`, or at the end.
+priv fn insert_at<T: Copy>(mut list: Vec<T>, at: u64, move value: T) {
+    list.push(move value)
+    let to = list.len() - 1
+    while to > at {
+        let moved = list[to].clone()
+        list[to] = list[to - 1].clone()
+        list[to - 1] = moved
+        to -= 1
+    }
+}
+
+/// Finds the bytes that no other record has yet, and returns the range of all records that overlap.
+priv fn records_for(mut usages: Vec<Usage>, offset: u64, size: u64) -> (u64, u64) {
+    let end = offset + std.num.max(size, 1)
+    let first = usages.view_of().partition_point { u => u.offset + u.size <= offset }
+    let at = first
+    let cursor = offset
+    while cursor < end {
+        let next = if at < usages.len() { usages[at].offset } else { std.u64.MAX }
+        if next > cursor {
+            let until = std.num.min(next, end)
+            insert_at(mut usages, at, unused(cursor, until - cursor))
+            cursor = until
+        } else {
+            cursor = usages[at].offset + usages[at].size
+        }
+        at += 1
+    }
+    (first, at)
+}
+
+priv fn note_read(mut usages: Vec<Usage>, offset: u64, size: u64, reader: (u64, u64, u64)) {
+    let (first, end) = records_for(mut usages, offset, size)
+    for at in first..end {
+        usages[at].reads += 1
+        usages[at].reader = reader
+    }
+}
+
+/// A write joins all records that it overlaps.
+priv fn note_write(mut usages: Vec<Usage>, offset: u64, size: u64, writer: (u64, u64)) {
+    let (first, end) = records_for(mut usages, offset, size)
+    let from = usages[first].offset
+    let whole = Usage { writer, ..unused(from, usages[end - 1].offset + usages[end - 1].size - from) }
+    for at in first..end {
+        whole.writes += usages[at].writes
+        if usages[at].reads > 0 { whole.reader = usages[at].reader }
+        whole.reads += usages[at].reads
+    }
+    whole.writes += 1
+    usages[first] = whole
+    for _ in first + 1..end { let _ = try usages.remove(first + 1) }
+}
+
+/// What an exported temporary counts as, because the constructors above may use it at any time.
+priv const EXPORTED: u32 = 2
+
+priv fn note_export(mut usages: Vec<Usage>, offset: Part, size: Part) {
+    let .Real(place) = offset else { return }
+    let bytes = if size is .Real(bytes) { bytes } else { 0 }
+    let (first, end) = records_for(mut usages, place, bytes)
+    for at in first..end {
+        usages[at].reads = EXPORTED
+        usages[at].writes = EXPORTED
+    }
+}
+
+priv fn gather_usages(templates: Vec<Option<Template>>) -> Vec<Usage> {
+    let usages: Vec<Usage> = []
+    for section in 0..templates.len() {
+        let .Some(template) = templates[section] else { continue }
+        for step in 0..template.steps.len() {
+            let inputs: view Vec<Varnode> = template.steps[step].inputs
+            for slot in 0..inputs.len() {
+                if is_temporary(inputs[slot]) && inputs[slot].offset is .Real(offset) {
+                    note_read(mut usages, offset, if inputs[slot].size is .Real(size) { size } else { 0 }, (section, step, slot))
+                }
+            }
+            if template.steps[step].output is .Some(output) && is_temporary(output) && output.offset is .Real(offset) {
+                note_write(mut usages, offset, if output.size is .Real(size) { size } else { 0 }, (section, step))
+            }
+        }
+        let .Some(result) = template.result else { continue }
+        let unique = Part.Space(UNIQUE_SPACE)
+        if result.pointer_space == unique { note_export(mut usages, result.pointer_offset, result.pointer_size) }
+        if result.space == unique && result.pointer_space is .Real(_) { note_export(mut usages, result.pointer_offset, result.size) }
+    }
+    usages
+}
+
+/// Whether two varnodes may share bytes once the instruction is known.
+priv fn may_overlap(a: Varnode, b: Varnode) -> bool {
+    if is_constant(a) || is_constant(b) || is_temporary(a) != is_temporary(b) { return false }
+    let .Space(space) = a.space else { return true }
+    let .Space(other) = b.space else { return true }
+    if space != other { return false }
+    let .Real(a_offset) = a.offset else { return true }
+    let .Real(b_offset) = b.offset else { return true }
+    let .Real(a_size) = a.size else { return true }
+    let .Real(b_size) = b.size else { return true }
+    // Without a size, a varnode ends before it starts, so it only overlaps what surrounds that place.
+    a_offset.wrapping_add(a_size) > b_offset && b_offset.wrapping_add(b_size) > a_offset
+}
+
+/// Whether moving a read or write of `v` across `step` could change the result.
+priv fn interferes(v: Varnode, step: Step, with_reads: bool) -> bool {
+    let .Operation(opcode) = step.action else { return true }
+    if opcode is .Load | .Store | .Branch | .BranchIf | .BranchIndirect | .Call | .CallIndirect | .CallOther | .Return { return true }
+    if with_reads && step.inputs.any({ input => may_overlap(v, input) }) { return true }
+    if step.output is .Some(output) { may_overlap(v, output) } else { false }
+}
+
+priv fn is_same_place(a: Varnode, b: Varnode) -> bool { a.space == b.space && a.offset == b.offset && a.size == b.size }
+
+/// Removes the first copy that is not needed. It returns false when there is none.
+priv fn remove_copy(mut c: Compiler, constructor: u32, mut templates: Vec<Option<Template>>, usages: Vec<Usage>) -> bool fails { Stopped } {
+    for usage in usages {
+        if usage.writes != 1 || usage.reads != 1 || usage.writer.0 != usage.reader.0 { continue }
+        let .Some(template) = templates[usage.writer.0] else { continue }
+        let writer = usage.writer.1
+        let reader = usage.reader.1
+        if writer >= reader {
+            error_at(mut c, template.steps[reader].place, "this reads a temporary before anything is written to it")
+            fail Stopped {}
+        }
+        let .Some(written) = template.steps[writer].output else { continue }
+        if !is_same_place(written, template.steps[reader].inputs[usage.reader.2]) { continue }
+        spend(mut c, 4 * (reader - writer))?
+        if template.steps[reader].action == Action.Operation(.Copy) && template.steps[reader].output is .Some(target) {
+            if !(for at in writer + 1..reader { if interferes(target, template.steps[at], true) { break true } } else { false }) {
+                replace_steps(mut templates, usage.writer.0, writer, reader) { steps => steps[writer].output = .Some(target) }
+                return true
+            }
+        }
+        if template.steps[writer].action == Action.Operation(.Copy) {
+            let origin = template.steps[writer].inputs[0]
+            if !(for at in writer + 1..reader { if interferes(origin, template.steps[at], false) { break true } } else { false }) {
+                replace_steps(mut templates, usage.writer.0, reader, writer) { steps => steps[reader].inputs[usage.reader.2] = origin }
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Changes a step that stays, and removes the one that is not needed any more.
+priv fn replace_steps(mut templates: Vec<Option<Template>>, section: u64, _kept: u64, removed: u64, change: (mut Vec<Step>) -> ()) {
+    if std.mem.replace(mut templates[section], .None) is .Some(template) {
+        let own = template.clone()
+        change(mut own.steps)
+        let _ = try own.steps.remove(removed)
+        templates[section] = .Some(move own)
+    }
+}
+
+/// Removes needless copies from a constructor, and reports temporaries that are only read or only written.
+priv fn tidy_constructor(mut c: Compiler, constructor: u32) fails { Stopped } {
+    let templates: Vec<Option<Template>> = []
+    let sections = c.constructors[constructor].sections.len()
+    let steps: u64 = 1
+    for section in 0..=sections {
+        let template = take_template(mut c, constructor, section)
+        if template is .Some(found) { steps += found.steps.len() }
+        templates.push(move template)
+    }
+    loop {
+        spend(mut c, 32 * steps)?
+        let usages = gather_usages(templates)
+        if remove_copy(mut c, constructor, mut templates, usages)? { continue }
+        for usage in usages {
+            if usage.reads == 0 {
+                c.dead_temporaries += 1
+                if c.options.list_dead_temporaries {
+                    let place = if templates[usage.writer.0] is .Some(template) { template.steps[usage.writer.1].place } else { EVERYWHERE }
+                    warn(mut c.report, place, "nothing reads this temporary")
+                }
+            } else if usage.writes == 0 {
+                let place = if templates[usage.reader.0] is .Some(template) { template.steps[usage.reader.1].place } else { EVERYWHERE }
+                error_at(mut c, place, "this reads a temporary that nothing writes to")
+            }
+        }
+        break
+    }
+    let section: u64 = 0
+    for template in move templates {
+        if move template is .Some(found) {
+            if found.steps.any({ step => is_oversized(step) }) {
+                error_at(mut c, c.constructors[constructor].place, "a temporary can have at most $TEMPORARY_BYTES bytes")
+            }
+            put_template(mut c, constructor, section, move found)
+        }
+        section += 1
+    }
+}
+
+priv fn is_oversized(step: Step) -> bool {
+    if step.output is .Some(output) && is_oversized_varnode(output) { return true }
+    step.inputs.any({ input => is_oversized_varnode(input) })
+}
+
+priv fn is_oversized_varnode(v: Varnode) -> bool {
+    if is_temporary(v) && v.size is .Real(size) { size > TEMPORARY_BYTES } else { false }
+}
