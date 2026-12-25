@@ -1,0 +1,138 @@
+namespace gutted.tools.types
+
+@derive(cli.Command)
+@cli.Command(name: "types")
+priv enum Args {
+    /// Validate every prototype and time a thousand lookups
+    Check
+    /// Index a normalized header with one declaration per line
+    Make {
+        @cli.Command(positional: true)
+        library: str
+        @cli.Command(positional: true)
+        header: str
+    }
+    /// Count matched imports in the files named by a list, one path per line
+    Coverage {
+        @cli.Command(positional: true)
+        list: str
+    }
+}
+
+priv fn system(target: gutted.types.Target) -> gutted.types.Catalog needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, gutted.types.Invalid } {
+    let catalog = gutted.types.Catalog.new(target)
+    let os = if target.rules is .Microsoft { "windows" } else { "posix" }
+    for file in ["c", os] { catalog.add(std.sys.Fs.read_text("library/types/$file.tsv")?)? }
+    catalog
+}
+
+priv fn check() needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, gutted.types.Invalid } {
+    for rules in [gutted.types.Rules.SystemV, .Microsoft] {
+        let module = if rules is .Microsoft { "kernel32.dll" } else { "libc.so.6" }
+        let name = if rules is .Microsoft { "CreateFileW" } else { "snprintf" }
+        for width in [4u8, 8] {
+            let catalog = system(gutted.types.Target.new(width, rules, false))?
+            catalog.check()?
+            let start = std.perf.now_ns()
+            for _ in 0..1000 {
+                if catalog.lookup(module, name)?.is_none() { fail gutted.types.Invalid { message: "Missing $module!$name" } }
+            }
+            let us = (std.perf.now_ns() - start) / 1000
+            std.sys.Stdio.write_out("${width.to_u64() * 8} bits, ${catalog.len()} prototypes, 1000 lookups of $module!$name in $us us\n")?
+        }
+    }
+}
+
+priv fn make(library: str, header: str) -> str fails { gutted.types.Invalid } {
+    let target = gutted.types.Target {}
+    let declarations: Vec<gutted.model.Declaration> = []
+    let rows: Vec<str> = []
+    let table = "${gutted.types.INDEX}\n"
+    for line in header.lines() {
+        let text = line.trim()
+        if text.is_empty() || text.starts_with("//") { continue }
+        let h = gutted.types.read(target, [gutted.types.Source { name: library.clone(), text: text.clone() }], declarations)
+        if !h.problems.is_empty() || h.symbols.len() + h.declarations.len() != 1 {
+            fail gutted.types.Invalid { message: "Expected one declaration on '$text'" }
+        }
+        if !h.declarations.is_empty() {
+            declarations.push(h.declarations[0].clone())
+            table.push("type\t${h.declarations[0].name}\t$text\n")
+        } else {
+            rows.push("$library\t${h.symbols[0].name}\t$text\n")
+        }
+    }
+    rows.sort()
+    for row in rows { table.push(row) }
+    let catalog = gutted.types.Catalog.new(target)
+    catalog.add(table)?
+    catalog.check()?
+    table
+}
+
+priv struct Counts {
+    files: u64 = 0
+    unsupported: u64 = 0
+    imports: u64 = 0
+    matched: u64 = 0
+    missing: Map<str, u64> = Map.new()
+}
+
+priv fn count(mut counts: Counts, loaded: gutted.load.Loaded, catalog: gutted.types.Catalog) fails { gutted.types.Invalid } {
+    let names: Map<gutted.model.Address, str> = Map.new()
+    for fact in loaded.draft.facts() {
+        if fact is .Name { at, name } && at.space == gutted.model.Space.external() { names.insert(at, name.text.clone()) }
+    }
+    counts.files += 1
+    for fact in loaded.draft.facts() {
+        let .Import { at, import } = fact else { continue }
+        let name = names.lookup(at) ?? if import.ordinal is .Some(n) { "${import.library}!#$n" } else { "<unnamed>" }
+        counts.imports += 1
+        if catalog.lookup(import.library, name)?.is_some() { counts.matched += 1 }
+        else {
+            let n = counts.missing.lookup(name) ?? 0
+            counts.missing.insert(name.clone(), n + 1)
+        }
+    }
+}
+
+priv fn coverage(paths: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, gutted.types.Invalid } {
+    let catalogs: Vec<gutted.types.Catalog> = []
+    for rules in [gutted.types.Rules.SystemV, .Microsoft] {
+        for width in [4u8, 8] { catalogs.push(system(gutted.types.Target.new(width, rules, false))?) }
+    }
+    let counts = Counts {}
+    for path in paths.lines() {
+        if path.is_empty() { continue }
+        let bytes = std.sys.Fs.read(path)?
+        let format = gutted.load.Format.identify(bytes) ?? { counts.unsupported += 1; continue }
+        let loader = gutted.load.find_loader(format) ?? { counts.unsupported += 1; continue }
+        let load = loader.load
+        let loaded = gutted.load.Loaded.new()
+        load(bytes, mut loaded)
+        let machine = loaded.machine ?? { counts.unsupported += 1; continue }
+        let index = if machine.container is .Pe | .MsCoff { 2u64 } else { 0 }
+        if machine.bits == 64 { index += 1 }
+        count(mut counts, loaded, catalogs[index])?
+    }
+    std.sys.Stdio.write_out("${counts.files} files, ${counts.unsupported} unsupported, ${counts.matched} of ${counts.imports} imports matched\n")?
+    let missing = [(std.u64.MAX - (counts.missing.lookup(name) ?? 0), name.clone()) for name in counts.missing.keys_view()]
+    missing.sort()
+    for (n, name) in missing[..std.num.min(50, missing.len())] { std.sys.Stdio.write_out("${std.u64.MAX - n}\t$name\n")? }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    try {
+        match cli.parse<Args>(std.os.args())? {
+            .Check => check()?,
+            .Make { library, header } => std.sys.Stdio.write_out(make(library, std.sys.Fs.read_text(header)?)?)?,
+            .Coverage(list) => coverage(std.sys.Fs.read_text(list)?)?,
+        }
+        0
+    } catch {
+        std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("types: $path: $kind"); 2 },
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("types: expected UTF-8"); 2 },
+        gutted.types.Invalid { message } => { std.sys.Stdio.eprintln("types: $message"); 1 },
+        usage => cli.report(usage),
+    }
+}
