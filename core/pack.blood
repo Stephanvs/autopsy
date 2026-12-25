@@ -1,0 +1,99 @@
+/// The form of a session that a cache keeps, so that the next one does not analyze the program again.
+///
+/// The bytes hold no version, because only the same build of this program reads them. Whoever keeps them
+/// has to see to that, and to it that they belong to the same file and came back undamaged.
+namespace gutted
+
+/// A file of the library that the analyses rest on. Without a digest, the library had no such file.
+@derive(Eq, bind.Pack)
+priv struct Book { name: str, digest: Option<str> }
+
+/// What the library was asked for, in that order.
+priv service Readers { fn books() -> Vec<Book>; }
+
+priv layer Noted: gutted.model.Library, Readers needs { gutted.model.Library } {
+    let noted: std.sync.Shared<std.sync.Mutex<Vec<Book>>> = std.sync.Shared.new_mutex<Vec<Book>>([])
+    fn read(name: str) -> Option<Vec<u8>> {
+        let found = gutted.model.Library.read(name)
+        note(noted, name, found)
+        found
+    }
+    fn books() -> Vec<Book> { std.sync.Shared.with_mutex(noted, { mut books => books.clone() }) }
+}
+
+priv fn note(noted: std.sync.Shared<std.sync.Mutex<Vec<Book>>>, name: str, found: Option<Vec<u8>>) {
+    let digest: Option<str> = if found is .Some(bytes) { .Some(digest_of(bytes)) } else { .None }
+    std.sync.Shared.with_mutex(noted, { mut books => books.push(Book { name: name.clone(), digest: digest.clone() }) })
+}
+
+priv fn digest_of(bytes: [u8]) -> str { std.enc.hex_str(std.hash.blake3(bytes)) }
+
+/// What a packed session needs around it to be good.
+@derive(bind.Pack)
+priv struct Origin {
+    machine: Option<gutted.library.Machine>
+    books: Vec<Book>
+    /// The journals, when the result depends on the order in which their words came.
+    history: Option<History>
+}
+
+@derive(bind.Pack)
+priv struct History { journal: Beginning, suggestions: Beginning }
+
+/// How a journal began. Entries only ever come at its end.
+@derive(bind.Pack)
+priv struct Beginning { length: u64, digest: str }
+
+priv fn beginning_of(journal: [u8]) -> Beginning { Beginning { length: journal.len, digest: digest_of(journal) } }
+
+priv fn begins(journal: [u8], beginning: Beginning) -> bool {
+    beginning.length <= journal.len && digest_of(journal[..beginning.length]) == beginning.digest
+}
+
+/// In the steps of `Engine.cost`, of which a processor does about four million in a second.
+priv const LEAST_WORTH_PACKING: u64 = 1_000_000
+
+/// The next sessions may do this part of all work again. Otherwise each edit would write everything.
+priv const PART_TO_REPEAT: u64 = 128
+
+/// Whether the next session would lose much time without `pack`.
+pub fn Session.is_worth_packing(session: Session) -> bool {
+    let cost = session.engine.cost()
+    cost - session.cost_before > std.num.max(LEAST_WORTH_PACKING, cost / PART_TO_REPEAT)
+}
+
+/// Everything that `Session.open_packed` needs to go on from here.
+pub fn Session.pack(session: Session) -> Vec<u8> needs { std.tasks.Tasks } {
+    let history = History { journal: beginning_of(session.saved.journal), suggestions: beginning_of(session.saved.suggestions) }
+    let origin = Origin {
+        machine: session.machine, books: session.books.clone(), history: if session.engine.depends_on_order() { .Some(move history) } else { .None }
+    }
+    let out: Vec<u8> = []
+    bind.Pack.pack(origin, mut out.items)
+    session.program.pack(mut out)
+    session.engine.pack(mut out)
+    out
+}
+
+priv struct Unpacked {
+    /// Without its file.
+    program: gutted.model.Program
+    engine: gutted.analysis.Engine<Standard>
+    machine: Option<gutted.library.Machine>
+    opened: OpenedKnowledge
+}
+
+/// Fails when the bytes are damaged, or when the library or the journals do not fit them.
+priv fn unpack(
+    move bytes: Vec<u8>, loader: gutted.load.Loader, saved: Saved,
+) -> Unpacked needs { gutted.model.Library, std.tasks.Tasks } fails { Malformed } {
+    let r = (try bind.reader_with_limit(bytes, bytes.len())).ok() ?? fail Malformed { at: 0 }
+    let origin: Origin = bind.Pack.unpack(bytes, mut r)?
+    if origin.history is .Some(history) && !(begins(saved.journal, history.journal) && begins(saved.suggestions, history.suggestions)) { fail Malformed { at: 0 } }
+    let opened = open_knowledge(origin.machine)
+    if opened.books != origin.books { fail Malformed { at: 0 } }
+    let program = gutted.model.Program.unpack(bytes, mut r)?
+    let engine = gutted.analysis.Engine.unpack<Standard>(move bytes, r.at)?
+    if program.authors() != gutted.model.Program.new([], authors_for(engine, loader)).authors() { fail Malformed { at: 0 } }
+    Unpacked { program: move program, engine: move engine, machine: origin.machine, opened: move opened }
+}
