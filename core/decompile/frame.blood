@@ -55,9 +55,18 @@ priv fn slot_of(f: gutted.ir.Function, effect: gutted.ir.ValueId, objects: [(i64
         _ => return .None,
     }
     let offset = frame_offset(f, f.arg(effect, 0))?
+    // Every promoted place must fit in a complete aligned word, including its exclusive end.
+    if offset > std.i64.MAX - size.to_i64() - (WORD - 1) { return .None }
     let end = offset + size.to_i64()
-    for object in objects { if offset < object.1 && object.0 < end { return .None } }
+    let first = objects.partition_point { object => object.1 <= offset }
+    if first < objects.len() && objects[first].0 < end { return .None }
     .Some((offset, size.to_u32()))
+}
+
+/// Objects are sorted, disjoint, and can have gaps between them.
+priv fn object_containing(objects: [(i64, i64)], offset: i64) -> Option<u64> {
+    let at = objects.partition_point { object => object.1 <= offset }
+    if at < objects.len() && objects[at].0 <= offset { .Some(at) } else { .None }
 }
 
 /// The start and the end of each object in the frame whose address goes somewhere.
@@ -70,7 +79,7 @@ priv fn shared_objects(f: gutted.ir.Function, order: [gutted.ir.BlockId], values
             let arg = f.args(id)[at]
             let .Some(offset) = frame_offset(f, arg) else { continue }
             if op is .Load || (op is .Store && at == 0) { continue }
-            starts.push(offset + distance_in(f, id, at))
+            starts.push(offset.wrapping_add(distance_in(f, id, at)))
         }
     }
     for block in order {
@@ -96,7 +105,7 @@ priv fn shared_objects(f: gutted.ir.Function, order: [gutted.ir.BlockId], values
             if at == first { objects.push((starts[at], end)) } else { objects[objects.len() - 1].1 = end }
             continue
         }
-        if extents[at] is .Some(size) { end = std.num.min(end, starts[at] + size) }
+        if extents[at] is .Some(size) { end = std.num.min(end, starts[at].saturating_add(size)) }
         objects.push((starts[at], end))
     }
     join_pieces(f, order, move objects)
@@ -113,7 +122,9 @@ priv fn join_pieces(f: gutted.ir.Function, order: [gutted.ir.BlockId], move obje
         for effect in f.blocks[block.index].effects {
             let is_load = f.op(effect) is .Load
             if !is_load && !(f.op(effect) is .Store) {
-                for arg in f.args(effect) { if frame_offset(f, arg) is .Some(offset) { for at in 0..objects.len() { if offset >= objects[at].0 && offset < objects[at].1 { is_read[at] = true } } } }
+                for arg in f.args(effect) {
+                    if frame_offset(f, arg) is .Some(offset) && object_containing(objects, offset) is .Some(at) { is_read[at] = true }
+                }
                 continue
             }
             let address = f.arg(effect, 0)
@@ -121,11 +132,14 @@ priv fn join_pieces(f: gutted.ir.Function, order: [gutted.ir.BlockId], move obje
             let base = if f.op(address) is .Add && frame_offset(f, address).is_none() { if frame_offset(f, f.arg(address, 0)).is_some() { f.arg(address, 0) } else { f.arg(address, 1) } } else { address }
             let is_direct = base == address
             let .Some(offset) = frame_offset(f, base) else { continue }
-            if !is_direct { offset += distance_in(f, address, if f.arg(address, 0) == base { 0 } else { 1 }) }
-            for at in 0..objects.len() {
-                if offset < objects[at].0 || offset >= objects[at].1 { continue }
-                if is_load { is_read[at] = true } else { is_written[at] = true }
-                if is_direct { for next in at + 1..objects.len() { if offset + width > objects[next].0 { goes_on[next] = true } } }
+            if !is_direct { offset = offset.wrapping_add(distance_in(f, address, if f.arg(address, 0) == base { 0 } else { 1 })) }
+            let .Some(at) = object_containing(objects, offset) else { continue }
+            if is_load { is_read[at] = true } else { is_written[at] = true }
+            if is_direct {
+                for next in at + 1..objects.len() {
+                    if objects[next].0 >= offset.saturating_add(width) { break }
+                    goes_on[next] = true
+                }
             }
         }
     }
@@ -136,12 +150,16 @@ priv fn join_pieces(f: gutted.ir.Function, order: [gutted.ir.BlockId], move obje
         for at in 0..f.args(id).len() {
             let .Some(start) = frame_offset(f, f.args(id)[at]) else { continue }
             if f.op(id) is .Add { continue }
-            for n in 0..objects.len() { if start >= objects[n].0 && start < objects[n].1 { is_read[n] = true } }
+            if object_containing(objects, start) is .Some(n) { is_read[n] = true }
         }
     }
     let joined: Vec<(i64, i64)> = []
     for at in 0..objects.len() {
-        if at > 0 && (goes_on[at] || is_written[at] && !is_read[at]) { joined[joined.len() - 1].1 = objects[at].1 } else { joined.push(objects[at]) }
+        if at > 0 && (goes_on[at] || (objects[at - 1].1 == objects[at].0 && is_written[at] && !is_read[at])) {
+            joined[joined.len() - 1].1 = objects[at].1
+        } else {
+            joined.push(objects[at])
+        }
     }
     joined
 }
@@ -187,9 +205,10 @@ priv fn index_extents(f: gutted.ir.Function, order: [gutted.ir.BlockId], values:
     for id in values {
         for at in 0..f.args(id).len() {
             let .Some(offset) = frame_offset(f, f.args(id)[at]) else { continue }
-            let distance = distance_in(f, id, at)
-            let .Some(object) = starts.find_index({ s => s == offset + distance }) else { continue }
             if frame_offset(f, id).is_some() || (f.op(id) is .Load | .Store && at == 0) { continue }
+            let start = offset.wrapping_add(distance_in(f, id, at))
+            let object = starts.partition_point { s => s < start }
+            if object == starts.len() || starts[object] != start { continue }
             let size: Option<i64> = if f.op(id) is .Add && !others.contains(id) { reach_with_index(f, parents, counters, f.arg(id, 1 - at.to_u32()), users.lookup(id) ?? []) } else { .None }
             if f.op(id) is .Add && size.is_none() { is_open[object] = true }
             extents[object] = if extents[object] is .Some(old) && size is .Some(new) { .Some(std.num.max(old, new)) } else { .None }
@@ -197,7 +216,11 @@ priv fn index_extents(f: gutted.ir.Function, order: [gutted.ir.BlockId], values:
     }
     for block in order {
         for phi in f.blocks[block.index].phis {
-            for arg in f.args(phi) { if frame_offset(f, arg) is .Some(offset) { for at in 0..starts.len() { if starts[at] == offset { extents[at] = .None } } } }
+            for arg in f.args(phi) {
+                let .Some(offset) = frame_offset(f, arg) else { continue }
+                let at = starts.partition_point { s => s < offset }
+                if at < starts.len() && starts[at] == offset { extents[at] = .None }
+            }
         }
     }
     extents
