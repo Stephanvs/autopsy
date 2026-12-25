@@ -145,6 +145,12 @@ int main(void)
         SCALAR(drive, seed, rounds);
         unsigned digits = number();
         SCALAR(digit_histogram, digits);
+
+        const int *row = original.words;
+        uint64_t bias = next();
+        SCALAR(weighted_total, row[0], row[1], row[2], row[3], row[4], row[5], row[6], row[7], s, bias);
+        ARRAY(combine_rows, words, s, bias);
+        SCALAR(swap_rows, row[0], row[1], row[2], row[3], row[4], row[5], row[6], row[7], s, bias);
     }
     printf("%u comparisons passed\n", comparisons);
     return 0;

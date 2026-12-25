@@ -201,3 +201,23 @@ EXAMPLE int digit_histogram(unsigned n)
     } while (n);
     return most * 100 + seen[most];
 }
+
+/* The last two parameters are on the stack on both targets. */
+EXAMPLE uint64_t weighted_total(int a, int b, int c, int d, int e, int f, int g, int h, short scale, uint64_t bias)
+{
+    uint64_t left = (uint64_t)a + 2 * (uint64_t)b + 3 * (uint64_t)c + 4 * (uint64_t)d;
+    uint64_t right = (uint64_t)e + 2 * (uint64_t)f + 3 * (uint64_t)g + 4 * (uint64_t)h;
+    return left + right * scale + bias;
+}
+
+EXAMPLE uint64_t combine_rows(const int *row, short scale, uint64_t bias)
+{
+    uint64_t first = weighted_total(row[0], row[1], row[2], row[3], row[4], row[5], row[6], row[7], scale, bias);
+    uint64_t last = weighted_total(row[7], row[6], row[5], row[4], row[3], row[2], row[1], row[0], scale, first);
+    return first ^ last;
+}
+
+EXAMPLE uint64_t swap_rows(int a, int b, int c, int d, int e, int f, int g, int h, short scale, uint64_t bias)
+{
+    return weighted_total(e, f, g, h, a, b, c, d, scale, bias);
+}

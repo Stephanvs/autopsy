@@ -206,9 +206,9 @@ Small or round numbers appear in decimal. Tokens can carry their source address,
 
 Run `blood run gutted.tools.roundtrip.main` from the repository root with Clang and LLD on the path. Clang needs the x86-64 and AArch64 targets, plus headers and a linker for the host.
 
-1. The [driver](../../tools/roundtrip.blood) builds [15 functions](../../tools/roundtrip/functions.c) as freestanding Linux executables for both processors at `-O0` and `-O2`.
+1. The [driver](../../tools/roundtrip.blood) builds [18 functions](../../tools/roundtrip/functions.c) as freestanding Linux executables for both processors at `-O0` and `-O2`. Three examples pass ten arguments, including a signed 16-bit value and an unsigned 64-bit value on the stack.
 2. It supplies the C signatures and asks the decompiler to recover each body. A warning or missing function fails the run.
-3. Clang builds the [comparison program](../../tools/roundtrip/compare.c) with the original and recovered C on the host. The program compares return values and entire caller buffers for 1,000 deterministic inputs per function. It runs the same 60,000 cases at both native optimization levels.
+3. Clang builds the [comparison program](../../tools/roundtrip/compare.c) with the original and recovered C on the host. The program compares return values and entire caller buffers for 1,000 deterministic inputs per function. It runs the same 72,000 cases at both native optimization levels.
 
 The comparison only covers the branches those inputs reach. It supplies the signatures, so [separate tests](../../tools/decompile_tests.blood) check inferred parameters, variable names and the printed code.
 
