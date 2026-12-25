@@ -139,35 +139,93 @@ pub fn Program.prepare(program: Program, move report: Report) -> Prepared {
 pub fn Program.absorb_all(mut program: Program, move reports: Vec<Report>) -> Vec<(u32, Change)> {
     let prepared: Vec<Prepared> = []
     for report in move reports { prepared.push(program.prepare(move report)) }
-    program.absorb_prepared(move prepared)
+    let layers = [one.layer for one in prepared]
+    let changes: Vec<Noted> = []
+    for batch in move batches_of(move prepared) {
+        let Batch { layer, first, units, tables, columns } = move batch
+        let writers = open_writers(mut program, layer, first, units, tables)
+        let from = changes.len()
+        apply_columns(mut program.layers[layer.index].facts, writers, mut columns, mut changes)
+        for i in from..changes.len() { changes[i].by += first }
+    }
+    close_writers(mut program, layers.len())
+    let out = finished_changes(program, layers, changes, 0, changes.len())
+    remember(mut program, out)
+    out
 }
 
-/// As `absorb_all`. This is the only way to write a fact.
-pub fn Program.absorb_prepared(mut program: Program, move prepared: Vec<Prepared>) -> Vec<(u32, Change)> {
+/// As `absorb_all`, on several threads.
+pub fn Program.absorb_round(mut program: Program, move prepared: Vec<Prepared>) -> Vec<(u32, Change)> needs { std.tasks.Tasks } {
     let layers = [one.layer for one in prepared]
-    let count = prepared.len()
     let changes: Vec<Noted> = []
-    let units: Vec<Unit> = []
-    let edits: Vec<Diffs> = []
-    let number: u64 = 0
-    for one in move prepared {
-        let Prepared { unit, edits: what, .. } = move one
-        units.push(unit)
-        edits.push(move what)
-        number += 1
-        if number == count || layers[number] != layers[number - 1] {
-            write_layer(mut program, layers[number - 1], number - units.len(), units, std.mem.replace(mut edits, []), mut changes)
-            units.clear()
-        }
+    for batch in move batches_of(move prepared) {
+        let Batch { layer, first, units, tables, columns } = move batch
+        let writers = open_writers(mut program, layer, first, units, tables)
+        let from = changes.len()
+        // Starting threads takes longer than writing what a few units say.
+        if units.len() > FEW_UNITS { apply_large_columns(mut program.layers[layer.index].facts, writers, mut columns, mut changes) }
+        apply_columns(mut program.layers[layer.index].facts, writers, mut columns, mut changes)
+        for i in from..changes.len() { changes[i].by += first }
     }
-    // Also without a change, because each unit has a revision of its own.
-    program.revision = Revision { count: program.revision.count + count }
+    close_writers(mut program, layers.len())
+    let out = finished_on_threads(program, layers, changes)
+    remember(mut program, out)
+    out
+}
 
+priv const FEW_UNITS: u64 = 64
+priv const CHANGES_PER_THREAD: u64 = 4096
+
+priv fn finished_on_threads(program: Program, layers: Vec<LayerId>, changes: Vec<Noted>) -> Vec<(u32, Change)> needs { std.tasks.Tasks } {
+    if changes.len() <= CHANGES_PER_THREAD { return finished_changes(program, layers, changes, 0, changes.len()) }
+    let starts = [i * CHANGES_PER_THREAD for i in 0..(changes.len() + CHANGES_PER_THREAD - 1) / CHANGES_PER_THREAD]
+    let parts = std.tasks.par_map_dynamic(starts, 1, { start => finished_changes(program, layers, changes, start, std.num.min(start + CHANGES_PER_THREAD, changes.len())) })
+    let out: Vec<(u32, Change)> = Vec.with_capacity(changes.len())
+    for part in move parts { out.append_move(move part) }
+    out
+}
+
+/// What several units of one layer say. They are numbered from `first` on.
+priv struct Batch { layer: LayerId, first: u32, units: Vec<Unit>, tables: Vec<u32>, columns: Columns }
+
+priv fn batches_of(move prepared: Vec<Prepared>) -> Vec<Batch> {
+    let batches: Vec<Batch> = []
+    let number: u32 = 0
+    for one in move prepared {
+        let Prepared { layer, unit, edits } = move one
+        if batches.is_empty() || batches[batches.len() - 1].layer != layer {
+            batches.push(Batch { layer, first: number, units: [], tables: [], columns: Columns {} })
+        }
+        let last = batches.len() - 1
+        batches[last].tables.push(edits.tables)
+        add_to_columns(batches[last].units.len().to_u32(), move edits, mut batches[last].columns)
+        batches[last].units.push(unit)
+        number += 1
+    }
+    batches
+}
+
+/// Notes in which tables the units have rows then.
+priv fn open_writers(mut program: Program, layer: LayerId, first: u32, units: Vec<Unit>, tables: Vec<u32>) -> Writers {
+    for by in 0..units.len() {
+        if tables[by] == tables_of(program, layer, units[by]) { continue }
+        let _ = if tables[by] == 0 { program.layers[layer.index].units.remove(units[by]) } else { program.layers[layer.index].units.put(units[by], tables[by]) }
+    }
+    Writers { units: units.clone(), now: Revision { count: program.revision.count + 1 + first.to_u64() } }
+}
+
+/// Each unit had a revision of its own, also without a change.
+priv fn close_writers(mut program: Program, count: u64) { program.revision = Revision { count: program.revision.count + count } }
+
+/// What the changes from `start` to `end` mean for readers of the whole program, after all are written.
+priv fn finished_changes(program: Program, layers: Vec<LayerId>, changes: Vec<Noted>, start: u64, end: u64) -> Vec<(u32, Change)> {
     let out: Vec<(u32, Change)> = []
-    for noted in changes {
+    for i in start..end {
+        let noted = changes[i]
         let layer = layers[noted.by]
         let change = noted.change
-        change.is_given = !is_worked_out(program.layers[layer.index].strength)
+        let stands_by_itself = !is_worked_out(program.layers[layer.index].strength)
+        change.is_given = stands_by_itself
         // A denial hides also what others say.
         if !noted.is_denial && change.slot is .Function(at) && is_given_function(program, at, Unseen { own: .WholeLayer(layer) }) { continue }
         match change.slot {
@@ -175,28 +233,13 @@ pub fn Program.absorb_prepared(mut program: Program, move prepared: Vec<Prepared
             .Cover(at) => change.last = std.num.max(change.last, last_affected_offset<Covers, Cover>(program, at)),
             _ => {
                 if change.slot is .Returns(at) { change.is_about_return = change.is_about_return || is_said_to_return(program, at) }
-                let stands_by_itself = !is_worked_out(program.layers[layer.index].strength)
                 let hides = change.effect is .Added && (has_default(change.slot) || stands_by_itself && hides_weaker_word(program, change.slot, layer))
                 if hides { change.effect = .Replaced }
             }
         }
         out.push((noted.by, change))
     }
-    remember(mut program, out)
     out
-}
-
-/// Writes what `units` say in one layer. They are numbered from `first` on in `changes`.
-priv fn write_layer(mut program: Program, layer: LayerId, first: u64, units: Vec<Unit>, move edits: Vec<Diffs>, mut changes: Vec<Noted>) {
-    let writers = Writers { units: units.clone(), now: Revision { count: program.revision.count + 1 + first } }
-    for by in 0..units.len() {
-        let tables = edits[by].tables
-        if tables == tables_of(program, layer, units[by]) { continue }
-        let _ = if tables == 0 { program.layers[layer.index].units.remove(units[by]) } else { program.layers[layer.index].units.put(units[by], tables) }
-    }
-    let from = changes.len()
-    apply_columns(mut program.layers[layer.index].facts, writers, columns_of(move edits), mut changes)
-    for i in from..changes.len() { changes[i].by += first.to_u32() }
 }
 
 priv fn tables_of(program: Program, layer: LayerId, unit: Unit) -> u32 {
