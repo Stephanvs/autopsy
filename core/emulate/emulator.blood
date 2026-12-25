@@ -22,7 +22,7 @@ pub enum Stop {
     NoCode { address: u64 }
     /// The processor's definition does not say what the instruction does.
     Undescribed
-    /// An operation needs a value here. Write one to continue.
+    /// An operation needs a value here. Write one to continue, or see `Filling`.
     Unset { place: gutted.pcode.Varnode }
     /// `answer` gives the result to continue with.
     DivisionByZero
@@ -86,6 +86,8 @@ pub struct Emulator {
     watches: Vec<Watch>
     reported: Reported
     replaced_calls: Vec<u64>
+    filling: Option<Filling>
+    filled: FilledReads
     models: Vec<Model>
     contexts: Contexts
     cache: CodeCache
@@ -123,6 +125,7 @@ pub fn Emulator.new(p: gutted.processors.Processor, options: Options) -> Emulato
         corrects: options.corrects, limits: limits_for(p.id), finished_instructions: 0
         pc: 0, context, next_context: context, step: NOWHERE, plan: NOWHERE, budget: 0, next_step: NOWHERE, waits_for_answer: false
         finish: .None, breakpoints: [], stopped_at_breakpoint: .None, watches: [], reported: NOTHING_REPORTED, replaced_calls: []
+        filling: .None, filled: FilledReads { count: 0, first: [] }
         models: move models, contexts: move contexts, cache: new_code_cache(if options.corrects { corrections_for(p.id) } else { [] }), wide: new_wide_unit(), target: 0, stop: .Limit
         code_space: p.code_space().index, code_word: p.spaces()[p.code_space().index].word_size.to_u64()
         tricore_registers: move tricore_registers
@@ -295,6 +298,7 @@ priv fn Emulator.run_steps_of_operation(mut e: Emulator, p: gutted.processors.Pr
     while e.step < end {
         let now = e.step
         let outcome = run_checked(mut e, p, now, end, true)
+        if outcome is .Stopped { outcome = fill_and_continue(mut e, p, end, true) }
         if !(outcome is .Ended) { return e.finish_steps(p, outcome) }
         e.step = e.next_step
         if e.step <= now || (e.step < end && e.cache.t.steps[e.step].operation != e.cache.t.steps[now].operation) { return .None }
@@ -324,6 +328,7 @@ pub fn Emulator.run_code(mut e: Emulator, p: gutted.processors.Processor, code: 
     })
     e.budget = limit
     let outcome = run_checked(mut e, p, first, end, false)
+    if outcome is .Stopped { outcome = fill_and_continue(mut e, p, end, false) }
     let stop = e.finish_steps(p, outcome)
     e.end_run(p) catch { MemoryFull {} => return .Some(.MemoryFull) }
     stop
@@ -336,6 +341,7 @@ pub struct Moment {
     context: gutted.processors.Context
     finished_instructions: u64
     stopped_at_breakpoint: Option<u64>
+    filled: FilledReads
     inside: Inside
 }
 
@@ -375,7 +381,7 @@ pub fn Emulator.checkpoint(mut e: Emulator) -> Moment fails { MemoryFull } {
     }
     Moment {
         state: e.state.checkpoint()?, pc: e.pc, context: e.context(), finished_instructions: e.finished_instructions
-        stopped_at_breakpoint: e.stopped_at_breakpoint, inside: move inside
+        stopped_at_breakpoint: e.stopped_at_breakpoint, filled: e.filled.clone(), inside: move inside
     }
 }
 
@@ -391,6 +397,7 @@ pub fn Emulator.go_back(mut e: Emulator, p: gutted.processors.Processor, to: Mom
     e.enter(to.pc, context)
     e.finished_instructions = to.finished_instructions
     e.stopped_at_breakpoint = to.stopped_at_breakpoint
+    e.filled = to.filled.clone()
     match to.inside {
         .Start => true,
         .Lost => false,
@@ -443,7 +450,9 @@ priv struct Halt { stop: Stop }
 priv fn Emulator.run_plans(mut e: Emulator, p: gutted.processors.Processor) -> Stop {
     if e.step != NOWHERE {
         if e.budget == 0 { return .Limit }
-        let outcome = run_checked(mut e, p, e.step, e.cache.plans[e.plan].end, false)
+        let end = e.cache.plans[e.plan].end
+        let outcome = run_checked(mut e, p, e.step, end, false)
+        if outcome is .Stopped { outcome = fill_and_continue(mut e, p, end, false) }
         if e.finish_steps(p, outcome) is .Some(stop) { return stop }
         e.budget = e.budget.saturating_sub(1)
     }
@@ -460,7 +469,10 @@ priv fn Emulator.run_plans(mut e: Emulator, p: gutted.processors.Processor) -> S
             let end = e.cache.plans[plan].end
             let is_approved = e.cache.plans[plan].approved_at == e.state.register_version
             let outcome = if is_approved { run_unchecked(mut e, p, first, end) } else { run_checked(mut e, p, first, end, false) }
-            if outcome is .Stopped { return e.stop }
+            if outcome is .Stopped {
+                outcome = fill_and_continue(mut e, p, end, false)
+                if outcome is .Stopped { return e.stop }
+            }
             if !is_approved { e.approve(plan) }
             let jumped = outcome is .Jumped
             let next = e.linked_plan(plan, jumped)
