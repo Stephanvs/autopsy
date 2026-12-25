@@ -1,0 +1,119 @@
+/// Measures what edits cost in a program with 100,000 functions, against an analysis from the start.
+///
+///     blood build gutted.tools.rerun.main --release -o build/rerun.exe && build/rerun.exe
+namespace gutted.tools.rerun
+
+priv const FUNCTIONS: u64 = 100_000
+priv const SPACING: u64 = 64
+priv const CALLS: u64 = 5
+priv const TABLES: u64 = 0x1000_0000
+
+priv fn entry_of(number: u64) -> gutted.model.Address { gutted.model.Address.new(number * SPACING) }
+
+/// Every function calls two that nobody else has to call, and three somewhere else.
+priv fn callee(number: u64, call: u64) -> u64 { (if call < 2 { number * 2 + 1 + call } else { number * 7919 + call * 104_729 }) % FUNCTIONS }
+
+/// The numbers of the functions that each function calls are its code.
+priv fn program_file() -> Vec<u8> {
+    let file: Vec<u8> = Vec.filled(FUNCTIONS * SPACING, 0)
+    for number in 0..FUNCTIONS {
+        for call in 0..CALLS { for i in 0..4 { file[number * SPACING + call * 4 + i] = (callee(number, call) >> i * 8).to_u8() } }
+    }
+    file
+}
+
+/// Follows the calls. Every tenth function also refers to a table, as a destructor does.
+priv fn follow_calls(mut work: gutted.analysis.Work) {
+    let .Function(entry) = work.unit else { return }
+    let code: Vec<u8> = Vec.filled(CALLS * 4, 0)
+    if work.lens.read(entry, mut code) < code.len() { return }
+    work.draft.say(.Cover { at: entry, cover: .Code { size: SPACING, context: [] } })
+    if gutted.model.Extent.new(entry, SPACING) is .Some(extent) { work.draft.body(entry, extent) }
+    for call in 0..CALLS {
+        let number: u64 = 0
+        for i in 0..4 { number |= code[call * 4 + i].to_u64() << i * 8 }
+        let to = entry_of(number)
+        let .Some(from) = entry.plus(call * 4) else { return }
+        work.draft.say(.Link { link: .{ from, to }, kind: .Call })
+        if number < FUNCTIONS { work.draft.say(.Function(to)) }
+    }
+    if entry.offset() / SPACING % 10 == 0 {
+        work.draft.say(.Link { link: .{ from: entry, operand: 1, to: gutted.model.Address.new(TABLES + entry.offset()) }, kind: .Pointer })
+    }
+}
+
+priv fn each_table(slot: gutted.model.Slot, mut units: Vec<gutted.model.Unit>) {
+    if slot is .Link(link) && link.to.offset() >= TABLES { units.push(.Place { at: link.to }) }
+}
+
+/// A table that something refers to holds the function that refers to it, so each keeps the other.
+priv fn read_tables(mut work: gutted.analysis.Work) {
+    let .Place(table) = work.unit else { return }
+    if !work.lens.links_to(table).is_empty() { work.draft.say(.Function(gutted.model.Address.new(table.offset() - TABLES))) }
+}
+
+priv fn name_callers(mut work: gutted.analysis.Work) {
+    let .Function(entry) = work.unit else { return }
+    work.draft.say(.Name { at: entry, name: .{ text: "called_from_${work.lens.links_to(entry).len()}_places" } })
+}
+
+@derive(Copy)
+priv struct Circle {}
+
+impl gutted.analysis.Roster for Circle {
+    fn passes() -> Vec<gutted.analysis.Pass> {
+        [
+            gutted.analysis.Pass { name: "calls", about: "", strength: .Derived, phase: .Flow, wakes: gutted.analysis.each_function, run: follow_calls }
+            gutted.analysis.Pass { name: "tables", about: "", strength: .Derived, phase: .Shape, wakes: each_table, run: read_tables }
+            gutted.analysis.Pass { name: "names", about: "", strength: .Derived, phase: .Meaning, wakes: gutted.analysis.each_function, run: name_callers }
+        ]
+    }
+}
+
+priv fn count_functions(program: gutted.model.Program) -> u64 {
+    let count: u64 = 0
+    let next = program.function_from(entry_of(0))
+    while next is .Some(at) {
+        count += 1
+        next = program.function_from(gutted.model.next_address(at) ?? break)
+    }
+    count
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError, NotFound } {
+    let engine = gutted.analysis.Engine.new<Circle>()
+    let authors = engine.authors()
+    authors.push(("loader", .Loaded))
+    authors.push(("person", .Stated))
+    let program = gutted.model.Program.new(program_file(), move authors)
+    let regions = gutted.model.Draft.new()
+    regions.say(.Region { at: entry_of(0), mapped: .{ name: "code", size: FUNCTIONS * SPACING, access: .{}, file_offset: 0, file_size: FUNCTIONS * SPACING } })
+    let start_there = regions.clone()
+    start_there.say(.Function(entry_of(0)))
+
+    let nothing = gutted.model.Draft.new()
+    let comment = gutted.model.Draft.new()
+    comment.say(.Comment { remark: .{ at: entry_of(77), place: .Before }, text: "note" })
+    let no_leaf = gutted.model.Draft.new()
+    no_leaf.deny(.Function(entry_of(99_000)))
+    let no_branch = gutted.model.Draft.new()
+    no_branch.deny(.Function(entry_of(1)))
+    let other_call = gutted.model.Draft.new()
+    other_call.say(.Byte { at: entry_of(500), value: 9 })
+
+    let steps: Vec<(str, str, gutted.model.Draft)> = [
+        ("the first analysis", "loader", start_there.clone()), ("a comment", "person", move comment), ("no function at a leaf", "person", move no_leaf)
+        ("the leaf is back", "person", nothing.clone()), ("no function near the root", "person", move no_branch), ("it is back", "person", nothing.clone())
+        ("another call", "person", move other_call), ("the old call", "person", nothing.clone())
+        ("no root any more", "loader", move regions), ("the root is back", "loader", move start_there),
+    ]
+    provide { gutted.analysis.Monitor.Silent, std.tasks.PoolTasks } {
+        for (what, author, draft) in steps {
+            let start = std.perf.now_ns()
+            engine.notice(program.absorb(program.layer_of(author) ?? fail NotFound {}, .Whole, draft.clone()))
+            let outcome = engine.run(mut program, gutted.analysis.Knowledge.none())
+            let spent = (std.perf.now_ns() - start) / 1000
+            std.sys.Stdio.write_out("$what: $spent us, $outcome, ${count_functions(program)} functions\n")?
+        }
+    }
+}

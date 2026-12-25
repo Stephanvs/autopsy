@@ -5,46 +5,59 @@ priv struct Settling {
     unsettled: Vec<bool>
     /// What became of a node outside every expansion.
     settled: Vec<Option<NodeId>>
-    /// The visited nodes. Repeated parts can make a small name visit very many.
-    steps: u32
+    /// The arguments that are being settled. One that names itself has nothing in its place.
+    open: Vec<NodeId>
+    nothing: NodeId
+    /// How often `nothing` was put in. What came of a node on the way to it is only right there.
+    cuts: u32
 }
 
-priv const MOST_VISITS: u32 = 0x4_0000
-
-/// Makes a tree without the parts that only make sense next to other parts: arguments that came
-/// later in the name, and packs, of which each copy of an expansion takes one member.
+/// Replaces the parts that only make sense next to others: arguments that came later in the name, and
+/// packs, of which each copy of an expansion takes one member.
 priv fn settle(mut p: Itanium, root: NodeId) -> NodeId fails { Refused } {
     let count = p.s.tree.nodes.len()
-    let state = Settling { unsettled: Vec.with_capacity(count), settled: Vec.filled(count, .None), steps: 0 }
+    let nothing = add(mut p.s, .Pack(NOTHING))?
+    let state = Settling { unsettled: Vec.with_capacity(count), settled: Vec.filled(count, .None), open: [], nothing, cuts: 0 }
     let parts: Vec<NodeId> = []
     for i in 0..count {
-        let id = NodeId { index: i.to_u32() }
+        let id = id_of(p.s.tree, i)
         let own = p.s.tree.at(id) is .Later(_) | .Resolved(_) | .Chosen(_) | .Expansion(_)
         if !own {
             parts.clear()
             p.s.tree.parts(id, mut parts)
-            for part in parts { if state.unsettled[part.index] { own = true } }
+            for part in parts { if state.unsettled[position(part)] { own = true } }
         }
         state.unsettled.push(own)
     }
-    settle_part(mut p, mut state, root, .None)?
+    let settled = settle_part(mut p, mut state, root, .None)?
+    // Nothing leads to these any more.
+    for i in 0..count { if state.unsettled[i] { p.s.tree.nodes[i] = .Pack(NOTHING) } }
+    settled
 }
 
-/// Whether a node stays as it is. The nodes that `settle` adds are all settled.
+/// The nodes that `settle` adds are all settled.
 priv fn is_settled(state: Settling, id: NodeId) -> bool {
-    id.index >= state.unsettled.len() || !state.unsettled[id.index]
+    position(id) >= state.unsettled.len() || !state.unsettled[position(id)]
 }
 
-/// The settled form of a node. `member` is the member of each pack to take inside an expansion.
+/// `member` is the one to take from each pack inside an expansion.
 priv fn settle_part(mut p: Itanium, mut state: Settling, id: NodeId, member: Option<u32>) -> NodeId fails { Refused } {
     if is_settled(state, id) { return id }
-    if member is .None { if state.settled[id.index] is .Some(done) { return done } }
-    state.steps += 1
-    if state.steps > MOST_VISITS { fail Refused {} }
+    if member is .None { if state.settled[position(id)] is .Some(done) { return done } }
+    spend(mut p.s, 1)?
     enter(mut p.s)?
+    let cuts = state.cuts
     let settled = match p.s.tree.at(id) {
         .Later(_) => fail Refused {},
-        .Resolved(argument) => settle_part(mut p, mut state, argument, member)?,
+        .Resolved(argument) => if state.open.contains(id) {
+            state.cuts += 1
+            state.nothing
+        } else {
+            state.open.push(id)
+            let inner = settle_part(mut p, mut state, argument, member)?
+            state.open.truncate(state.open.len() - 1)
+            inner
+        },
         .Chosen(members) => {
             let index = member ?? 0
             if index < members.count {
@@ -55,11 +68,11 @@ priv fn settle_part(mut p: Itanium, mut state: Settling, id: NodeId, member: Opt
             }
         },
         .Expansion(of) => {
-            if pack_size(p.s.tree, mut state, of)? is .Some(count) {
+            if pack_size(mut p.s, state, of)? is .Some(count) {
                 let mark = start_list(p.s)
                 for i in 0..count {
                     let copy = settle_part(mut p, mut state, of, .Some(i))?
-                    push_member(mut p.s, copy)
+                    push_member(mut p.s, copy)?
                 }
                 let members = finish_list(mut p.s, mark)?
                 add(mut p.s, .Pack(members))?
@@ -70,7 +83,8 @@ priv fn settle_part(mut p: Itanium, mut state: Settling, id: NodeId, member: Opt
         },
         .Pointer { to, sort, .. } => {
             let settled_to = settle_part(mut p, mut state, to, member)?
-            itanium_point_to(mut p, settled_to, sort)?
+            // LLVM writes nothing for a reference to an argument that names itself.
+            if sort != .Pointer && settled_to == state.nothing { settled_to } else { itanium_point_to(mut p, settled_to, sort)? }
         },
         node => {
             let copy = settle_node(mut p, mut state, node, member)?
@@ -78,25 +92,24 @@ priv fn settle_part(mut p: Itanium, mut state: Settling, id: NodeId, member: Opt
         },
     }
     leave(mut p.s)
-    if member is .None { state.settled[id.index] = .Some(settled) }
+    if member is .None && state.cuts == cuts { state.settled[position(id)] = .Some(settled) }
     settled
 }
 
 /// The number of members of the first pack in an expansion. Expansions inside have their own packs.
-priv fn pack_size(t: Tree, mut state: Settling, id: NodeId) -> Option<u32> fails { Refused } {
+priv fn pack_size(mut s: Scan, state: Settling, id: NodeId) -> Option<u32> fails { Refused } {
     if is_settled(state, id) { return .None }
     let waiting: Vec<NodeId> = [id]
     let parts: Vec<NodeId> = []
     while (try waiting.pop()).ok() is .Some(next) {
-        state.steps += 1
-        if state.steps > MOST_VISITS { fail Refused {} }
-        match t.at(next) {
+        match s.tree.at(next) {
             .Chosen(members) => return .Some(members.count),
             .Expansion(_) => {},
             _ => {
                 if is_settled(state, next) { continue }
                 parts.clear()
-                t.parts(next, mut parts)
+                s.tree.parts(next, mut parts)
+                spend(mut s, 1 + parts.len())?
                 // The first part has to come off the end first.
                 while (try parts.pop()).ok() is .Some(part) { waiting.push(part) }
             },
@@ -110,17 +123,20 @@ priv fn settle_optional(mut p: Itanium, mut state: Settling, id: Option<NodeId>,
     .Some(settle_part(mut p, mut state, part, member)?)
 }
 
-/// Settles the members of a list. The members of an expansion join the list.
+/// The members of an expansion join the list.
 priv fn settle_list(mut p: Itanium, mut state: Settling, list: List, member: Option<u32>) -> List fails { Refused } {
     let mark = start_list(p.s)
     for i in 0..list.count {
-        let id = p.s.tree.lists[(list.from + i).to_u64()]
+        let id = p.s.tree.list(list)[i]
         let expands = p.s.tree.at(id) is .Expansion(_)
         let settled = settle_part(mut p, mut state, id, member)?
         if expands && p.s.tree.at(settled) is .Pack(members) {
-            for j in 0..members.count { push_member(mut p.s, p.s.tree.lists[(members.from + j).to_u64()]) }
+            for j in 0..members.count {
+                let expanded = p.s.tree.list(members)[j]
+                push_member(mut p.s, expanded)?
+            }
         } else {
-            push_member(mut p.s, settled)
+            push_member(mut p.s, settled)?
         }
     }
     finish_list(mut p.s, mark)?
@@ -168,6 +184,7 @@ priv fn settle_node(mut p: Itanium, mut s: Settling, node: Node, m: Option<u32>)
         .Computed { name, of } => .Computed { name, of: settle_part(mut p, mut s, of, m)? },
         .Protocol { of, name } => .Protocol { of: settle_part(mut p, mut s, of, m)?, name },
         .Pack(members) => .Pack(settle_list(mut p, mut s, members, m)?),
+        .PackElement { pack, index } => .PackElement { pack: settle_part(mut p, mut s, pack, m)?, index: settle_part(mut p, mut s, index, m)? },
         .ArgumentList(members) => .ArgumentList(settle_list(mut p, mut s, members, m)?),
         .ObjectParameter(of) => .ObjectParameter(settle_part(mut p, mut s, of, m)?),
         .TypeParameter { name, constraint } => .TypeParameter { name, constraint: settle_optional(mut p, mut s, constraint, m)? },
@@ -214,7 +231,7 @@ priv fn settle_node(mut p: Itanium, mut s: Settling, node: Node, m: Option<u32>)
         .About { what, subject } => .About { what, subject: settle_part(mut p, mut s, subject, m)? },
         .ConstructionTable { base, complete } => .ConstructionTable { base: settle_part(mut p, mut s, base, m)?, complete: settle_part(mut p, mut s, complete, m)? },
         .Suffixed { of, suffix } => .Suffixed { of: settle_part(mut p, mut s, of, m)?, suffix },
-        // Nothing else has parts, or the reader of this scheme does not make it.
+        // Nothing else that the Itanium reader makes leads to a part that has to go.
         plain => plain,
     }
 }

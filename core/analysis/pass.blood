@@ -4,8 +4,7 @@
 /// 2. Add a line to `Standard.passes` in `core/roster.blood`.
 ///
 /// `run` gets one unit of work, asks `work.lens` about the program, and says what it found with
-/// `work.draft`. It runs again when an answer changes, and what it does not say again is gone. It
-/// cannot read the program in another way, so it cannot forget to say what it depends on.
+/// `work.draft`. It runs again when an answer changes, and what it does not say again is gone.
 ///
 /// Two things are left to the author. A loop over a program has to call `work.lens.step()`. And
 /// facts of one pass that need each other, such as functions that never return because they call each
@@ -35,9 +34,11 @@ pub trait Roster {
 
 @derive(Copy, Eq, Ord, Show)
 pub enum Phase {
+    /// Look at how a function begins, before anybody follows its code.
+    Entry
     /// Follow code from known starts.
     Flow
-    /// Give code and data their shape: strings, tables, references, functions that never return.
+    /// Give code and data their shape: strings, tables, references.
     Shape
     /// Recognize things: signatures, run-time type information, prototypes.
     Meaning
@@ -49,55 +50,162 @@ pub fn each_function(slot: gutted.model.Slot, mut units: Vec<gutted.model.Unit>)
     if slot is .Function(at) { units.push(.Function { at }) }
 }
 
+/// What does not come from the program and never changes during an analysis.
+pub struct Knowledge {
+    /// `None` when the library lacks the processor. The program can then be browsed and has no
+    /// instructions.
+    pub processor: Option<gutted.processors.Processor>
+    /// How functions call each other. `None` when the library does not say.
+    pub convention: Option<gutted.library.Convention>
+    pub functions: gutted.library.KnownFunctions
+}
+
+pub fn Knowledge.none() -> Knowledge {
+    Knowledge { processor: .None, convention: .None, functions: gutted.library.KnownFunctions.none() }
+}
+
+/// The context at `at` in a program that sets nothing itself.
+pub fn Knowledge.default_context(knowledge: Knowledge, at: gutted.model.Address) -> gutted.processors.Context {
+    if knowledge.processor is .Some(processor) { processor.default_context(at.offset()) } else { gutted.processors.Context.from_words([]) }
+}
+
 pub struct Work {
     /// The work to do. A `Unit.Function` only runs while there is such a function.
     pub unit: gutted.model.Unit
     pub lens: gutted.model.Lens
     pub draft: gutted.model.Draft
-    pub processor: view gutted.processor.Processor
-    priv instruction: gutted.processor.Instruction
-    priv targets: Vec<gutted.processor.Address>
+    pub knowledge: view Knowledge
+    priv scratch: Scratch
 }
 
-priv const LONGEST: u64 = 32
+/// Memory that one unit hands to the next.
+priv struct Scratch {
+    instruction: gutted.processors.Instruction
+    targets: Vec<gutted.pcode.Address>
+    code: gutted.pcode.Code
+    state: State
+    window: Window
+    /// The context for `decode_here`.
+    context: gutted.processors.Context
+}
+
+priv fn new_scratch() -> Scratch {
+    Scratch {
+        instruction: gutted.processors.Instruction.new(), targets: [], code: gutted.pcode.Code.new(), state: new_state(), context: gutted.processors.Context.from_words([])
+        window: Window { start: gutted.model.Address.new(0), count: 0, is_all: false, bytes: [] }
+    }
+}
+
+/// Bytes of the program that a unit read at once, because the next instruction is nearly always close to
+/// the one before.
+priv struct Window {
+    start: gutted.model.Address
+    count: u64
+    /// No bytes follow these.
+    is_all: bool
+    bytes: Vec<u8>
+}
+
+/// A unit has to read its bytes itself, so that its lens knows what it depends on.
+priv fn for_next_unit(move scratch: Scratch) -> Scratch {
+    scratch.window.count = 0
+    scratch.window.is_all = false
+    scratch
+}
+
+priv const WINDOW: u64 = 1024
+
+/// Enough for every instruction of a real processor with its delay slot. `load_instruction` takes more
+/// when one is longer.
+priv const USUAL_BYTES: u64 = 64
+
+/// Where `at` is in the window, which gets `wanted` bytes from there on if the program has them.
+priv fn look_at(mut window: Window, mut lens: gutted.model.Lens, at: gutted.model.Address, wanted: u64) -> u64 {
+    if window.count > 0 && at.since(window.start) is .Some(distance) && distance <= window.count && (window.is_all || window.count - distance >= wanted) { return distance }
+    let size = std.num.max(WINDOW, wanted)
+    if window.bytes.len() < size { window.bytes = Vec.filled(size, 0) }
+    window.start = at
+    window.count = lens.read(at, mut window.bytes[0..size])
+    window.is_all = window.count < size
+    0
+}
 
 pub struct Step {
     /// In bytes, without a delay slot.
     pub size: u64
-    pub kind: gutted.processor.FlowKind
-    /// What runs next when no jump is taken.
+    pub kind: gutted.processors.FlowKind
+    /// What runs next when no jump is taken, after any delay slot.
     pub next: Option<gutted.model.Address>
-    /// Bytes behind the instruction that run before its jump or call takes effect.
-    pub delay_slot: u64
+    pub delay_slot: gutted.processors.DelaySlot
     pub targets: Vec<gutted.model.Address>
-    pub changes: Vec<(gutted.model.Address, gutted.processor.ContextChange)>
+    /// What the instruction changes about how the instructions at other addresses decode.
+    pub changes: Vec<(gutted.model.Address, gutted.processors.ContextChange)>
 }
 
 /// `None` means that the bytes at `at` are no instruction.
-pub fn Work.decode(mut work: Work, at: gutted.model.Address, context: gutted.processor.Context) -> Option<Step> {
-    let bytes: Vec<u8> = Vec.filled(LONGEST, 0)
-    let count = work.lens.read(at, mut bytes)
-    let decoded = try work.processor.decode(bytes[0..count], at.offset(), context, mut work.instruction)
-    if decoded.is_err() { return .None }
-    let flow = work.processor.flow(mut work.instruction, mut work.targets)
-    let targets: Vec<gutted.model.Address> = []
-    for target in work.targets.clone() { targets.push(work.place(at, target)) }
+pub fn Work.decode(mut work: Work, at: gutted.model.Address, context: gutted.processors.Context) -> Option<Step> {
+    decode_step(work.knowledge, mut work.lens, mut work.scratch, at, context)
+}
+
+/// As `Work.decode`, in the context that the walk has set.
+priv fn decode_here(mut work: Work, at: gutted.model.Address) -> Option<Step> {
+    let context = std.mem.replace(mut work.scratch.context, gutted.processors.Context.from_words([]))
+    let step = work.decode(at, context)
+    work.scratch.context = move context
+    step
+}
+
+priv fn decode_step(
+    knowledge: Knowledge, mut lens: gutted.model.Lens, mut scratch: Scratch, at: gutted.model.Address, context: gutted.processors.Context,
+) -> Option<Step> {
+    let .Some(processor) = knowledge.processor else { return .None }
+    if !load_instruction(processor, mut lens, mut scratch, at, context) { return .None }
+    let flow = processor.flow(mut scratch.instruction, mut scratch.targets)
     .Some(Step {
-        size: work.instruction.length.to_u64()
+        size: scratch.instruction.length().to_u64()
         kind: flow.kind
         next: if flow.next is .Some(offset) { .Some(at.space.at(offset)) } else { .None }
-        delay_slot: flow.delay_slot.to_u64()
-        targets: move targets
-        changes: [(at.space.at(change.address), change) for change in work.instruction.changes]
+        delay_slot: flow.delay_slot
+        targets: [to_program(processor, mut lens, at, target) for target in scratch.targets]
+        changes: [(at.space.at(change.address), change) for change in scratch.instruction.changes()]
     })
+}
+
+/// Runs the instruction at `at` on what `scratch.state` knows. `None` means that there is none.
+priv fn run_step(
+    knowledge: Knowledge, mut lens: gutted.model.Lens, mut scratch: Scratch, at: gutted.model.Address, context: gutted.processors.Context,
+) -> Option<Effects> {
+    let .Some(processor) = knowledge.processor else { return .None }
+    if !load_instruction(processor, mut lens, mut scratch, at, context) { return .None }
+    scratch.code.clear()
+    processor.write_pcode(mut scratch.instruction, mut scratch.code)
+    .Some(run_code(processor, mut lens, scratch.code, at, mut scratch.state))
+}
+
+/// Whether there is an instruction at `at` with all of its bytes, which is then in `scratch`.
+priv fn load_instruction(
+    processor: gutted.processors.Processor, mut lens: gutted.model.Lens, mut scratch: Scratch, at: gutted.model.Address,
+    context: gutted.processors.Context,
+) -> bool {
+    let size = USUAL_BYTES
+    while true {
+        let from = look_at(mut scratch.window, mut lens, at, size)
+        let there = scratch.window.count - from
+        let bytes = scratch.window.bytes.view_of()[from..from + there]
+        if (try processor.decode(bytes, at.offset(), context, mut scratch.instruction)).is_err() { return false }
+        if scratch.instruction.length().to_u64() <= there { return true }
+        if scratch.window.is_all { return false }
+        size *= 8
+    }
+    false
 }
 
 /// Finds the place that an instruction at `at` means. The processor has its own numbers for spaces,
 /// and the program finds spaces by their names. Code stays in the space that it runs in, which can be
 /// an overlay.
-priv fn Work.place(mut work: Work, at: gutted.model.Address, target: gutted.processor.Address) -> gutted.model.Address {
-    if target.space == work.processor.code_space() { return work.lens.resolve(at.space.at(target.offset)) }
-    let spaces = work.processor.spaces()
-    if target.space.index >= spaces.len() { return at.space.at(target.offset) }
-    gutted.model.Space.of(spaces[target.space.index].name).at(target.offset)
+priv fn to_program(
+    processor: gutted.processors.Processor, mut lens: gutted.model.Lens, at: gutted.model.Address, target: gutted.pcode.Address,
+) -> gutted.model.Address {
+    if target.space == processor.code_space() { return lens.resolve(at.space.at(target.offset)) }
+    gutted.model.Space.of(processor.spaces()[target.space.index].name).at(target.offset)
 }
