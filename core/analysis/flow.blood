@@ -29,6 +29,8 @@ priv struct Reached {
     problems: Vec<(gutted.model.Address, gutted.model.Problem)>
     /// The jumps that always happen, with their targets.
     jumps: Vec<(gutted.model.Address, gutted.model.Address)>
+    unresolved: Vec<gutted.model.Address> = []
+    tables: Map<u64, Vec<u64>> = Map.new()
     /// The targets of all jumps and calls, with the number of the context in which their code runs.
     entered: Vec<(gutted.model.Address, u32)>
     entry: gutted.model.Address
@@ -74,8 +76,36 @@ priv fn follow(
     mut work: Work, entry: gutted.model.Address, move context: gutted.processors.Context,
     decode: (mut Work, move gutted.model.Address) -> Option<Step>,
 ) {
-    let reached = reach(mut work, entry, move context, true, decode)
+    let reached = reach(mut work, entry, context.clone(), true, Map.new(), decode)
+    if !reached.unresolved.is_empty() && reached.instructions.len() <= TABLE_INSTRUCTIONS && entry.space == gutted.model.Space.main() && work.lens.reserve(publication_cost(reached)) {
+        let resolver = std.mem.replace(mut work.scratch.resolver, .None)
+        let tables = resolve_tables(work.knowledge, mut work.lens, mut resolver, entry)
+        work.scratch.resolver = move resolver
+        if reached.unresolved.any({ at => tables.get_view(at.offset()) is .Some(ways) && ways.len() > 1 }) {
+            let expanded = reach(mut work, entry, move context, true, move tables, decode)
+            if publication_cost(expanded) < work.lens.remaining() { reached = move expanded }
+        }
+        work.lens.release()
+    }
     say_reached(mut work, entry, mut reached)
+}
+
+/// One question per function and branch destination in say_reached, then at most a step and a
+/// question per queued instruction in body_of. A join can put the same address on the queue twice.
+priv fn publication_cost(reached: Reached) -> u64 {
+    reached.functions.len() + reached.entered.len() + 2 * (1 + reached.successors.len()) + 1
+}
+
+/// Keep speculative lifting bounded. If it cannot prove the table, the first walk retains the
+/// computed jump problem and the decompiler can still try a larger function on request.
+priv const TABLE_INSTRUCTIONS: u64 = 4096
+
+priv fn resolve_tables(knowledge: Knowledge, mut lens: gutted.model.Lens, mut cached: Option<gutted.decompile.JumpResolver>, entry: gutted.model.Address) -> Map<u64, Vec<u64>> {
+    let .Some(processor) = knowledge.processor else { return Map.new() }
+    let .Some(abi) = knowledge.convention else { return Map.new() }
+    if cached.is_none() { cached = (try gutted.decompile.JumpResolver.new(processor, abi)).ok() }
+    let .Some(resolver) = cached else { return Map.new() }
+    resolver.jump_targets(processor, mut lens, entry.offset(), TABLE_INSTRUCTIONS)
 }
 
 /// How many steps a unit may spend on the functions that it is stuck at: this many, and as many times its own
@@ -91,10 +121,12 @@ priv const STEPS_PER_TURN: u64 = 512
 /// they come back. Otherwise a function that calls a thousand new ones would have to run a thousand times.
 priv fn reach(
     mut work: Work, entry: gutted.model.Address, move context: gutted.processors.Context, looks_ahead: bool,
+    move tables: Map<u64, Vec<u64>>,
     decode: (mut Work, move gutted.model.Address) -> Option<Step>,
 ) -> Reached {
     // The first walk is that of the unit itself.
     let walks: Vec<Reached> = [new_walk(mut work.lens, entry, move context)]
+    walks[0].tables = move tables
     let numbers: std.BTreeMap<gutted.model.Address, u64> = std.BTreeMap.new()
     numbers.insert(entry, 0)
     // For each walk, who is stuck at its function.
@@ -263,6 +295,13 @@ priv fn add_successors(mut work: Work, at: gutted.model.Address, step: Step, num
             // Other analyses find out where the rest of them go. They also say that it is a reference.
             is_found_late = true
             for link in move work.lens.links_from(at) { if link.1 is .Call | .Jump { targets.push((link.0.to, context_at(work.knowledge, mut reached, number, link.0.to))) } }
+            if !is_call && targets.is_empty() && reached.tables.lookup(at.offset()) is .Some(ways) && ways.len() > 1 {
+                is_found_late = false
+                for offset in ways {
+                    let to = at.space.at(offset)
+                    targets.push((to, context_at(work.knowledge, mut reached, number, to)))
+                }
+            }
         }
     }
     // Nobody computes a jump that always goes to the same place, except to leave the function.
@@ -298,7 +337,10 @@ priv fn add_successors(mut work: Work, at: gutted.model.Address, step: Step, num
         }
     }
     let is_unknown_jump = targets.is_empty() && step.kind is .ComputedJump | .ConditionalComputedJump
-    if is_unknown_jump { reached.problems.push((at, .{ cause: .Unsupported, subject: "computed jump" })) }
+    if is_unknown_jump {
+        reached.unresolved.push(at)
+        reached.problems.push((at, .{ cause: .Unsupported, subject: "computed jump" }))
+    }
     if is_unknown_jump || step.kind is .End | .ConditionalEnd | .JumpOrEnd | .Unclear { reached.has_way_back = true }
     if next is .Some(place) {
         // The place counts as a successor also before the walk gets there.

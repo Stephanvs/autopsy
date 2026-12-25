@@ -42,44 +42,78 @@ priv fn checked(stage: str, f: gutted.ir.Function, mut troubles: Vec<Trouble>) -
     .Some(())
 }
 
-/// The function as values, after all rewriting, and the boundaries of saved registers. `watch` sees the
-/// function after every stage.
-pub fn Decompiler.analyze(d: Decompiler, mut lens: gutted.model.Lens, address: u64, mut troubles: Vec<Trouble>, watch: (str, gutted.ir.Function) -> ()) -> Option<(gutted.ir.Function, Vec<i64>)> {
+/// The early rewrite rules and calling convention can serve a whole batch of functions.
+pub struct JumpResolver {
+    convention: Convention
+    rules: gutted.ir.Rules
+}
+
+pub fn JumpResolver.new(processor: gutted.processors.Processor, convention: gutted.library.Convention) -> JumpResolver fails { NoConvention, gutted.ir.BadRule } {
+    let .Some(abi) = convention_from_library(processor, convention) else { fail NoConvention {} }
+    JumpResolver { convention: move abi, rules: gutted.ir.Rules.new(false)? }
+}
+
+/// The destinations of computed jumps, keyed by the address of the instruction. A partial lift
+/// cannot establish a table for the project, even when it would be useful to a reader.
+pub fn JumpResolver.jump_targets(d: JumpResolver, processor: gutted.processors.Processor, mut lens: gutted.model.Lens, address: u64, limit: u64) -> Map<u64, Vec<u64>> {
+    let jumps: Map<u64, Vec<u64>> = Map.new()
+    let troubles: Vec<Trouble> = []
+    let shown: Vec<(str, gutted.ir.Function)> = []
+    let result = recover_stack(processor, d.convention, d.rules, mut lens, address, .Discover(limit), mut jumps, mut troubles, mut shown)
+    let .Some((f, _)) = result else { return Map.new() }
+    note_missing_code(f, mut troubles)
+    if !troubles.is_empty() || lens.is_exhausted() { return Map.new() }
+    jumps
+}
+
+priv fn recover_stack(
+    processor: gutted.processors.Processor, convention: Convention, rules: gutted.ir.Rules,
+    mut lens: gutted.model.Lens, address: u64, mode: LiftMode, mut jumps: Map<u64, Vec<u64>>,
+    mut troubles: Vec<Trouble>, mut shown: Vec<(str, gutted.ir.Function)>,
+) -> Option<(gutted.ir.Function, Vec<i64>)> {
     if prototype_at(mut lens, gutted.model.Address.new(address)) is .Some(known) && prototype_problem(known) is .Some(what) {
         troubles.push(Trouble { at: address, what: move what })
         return .None
     }
-    let jumps: Map<u64, Vec<u64>> = Map.new()
     let found: Vec<Trouble> = []
     let f = gutted.ir.Function.new(address)
     let saved: Vec<i64> = []
     // Only the last round has all the code, so only that one is shown.
-    let shown: Vec<(str, gutted.ir.Function)> = []
-    for _ in 0..MOST_ROUNDS {
+    for round in 0..MOST_ROUNDS {
         found.clear()
         shown.clear()
-        let .Some(lifted) = lift(mut lens, d.processor, d.convention, address, jumps, mut found) else {
+        let .Some(lifted) = lift(mut lens, processor, convention, address, jumps, mode, mut found) else {
             troubles.append_cloned(found)
             return .None
         }
         f = move lifted
         checked("lift", f, mut troubles)?
-        shown.push(("lift", f.clone()))
-        f = f.simplify(d.rules)
+        if mode is .Decompile { shown.push(("lift", f.clone())) }
+        f = f.simplify(rules)
         checked("simplify", f, mut troubles)?
-        shown.push(("simplify", f.clone()))
+        if mode is .Decompile { shown.push(("simplify", f.clone())) }
         saved = [0]
         for _ in 0..MOST_ROUNDS {
-            record_saves(f, d.convention, mut saved)
-            if !promote_stack(mut f, d.convention, saved) { break }
-            f = f.simplify(d.rules)
+            record_saves(f, convention, mut saved)
+            if !promote_stack(mut f, convention, saved) { break }
+            f = f.simplify(rules)
         }
         checked("stack", f, mut troubles)?
-        shown.push(("stack", f.clone()))
+        if mode is .Decompile { shown.push(("stack", f.clone())) }
         if !find_jumps(mut lens, f, mut jumps) { break }
+        if round + 1 == MOST_ROUNDS { found.push(Trouble { at: address, what: "jump table discovery reached its round limit" }) }
     }
-    for stage in shown { watch(stage.0, stage.1) }
     troubles.append_cloned(found)
+    .Some((move f, move saved))
+}
+
+/// The function as values, after all rewriting, and the boundaries of saved registers. `watch` sees the
+/// function after every stage.
+pub fn Decompiler.analyze(d: Decompiler, mut lens: gutted.model.Lens, address: u64, mut troubles: Vec<Trouble>, watch: (str, gutted.ir.Function) -> ()) -> Option<(gutted.ir.Function, Vec<i64>)> {
+    let jumps: Map<u64, Vec<u64>> = Map.new()
+    let shown: Vec<(str, gutted.ir.Function)> = []
+    let (f, saved) = recover_stack(d.processor, d.convention, d.rules, mut lens, address, .Decompile, mut jumps, mut troubles, mut shown)?
+    for stage in shown { watch(stage.0, stage.1) }
     name_cases(mut lens, mut f)
     f = f.simplify(d.rules)
     checked("cases", f, mut troubles)?
@@ -153,8 +187,20 @@ pub fn Decompiler.analyze(d: Decompiler, mut lens: gutted.model.Lens, address: u
     ask_next(mut f)
     split_edges(mut f)
     checked("edges", f, mut troubles)?
+    note_missing_code(f, mut troubles)
     watch("edges", f)
     .Some((move f, move saved))
+}
+
+/// A branch to unreadable bytes may disappear when its condition becomes constant.
+priv fn note_missing_code(f: gutted.ir.Function, mut troubles: Vec<Trouble>) {
+    let reported: Set<u64> = Set.new()
+    for id in f.order() {
+        let block = f.blocks[id.index]
+        if block.end is .Stop && f.first_address(block.end_origin) is .Some(at) && reported.insert(at) {
+            troubles.push(Trouble { at, what: "control flow stops here because the next instruction is unavailable" })
+        }
+    }
 }
 
 /// Whether an address comes from a fixed place plus an index, as in the table of a switch.

@@ -1,0 +1,127 @@
+namespace gutted.tools.decompile
+
+/// Keep the processor and ABI of the Linux fixture, but give it an exact end of readable memory.
+priv fn code_fragment(move bytes: Vec<u8>, move facts: Vec<gutted.model.Fact>) -> gutted.model.Program {
+    let size = bytes.len()
+    let program = gutted.model.Program.new(move bytes, [("file", .Loaded)])
+    let draft = gutted.model.Draft.new()
+    draft.say(.Region { at: gutted.model.Address.new(0x1000), mapped: .{ name: "code", size, access: .{ execute: true }, file_offset: 0, file_size: size } })
+    for fact in move facts { draft.say(move fact) }
+    if program.layer_of("file") is .Some(by) { let _ = program.absorb(by, .Whole, move draft) }
+    program
+}
+
+priv fn fragment(d: gutted.decompile.Decompiler, move bytes: Vec<u8>, move facts: Vec<gutted.model.Fact>) -> gutted.decompile.Decompiled {
+    let program = code_fragment(move bytes, move facts)
+    d.decompile(mut gutted.model.Lens.new(program), 0x1000, { _, _ => {} })
+}
+
+priv fn stopped(at: u64) -> gutted.decompile.Trouble {
+    gutted.decompile.Trouble { at, what: "control flow stops here because the next instruction is unavailable" }
+}
+
+test "a truncated entry cannot produce pseudocode or publish an analysis stage" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/linux-x86_64/control_flow-O0", "")?
+        let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+        let bad = fragment(d, [0x0F], [])
+        assert bad.text.text.is_empty() && bad.text.spans.is_empty() && bad.tree.body.is_empty()
+        assert bad.troubles == [gutted.decompile.Trouble { at: 0x1000, what: "cannot decode the first instruction" }]
+        let stages: Vec<str> = []
+        let absent = d.decompile(mut gutted.model.Lens.new(opened.program), 0x2000000, { name, _ => stages.push(name.clone()) })
+        assert stages.is_empty() && absent.text.text.is_empty()
+        assert absent.troubles == [gutted.decompile.Trouble { at: 0x2000000, what: "cannot decode the first instruction" }]
+    }
+}
+
+test "the project refuses an entry with only the first byte of a two-byte instruction" {
+    provide { std.sys.Host } {
+        let journal = gutted.model.Journal.new()
+        let at = gutted.model.Address.new(0x2000000)
+        // The ELF magic starts with 0x7f, the first byte of a short conditional jump.
+        let entry = journal.record(.{ id: "incomplete", author: "test", time: 0 }, "map one byte", [
+            .Say(.Region { at, mapped: .{ name: "one", size: 1, access: .{ execute: true }, file_offset: 0, file_size: 1 } })
+            .Say(.Function(at))
+        ])
+        let folder = gutted.host.library_folder()
+        provide { gutted.host.Library.Folder(move folder), gutted.analysis.Monitor.Silent, std.tasks.PoolTasks } {
+            let session = gutted.Session.open(std.sys.Fs.read("samples/bin/linux-x86_64/control_flow-O0")?, .{ journal: move entry.line })?
+            let _ = session.analyze()
+            let .Err(problem) = try session.ask(.Decompile("0x2000000"), .{ role: .Person, stamp: .{ id: "read", author: "test", time: 0 } }) else { fail NotFound {} }
+            assert problem.reason == .CannotDecompile
+            assert problem.message == "Could not decompile 0x2000000. At 0x2000000: cannot decode the first instruction."
+        }
+    }
+}
+
+test "only reachable missing branch arms and fallthroughs produce warnings" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/linux-x86_64/control_flow-O0", "")?
+        let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+        // test edi,edi; je 100c; mov eax,1; ret
+        let taken = fragment(d, [0x85, 0xFF, 0x74, 8, 0xB8, 1, 0, 0, 0, 0xC3], [])
+        assert taken.troubles == [stopped(0x100C)]
+        assert taken.text.text.contains("return 1;")
+        let fall = fragment(d, [0x85, 0xFF, 0x74, 0xFC], [])
+        assert fall.troubles == [stopped(0x1004)]
+        let both = fragment(d, [0x85, 0xFF, 0x74, 8], [])
+        assert both.troubles.len() == 2 && both.troubles.contains(stopped(0x1004)) && both.troubles.contains(stopped(0x100C))
+        // xor eax,eax; jne 100c; ret. The missing target is impossible.
+        let impossible = fragment(d, [0x31, 0xC0, 0x75, 8, 0xC3], [])
+        assert impossible.troubles == [] && impossible.text.text.contains("return 0;")
+        let jump = fragment(d, [0xEB, 8], [])
+        assert jump.troubles == [stopped(0x100A)] && !jump.text.text.contains("function_100a(")
+    }
+}
+
+priv fn stop_at(at: gutted.model.Address) -> Vec<gutted.model.Fact> {
+    [
+        .Name { at, name: .{ text: "stop", role: .Function } }
+        .Prototype { at, prototype: .{ result: .Void, parameters: [] } }
+        .Returns { at, returns: false }
+    ]
+}
+
+test "a known nonreturn ends calls and tail calls without decoding the padding" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/linux-x86_64/control_flow-O0", "")?
+        let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+        let at = gutted.model.Address.new(0x1020)
+        // call 1020; incomplete two-byte instruction
+        let call: Vec<u8> = [0xE8, 0x1B, 0, 0, 0, 0x0F]
+        let unknown = fragment(d, call.clone(), [])
+        assert unknown.troubles == [stopped(0x1005)]
+        let known = fragment(d, call.clone(), stop_at(at))
+        assert known.troubles == []
+        assert known.text.text == "void function_1000(void) {\n    stop();\n}\n"
+        let jump = fragment(d, [0xEB, 0x1E], stop_at(at))
+        assert jump.troubles == [] && jump.text.text == known.text.text
+        let conditional = fragment(d, [0x85, 0xFF, 0x74, 0x1C, 0x31, 0xC0, 0xC3], stop_at(at))
+        assert conditional.troubles == []
+        assert conditional.text.text.contains("stop();") && conditional.text.text.contains("return 0;")
+        let external = gutted.model.Space.external().at(9)
+        let facts = stop_at(external)
+        facts.push(.Thunk { at, to: external })
+        let thunk = fragment(d, call.clone(), facts.clone())
+        assert thunk.troubles == [] && thunk.text.text == known.text.text
+        facts.push(.Returns { at, returns: true })
+        assert fragment(d, move call, move facts).troubles == [stopped(0x1005)]
+    }
+}
+
+test "a computed destination needs a complete instruction before joining the project graph" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/linux-x86_64/control_flow-O0", "")?
+        let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+        // jmp [rip]; .quad 100e; ret
+        let bytes: Vec<u8> = [0xFF, 0x25, 0, 0, 0, 0, 0x0E, 0x10, 0, 0, 0, 0, 0, 0, 0xC3]
+        let good = code_fragment(bytes.clone(), [])
+        let resolver = gutted.decompile.JumpResolver.new(opened.processor, opened.convention)?
+        assert resolver.jump_targets(opened.processor, mut gutted.model.Lens.new(good), 0x1000, 100).lookup(0x1000) == .Some([0x100E])
+        bytes[14] = 0x0F
+        let bad = code_fragment(move bytes, [])
+        assert resolver.jump_targets(opened.processor, mut gutted.model.Lens.new(bad), 0x1000, 100).is_empty()
+        let partial = d.decompile(mut gutted.model.Lens.new(bad), 0x1000, { _, _ => {} })
+        assert partial.troubles == [stopped(0x100E)]
+    }
+}
