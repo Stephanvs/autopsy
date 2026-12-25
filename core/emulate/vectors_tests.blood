@@ -1,0 +1,215 @@
+namespace gutted.emulate
+
+@overflow(wrap)
+priv fn stirred(value: u64) -> u64 {
+    let x = value
+    x = (x ^ x >> 30) * 0xBF58_476D_1CE4_E5B9
+    x = (x ^ x >> 27) * 0x94D0_49BB_1331_11EB
+    x ^ x >> 31
+}
+
+priv const DOUBLES: [u64; 16] = [
+    0x3FF0_0000_0000_0000, 0xBFF0_0000_0000_0000, 0, 0x8000_0000_0000_0000, 0x7FF0_0000_0000_0000, 0xFFF0_0000_0000_0000, 0x7FF8_0000_0000_0001
+    0x7FF4_0000_0000_0002, 0x4004_0000_0000_0000, 0xC00C_0000_0000_0000, 0x41DF_FFFF_FFC0_0000, 0x3FE0_0000_0000_0000, 0x4009_21FB_5444_2D18
+    3, 0x7FEF_FFFF_FFFF_FFFF, 0xC1E0_0000_0020_0000,
+]
+priv const SINGLES: [u32; 16] = [
+    0x3F80_0000, 0xBF80_0000, 0, 0x8000_0000, 0x7F80_0000, 0xFF80_0000, 0x7FC0_0001, 0x7FA0_0002, 0x4020_0000, 0xC060_0000, 0x4EFF_FFFF, 0x3F00_0000
+    0x4049_0FDB, 3, 0x7F7F_FFFF, 0xCF00_0001,
+]
+priv const EDGES: [u8; 8] = [0, 1, 0x7F, 0x80, 0xFF, 0x81, 0x40, 0x0F]
+
+/// What the native program had in vector register `register` too. Register 3 has counts for shifts. The kinds are 0
+/// for whole numbers, 1 for floating point numbers with 32 or 64 bits, 2 for any bits, and 3 for floating point numbers
+/// near 1.
+priv fn vector_input(seed: u64, register: u64, kind: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let is_real = kind == 1
+    let is_whole = kind == 0
+    for part in 0u64..4 {
+        let value = stirred(seed * 1000 + register * 10 + part + 1)
+        if register == 3 {
+            value = value & 0x0000_003F_0000_003F
+            if part == 0 { value = value & 0x1F }
+        } else if kind == 3 {
+            let upper = if seed % 2 == 0 { value & 0x800F_FFFF << 32 | (0x3FF + (value >> 52 & 3)) << 52 } else { value & 0x807F_FFFF << 32 | (0x7F + (value >> 55 & 3)) << 55 }
+            value = upper | value & 0x807F_FFFF | (0x7F + (value >> 23 & 3)) << 23
+        } else if is_real && seed % 3 == 0 {
+            value = DOUBLES[value & 15]
+        } else if is_real && seed % 3 == 1 {
+            value = SINGLES[value & 15].to_u64() | SINGLES[value >> 4 & 15].to_u64() << 32
+        } else if is_whole && seed % 3 == 0 {
+            let bytes: u64 = 0
+            for at in 0u64..8 { bytes = bytes | EDGES[value >> (8 * at) & 7].to_u64() << (8 * at) }
+            value = bytes
+        } else if is_whole && seed % 3 == 1 {
+            value = value & 0x7FFF_7FFF_7FFF_7FFF | value >> 1 & 0x8000_8000_8000_8000
+        }
+        push_lane(mut out, value, 8)
+    }
+    out
+}
+
+/// The kind of a row whose result is in EAX.
+priv const TO_EAX: u64 = 16
+
+/// Why the emulator does not give the results in the row, or an empty text.
+priv fn check_native_row(mut e: Emulator, p: gutted.processors.Processor, row: str) -> str fails { std.Malformed, MemoryFull, NotFound, std.Overflow } {
+    let cells = row.split("\t")
+    let kind = std.num.parse_u64(cells[1])?
+    let code: Vec<u8> = []
+    let _ = code.push_hex_decoded(cells[2])?
+    e.state.write(memory_at(p, CODE, 0), code)?
+    for seed in 0..cells.len() - 3 {
+        for register in 0u64..5 { e.state.write(named(p, "YMM$register")?, vector_input(seed, register, kind & 3))? }
+        let second = vector_input(seed, 2, kind & 3)
+        e.state.write(memory_at(p, 0x5000, 0), second)?
+        e.state.write(named(p, "RCX")?, second.slice(0, 8))?
+        e.state.set(named(p, "RSI")?, 0x5000)?
+        e.state.set(named(p, "RAX")?, 0)?
+        e.jump(p, CODE)
+        let stop = e.run(p, 1)
+        if stop != .Limit { return "${cells[0]} ${cells[2]}: $stop" }
+        let expected: Vec<u8> = []
+        let _ = expected.push_hex_decoded(cells[3 + seed])?
+        // The forms of SSE have their result in the first operand.
+        let has_vex = code[0] == 0xC4 || code[0] == 0xC5
+        let register = if kind & TO_EAX != 0 { "EAX" } else { "${if expected.len() == 16 { "XMM" } else { "YMM" }}${if has_vex { "0" } else { "1" }}" }
+        let result = std.text.to_hex(e.state.read(named(p, register)?) ?? [])
+        if result != cells[3 + seed] { return "${cells[0]} ${cells[2]} seed $seed: $result, not ${cells[3 + seed]}" }
+    }
+    ""
+}
+
+/// Like `check_native_row`, for rows that also name the instruction and the register with its result.
+priv fn check_arm_row(mut e: Emulator, p: gutted.processors.Processor, row: str, prefix: str, size: u32) -> str fails { std.Malformed, MemoryFull, NotFound, std.Overflow } {
+    let cells = row.split("\t")
+    let kind = std.num.parse_u64(cells[3])?
+    let code: Vec<u8> = []
+    let _ = code.push_hex_decoded(cells[4])?
+    e.state.write(memory_at(p, CODE, 0), code)?
+    for seed in 0..cells.len() - 5 {
+        for register in 0u64..3 { e.state.write(named(p, "$prefix$register")?, vector_input(seed, register, kind).slice(0, size.to_u64()))? }
+        e.jump(p, CODE)
+        let stop = e.run(p, 1)
+        if stop != .Limit { return "${cells[1]} ${cells[4]}: $stop" }
+        let place = named(p, cells[2].replace("v", "q"))?
+        let result = std.text.to_hex(e.state.read(gutted.pcode.Varnode { size: (cells[5 + seed].len() / 2).to_u32(), ..place }) ?? [])
+        if result != cells[5 + seed] { return "${cells[1]} ${cells[4]} seed $seed: $result, not ${cells[5 + seed]}" }
+    }
+    ""
+}
+
+/// Why rows of the file have other results here, and the names of the operations in all rows. `processor` is
+/// that of the emulator.
+priv fn wrong_rows(mut e: Emulator, p: gutted.processors.Processor, file: str, mut names: Set<str>) -> str needs { std.sys.Fs } fails {
+    std.sys.IoError, std.Malformed, MemoryFull, NotFound, std.Overflow,
+} {
+    let wrong: Vec<str> = []
+    for row in std.sys.Fs.read_text("core/testdata/emulate/$file-vectors.tsv")?.lines() {
+        let difference = match file {
+            "x86" => check_native_row(mut e, p, row)?,
+            "aarch64" => check_arm_row(mut e, p, row, "z", 32)?,
+            _ => check_arm_row(mut e, p, row, "q", 16)?,
+        }
+        if difference != "" { wrong.push(difference) }
+        let cells = row.split("\t")
+        let _ = names.insert(cells[0].clone())
+    }
+    std.text.join(wrong, "\n")
+}
+
+test "vector operations of x86 give what a processor gives" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        let e = Emulator.new(p, Options {})
+        e.state.set(named(p, "MXCSR")?, 0x1F80)?
+        let names: Set<str> = Set.new()
+        assert wrong_rows(mut e, p, "x86", mut names)? == ""
+        let missing = [entry.0.clone() for entry in gutted.emulate.lanes.X86 if !names.contains(entry.0)]
+        // The next test has these.
+        assert missing == ["movntdq", "movntps", "movntpd", "pshufw"]
+    }
+}
+
+test "vector operations of x86 can store and use the registers of MMX" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        // vmovntdq [rdi], xmm1; vmovntps [rdi + 16], xmm1; vmovntpd [rdi + 32], xmm1; pshufw mm0, [rdi], 0x1b
+        let e = start(p, "c5f9e70fc5f82b4f10c5f92b4f200f70071b", "", Options {})?
+        e.state.set(named(p, "RDI")?, 0x5000)?
+        let bytes = [at for at in 1u8..17]
+        e.state.write(named(p, "XMM1")?, bytes)?
+        let stop = loop {
+            match e.run(p, 4 - e.finished_instructions) {
+                .Unset { place } => e.state.set(place, 0)?,
+                stop => break stop,
+            }
+        }
+        assert stop == .Limit
+        for at in 0u64..3 { assert e.state.read(memory_at(p, 0x5000 + 16 * at, 16)) == .Some(bytes.clone()) }
+        assert e.state.read(named(p, "MM0")?) == .Some([7, 8, 5, 6, 3, 4, 1, 2])
+    }
+}
+
+test "vector operations of AArch64 give what the manual says" {
+    provide { std.sys.Host } {
+        let p = load_processor("AARCH64", "AARCH64.ldefs", "AARCH64:LE:64:v8A")?
+        let e = Emulator.new(p, Options {})
+        let names: Set<str> = Set.new()
+        assert wrong_rows(mut e, p, "aarch64", mut names)? == ""
+        for entry in gutted.emulate.lanes.AARCH64 { assert names.contains(entry.0) }
+    }
+}
+
+test "vector operations of ARM give what the manual says" {
+    provide { std.sys.Host } {
+        let p = load_processor("ARM", "ARM.ldefs", "ARM:LE:32:v8")?
+        let e = Emulator.new(p, Options {})
+        e.state.set(named(p, "fpscr")?, 0)?
+        let names: Set<str> = Set.new()
+        assert wrong_rows(mut e, p, "arm", mut names)? == ""
+        let missing = [entry.name.clone() for entry in gutted.emulate.lanes.ARM if !names.contains(entry.name)]
+        // Saturating rows use the first, those with one lane for all use the last, and the next test has the others.
+        assert missing == ["SatQ", "SignedSaturate", "SignedDoesSaturate", "UnsignedSaturate", "UnsignedDoesSaturate", "VectorGetElement"]
+    }
+}
+
+test "ARM limits numbers to fewer bits, and tells when that changes them" {
+    provide { std.sys.Host } {
+        let p = load_processor("ARM", "ARM.ldefs", "ARM:LE:32:v8")?
+        // ssat r0, #8, r1 and usat r0, #7, r1
+        for sample in [
+            ("1100a7e6", 127u64, 127u64, 0u64), ("1100a7e6", 128, 127, 1), ("1100a7e6", 0xFFFF_FF80, 0xFFFF_FF80, 0), ("1100a7e6", 0xFFFF_FF7F, 0xFFFF_FF80, 1)
+            ("1100e7e6", 127, 127, 0), ("1100e7e6", 128, 127, 1), ("1100e7e6", 0xFFFF_FFFF, 0, 1),
+        ] {
+            let e = start(p, sample.0, "Q CY", Options {})?
+            e.state.set(named(p, "r1")?, sample.1)?
+            assert e.run(p, 1) == .Limit
+            assert number(e, p, "r0") == .Some(sample.2)
+            assert number(e, p, "Q") == .Some(sample.3)
+        }
+        // qadd r0, r1, r2 loses the overflow before the operation sees the sum.
+        let e = start(p, "510002e1", "r1 r2 Q CY", Options {})?
+        assert e.run(p, 1) is .NoModel(_)
+    }
+}
+
+test "the caller can take a vector operation over" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        // pavgb xmm1, xmm2 as one operation on bytes
+        let e = start(p, "660fe0ca", "XMM1 XMM2", Options {})?
+        e.state.set(named(p, "XMM1")?, 0x0201)?
+        assert e.run(p, 1) == .Limit
+        assert number(e, p, "XMM1_Qa") == .Some(0x0101)
+        e.set_model_named(p, "pavgb", .Missing)
+        e.jump(p, CODE)
+        assert e.run(p, 1) is .NoModel(operation) && p.user_operation(operation.to_u64()) == .Some("pavgb")
+        assert e.input(0) == .Some([1])
+        assert e.answer([9])?
+        e.set_model_named(p, "pavgb", .Default)
+        assert e.run(p, 1) == .Limit
+        assert number(e, p, "XMM1_Qa") == .Some(0x0109)
+    }
+}

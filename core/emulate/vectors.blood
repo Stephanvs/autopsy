@@ -1,0 +1,226 @@
+namespace gutted.emulate
+
+@inline
+priv fn lane_at(file: Vec<u8>, place: Place, index: u64, size: u32) -> u64 { load_number(file, place.position.to_u64() + index * size.to_u64(), size) }
+
+priv fn push_lane(mut out: Vec<u8>, value: u64, size: u32) { for at in 0..size { out.push((value >> (8 * at)).to_u8()) } }
+
+/// The lowest eight bytes.
+priv fn low_number(file: Vec<u8>, place: Place) -> u64 { load_number(file, place.position.to_u64(), std.num.min(place.size, 8)) }
+
+/// `false` means that the operands do not fit the operation. Then nothing changes.
+priv fn run_vector(mut file: Vec<u8>, operation: gutted.emulate.lanes.VectorOperation, operands: [Place], out: Place) -> bool {
+    if out.size == 0 || operands.is_empty() { return false }
+    let result: Vec<u8> = []
+    let is_done = match operation {
+        .Lanes(lanes) => run_lanes(file, lanes, operands, out, mut result),
+        .Convert(conversion) => run_conversion(file, conversion, operands, out.size, mut result),
+        other => run_shuffle(file, other, operands, out.size, mut result),
+    }
+    if !is_done || result.len() > out.size { return false }
+    for at in 0..out.size { file[out.position + at] = if at < result.len() { result[at] } else { 0 } }
+    true
+}
+
+/// The operands of a `LaneOperation` by what they are for.
+priv struct LaneOperands {
+    count: Option<Place>
+    /// `a` and `b`, or only `a`.
+    sources: Vec<Place>
+    old: Place
+}
+
+priv fn sort_operands(o: gutted.emulate.lanes.LaneOperation, operands: [Place], out: Place) -> Option<LaneOperands> {
+    let end = operands.len()
+    let count: Option<Place> = .None
+    if o.shift is .Left(_) | .Right(_) {
+        end -= 1
+        count = .Some(operands[end])
+    }
+    let is_row = o.arrangement is .Pairs | .Row
+    let needed = if is_row { std.num.min(end, 2) } else if has_two_operands(o.rule) && !(o.arrangement is .Across) { 2 } else { 1 }
+    if end < needed || needed == 0 { return .None }
+    // Without the old destination as an operand, the definition leaves out that the instruction reads it.
+    let old = if end > needed { operands[0] } else { out }
+    .Some(LaneOperands { count, sources: operands[end - needed..end].to_vec(), old })
+}
+
+priv fn has_two_operands(rule: gutted.emulate.lanes.Rule) -> bool {
+    !(rule is .Same | .Absolute | .Negate | .SquareRoot | .CountOnes | .CountLeadingZeros | .CountSignBits | .ReverseBits)
+}
+
+/// Bytes in a lane of `a`, of `b` and of the result, and the number of results.
+@derive(Copy)
+priv struct LaneSizes { a: u32, b: u32, out: u32, results: u32 }
+
+/// `room` is what the result has for new lanes.
+priv fn sizes_of(o: gutted.emulate.lanes.LaneOperation, sources: Vec<Place>, room: u32) -> Option<LaneSizes> {
+    let a = sources[0]
+    let b = sources[sources.len() - 1]
+    let lanes = if o.shared is .B { a.size / o.lane } else { b.size / o.lane }
+    if lanes == 0 { return .None }
+    let sizes = match o.arrangement {
+        .Each if o.result_lane == 0 => LaneSizes { a: if o.shared is .A { o.lane } else { a.size / lanes }, b: o.lane, out: room / lanes, results: lanes },
+        .Each | .Even => LaneSizes { a: o.lane, b: o.lane, out: o.result_lane, results: room / std.num.max(o.result_lane, 1) },
+        .Lowest => LaneSizes { a: o.lane, b: o.lane, out: o.lane, results: 1 },
+        .Across | .Sums(0) => LaneSizes { a: o.lane, b: o.lane, out: room, results: 1 },
+        .Sums(each) => LaneSizes { a: o.lane, b: o.lane, out: if o.result_lane == 0 { room * each / lanes } else { o.result_lane }, results: lanes / each },
+        .Pairs => LaneSizes { a: o.lane, b: o.lane, out: o.lane, results: room / o.lane },
+        .Row => LaneSizes { a: o.lane, b: o.lane, out: o.result_lane, results: room / std.num.max(o.result_lane, 1) },
+    }
+    let fits = sizes.a > 0 && sizes.a <= 8 && sizes.out > 0 && sizes.out <= 8 && sizes.results * sizes.out <= room
+    if fits { .Some(sizes) } else { .None }
+}
+
+priv fn run_lanes(file: Vec<u8>, o: gutted.emulate.lanes.LaneOperation, operands: [Place], out: Place, mut result: Vec<u8>) -> bool {
+    if o.lane == 0 || o.lane > 8 { return false }
+    let .Some(given) = sort_operands(o, operands, out) else { return false }
+    let keeps_lower = o.destination is .LowerHalfStays
+    let .Some(sizes) = sizes_of(o, given.sources, if keeps_lower { out.size / 2 } else { out.size }) else { return false }
+    if keeps_lower { for at in 0..out.size / 2 { result.push(file[given.old.position + at]) } }
+    let values: Vec<u64> = []
+    let is_known = if o.number is .Float { real_lanes(file, o, given, sizes, mut values) } else { whole_lanes(file, o, given, sizes, mut values) }
+    if !is_known { return false }
+    for value in values { push_lane(mut result, value, sizes.out) }
+    if o.arrangement is .Lowest { for at in sizes.out..out.size { result.push(if at < operands[0].size { file[operands[0].position + at] } else { 0 }) } }
+    true
+}
+
+/// All lanes of the sources in the order in which they belong together.
+priv fn lanes_in_row(file: Vec<u8>, o: gutted.emulate.lanes.LaneOperation, sources: Vec<Place>) -> Vec<u64> {
+    let whole = sources[0].size
+    let part = if o.in_parts { std.num.min(whole, 16) } else { whole }
+    let row: Vec<u64> = []
+    for first in 0..whole / part {
+        for source in sources { for index in 0..part / o.lane { row.push(lane_at(file, source, (first * part / o.lane + index).to_u64(), o.lane)) } }
+    }
+    row
+}
+
+priv fn whole_lanes(file: Vec<u8>, o: gutted.emulate.lanes.LaneOperation, given: LaneOperands, sizes: LaneSizes, mut values: Vec<u64>) -> bool {
+    let a = given.sources[0]
+    let b = given.sources[given.sources.len() - 1]
+    let other = o.other ?? o.number
+    let row = if o.arrangement is .Pairs | .Row { lanes_in_row(file, o, given.sources) } else { [] }
+    for index in 0..sizes.results.to_u64() {
+        let value = match o.arrangement {
+            .Pairs => whole_rule(o.rule, exact_of(row[2 * index], o.lane, o.number), exact_of(row[2 * index + 1], o.lane, o.number), o.lane),
+            .Row => exact_of(row[index], o.lane, o.number),
+            .Sums(each) => {
+                let count = if each == 0 { (a.size / o.lane).to_u64() } else { each.to_u64() }
+                let sum = NO_BITS
+                for at in index * count..(index + 1) * count {
+                    let x = exact_of(lane_at(file, a, at, sizes.a), sizes.a, o.number)
+                    sum = exact_sum(sum, whole_rule(o.rule, x, exact_of(lane_at(file, b, at, sizes.b), sizes.b, other), o.lane))
+                }
+                sum
+            },
+            .Across => {
+                let best = exact_of(lane_at(file, a, 0, o.lane), o.lane, o.number)
+                for at in 1..(a.size / o.lane).to_u64() { best = whole_rule(o.rule, best, exact_of(lane_at(file, a, at, o.lane), o.lane, o.number), o.lane) }
+                best
+            },
+            _ => {
+                let at = if o.arrangement is .Even { 2 * index } else { index }
+                let x = exact_of(lane_at(file, a, if o.shared is .A { 0 } else { at }, sizes.a), sizes.a, o.number)
+                whole_rule(o.rule, x, exact_of(lane_at(file, b, if o.shared is .B { 0 } else { at }, sizes.b), sizes.b, other), o.lane)
+            },
+        }
+        let count = count_for(file, o, given.count, index)
+        let fitted = fit_lane(shift_lane(o, value, count, sizes), sizes.out, o.fit)
+        let old = lane_at(file, given.old, index, sizes.out)
+        values.push(match o.destination {
+            .Accumulates => old.wrapping_add(fitted) & ones(sizes.out),
+            .Reduces => old.wrapping_sub(fitted) & ones(sizes.out),
+            .FilledIn => fitted | old & empty_bits(o.shift, count, sizes.out),
+            _ => fitted,
+        })
+    }
+    true
+}
+
+/// `size` is that of a lane.
+priv fn whole_rule(rule: gutted.emulate.lanes.Rule, a: Exact, b: Exact, size: u32) -> Exact {
+    let all = Exact { high: 0, low: ones(size) }
+    match rule {
+        .Add => exact_sum(a, b),
+        .Subtract | .SubtractAdd => exact_difference(a, b),
+        .Multiply => exact_product(a, b),
+        .MultiplyPolynomials => polynomial_product(a.low, b.low),
+        .Distance => if exact_less(a, b) { exact_difference(b, a) } else { exact_difference(a, b) },
+        .Absolute => if is_below_zero(a) { exact_negative(a) } else { a },
+        .Negate => exact_negative(a),
+        .TakeSign => if is_below_zero(b) { exact_negative(a) } else if b == NO_BITS { b } else { a },
+        .Minimum | .MinimumNumber => if exact_less(b, a) { b } else { a },
+        .Maximum | .MaximumNumber => if exact_less(a, b) { b } else { a },
+        .Equal => if a == b { all } else { NO_BITS },
+        .Greater => if exact_less(b, a) { all } else { NO_BITS },
+        .GreaterOrEqual => if exact_less(a, b) { NO_BITS } else { all },
+        .SharesBits => if a.low & b.low != 0 { all } else { NO_BITS },
+        .And => Exact { high: 0, low: a.low & b.low },
+        .AndNot => Exact { high: 0, low: ~a.low & b.low },
+        .Or => Exact { high: 0, low: a.low | b.low },
+        .Xor => Exact { high: 0, low: a.low ^ b.low },
+        .CountOnes => Exact { high: 0, low: (a.low & ones(size)).popcount() },
+        .CountLeadingZeros => Exact { high: 0, low: leading_zeros(a.low & ones(size), size) },
+        .CountSignBits => Exact { high: 0, low: leading_zeros((if is_below_zero(a) { ~a.low } else { a.low }) & ones(size), size) - 1 },
+        .ReverseBits => Exact { high: 0, low: reversed_bits(a.low, size) },
+        .Same | .Divide | .SquareRoot => a,
+    }
+}
+
+priv fn reversed_bits(value: u64, size: u32) -> u64 {
+    let out: u64 = 0
+    for at in 0..8 * size { out = out << 1 | value >> at & 1 }
+    out
+}
+
+priv fn polynomial_product(a: u64, b: u64) -> Exact {
+    let out = NO_BITS
+    for at in 0u64..64 {
+        if b >> at & 1 == 0 { continue }
+        let part = exact_left(Exact { high: 0, low: a }, at)
+        out = Exact { high: out.high ^ part.high, low: out.low ^ part.low }
+    }
+    out
+}
+
+/// Below 0 for a shift to the other side.
+priv fn count_for(file: Vec<u8>, o: gutted.emulate.lanes.LaneOperation, count: Option<Place>, index: u64) -> i64 {
+    let .Some(place) = count else { return 0 }
+    let by = match o.shift { .Left(by) | .Right(by) => by, _ => return 0 }
+    match by {
+        .Shared => std.num.min(low_number(file, place), 255).to_i64(),
+        .Each => std.num.min(lane_at(file, place, index, o.lane), 255).to_i64(),
+        .EachSigned => signed(lane_at(file, place, index, o.lane) & 0xFF, 1),
+    }
+}
+
+priv fn shift_lane(o: gutted.emulate.lanes.LaneOperation, given: Exact, count: i64, sizes: LaneSizes) -> Exact {
+    let value = if o.doubles { exact_left(given, 1) } else { given }
+    // The upper half of a product has the bits above the lane, and that of a sum those above the result.
+    let to_right = match o.shift {
+        .None => return value,
+        .Half => 1i64,
+        .UpperHalf => (8 * if o.rule is .Multiply { sizes.b } else { sizes.b - sizes.out }).to_i64(),
+        .Right(_) => count,
+        .Left(_) => -count,
+    }
+    if to_right > 0 {
+        let distance = to_right.to_u64()
+        if !o.rounds { return exact_right(value, distance) }
+        if distance > 100 { return NO_BITS }
+        return exact_right(exact_sum(value, exact_left(Exact { high: 0, low: 1 }, distance - 1)), distance)
+    }
+    let distance = (-to_right).to_u64()
+    if distance < 64 { return exact_left(value, distance) }
+    // Too large for every lane.
+    if value == NO_BITS { value } else { Exact { high: if is_below_zero(value) { 0xC000_0000_0000_0000 } else { 0x4000_0000_0000_0000 }, low: 0 } }
+}
+
+/// The bits of a lane that a shift fills with zeros.
+priv fn empty_bits(shift: gutted.emulate.lanes.Shift, count: i64, size: u32) -> u64 {
+    let distance = count.to_u64()
+    if distance >= 8 * size.to_u64() { return ones(size) }
+    if shift is .Left(_) { (1u64 << distance) - 1 } else { ones(size) & ~(ones(size) >> distance) }
+}
