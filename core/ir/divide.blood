@@ -10,6 +10,7 @@ priv fn undo_division(mut b: Builder, op: Op, width: u8, args: [ValueId], origin
         .Shr => undo_unsigned(mut b, width, args, origin),
         .MulHigh => undo_high(mut b, width, args[0], args[1], 0, origin),
         .Add => undo_signed(mut b, width, args, origin),
+        .Sar => undo_power(mut b, width, args, origin),
         .Less => undo_divisible(mut b, args, origin),
         _ => .None,
     }
@@ -65,6 +66,25 @@ priv fn undo_high(mut b: Builder, width: u8, x: ValueId, fraction: ValueId, shif
     .Some(b.make(.Div, 8, [x, b.constant(8, d, origin)], 0, origin))
 }
 
+/// `(x < 0 ? x + 7 : x) >> 3` is x / 8.
+priv fn undo_power(mut b: Builder, width: u8, args: [ValueId], origin: OriginId) -> Option<ValueId> {
+    let shift = b.f.constant(args[1])?
+    if width < 4 || width > 8 || shift == 0 || shift >= 8 * width.to_u64() - 1 { return .None }
+    let x = rounded_up(b.f, args[0], (1u64 << shift) - 1)?
+    .Some(b.make(.SignedDiv, width, [x, b.constant(width, 1u64 << shift, origin)], 0, origin))
+}
+
+/// The x in `x < 0 ? x + more : x`.
+priv fn rounded_up(f: Function, id: ValueId, more: u64) -> Option<ValueId> {
+    if !(f.op(id) is .Select) { return .None }
+    let asked = f.arg(id, 0)
+    let is_below = f.op(asked) is .SignedLess && f.constant(f.arg(asked, 1)) == .Some(0)
+    if !is_below && !(f.op(asked) is .SignedLessEqual && f.constant(f.arg(asked, 0)) == .Some(0)) { return .None }
+    let (sum, x) = (f.arg(id, if is_below { 1 } else { 2 }), f.arg(id, if is_below { 2 } else { 1 }))
+    if f.arg(asked, if is_below { 0 } else { 1 }) != x || !(f.op(sum) is .Add) || f.arg(sum, 0) != x || f.constant(f.arg(sum, 1)) != .Some(more) { return .None }
+    .Some(x)
+}
+
 /// A signed division adds one when the number is negative: `(p >> shift) + (p >>> 63)`, where p is the product.
 priv fn undo_signed(mut b: Builder, width: u8, args: [ValueId], origin: OriginId) -> Option<ValueId> {
     for at in 0u32..2 {
@@ -78,12 +98,19 @@ priv fn undo_signed(mut b: Builder, width: u8, args: [ValueId], origin: OriginId
         if shift > 0 && b.f.op(a) is .Shr && 8 * b.f.width(a).to_u64() - shift < 8 * width.to_u64() { continue }
         let .Some(f) = signed_fraction(b.f, product) else { continue }
         let bits = 8 * b.f.width(f.x).to_u64()
+        // With a negative factor the quotient is negative, and rounds the same way unless the product comes out even.
+        let is_minus = f.factor >> 63 == 1 && b.f.op(product) is .Mul
+        if is_minus {
+            f.factor = 0u64.wrapping_sub(f.factor)
+            if f.factor == 0 || f.shift + shift < bits + f.factor.trailing_zeros() { continue }
+        }
         let .Some(d) = divisor_of(f.factor, f.shift + shift, bits - 1) else { continue }
         // C divides small numbers as an `int`.
         let wide = std.num.max(b.f.width(f.x), 4)
         if d > mask_of(wide) >> 1 { continue }
         let x = if wide == b.f.width(f.x) { f.x } else { b.make(.SignExtend, wide, [f.x], 0, origin) }
         let quotient = b.make(.SignedDiv, wide, [x, b.constant(wide, d, origin)], 0, origin)
+        if is_minus { quotient = b.make(.Mul, wide, [quotient, b.constant(wide, std.u64.MAX, origin)], 0, origin) }
         return .Some(if wide == width { quotient } else { b.make(if wide > width { .Truncate } else { .SignExtend }, width, [quotient], 0, origin) })
     }
     .None
@@ -111,7 +138,7 @@ priv fn signed_fraction(f: Function, product: ValueId) -> Option<Fraction> {
     if !(f.op(product) is .Mul) || !(f.op(f.arg(product, 0)) is .SignExtend) { return .None }
     let x = f.arg(f.arg(product, 0), 0)
     let factor = f.constant(f.arg(product, 1))?
-    if f.width(x) <= 4 && factor >> 32 == 0 { .Some(Fraction { x, factor, shift: 0 }) } else { .None }
+    if f.width(x) <= 4 && (factor >> 32 == 0 || (0u64.wrapping_sub(factor)) >> 32 == 0) { .Some(Fraction { x, factor, shift: 0 }) } else { .None }
 }
 
 /// Whether a number is a multiple of d can be asked without a division: multiply by the inverse of the odd part
