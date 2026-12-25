@@ -19,7 +19,11 @@ pub struct Shaper {
     outside: Vec<u32>
     /// Blocks whose place comes later than the jumps to them.
     postponed: Vec<bool>
+    /// The blocks that each block dominates, with itself, and their statements.
+    sizes: Vec<u32>
     level: u32
+    /// Blocks that would be too deep inside of statements where they belong.
+    pending: Vec<u32>
 }
 
 /// What comes after the statement that is being made, by block.
@@ -34,7 +38,7 @@ priv fn shape(move e: Expresser) -> Tree {
     let count = e.plan.f.blocks.len()
     let s = Shaper {
         e: move e, children: [[] for _ in 0..count], entries: Vec.filled(count, 0), loops: [[] for _ in 0..count]
-        inside: Vec.filled(count, NOWHERE_ELSE), outside: Vec.filled(count, NOWHERE_ELSE), postponed: Vec.filled(count, false), level: 0
+        inside: Vec.filled(count, NOWHERE_ELSE), outside: Vec.filled(count, NOWHERE_ELSE), postponed: Vec.filled(count, false), sizes: Vec.filled(count, 1), level: 0, pending: []
     }
     for block in s.e.plan.order.clone() {
         let at = block.index
@@ -48,7 +52,16 @@ priv fn shape(move e: Expresser) -> Tree {
         for member in members { s.inside[member] = at }
         s.loops[at] = move members
     }
-    let body = s.place_block(0, Around { after: NOWHERE_ELSE, break_to: NOWHERE_ELSE, continue_to: NOWHERE_ELSE })
+    let order = s.e.plan.order.clone()
+    order.reverse()
+    for at in 0..s.sizes.len() { s.sizes[at] += s.e.plan.blocks[at].len().to_u32() }
+    for block in order { if block.index != 0 { s.sizes[s.e.plan.parents[block.index]] += s.sizes[block.index] } }
+    let top = Around { after: NOWHERE_ELSE, break_to: NOWHERE_ELSE, continue_to: NOWHERE_ELSE }
+    let body = s.place_block(0, top)
+    while s.pending.try_pop() is .Some(block) {
+        body.push(s.e.tree.state(.Label(block)))
+        body.append_copy(s.place_block(block, top))
+    }
     // Without the labels, more statements are neighbors, and then more jumps can go.
     for _ in 0u32..2 { body = s.drop_labels(body) }
     s.e.tree.body = move body
@@ -94,14 +107,25 @@ priv fn Shaper.copies(s: Shaper, from: u32, to: u32) -> Vec<(VariableId, gutted.
     copies
 }
 
-/// Everything from `block` on that it dominates, except what is postponed.
+/// Something to place behind what is there already.
+@derive(Copy)
+priv struct Item { block: u32, around: Around, has_label: bool }
+
+/// Everything from `block` on that it dominates, except what is postponed. What follows each other is placed in a
+/// loop, so that only statements inside of statements take room on the stack.
 priv fn Shaper.place_block(mut s: Shaper, block: u32, around: Around) -> Vec<StatementId> {
     let out: Vec<StatementId> = []
-    if !s.loops[block].is_empty() { out.push(s.e.tree.state(.Label(block))) }
-    if s.loops[block].is_empty() {
-        out.append_copy(s.place_rest(block, around))
-        return out
+    // The next one is on top.
+    let items: Vec<Item> = [Item { block, around, has_label: false }]
+    while items.try_pop() is .Some(item) {
+        if item.has_label { out.push(s.e.tree.state(.Label(item.block))) }
+        if s.loops[item.block].is_empty() { s.place_one(item.block, item.around, mut out, mut items) } else { s.place_loop(item.block, item.around, mut out, mut items) }
     }
+    s.tidy(move out)
+}
+
+priv fn Shaper.place_loop(mut s: Shaper, block: u32, around: Around, mut out: Vec<StatementId>, mut items: Vec<Item>) {
+    out.push(s.e.tree.state(.Label(block)))
     let behind: Vec<u32> = []
     for member in s.loops[block].clone() {
         for child in s.children[member].clone() { if !s.is_in(block, child) && !s.postponed[child] { behind.push(child) } }
@@ -112,14 +136,28 @@ priv fn Shaper.place_block(mut s: Shaper, block: u32, around: Around) -> Vec<Sta
     for later in behind { s.postponed[later] = true }
     let next = if behind.is_empty() { around.after } else { behind[0] }
     let inner = Around { after: block, break_to: if follow == NOWHERE_ELSE { next } else { follow }, continue_to: block }
-    let body = s.place_rest(block, inner)
-    out.push(s.finish_loop(move body))
-    for at in 0..behind.len() {
-        let after = if at + 1 < behind.len() { behind[at + 1] } else { around.after }
-        out.push(s.e.tree.state(.Label(behind[at])))
-        out.append_copy(s.place_block(behind[at], Around { after, ..around }))
+    s.level += 1
+    let body: Vec<StatementId> = []
+    let inside: Vec<Item> = []
+    s.place_one(block, inner, mut body, mut inside)
+    while inside.try_pop() is .Some(item) {
+        if item.has_label { body.push(s.e.tree.state(.Label(item.block))) }
+        body.append_copy(s.place_block(item.block, item.around))
     }
-    s.tidy(move out)
+    s.level -= 1
+    let whole = s.tidy(move body)
+    out.push(s.finish_loop(move whole))
+    push_items(mut items, behind, around)
+}
+
+/// Adds blocks that follow each other.
+priv fn push_items(mut items: Vec<Item>, blocks: [u32], around: Around) {
+    let at = blocks.len()
+    while at > 0 {
+        at -= 1
+        let after = if at + 1 < blocks.len() { blocks[at + 1] } else { around.after }
+        items.push(Item { block: blocks[at], around: Around { after, ..around }, has_label: true })
+    }
 }
 
 priv fn Shaper.sort_blocks(s: Shaper, mut blocks: Vec<u32>) { blocks.sort_by { a, b => s.e.plan.place[a].cmp(s.e.plan.place[b]) } }
@@ -146,10 +184,9 @@ priv fn Shaper.choose_follow(s: Shaper, head: u32, behind: [u32]) -> u32 {
     if behind.is_empty() { NOWHERE_ELSE } else { behind[behind.len() - 1] }
 }
 
-/// The statements of a block, its branch, and the blocks that come together behind it.
-priv fn Shaper.place_rest(mut s: Shaper, block: u32, around: Around) -> Vec<StatementId> {
-    s.level += 1
-    let out = s.own_statements(block)
+/// The statements of a block and its branch. The blocks that come together behind it become items.
+priv fn Shaper.place_one(mut s: Shaper, block: u32, around: Around, mut out: Vec<StatementId>, mut items: Vec<Item>) {
+    out.append_copy(s.own_statements(block))
     let joins: Vec<u32> = []
     let arms = s.switch_arms(block)
     for child in s.children[block].clone() {
@@ -158,17 +195,26 @@ priv fn Shaper.place_rest(mut s: Shaper, block: u32, around: Around) -> Vec<Stat
         joins.push(child)
         s.postponed[child] = true
     }
+    push_items(mut items, joins, around)
     let next = Around { after: if joins.is_empty() { around.after } else { joins[0] }, ..around }
     match s.e.plan.f.blocks[block].end {
         .Jump(to) => {
             out.append_copy(s.copy_statements(block, to.index))
-            out.append_copy(s.go_to(to.index, next))
+            if s.is_own(to.index) { s.place_next(to.index, next, mut items) } else { out.append_copy(s.go_to(to.index, next)) }
         },
         .Branch { condition, yes, no } => {
             let check = s.e.read(condition)
-            let first = s.go_to(yes.index, next)
-            let second = s.go_to(no.index, next)
-            out.append_copy(s.branch(check, move first, move second))
+            // The way with less behind it goes into the `if`. If it leaves, the other one simply follows.
+            let is_swapped = s.is_own(yes.index) && (!s.is_own(no.index) || s.sizes[yes.index] > s.sizes[no.index])
+            let (small, large) = if is_swapped { (no.index, yes.index) } else { (yes.index, no.index) }
+            let first = s.go_to(small, next)
+            if s.is_own(large) && s.leaves(first) {
+                out.append_copy(s.branch(if is_swapped { s.e.negate(check) } else { check }, move first, []))
+                s.place_next(large, next, mut items)
+            } else {
+                let second = s.go_to(large, next)
+                out.append_copy(if is_swapped { s.branch(check, move second, move first) } else { s.branch(check, move first, move second) })
+            }
         },
         .Switch { index, table, other } => out.push(s.switch_statement(block, index, table, other.index, arms, next)),
         .Return { value } => {
@@ -182,13 +228,15 @@ priv fn Shaper.place_rest(mut s: Shaper, block: u32, around: Around) -> Vec<Stat
         },
         .Stop => {},
     }
-    for at in 0..joins.len() {
-        let after = if at + 1 < joins.len() { joins[at + 1] } else { around.after }
-        out.push(s.e.tree.state(.Label(joins[at])))
-        out.append_copy(s.place_block(joins[at], Around { after, ..around }))
-    }
-    s.level -= 1
-    s.tidy(move out)
+}
+
+/// Whether a block goes where the only jump to it is.
+priv fn Shaper.is_own(s: Shaper, block: u32) -> bool { s.entries[block] == 1 && !s.postponed[block] }
+
+priv fn Shaper.place_next(mut s: Shaper, block: u32, around: Around, mut items: Vec<Item>) {
+    // From here on, a jump to this block closes a loop.
+    s.postponed[block] = true
+    items.push(Item { block, around, has_label: false })
 }
 
 /// The blocks that become cases of a switch, in the order of the code. One that several cases lead to is a case
@@ -245,10 +293,16 @@ priv fn Shaper.switch_statement(mut s: Shaper, block: u32, index: gutted.ir.Valu
 
 /// What a jump becomes.
 priv fn Shaper.go_to(mut s: Shaper, block: u32, around: Around) -> Vec<StatementId> {
-    if s.entries[block] == 1 && !s.postponed[block] {
-        // From here on, a jump to this block closes a loop.
+    if s.is_own(block) {
         s.postponed[block] = true
-        return s.place_block(block, around)
+        if s.level >= DEEPEST {
+            s.pending.push(block)
+            return [s.e.tree.state(.GoTo(block))]
+        }
+        s.level += 1
+        let list = s.place_block(block, around)
+        s.level -= 1
+        return list
     }
     let to = s.skip_empty(block)
     let after = s.skip_empty(around.after)
