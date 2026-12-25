@@ -234,6 +234,43 @@ Original optimized function tables omit several functions whose bytes remain in 
 Readability comparisons use source and Ghidra output after masking names. Count labels, temporaries, casts, nesting, and statement count.
 Human review of paired outputs remains necessary. Equality to Ghidra's formatting is not a correctness test.
 
+## Measured slice
+
+The commands in [the runner guide](../../tools/DECOMPILER.md) reproduce the comparisons.
+[The results](../../tools/decompiler_results.json) record counts, scope, measurements, and limitations.
+The corpus has 94 build-functions: 18 shipped samples, 28 retained sample builds, and 48 independent extra builds.
+The retained and extra suites each cover x86-64 and AArch64 at O0 and O2.
+Each build has 128 deterministic input cases. Some domains, such as bounded Fibonacci arguments, repeat inputs.
+At all four boundaries, Clang O1 output agrees with the machine emulator and an independent Python specification on returns and observable memory: 48,128 comparisons, zero mismatches or refusals.
+The extra suite adds 6,144 comparisons at C O2 and 6,144 with colliding parameter names. All 60,416 differential cases pass.
+These cases cover normal returns and mapped data. Faults, I/O, volatile traces, and concurrent memory are not validated.
+The full native repository suite executes 319 tests without cached verdicts. Scoped lint reports zero findings.
+Three frontend tests include 256 damaged inputs and eight compiled-C checks of wide arithmetic across stages and optimization levels.
+The 5,000-partial-write regression passes natively. The VM runner refused that test at its 64 MiB harness cap; its other 18 selected core tests passed.
+No sanitizer or mutation run was completed.
+
+These are per-function internal timings on a shared host, with concurrent jobs and no warmup.
+They exclude processor loading, process startup, C compilation, and execution. Percentiles use nearest rank over 94 builds.
+The C byte counts exclude shared runtime helpers and the verification driver.
+
+| Boundary | Median total, us | p95 total, us | Median C bytes | Total gotos |
+|---|---:|---:|---:|---:|
+| Lifted | 368.5 | 1,229 | 7,630.5 | 850 |
+| Frame | 376 | 1,339 | 7,864 | 850 |
+| Values | 592 | 2,411 | 657 | 398 |
+| Source | 614.5 | 2,287 | 544 | 34 |
+
+For source output, cumulative allocation has median 613,268 bytes and maximum 7,588,170 bytes. This is not peak resident memory.
+A valid 50,000-block graph is refused in 11.97 ms with zero allocations during `render`; graph construction and validation are excluded.
+That measures the slice's refusal boundary, not successful large-function decompilation.
+Only eight shipped builds have matching standalone Ghidra text. Their source totals 50 nonempty lines, Ghidra 122, and this slice 195.
+The slice has six residual gotos on that subset; Ghidra and the source have none. Register-like variables and casts still obscure the logic.
+The exact requested outputs are in [the examples](../../tools/decompiler_examples), without manual cleanup.
+
+The tests found and fixed outgoing stack arguments lost by promotion, incorrectly sized carry expressions, early truncation of wide arithmetic, unavailable division runtime helpers, and negative AArch64 offsets hidden behind sign extension.
+They also exposed missing emulator fixture initialization and shared temporary compiler outputs in the runner.
+Final review added cumulative origin budgets, iterative partial-register extraction, and parameter hygiene for recursive and external calls.
+
 ## Budgets, scale, and analyses
 
 Production defaults are 200,000 instructions, 1,000,000 operations, 100,000 blocks, 128 MiB of function working storage, and 5 million rule matches.

@@ -19,6 +19,8 @@ The result cannot be an aggregate. Variadic calls, unknown callees, indirect tra
 Function names must be C identifiers distinct from the runtime helpers. Parameter names are made unique when they conflict with generated C names.
 Calls are records with `address`, `name`, `result`, and `parameters`. A call to the current entry uses its own prototype automatically.
 Register and stack argument reads become explicit operands before frame promotion.
+Generated calls remain C extern declarations. Link implementations when compiling a function that calls them.
+The witness uses host pointers. It does not relocate absolute machine globals into host memory.
 
 `--answers path.json` also runs the cases in the isolated machine-code emulator.
 Each case has `arguments` and optional byte `data`, mapped at `0x60000000`.
