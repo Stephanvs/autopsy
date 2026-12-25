@@ -2,36 +2,74 @@ namespace gutted.load.pe
 
 /// What the lowest two bits say about the code of a range.
 priv const CODE_KINDS: [str; 4] = ["ARM64", "ARM64EC", "x64", "unknown"]
-priv const KIND_X64: u64 = 2
+/// Code of x64, or of x86 in an x86 program.
+priv const KIND_OTHER: u64 = 2
 
-/// A hybrid program has code for two processors. A table says which ranges belong to which.
-priv fn read_hybrid(image: Image, mut found: Found, config: Record) {
+/// Which code a hybrid program has. A table says which ranges belong to which processor.
+priv struct Hybrid {
+    machine: Machine
+    /// Sorted ranges with code for another processor than `machine`.
+    foreign: Vec<Directory>
+}
+
+priv fn load_config(image: Image) -> Option<Record> {
+    let directory = directory_of(image, LOAD_CONFIG)?
+    let size = number_at(image, directory.at, 4)?
+    let record = record_at(directory.at, if image.pointer == 8 { LOAD_CONFIG_64 } else { LOAD_CONFIG_32 }, image.pointer)
+    // Old linkers left the size in the structure at zero.
+    cut(mut record.measured, if size == 0 { directory.size } else { size })
+    .Some(move record)
+}
+
+priv fn hybrid_metadata(image: Image, config: Record) -> Option<Record> {
     let pointer = field_of(image, config, "CHPEMetadataPointer")
-    if pointer == 0 { return }
-    let at = relative_to(image, pointer) ?? return
-    let is_x86 = image.pointer == 4
-    let record = record_at(at, if is_x86 { HYBRID_METADATA_X86 } else { HYBRID_METADATA }, 4)
-    if number_at(image, at, 4).is_none() {
+    if pointer == 0 { return .None }
+    .Some(record_at(relative_to(image, pointer)?, if image.pointer == 4 { HYBRID_METADATA_X86 } else { HYBRID_METADATA }, 4))
+}
+
+/// Finds out for which processor the tables of a hybrid program are. An ARM64EC program says that it is
+/// for x64, so that x64 programs can use it, and most of its code is for ARM64.
+priv fn find_hybrid(image: Image, mut found: Found) -> Option<Hybrid> {
+    let config = load_config(image)?
+    let record = hybrid_metadata(image, config)?
+    if number_at(image, record.at, 4).is_none() {
         found.loaded.problem(.OutOfRange, "hybrid metadata", trouble_at(image, config.at))
-        return
+        return .None
     }
-    lay(mut found, address_of(image, at), record.measured, 1)
+    lay(mut found, address_of(image, record.at), record.measured, 1)
+    let is_x86 = image.pointer == 4
     let map = field_of(image, record, if is_x86 { "CHPECodeAddressRangeOffset" } else { "CodeMap" })
     let count = entries_at(image, mut found, map, 8, field_of(image, record, if is_x86 { "CHPECodeAddressRangeCount" } else { "CodeMapCount" }), "code ranges")
     let sizes: Vec<u64> = [0, 0, 0, 0]
+    let ranges: Vec<(u64, Directory)> = []
     for i in 0..count {
         let (start, size) = (number_at(image, map + 8 * i, 4) ?? 0, number_at(image, map + 8 * i + 4, 4) ?? 0)
         // In an x86 program, the lowest bit marks ARM64 code.
-        sizes[if is_x86 { if start & 1 != 0 { 0 } else { KIND_X64 } } else { start & 3 }] += size
+        let kind = if is_x86 { if start & 1 != 0 { 0 } else { KIND_OTHER } } else { start & 3 }
+        sizes[kind] += size
+        ranges.push((kind, Directory { at: start & ~3u64, size }))
     }
-    let parts = ["${sizes[i]} bytes of ${if is_x86 && i == KIND_X64 { "x86" } else { CODE_KINDS[i] }}" for i in 0..4 if sizes[i] > 0]
+    let parts = ["${sizes[i]} bytes of ${if is_x86 && i == KIND_OTHER { "x86" } else { CODE_KINDS[i] }}" for i in 0..4 if sizes[i] > 0]
     say_property(mut found, "hybrid code", std.text.join(parts, ", "))
-    if is_x86 { return }
-    // An ARM64EC program says that it is for x64, so that x64 programs can use it.
-    if image.machine.number == X64 && sizes[0] + sizes[1] > sizes[KIND_X64] { found.loaded.machine = .Some(.{ container: .Pe, number: ARM64, bits: 64 }) }
-    if sizes[KIND_X64] > 0 && sizes[0] + sizes[1] > 0 {
-        found.loaded.problem(.Unsupported, "code for a second processor, ${std.num.min(sizes[KIND_X64], sizes[0] + sizes[1])} bytes", trouble_at(image, map))
-    }
+    let is_arm64 = image.machine.family is .Arm64 || !is_x86 && sizes[0] + sizes[1] > sizes[KIND_OTHER]
+    let foreign = [range.1 for range in ranges if (range.0 == KIND_OTHER) == is_arm64 && range.1.size > 0]
+    foreign.sort_by { a, b => a.at.cmp(b.at) }
+    if !foreign.is_empty() { found.loaded.problem(.Unsupported, "code for a second processor in ${foreign.len()} ranges", trouble_at(image, map)) }
+    let machine = if is_arm64 { machine_of(ARM64)? } else { image.machine.clone() }
+    found.loaded.machine = .Some(library_machine(machine))
+    .Some(Hybrid { machine: move machine, foreign: move foreign })
+}
+
+/// Whether there is code for the other processor of a hybrid program at `at`.
+priv fn is_foreign_code(image: Image, at: u64) -> bool {
+    let next = image.foreign.view_of().partition_point { range => range.at <= at }
+    next > 0 && at - image.foreign[next - 1].at < image.foreign[next - 1].size
+}
+
+/// The functions that only the metadata of a hybrid program names.
+priv fn read_hybrid(image: Image, mut found: Found, config: Record) {
+    if image.pointer == 4 { return }
+    let record = hybrid_metadata(image, config) ?? return
     let entries = field_of(image, record, "CodeRangesToEntryPoints")
     for i in 0..entries_at(image, mut found, entries, 12, field_of(image, record, "CodeRangesToEntryPointsCount"), "entry points of code ranges") {
         let _ = say_function(image, mut found, number_at(image, entries + 12 * i + 8, 4) ?? 0)

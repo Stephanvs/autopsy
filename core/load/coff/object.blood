@@ -1,0 +1,326 @@
+namespace gutted.load.pe
+
+/// Where the tables of an object file are, in its usual form or in the big one.
+@derive(Copy)
+priv struct ObjectHeader { machine: u64, sections: u64, section_count: u64, symbols: u64, symbol_count: u64, symbol_size: u64 }
+
+priv const BIG_HEADER_SIZE: u64 = 56
+priv const BIG_SYMBOL_SIZE: u64 = 20
+/// The first half of the class id says which kind of file without a name this is.
+priv const BIG_OBJECT: u64 = 0x4BA9_BAEE_D1BA_A1C7
+priv const INTERMEDIATE_CODE: u64 = 0x4DAB_D9A5_0CB3_FE38
+
+/// An object file has no addresses, so its sections get some, one after the other from here on.
+priv const FIRST_SECTION: u64 = 0x1000
+
+priv const IS_UNINITIALIZED: u64 = 0x80
+/// The linker reads these sections and leaves them out.
+priv const IS_FOR_LINKER: u64 = 0xA00
+priv const IS_COMDAT: u64 = 0x1000
+priv const HAS_MANY_RELOCATIONS: u64 = 0x100_0000
+priv const RELOCATION_SIZE: u64 = 10
+
+/// Holds the sections that never reach the memory of a program, such as debug information.
+priv const NOT_LOADED: str = "not loaded"
+
+priv struct Object {
+    fields: gutted.load.Fields
+    machine: Machine
+    sections: Vec<ObjectSection>
+    symbols: SymbolTable
+}
+
+priv struct ObjectSection {
+    section: Section
+    at: gutted.model.Address
+    relocations: u64
+    relocation_count: u64
+}
+
+/// What a symbol stands for.
+@derive(Copy)
+priv enum Meaning {
+    Unknown
+    Here { target: Target }
+    /// The index of a symbol from another file in `Found.externals`.
+    Elsewhere { external: u64 }
+}
+
+/// Whether the bytes can be an object file. The format has no signature, so everything in the header has to
+/// make sense.
+pub fn is_object(file: [u8]) -> bool {
+    let fields = gutted.load.Fields.new(file, false)
+    if fields.number(0, 4) == .Some(0xFFFF_0000) { return known_object_machine(fields.number(6, 2) ?? 0) && fields.len() >= FILE_HEADER_SIZE }
+    let (machine, count) = (fields.number(0, 2) ?? 0, fields.number(2, 2) ?? 0)
+    let (symbols, symbol_count) = (fields.number(8, 4) ?? 0, fields.number(12, 4) ?? 0)
+    if !known_object_machine(machine) || fields.number(16, 2) != .Some(0) { return false }
+    count + symbol_count > 0 && FILE_HEADER_SIZE + count * SECTION_HEADER_SIZE <= fields.len() && symbols + symbol_count * SYMBOL_SIZE <= fields.len()
+}
+
+priv fn known_object_machine(number: u64) -> bool { machine_of(number).is_some() }
+
+pub fn load_object(file: [u8], mut loaded: gutted.load.Loaded) {
+    let found = found_in(std.mem.replace(mut loaded, gutted.load.Loaded.new()), file.len())
+    let fields = gutted.load.Fields.new(file, false)
+    if object_header(fields, mut found) is .Some(header) { read_object(fields, header, mut found) }
+    loaded = finish(move found)
+}
+
+/// The header of an object file, or `None` for a file of another kind, which this reads or refuses.
+priv fn object_header(fields: gutted.load.Fields, mut found: Found) -> Option<ObjectHeader> {
+    if fields.number(0, 4) != .Some(0xFFFF_0000) {
+        return .Some(ObjectHeader {
+            machine: fields.number(0, 2) ?? 0, sections: FILE_HEADER_SIZE + (fields.number(16, 2) ?? 0), section_count: fields.number(2, 2) ?? 0
+            symbols: fields.number(8, 4) ?? 0, symbol_count: fields.number(12, 4) ?? 0, symbol_size: SYMBOL_SIZE
+        })
+    }
+    let (version, class) = (fields.number(4, 2) ?? 0, fields.number(12, 8) ?? 0)
+    if version == 0 {
+        found.loaded.machine = .Some(object_machine(machine_of(fields.number(6, 2) ?? 0) ?? NO_MACHINE.clone()))
+        read_import_object(fields, 0, fields.len(), mut found)
+        return .None
+    }
+    if class != BIG_OBJECT {
+        let subject = if class == INTERMEDIATE_CODE { "an object file with the intermediate code of link-time code generation, which only the compiler that made it can read" } else { "an object file of an unknown kind" }
+        found.loaded.problem(.Unsupported, subject, 0)
+        return .None
+    }
+    .Some(ObjectHeader {
+        machine: fields.number(6, 2) ?? 0, sections: BIG_HEADER_SIZE, section_count: fields.number(44, 4) ?? 0
+        symbols: fields.number(48, 4) ?? 0, symbol_count: fields.number(52, 4) ?? 0, symbol_size: BIG_SYMBOL_SIZE
+    })
+}
+
+priv const NO_MACHINE: Machine = Machine { number: 0, name: "any machine" }
+
+priv fn object_machine(machine: Machine) -> gutted.library.Machine {
+    // Ghidra's table has no lines for the hybrid forms, which hold ARM64 code.
+    let number = if machine.family is .Arm64 { ARM64 } else { machine.number }
+    .{ container: .MsCoff, number, bits: machine.bits, big_endian: machine.big_endian }
+}
+
+priv fn read_object(fields: gutted.load.Fields, header: ObjectHeader, mut found: Found) {
+    let machine = machine_of(header.machine) ?? NO_MACHINE.clone()
+    found.loaded.machine = .Some(object_machine(machine))
+    say_property(mut found, "machine", machine.name.clone())
+    say_property(mut found, "kind", "object file")
+    let symbols = symbol_table(fields, header.symbols, header.symbol_count, header.symbol_size, mut found)
+    let sections = read_section_headers(fields, header.sections, header.section_count, symbols.names, mut found)
+    let (placed, next) = place_sections(fields, header.sections, move sections, machine, mut found)
+    let object = Object { fields, machine: move machine, sections: move placed, symbols }
+    let meanings = read_symbols(object, next, mut found)
+    for section in object.sections { apply_relocations(object, section, meanings, mut found) }
+    read_directives(object, mut found)
+}
+
+/// Gives each section a place, and answers the first free one behind them.
+priv fn place_sections(fields: gutted.load.Fields, table: u64, move sections: Vec<Section>, machine: Machine, mut found: Found) -> (Vec<ObjectSection>, u64) {
+    let placed: Vec<ObjectSection> = []
+    let aside = gutted.model.Space.of(NOT_LOADED)
+    let (next, next_aside, header) = (FIRST_SECTION, 0u64, table)
+    for section in move sections {
+        let is_aside = section.flags & IS_FOR_LINKER != 0 || section.name.starts_with(".debug")
+        let bits = section.flags >> 20 & 0xF
+        let alignment = if bits == 0 { 16 } else { 1u64 << (bits - 1) }
+        let start = round_up(if is_aside { next_aside } else { next }, alignment)
+        let at = if is_aside { aside.at(start) } else { gutted.model.Address.new(start) }
+        let end = start + section.file_size
+        if machine.bits == 32 && end >> 32 != 0 {
+            found.loaded.problem(.TooMany, "sections, which need more than 4 GB together", header)
+            section.file_size = 0
+            end = start
+        }
+        if is_aside && next_aside == 0 { found.loaded.draft.say(.Space(.{ name: NOT_LOADED.clone() })) }
+        if is_aside { next_aside = end } else { next = end }
+        placed.push(map_object_section(fields, move section, at, header, mut found))
+        header += SECTION_HEADER_SIZE
+    }
+    (placed, next)
+}
+
+priv fn map_object_section(fields: gutted.load.Fields, move section: Section, at: gutted.model.Address, header: u64, mut found: Found) -> ObjectSection {
+    let has_bytes = section.flags & IS_UNINITIALIZED == 0 && section.file_offset != 0
+    let there = if has_bytes { std.num.min(section.file_size, fields.len().saturating_sub(section.file_offset)) } else { 0 }
+    if has_bytes && there < section.file_size { found.loaded.problem(.OutOfRange, "bytes of section ${section.name}", header) }
+    found.loaded.map(at, .{ name: section.name.clone(), size: section.file_size, access: access_of(section), file_offset: if has_bytes { section.file_offset } else { 0 }, file_size: there })
+    let (relocations, count) = (fields.number(header + 24, 4) ?? 0, fields.number(header + 32, 2) ?? 0)
+    // The first entry has the number then, and counts itself.
+    let has_many = section.flags & HAS_MANY_RELOCATIONS != 0 && count == 0xFFFF
+    if has_many { count = (fields.number(relocations, 4) ?? 0).saturating_sub(1) }
+    ObjectSection { section: move section, at, relocations: if has_many { relocations + RELOCATION_SIZE } else { relocations }, relocation_count: count }
+}
+
+/// Which copies of a COMDAT section the linker keeps.
+priv const COMDAT_CHOICES: [str; 8] = ["", "there must be no other", "any copy", "copies must have the same size", "copies must be equal", "together with another section", "the largest copy", "the newest copy"]
+
+/// Reads the symbols, and answers what each entry of the table stands for. `free` is where memory for shared
+/// variables can begin.
+priv fn read_symbols(object: Object, free: u64, mut found: Found) -> Vec<Meaning> {
+    let meanings: Vec<Meaning> = Vec.filled(object.symbols.count, .Unknown)
+    let weak: Vec<u64> = []
+    let next = free
+    let bad: u64 = 0
+    let index: u64 = 0
+    while symbol_at(object.fields, object.symbols, index) is .Some(symbol) {
+        let own = index
+        index += 1 + symbol.extra
+        if !pays(mut found, symbol.name.len(), "symbol names", object.symbols.start) { break }
+        if symbol.section == ABSOLUTE { read_constant(symbol, mut found) }
+        if symbol.class == FILE_CLASS { read_source_name(object, own, symbol.extra, mut found) }
+        if symbol.section >= DEBUG_ONLY || symbol.class == FILE_CLASS { continue }
+        if symbol.section > object.sections.len() {
+            bad += 1
+        } else if symbol.section > 0 {
+            meanings[own] = define(object, own, symbol, mut found)
+        } else if symbol.class == WEAK_CLASS {
+            weak.push(own)
+        } else if symbol.class == EXTERNAL_CLASS && symbol.value > 0 {
+            // Every file that has this variable says how large it is, and the linker makes room once.
+            let at = gutted.model.Address.new(round_up(next, 16))
+            found.loaded.map(at, .{ name: ".common", size: symbol.value, access: .{ write: true }, file_offset: 0, file_size: 0 })
+            say_name(mut found, at, .Symbol, symbol.name.clone(), .Label)
+            next = at.offset() + symbol.value
+            meanings[own] = .Here(Target { at, section_at: at.offset(), section: 0, is_thumb: false })
+        } else if symbol.class == EXTERNAL_CLASS || symbol.class == SECTION_CLASS {
+            meanings[own] = want(symbol, mut found)
+        }
+    }
+    if bad > 0 { found.loaded.problem(.OutOfRange, "sections of $bad symbols", object.symbols.start) }
+    for own in weak { meanings[own] = settle_weak(object, own, meanings, mut found) }
+    meanings
+}
+
+priv fn want(symbol: Symbol, mut found: Found) -> Meaning {
+    found.externals.push(External { library: "", name: symbol.name.clone(), is_function: symbol.is_function })
+    .Elsewhere(found.externals.len() - 1)
+}
+
+/// A weak symbol names another one that takes its place when no file defines it.
+priv fn settle_weak(object: Object, own: u64, meanings: Vec<Meaning>, mut found: Found) -> Meaning {
+    let .Some(symbol) = symbol_at(object.fields, object.symbols, own) else { return .Unknown }
+    let other = object.fields.number(object.symbols.start + (own + 1) * object.symbols.entry_size, 4) ?? 0
+    if symbol.extra > 0 && other < meanings.len() && meanings[other] is .Here(target) {
+        say_name(mut found, target.at, .Local, symbol.name.clone(), if symbol.is_function { .Function } else { .Label })
+        return .Here(target)
+    }
+    want(symbol, mut found)
+}
+
+priv fn define(object: Object, own: u64, symbol: Symbol, mut found: Found) -> Meaning {
+    let section = object.sections[symbol.section - 1]
+    let is_code = holds_code(section.section)
+    let at = section.at.space.at(section.at.offset() + symbol.value)
+    if symbol.value > section.section.file_size { found.loaded.problem(.OutOfRange, "place of the symbol ${symbol.name}", object.symbols.start + own * object.symbols.entry_size) }
+    if symbol.class == STATIC_CLASS && symbol.extra > 0 && !symbol.is_function { describe_section(object, own, section, mut found) } else if names_a_place(symbol) {
+        let is_function = symbol.is_function && is_code
+        if is_function { found.functions.push(FunctionStart { at: at.offset(), is_thumb: is_thumb(object.machine, 0) }) }
+        say_name(mut found, at, if symbol.class == EXTERNAL_CLASS { .Symbol } else { .Local }, symbol.name.clone(), if is_function { .Function } else { .Label })
+    }
+    .Here(Target { at, section_at: section.at.offset(), section: symbol.section, is_thumb: is_code && is_thumb(object.machine, 0) })
+}
+
+/// The entry behind the symbol of a section says what the linker does with copies of it.
+priv fn describe_section(object: Object, own: u64, section: ObjectSection, mut found: Found) {
+    if section.section.flags & IS_COMDAT == 0 || section.section.file_size == 0 { return }
+    let choice = object.fields.number(object.symbols.start + (own + 1) * object.symbols.entry_size + 14, 1) ?? 0
+    if choice == 0 || choice >= COMDAT_CHOICES.len() { return }
+    found.loaded.draft.say(.Comment { remark: .{ at: section.at, place: .Before }, text: "Other object files can have this section too: ${COMDAT_CHOICES[choice]}." })
+}
+
+/// Constants without a place tell about the compiler.
+priv fn read_constant(symbol: Symbol, mut found: Found) {
+    if symbol.name == "@comp.id" { say_property(mut found, "compiler", "Microsoft ${tool_name(symbol.value >> 16)} build ${symbol.value & 0xFFFF}") }
+}
+
+priv fn read_source_name(object: Object, own: u64, extra: u64, mut found: Found) {
+    let size = std.num.min(extra * object.symbols.entry_size, LONGEST_NAME)
+    if size == 0 || !pays(mut found, size, "names of source files", object.symbols.start) { return }
+    say_property(mut found, "source file", object.fields.text(object.symbols.start + (own + 1) * object.symbols.entry_size, size) ?? "")
+}
+
+priv fn apply_relocations(object: Object, section: ObjectSection, meanings: Vec<Meaning>, mut found: Found) {
+    let fields = object.fields
+    let start = section.relocations
+    let there = if start > fields.len() { 0 } else { std.num.min(section.relocation_count, (fields.len() - start) / RELOCATION_SIZE) }
+    if there < section.relocation_count { found.loaded.problem(.Truncated, "relocations of section ${section.section.name}, $there of ${section.relocation_count} are there", std.num.min(start, fields.len())) }
+    if !pays(mut found, there * RELOCATION_SIZE, "relocations", start) { return }
+    let (unknown, bad): (u64, u64) = (0, 0)
+    for i in 0..there {
+        let entry = start + i * RELOCATION_SIZE
+        let (offset, symbol, kind) = (fields.number(entry, 4) ?? 0, fields.number(entry + 4, 4) ?? 0, fields.number(entry + 8, 2) ?? 0)
+        let .Some(rule) = rule_for(object.machine, kind) else {
+            unknown += 1
+            continue
+        }
+        if rule.formula is .Nothing { continue }
+        let size = form_size(rule.form)
+        if offset >= section.section.file_size || size > section.section.file_size - offset || symbol >= meanings.len() {
+            bad += 1
+            continue
+        }
+        let bytes = if section.section.flags & IS_UNINITIALIZED != 0 { 0 } else { fields.number(section.section.file_offset + offset, size) ?? 0 }
+        let at = section.at.space.at(section.at.offset() + offset)
+        match meanings[symbol] {
+            .Unknown => bad += 1,
+            .Elsewhere(external) => found.slots.push(Slot { at, bytes, size, external }),
+            .Here(target) => {
+                let (value, to) = relocate(rule, bytes, at.offset(), target)
+                if gutted.model.Fixup.number(value, size, false, to) is .Some(fixup) { found.loaded.draft.say(.Fixup { at, fixup }) }
+            }
+        }
+    }
+    if unknown > 0 { found.loaded.problem(.Unsupported, "types of $unknown relocations of section ${section.section.name}", start) }
+    if bad > 0 { found.loaded.problem(.OutOfRange, "$bad relocations of section ${section.section.name}", start) }
+}
+
+/// Orders for the linker, such as the libraries that the object file needs.
+priv fn read_directives(object: Object, mut found: Found) {
+    for section in object.sections {
+        if section.section.name != ".drectve" { continue }
+        let size = std.num.min(section.section.file_size, LONGEST_NAME)
+        if !pays(mut found, size, "linker directives", section.section.file_offset) { return }
+        say_property(mut found, "linker directives", (object.fields.text(section.section.file_offset, size) ?? "").trim())
+        return
+    }
+}
+
+/// How the name of an imported symbol follows from the name that the linker uses.
+priv const BY_ORDINAL: u64 = 0
+priv const WITHOUT_PREFIX: u64 = 2
+priv const UNDECORATED: u64 = 3
+priv const EXPORTED_AS: u64 = 4
+
+/// The short form that import libraries have for each symbol: a header, the symbol, and the library. It is
+/// at `start..end` of the file.
+priv fn read_import_object(fields: gutted.load.Fields, start: u64, end: u64, mut found: Found) {
+    let (number, kind) = (fields.number(start + 16, 2) ?? 0, fields.number(start + 18, 2) ?? 0)
+    let names = start + 20
+    let symbol = fields.text(names, std.num.min(LONGEST_NAME, end.saturating_sub(names))) ?? ""
+    let after = names + symbol.len() + 1
+    let library = fields.text(after, std.num.min(LONGEST_NAME, end.saturating_sub(after))) ?? ""
+    if symbol.is_empty() || library.is_empty() {
+        found.loaded.problem(.Truncated, "import of ${if symbol.is_empty() { "an unnamed symbol" } else { symbol }}", start)
+        return
+    }
+    if !pays(mut found, symbol.len() + library.len(), "imports", start) { return }
+    let naming = kind >> 2 & 7
+    let behind = after + library.len() + 1
+    let name = match naming {
+        WITHOUT_PREFIX | UNDECORATED => plain_name(symbol, naming == UNDECORATED),
+        EXPORTED_AS => fields.text(behind, std.num.min(LONGEST_NAME, end.saturating_sub(behind))) ?? symbol.clone(),
+        _ => symbol.clone(),
+    }
+    found.externals.push(External {
+        library: move library, name: move name, is_function: kind & 3 == 0
+        ordinal: if naming == BY_ORDINAL { .Some(number.to_u32()) } else { .None }
+    })
+}
+
+/// Takes the prefix of a calling convention away, and the number of bytes behind the last `@`.
+priv fn plain_name(symbol: str, cuts_end: bool) -> str {
+    let from: u64 = if symbol.starts_with("?") || symbol.starts_with("@") || symbol.starts_with("_") { 1 } else { 0 }
+    let rest = symbol[from..].clone()
+    if !cuts_end { return rest }
+    let end = rest.find("@") catch { _ => return rest }
+    rest[..end].clone()
+}
