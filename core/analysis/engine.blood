@@ -107,7 +107,8 @@ pub fn Engine.authors<R: Roster>(engine: Engine<R>) -> Vec<(str, gutted.model.St
 pub fn Engine.notice<R: Roster>(mut engine: Engine<R>, changes: Vec<gutted.model.Change>) {
     engine.turns_since_news.clear()
     engine.cost_since_news = 0
-    spread(mut engine, [(0u32, change) for change in changes], [Origin.News])
+    let news = [(0u32, change) for change in changes]
+    for i in 0..(news.len() + CHANGES_PER_SHARE - 1) / CHANGES_PER_SHARE { hear(mut engine, echo_of(engine.passes, engine.reads, news, [Origin.News], i * CHANGES_PER_SHARE)) }
 }
 
 /// Where changes come from.
@@ -121,35 +122,77 @@ priv enum Origin {
     Restless
 }
 
-/// Queues the units that have to look at a change. Each change has the number of its origin.
-priv fn spread<R: Roster>(mut engine: Engine<R>, changes: Vec<(u32, gutted.model.Change)>, origins: Vec<Origin>) {
-    for index in 0..engine.passes.len() {
+/// What some changes mean for the analyses.
+priv struct Echo {
+    doubts: Vec<Job>
+    doubts_for_later: Vec<Job>
+    works: Vec<Job>
+    /// Units that are there because of a slot, with their passes.
+    calls: Vec<(u32, gutted.model.Unit, gutted.model.Slot)>
+}
+
+priv const CHANGES_PER_SHARE: u64 = 1024
+
+/// Finds the units that have to look at some changes. Each change has the number of its origin.
+priv fn echo_of(
+    passes: Vec<Pass>, reads: Vec<gutted.model.Reads>, changes: Vec<(u32, gutted.model.Change)>, origins: Vec<Origin>, start: u64,
+) -> Echo {
+    let echo = Echo { doubts: [], doubts_for_later: [], works: [], calls: [] }
+    for index in 0..passes.len() {
         let pass = index.to_u32()
-        let phase = engine.passes[index].phase
-        for row in changes {
-            let (number, change) = row
+        let phase = passes[index].phase
+        for i in start..std.num.min(start + CHANGES_PER_SHARE, changes.len()) {
+            let (number, change) = changes[i]
             let origin = origins[number]
             let own_unit: Option<gutted.model.Unit> = match origin {
                 .News => .None,
                 .Growth(job) | .Doubt(job) => if job.pass == pass { .Some(job.unit) } else { .None },
                 .Restless => continue,
             }
-            let units = readers_of(engine.reads[index], change, own_unit)
-            for i in 0..units.len() {
-                let job = Job { phase, pass, unit: units[i] }
+            for unit in readers_of(reads[index], change, own_unit) {
+                let job = Job { phase, pass, unit }
                 match origin {
-                    .Growth(_) if change.takes_back() => { let _ = engine.in_doubt_later.insert(job) }
-                    .Growth(_) => { let _ = engine.waiting.insert(job) }
-                    _ if change.effect is .Added => { let _ = engine.waiting.insert(job) }
-                    _ => { let _ = engine.in_doubt.insert(job) }
+                    .Growth(_) => if change.takes_back() { echo.doubts_for_later.push(job) } else { echo.works.push(job) }
+                    _ => if change.effect is .Added { echo.works.push(job) } else { echo.doubts.push(job) }
                 }
             }
-            for unit in called_units(engine.passes[index], change.slot) {
-                if !(unit is .Function(_)) { engine.callers[index].add(unit, change.slot) }
-                if own_unit != .Some(unit) { let _ = engine.waiting.insert(Job { phase, pass, unit }) }
+            for unit in called_units(passes[index], change.slot) {
+                if !(unit is .Function(_)) { echo.calls.push((pass, unit, change.slot)) }
+                if own_unit != .Some(unit) { echo.works.push(Job { phase, pass, unit }) }
             }
         }
     }
+    // Neighbouring changes often reach the same unit.
+    once_each(mut echo.doubts)
+    once_each(mut echo.doubts_for_later)
+    once_each(mut echo.works)
+    echo
+}
+
+priv fn once_each(mut jobs: Vec<Job>) {
+    jobs.sort()
+    jobs.dedup()
+}
+
+priv fn hear<R: Roster>(mut engine: Engine<R>, echo: Echo) {
+    for job in echo.doubts { let _ = engine.in_doubt.insert(job) }
+    for job in echo.doubts_for_later { let _ = engine.in_doubt_later.insert(job) }
+    for job in echo.works { let _ = engine.waiting.insert(job) }
+    for (pass, unit, slot) in echo.calls { engine.callers[pass].add(unit, slot) }
+}
+
+/// Queues the units that have to look at what a round changed.
+priv fn spread<R: Roster>(mut engine: Engine<R>, changes: Vec<(u32, gutted.model.Change)>, origins: Vec<Origin>) needs { std.tasks.Tasks } {
+    for echo in echoes_of<R>(engine.reads, changes, origins) { hear(mut engine, echo) }
+}
+
+priv fn echoes_of<R: Roster>(
+    reads: Vec<gutted.model.Reads>, changes: Vec<(u32, gutted.model.Change)>, origins: Vec<Origin>,
+) -> Vec<Echo> needs { std.tasks.Tasks } {
+    // Starting threads takes longer than a few changes.
+    if changes.len() <= CHANGES_PER_SHARE { return [echo_of(Roster.passes<R>(), reads, changes, origins, 0)] }
+    let starts = [i * CHANGES_PER_SHARE for i in 0..(changes.len() + CHANGES_PER_SHARE - 1) / CHANGES_PER_SHARE]
+    std.tasks.par_map_dynamic(starts, 1, { start => echo_of(Roster.passes<R>(), reads, changes, origins, start) })
 }
 
 /// `own_unit` is the unit that made the change, when it belongs to this pass. It does not read its own
@@ -185,7 +228,7 @@ pub fn Engine.run<R: Roster>(
         if round.jobs.is_empty() { continue }
         Monitor.progress(Progress { phase: round.jobs[0].phase, finished: engine.finished, waiting: engine.in_doubt.len() + engine.in_doubt_later.len() + engine.waiting.len() })
         let results = run_round<R>(program, knowledge, layers, engine.reads, engine.callers, round)
-        note_reads(mut engine, round, results)
+        note_reads(mut engine, round, mut results)
         engine.finished += round.jobs.len()
         commit(mut engine, mut program, layers, round, move results)
     }
@@ -225,12 +268,12 @@ priv fn take_jobs(mut queue: std.BTreeSet<Job>) -> Vec<Job> {
 /// This has to come before the first draft of the round is written, or a unit would miss what the
 /// others in its round changed.
 priv fn note_reads<R: Roster>(
-    mut engine: Engine<R>, round: Round, results: Vec<Result>,
-) {
+    mut engine: Engine<R>, round: Round, mut results: Vec<Result>,
+) needs { std.tasks.Tasks } {
     for pass in 0..engine.passes.len() {
         let numbers = [i for i in 0..round.jobs.len() if round.jobs[i].pass.to_u64() == pass]
         if numbers.is_empty() { continue }
-        engine.reads[pass].write_all([round.jobs[i].unit for i in numbers], [results[i].asked.clone() for i in numbers])
+        engine.reads[pass].write_all([round.jobs[i].unit for i in numbers], [std.mem.replace(mut results[i].asked, gutted.model.Asked.nothing()) for i in numbers])
     }
 }
 
@@ -304,7 +347,7 @@ priv fn run_share<R: Roster>(
 /// Writes what the round found, and queues who has to hear of it.
 priv fn commit<R: Roster>(
     mut engine: Engine<R>, mut program: gutted.model.Program, layers: Vec<gutted.model.LayerId>, round: Round, move results: Vec<Result>,
-) {
+) needs { std.tasks.Tasks } {
     let reports: Vec<gutted.model.Report> = Vec.with_capacity(round.jobs.len())
     let origins: Vec<Origin> = Vec.with_capacity(round.jobs.len())
     for result in move results {
