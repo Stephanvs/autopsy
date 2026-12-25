@@ -1,6 +1,7 @@
 namespace gutted.model
 
 priv const BLOCK_ROWS: u64 = 256
+priv const NEAR_ROWS: u64 = 8
 
 priv struct Row<K, V> { key: K, value: V }
 
@@ -33,9 +34,43 @@ pub fn Track.start<K, V>(track: Track<K, V>) -> Cursor { Cursor { block: 0, row:
 /// The first row whose key is not below `key`.
 pub fn Track.seek<K: Copy + Ord + Storable, V>(track: Track<K, V>, key: K) -> Cursor {
     if track.blocks.is_empty() { return Cursor { block: 0, row: 0 } }
-    let block = track.block_of(key)
-    let row = track.row_of(block, key)
-    if row == track.blocks[block].len() { Cursor { block: block + 1, row: 0 } } else { Cursor { block, row } }
+    track.seek_from(track.start(), key)
+}
+
+/// As `seek`, for a key that no row before `from` reaches. Keys that come in order lie next to each
+/// other most of the time, and then this looks at a few rows only.
+pub fn Track.seek_from<K: Copy + Ord + Storable, V>(track: Track<K, V>, from: Cursor, key: K) -> Cursor {
+    if from.block >= track.blocks.len() { return from }
+    let place = track.place_from(from, key)
+    if place.row == track.blocks[place.block].len() { Cursor { block: place.block + 1, row: 0 } } else { place }
+}
+
+/// Where a key is or belongs. That can be behind the last row of a block.
+priv fn Track.place_from<K: Copy + Ord + Storable, V>(track: Track<K, V>, from: Cursor, key: K) -> Cursor {
+    let block = from.block
+    let last = track.lower_bounds.len() - 1
+    if block < last && track.lower_bounds[block + 1] <= key {
+        let low = block + 1
+        let high = last + 1
+        // It is in the next block or far away.
+        if low < last && key < track.lower_bounds[low + 1] { high = low + 1 }
+        while low + 1 < high {
+            let mid = low + (high - low) / 2
+            if track.lower_bounds[mid] <= key { low = mid } else { high = mid }
+        }
+        block = low
+    }
+    let low = if block == from.block { from.row } else { 0 }
+    let high = track.blocks[block].len()
+    if block == from.block {
+        let near = low + NEAR_ROWS
+        if near < high && key <= track.blocks[block][near].key { high = near }
+    }
+    while low < high {
+        let mid = low + (high - low) / 2
+        if track.blocks[block][mid].key < key { low = mid + 1 } else { high = mid }
+    }
+    Cursor { block, row: low }
 }
 
 /// The value of the row at `cursor`.
@@ -94,32 +129,23 @@ pub fn Track.floor<K: Copy + Ord + Eq + Storable, V>(track: Track<K, V>, key: K)
     track.before(cursor)
 }
 
-priv fn Track.block_of<K: Copy + Ord + Storable, V>(track: Track<K, V>, key: K) -> u64 {
-    let low: u64 = 0
-    let high = track.lower_bounds.len()
-    while low < high {
-        let mid = low + (high - low) / 2
-        if track.lower_bounds[mid] <= key { low = mid + 1 } else { high = mid }
-    }
-    if low == 0 { 0 } else { low - 1 }
-}
-
 /// Adds a row, or replaces the value of the row with this key and answers the old one.
 pub fn Track.put<K: Copy + Ord + Eq + Storable, V: Storable>(mut track: Track<K, V>, key: K, move value: V) -> Option<V> {
-    let (_, old) = track.put_at(key, move value)
+    let (_, old) = track.put_from(track.start(), key, move value)
     old
 }
 
-/// As `put`, and answers where the row is now.
-pub fn Track.put_at<K: Copy + Ord + Eq + Storable, V: Storable>(mut track: Track<K, V>, key: K, move value: V) -> (Cursor, Option<V>) {
+/// As `put`, for a key that no row before `from` reaches. It also answers where the row is now.
+pub fn Track.put_from<K: Copy + Ord + Eq + Storable, V: Storable>(mut track: Track<K, V>, from: Cursor, key: K, move value: V) -> (Cursor, Option<V>) {
     if track.blocks.is_empty() {
         track.lower_bounds.push(key.clone())
         track.blocks.push([Row { key, value: move value }])
         track.count = 1
         return (Cursor { block: 0, row: 0 }, .None)
     }
-    let block = track.block_of(key)
-    let row = track.row_of(block, key)
+    // The last block, when all rows lie before `from`.
+    let start = if from.block < track.blocks.len() { from } else { Cursor { block: track.blocks.len() - 1, row: 0 } }
+    let Cursor { block, row } = track.place_from(start, key)
     if row < track.blocks[block].len() && track.blocks[block][row].key == key {
         return (Cursor { block, row }, .Some(std.mem.replace(mut track.blocks[block][row].value, move value)))
     }
@@ -134,16 +160,6 @@ pub fn Track.put_at<K: Copy + Ord + Eq + Storable, V: Storable>(mut track: Track
     let _ = try track.blocks[block].insert(row, Row { key, value: move value })
     track.count += 1
     (Cursor { block, row }, .None)
-}
-
-priv fn Track.row_of<K: Copy + Ord + Storable, V>(track: Track<K, V>, block: u64, key: K) -> u64 {
-    let from: u64 = 0
-    let to = track.blocks[block].len()
-    while from < to {
-        let mid = from + (to - from) / 2
-        if track.blocks[block][mid].key < key { from = mid + 1 } else { to = mid }
-    }
-    from
 }
 
 priv fn Track.split<K: Copy + Ord + Storable, V>(mut track: Track<K, V>, block: u64) -> u64 {
@@ -167,9 +183,8 @@ pub fn Track.remove<K: Copy + Ord + Eq + Storable, V>(mut track: Track<K, V>, ke
     track.remove_at(cursor)
 }
 
-/// Removes the row at `cursor`. The row behind it is at `cursor` then, unless that is behind the last row
-/// of its block.
-pub fn Track.remove_at<K: Copy + Storable, V>(mut track: Track<K, V>, cursor: Cursor) -> Option<V> {
+/// Removes a row. No row before `cursor` reaches a higher key then.
+pub fn Track.remove_at<K, V>(mut track: Track<K, V>, cursor: Cursor) -> Option<V> {
     if cursor.block >= track.blocks.len() { return .None }
     let gone = track.blocks[cursor.block].try_remove(cursor.row)?
     track.count -= 1
@@ -179,10 +194,4 @@ pub fn Track.remove_at<K: Copy + Storable, V>(mut track: Track<K, V>, cursor: Cu
     }
     let Row { value, .. } = move gone
     .Some(move value)
-}
-
-/// The beginning of the next block for a position behind the last row of one, as `remove_at` can leave
-/// it.
-pub fn Track.past_end_of_block<K, V>(track: Track<K, V>, cursor: Cursor) -> Cursor {
-    if cursor.block < track.blocks.len() && cursor.row == track.blocks[cursor.block].len() { Cursor { block: cursor.block + 1, row: 0 } } else { cursor }
 }
