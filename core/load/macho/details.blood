@@ -38,6 +38,7 @@ priv fn say_details(header: Header, commands: [Command], mut loaded: gutted.load
     if header.processor == ARM64 && header.variant & 0xFF_FFFF == 2 { protections.push("pointer authentication") }
     loaded.property("protections", std.text.join(protections, ", "))
     let (needed, optional, passed_on, paths, options, clients): (Vec<str>, Vec<str>, Vec<str>, Vec<str>, Vec<str>, Vec<str>) = ([], [], [], [], [], [])
+    let signed = false
     for command in commands {
         match command.kind {
             LIBRARY | WEAK_LIBRARY | PASSED_ON_LIBRARY | LATE_LIBRARY | UPWARD_LIBRARY => {
@@ -74,9 +75,21 @@ priv fn say_details(header: Header, commands: [Command], mut loaded: gutted.load
                 while parts.len() > 2 && parts[parts.len() - 1] == 0 { parts.truncate(parts.len() - 1) }
                 if packed != 0 { loaded.property("source version", std.text.join(["$part" for part in parts], ".")) }
             }
-            SIGNATURE => if table_in(header, command, 2, "signature", mut loaded) is .Some(range) { say_signature(header, range, mut loaded) },
+            SIGNATURE => {
+                if signed {
+                    loaded.problem(.Contradiction, "multiple code signatures", command.at)
+                    continue
+                }
+                signed = true
+                if table_in(header, command, 2, "signature", mut loaded) is .Some(range) { say_signature(header, range, mut loaded) }
+            }
+            0xF => loaded.property("dynamic linker name", text_in(header, command, 2)),
+            0x13 => loaded.property("sub-umbrella", text_in(header, command, 2)),
+            0x15 => loaded.property("sub-library", text_in(header, command, 2)),
+            0x31 => loaded.property("note owner", header.fields.text(command.at + 8, 16) ?? ""),
+            0x35 => loaded.property("file set entry", text_in(header, command, 6)),
             // The system must know a command with this bit, so an unknown one can change the program.
-            _ => if command.kind > 0x39 && number_in(header, command, 0) & REQUIRED != 0 { loaded.problem(.Unsupported, "load command ${gutted.model.Address.new(command.kind)}", command.at) },
+            _ => if command.kind > 0x3A && number_in(header, command, 0) & REQUIRED != 0 { loaded.problem(.Unsupported, "load command ${gutted.model.Address.new(command.kind)}", command.at) },
         }
     }
     loaded.property("needed libraries", std.text.join(needed, ", "))
@@ -142,19 +155,33 @@ priv const MOST_PARTS: u64 = 64
 /// Says who signed the program, and what the system lets it do. The numbers are always big endian.
 priv fn say_signature(header: Header, range: gutted.load.FileRange, mut loaded: gutted.load.Loaded) {
     let fields = gutted.load.Fields.new(header.fields.bytes(range.start, range.size), true)
-    if fields.number(0, 4) != .Some(PARTS_OF_SIGNATURE) { return }
-    let (is_described, is_certified) = (false, false)
-    for i in 0..std.num.min(fields.number(8, 4) ?? 0, MOST_PARTS) {
+    let length = fields.number(4, 4) ?? 0
+    if fields.number(0, 4) != .Some(PARTS_OF_SIGNATURE) || length < 12 || length > range.size {
+        loaded.problem(.OutOfRange, "code signature", range.start)
+        return
+    }
+    let (is_described, is_certified, has_entitlements) = (false, false, false)
+    let count = fields.number(8, 4) ?? 0
+    if count > MOST_PARTS { loaded.problem(.TooMany, "code signature parts", range.start) }
+    if count > (length - 12) / 8 { loaded.problem(.Truncated, "code signature index", range.start) }
+    for i in 0..std.num.min(count, std.num.min((length - 12) / 8, MOST_PARTS)) {
         let at = fields.number(16 + 8 * i, 4) ?? return
-        let kind = fields.number(at, 4) ?? continue
-        let size = std.num.min(fields.number(at + 4, 4) ?? 0, fields.len().saturating_sub(at))
+        let kind = fields.number(at, 4) ?? 0
+        let size = fields.number(at + 4, 4) ?? 0
+        if size < 8 || at + size > length || kind == DIRECTORY && size < 24 {
+            loaded.problem(.OutOfRange, "code signature part $i", range.start + 16 + 8 * i)
+            continue
+        }
         match kind {
             // There is one directory for each kind of checksum, and they say the same.
             DIRECTORY => if !is_described {
                 is_described = true
                 loaded.property("signature", described(fields, at, size))
             },
-            ENTITLEMENTS => if size > 8 { loaded.property("entitlements", std.text.from_utf8_lossy(fields.bytes(at + 8, size - 8)).trim()) },
+            ENTITLEMENTS => if size > 8 && !has_entitlements {
+                loaded.property("entitlements", std.text.from_utf8_lossy(fields.bytes(at + 8, size - 8)).trim())
+                has_entitlements = true
+            },
             CERTIFICATES => is_certified = is_certified || size > 8,
             _ => (),
         }
@@ -168,6 +195,7 @@ priv const SIGNATURE_FLAGS: [(u64, str); 7] = [
 
 /// A text whose distance from the directory is in the field at `field`.
 priv fn text_of_directory(fields: gutted.load.Fields, at: u64, size: u64, field: u64) -> str {
+    if field + 4 > size { return "" }
     let distance = fields.number(at + field, 4) ?? 0
     if distance == 0 || distance >= size { "" } else { fields.text(at + distance, std.num.min(size - distance, LONGEST_NAME)) ?? "" }
 }
@@ -186,6 +214,7 @@ priv fn described(fields: gutted.load.Fields, at: u64, size: u64) -> str {
 
 /// Texts in sections that tools and the system read.
 priv fn say_texts(known: Known, mut loaded: gutted.load.Loaded) {
+    let left = known.header.fields.len()
     for section in known.sections {
         let name = match section.name {
             "__info_plist" => "info plist",
@@ -193,7 +222,13 @@ priv fn say_texts(known: Known, mut loaded: gutted.load.Loaded) {
             _ => continue,
         }
         let range = known.image.range_at(section.at) ?? continue
-        loaded.property(name, std.text.from_utf8_lossy(known.header.fields.bytes(range.start, std.num.min(range.size, section.size))).replace("\0", "").trim())
+        let length = std.num.min(range.size, section.size)
+        if length > left {
+            loaded.problem(.TooMany, "property list bytes", section.from)
+            return
+        }
+        left -= length
+        loaded.property(name, std.text.from_utf8_lossy(known.header.fields.bytes(range.start, length)).replace("\0", "").trim())
     }
 }
 

@@ -1,0 +1,126 @@
+namespace gutted.load.macho
+
+priv fn put(mut file: Vec<u8>, at: u64, size: u64, value: u64) {
+    for i in 0..size { file[at + i] = (value >> (8 * i)).to_u8() }
+}
+
+/// One 64-bit segment at 0x1000. The chained fixups command has one page, with its first pointer at 0x1100.
+priv fn chained(format: u64, value: u64) -> Vec<u8> {
+    let file: Vec<u8> = Vec.filled(512, 0)
+    for (i, n) in [(0u64, 0xFEED_FACFu64), (4, ARM64), (12, PROGRAM), (16, 2), (20, 88), (32, WIDE_SEGMENT), (36, 72), (56, 0x1000), (64, 512), (80, 512), (92, 3)] {
+        put(mut file, i, 4, n)
+    }
+    for (i, n) in [(104u64, POINTER_CHAINS | REQUIRED), (108, 16), (112, 128), (116, 128), (132, 28), (156, 1), (160, 8), (164, 24)] { put(mut file, i, 4, n) }
+    put(mut file, 168, 2, 4096)
+    put(mut file, 170, 2, format)
+    put(mut file, 184, 2, 1)
+    put(mut file, 186, 2, 256)
+    put(mut file, 256, 8, value)
+    file
+}
+
+test "authenticated pointers, tagged pointers and segmented offsets preserve their targets" {
+    for (format, value) in [
+        (1u64, 0x8001_1234_0000_0120u64), (2, 0x1120), (6, 0x120), (7, 0x120), (8, 0x8000_0000_0000_0120), (9, 0x120)
+        (10, 0x1120), (11, 0x120), (12, 0x8000_FEED_0000_0120), (13, 0x120), (14, 0x8000_4321_0000_0120), (15, 0x8000_3210_0000_0120), (16, 0x120),
+    ] {
+        let file = chained(format, value)
+        assert problems(loaded_file(file)) == []
+        let program = program_of(file)?
+        assert fixup(program, 0x1100) == "2011000000000000 to 0x1120"
+    }
+    let file = chained(6, 2u64 << 51 | 0xABu64 << 36 | 0x120)
+    put(mut file, 264, 8, 0x140)
+    let program = program_of(file)?
+    assert fixup(program, 0x1100) == "20110000000000ab to 0x1120"
+    assert fixup(program, 0x1108) == "4011000000000000 to 0x1140"
+}
+
+test "a chained weak import uses both signed addends" {
+    let file = chained(12, 1u64 << 62 | 0x7_FFFFu64 << 32)
+    for (at, value) in [(136u64, 64u64), (140, 80), (144, 1), (148, 3), (192, 0x1_FFFE), (200, 9)] { put(mut file, at, 4, value) }
+    file[208] = '_'
+    file[209] = 'f'
+    let program = program_of(file)?
+    let name = program.find_names("_f")[0].at
+    assert name == gutted.model.Space.external().at(1)
+    assert (program.import_at(name) ?? fail NotFound {}).value.version == .Some("weak")
+    assert fixup(program, 0x1100) == "0800000000000000 to external:0x1"
+}
+
+test "malformed chains stop at the segment record or the end of the page" {
+    let file = chained(6, 0xFFFu64 << 51)
+    assert problems(loaded_file(file)) == ["file:0x0 out of range next chained pointer"]
+    put(mut file, 186, 2, 0x8001)
+    assert problems(loaded_file(file)) == ["file:0xba out of range multiple chain starts"]
+    put(mut file, 164, 4, 22)
+    assert problems(loaded_file(file)) == ["file:0xa4 out of range chained page starts"]
+    put(mut file, 132, 4, 0xFFFF_FFFF)
+    assert problems(loaded_file(file)) == ["file:0x80 out of range chained segment starts"]
+}
+
+test "a cyclic export trie stops when it revisits the root" {
+    let file = chained(6, 0)
+    put(mut file, 104, 4, EXPORTS | REQUIRED)
+    put(mut file, 116, 4, 5)
+    put(mut file, 128, 5, 0x780100)
+    assert problems(loaded_file(file)) == ["file:0x80 contradiction tree of the exported names"]
+}
+
+test "32-bit chains can pass through an integer and start several times on one page" {
+    let file = chained(3, 0)
+    put(mut file, 0, 4, 0xFEED_FACE)
+    put(mut file, 4, 4, ARM)
+    put(mut file, 20, 4, 92)
+    put(mut file, 28, 4, SEGMENT)
+    put(mut file, 32, 4, 76)
+    put(mut file, 52, 4, 0x1000)
+    put(mut file, 56, 4, 512)
+    put(mut file, 64, 4, 512)
+    put(mut file, 72, 4, 3)
+    put(mut file, 164, 4, 28)
+    put(mut file, 180, 4, 0x2000)
+    put(mut file, 186, 2, 0x8001)
+    put(mut file, 188, 2, 256)
+    put(mut file, 190, 2, 0x8108)
+    put(mut file, 256, 4, 0x0600_1007)
+    put(mut file, 260, 4, 0x1140)
+    put(mut file, 264, 4, 0x1160)
+    assert problems(loaded_file(file)) == []
+    let program = program_of(file)?
+    assert fixup(program, 0x1100) == "07000000"
+    assert fixup(program, 0x1104) == "40110000 to 0x1140"
+    assert fixup(program, 0x1108) == "60110000 to 0x1160"
+    for (format, value) in [(4u64, 0x120u64), (5, 0x1120)] {
+        put(mut file, 170, 2, format)
+        put(mut file, 256, 4, value)
+        assert fixup(program_of(file)?, 0x1100) == "20110000 to 0x1120"
+    }
+}
+
+test "an embedded signature has an identifier, flags and XML entitlements" {
+    let file = chained(6, 0)
+    put(mut file, 104, 4, SIGNATURE)
+    let blob = std.bytes.Bytes.new()
+    for n in [0xFADE_0CC0u32, 76, 2, 0, 28, 5, 56, 0xFADE_0C02, 28, 0x2_0000, 0x1_0002, 0, 24] { blob.push_u32_be(n) }
+    blob.push_str("app\0")
+    blob.push_u32_be(0xFADE_7171)
+    blob.push_u32_be(20)
+    blob.push_str("<key>x</key>")
+    for i in 0..blob.len() { file[128 + i] = blob.view_of()[i] }
+    let program = program_of(file)?
+    assert (program.property("signature") ?? fail NotFound {}).value.value == "app, ad hoc, hardened runtime"
+    assert (program.property("entitlements") ?? fail NotFound {}).value.value == "<key>x</key>"
+}
+
+test "encrypted bytes and commands required by a future system are visible problems" {
+    let file = chained(6, 0)
+    put(mut file, 20, 4, 104)
+    put(mut file, 16, 4, 3)
+    for (at, n) in [(104u64, WIDE_ENCRYPTION), (108, 24), (112, 256), (116, 16), (120, 1), (128, REQUIRED | 0x70), (132, 8)] { put(mut file, at, 4, n) }
+    assert problems(loaded_file(file)) == [
+        "file:0x80 not supported load command 0x70", "file:0x100 not supported encryption of 16 bytes, which are no instructions until the system decrypts them",
+    ]
+    let program = program_of(file)?
+    assert (program.cover_at(gutted.model.Address.new(0x1100)) ?? fail NotFound {}).value == gutted.model.Cover.Nothing(16)
+}
