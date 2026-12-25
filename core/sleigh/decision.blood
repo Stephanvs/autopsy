@@ -90,31 +90,44 @@ priv struct Choice { on_context: bool, start: u32, bits: u32 }
 @derive(Copy)
 priv struct Quality { fixed: u32, score: f64 }
 
-/// Fills `counts` with how many patterns ask for each value, and returns how many ask for all of the bits.
-priv fn count_values(tree: Tree, patterns: Vec<u32>, choice: Choice, mut counts: Vec<u32>) -> u32 {
+/// How many patterns ask for each value of some bits.
+priv struct Tally {
+    /// One entry for each value. All of them are 0 between two uses.
+    counts: Vec<u32>
+    /// The values that occur.
+    values: Vec<u32>
+}
+
+priv fn quality_of(tree: Tree, patterns: Vec<u32>, choice: Choice, exactly: bool, mut tally: Tally) -> Quality {
     let all = low_bits(choice.bits).to_u32()
-    for at in 0..=all { counts[at] = 0 }
     let fixed: u32 = 0
     for candidate in patterns {
         let bits = bits_seen(tree.candidates[candidate].pattern, choice.on_context)
         if bits_at(bits.mask, bits.at, choice.start, choice.bits) != all { continue }
+        let value = bits_at(bits.value, bits.at, choice.start, choice.bits)
+        if tally.counts[value] == 0 { tally.values.push(value) }
+        tally.counts[value] += 1
         fixed += 1
-        counts[bits_at(bits.value, bits.at, choice.start, choice.bits)] += 1
     }
-    fixed
-}
-
-priv fn quality_of(tree: Tree, patterns: Vec<u32>, choice: Choice, exactly: bool, mut counts: Vec<u32>) -> Quality {
-    let fixed = count_values(tree, patterns, choice, mut counts)
-    if fixed == 0 { return Quality { fixed, score: -1.0 } }
+    // The order of a sum decides how it is rounded, so it is always that of the values.
+    tally.values.sort()
     let score: f64 = 0.0
-    for at in 0..1u64 << choice.bits {
-        if counts[at] == 0 { continue }
-        if counts[at] >= patterns.len() { return Quality { fixed, score: -1.0 } }
-        let share = counts[at].to_f64() / fixed.to_f64()
-        score -= share * (if exactly { exact_ln(share) } else { share.ln() })
+    // Few different counts occur, and an exact logarithm takes long.
+    let terms: [(u32, f64); 16] = [(0, 0.0); 16]
+    for value in tally.values {
+        let count = tally.counts[value]
+        tally.counts[value] = 0
+        let place = count % 16
+        if terms[place].0 != count {
+            let share = count.to_f64() / fixed.to_f64()
+            terms[place] = (count, share * (if exactly { exact_ln(share) } else { share.ln() }))
+        }
+        score -= terms[place].1
     }
-    Quality { fixed, score: score / LN_2.high }
+    // Bits that have the same value in all patterns do not tell them apart.
+    let is_useless = fixed == 0 || (tally.values.len() == 1 && fixed >= patterns.len())
+    tally.values.clear()
+    Quality { fixed, score: if is_useless { -1.0 } else { score / LN_2.high } }
 }
 
 /// Scores that are closer than this may differ only because of rounding.
@@ -130,45 +143,55 @@ priv struct Best {
 }
 
 /// Whether a choice has a higher score than the best one.
-priv fn is_better(tree: Tree, patterns: Vec<u32>, choice: Choice, score: f64, mut best: Best, mut counts: Vec<u32>) -> bool {
+priv fn is_better(tree: Tree, patterns: Vec<u32>, choice: Choice, score: f64, mut best: Best, mut tally: Tally) -> bool {
     if score > best.score + CLOSE { return true }
     if score < best.score - CLOSE { return false }
     let .Some(before) = best.choice else { return score > best.score }
-    let known = if best.exact is .Some(found) { found } else { quality_of(tree, patterns, before, true, mut counts).score }
+    let known = if best.exact is .Some(found) { found } else { quality_of(tree, patterns, before, true, mut tally).score }
     best.exact = .Some(known)
-    quality_of(tree, patterns, choice, true, mut counts).score > known
+    quality_of(tree, patterns, choice, true, mut tally).score > known
+}
+
+/// Whether `most` patterns may ask for all of the bits, going by how many ask for each of them.
+priv fn can_be_fixed(fixed: Vec<u32>, start: u32, bits: u32, most: u32) -> bool {
+    for at in start..start + bits { if fixed[at] < most { return false } }
+    true
 }
 
 /// Finds the bits that tell the patterns apart best, or `None` when no bits do. The order in which it
 /// tries them decides between equal ones, and it is the same as in Ghidra. So the trees are the same, too.
 priv fn best_choice(mut c: Compiler, tree: Tree, patterns: Vec<u32>) -> Option<Choice> fails { Stopped } {
-    let counts: Vec<u32> = Vec.filled(1u64 << WIDEST_CHOICE, 0)
+    let tally = Tally { counts: Vec.filled(1u64 << WIDEST_CHOICE, 0), values: [] }
     let ends: [u32; 2] = [0, 0]
     for candidate in patterns {
         let pattern = tree.candidates[candidate].pattern
         ends[0] = std.num.max(ends[0], 8 * end_of(pattern.context))
         ends[1] = std.num.max(ends[1], 8 * end_of(pattern.bytes))
     }
-    spend(mut c, 64 * patterns.len() * (ends[0] + ends[1] + 1).to_u64())?
+    // How many patterns ask for each single bit. The context comes first, and then the instruction.
+    let fixed: [Vec<u32>; 2] = [Vec.with_capacity(ends[0].to_u64()), Vec.with_capacity(ends[1].to_u64())]
     let best = Best { choice: .None, fixed: 1, score: 0.0, exact: .None }
-    for on_context in [true, false] {
-        for start in 0..(if on_context { ends[0] } else { ends[1] }) {
-            let choice = Choice { on_context, start, bits: 1 }
-            let quality = quality_of(tree, patterns, choice, false, mut counts)
+    for side in 0u64..2 {
+        for start in 0..ends[side] {
+            let choice = Choice { on_context: side == 0, start, bits: 1 }
+            spend(mut c, 4 * patterns.len())?
+            let quality = quality_of(tree, patterns, choice, false, mut tally)
+            fixed[side].push(quality.fixed)
             if quality.fixed < best.fixed { continue }
             let is_common = quality.fixed > best.fixed && quality.score > 0.0
-            if is_common || is_better(tree, patterns, choice, quality.score, mut best, mut counts) {
+            if is_common || is_better(tree, patterns, choice, quality.score, mut best, mut tally) {
                 best = Best { choice: .Some(choice), fixed: quality.fixed, score: quality.score, exact: .None }
             }
         }
     }
-    for on_context in [true, false] {
-        let end = if on_context { ends[0] } else { ends[1] }
+    for side in 0u64..2 {
         for bits in 2..=WIDEST_CHOICE {
-            for start in 0..(if end >= bits { end - bits + 1 } else { 0 }) {
-                let choice = Choice { on_context, start, bits }
-                let quality = quality_of(tree, patterns, choice, false, mut counts)
-                if quality.fixed < best.fixed || !is_better(tree, patterns, choice, quality.score, mut best, mut counts) { continue }
+            for start in 0..(if ends[side] >= bits { ends[side] - bits + 1 } else { 0 }) {
+                if !can_be_fixed(fixed[side], start, bits, best.fixed) { continue }
+                let choice = Choice { on_context: side == 0, start, bits }
+                spend(mut c, 4 * patterns.len() + 16)?
+                let quality = quality_of(tree, patterns, choice, false, mut tally)
+                if quality.fixed < best.fixed || !is_better(tree, patterns, choice, quality.score, mut best, mut tally) { continue }
                 best = Best { choice: .Some(choice), fixed: best.fixed, score: quality.score, exact: .None }
             }
         }

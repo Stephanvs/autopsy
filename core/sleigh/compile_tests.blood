@@ -1,0 +1,185 @@
+namespace gutted.sleigh
+
+/// A processor with three instructions.
+priv const SMALL: str = """
+    define endian=big;
+    define alignment=1;
+    define space ram type=ram_space size=2 default;
+    define space register type=register_space size=1;
+    define register offset=0 size=1 [ a b zero ];
+    define token op(8) code=(0,7) hi=(4,7) reg=(0,0);
+    define token data(8) imm8=(0,7) simm8=(0,7) signed;
+    attach variables reg [ a b ];
+    macro test(x) { zero = x == 0; }
+    rel: there is simm8 [ there = inst_next + simm8; ] { export *[ram]:1 there; }
+    :load reg,"#"^imm8 is hi=1 & reg ; imm8 { reg = imm8; test(reg); }
+    :jz rel is code=0x20 ; rel { if (zero) goto rel; }
+    :halt is code=0xff unimpl
+    """
+
+/// Compiles a definition that is one file, `cpu.slaspec`.
+priv fn compile_one(text: str, options: Options) -> Compiled {
+    compile<Stopped>("cpu.slaspec", options) { path => if path == "cpu.slaspec" { .Some(std.bytes.of_str(text)) } else { .None } }
+}
+
+/// All messages, each in its own line.
+priv fn messages_of(compiled: Compiled) -> str { std.text.join([m.describe() for m in compiled.messages], "\n") }
+
+/// The messages for the small processor with one more line at the end.
+priv fn messages_with(line: str) -> str { messages_of(compile_one("$SMALL\n$line\n", Options.new())) }
+
+/// The messages for the small processor with `old` replaced.
+priv fn messages_without(old: str, new: str) -> str {
+    if !SMALL.contains(old) { return "nothing to replace" }
+    messages_of(compile_one(SMALL.replace(old, new), Options.new()))
+}
+
+priv const LANGUAGES: str = r#"<language_definitions><language endian="big" slafile="cpu.sla" processorspec="cpu.pspec" id="cpu"><description>cpu</description></language></language_definitions>"#
+
+/// The text, the length and the p-code of an instruction at 0x1000, in one line each.
+priv fn decode(compiled: Compiled, bytes: [u8]) -> str fails { gutted.processors.LoadError, gutted.processors.Refusal, std.Malformed } {
+    let variants = gutted.processors.read_variants(std.bytes.of_str(LANGUAGES))?
+    let processor = gutted.processors.Processor.load(variants[0], compiled.definition ?? [], std.bytes.of_str("<processor_spec/>"))?
+    let instruction = gutted.processors.Instruction.new()
+    processor.decode(bytes, 0x1000, processor.default_context(0x1000), mut instruction)?
+    let text = std.bytes.Bytes.new()
+    processor.write_text(mut instruction, mut text)
+    text.push_str("\n${instruction.length()}\n")
+    let code = gutted.pcode.Code.new()
+    processor.write_pcode(mut instruction, mut code)
+    code.write_text(processor.spaces(), mut text)
+    text.to_str()?
+}
+
+test "the engine decodes with a definition that was just compiled" {
+    let compiled = compile_one(SMALL, Options.new())
+    assert messages_of(compiled) == ""
+    assert decode(compiled, [0x11, 0x2A])? == "load b,#0x2a\n2\nCOPY register:1:1 const:2a:1; INT_EQUAL register:2:1 register:1:1 const:0:1"
+    assert decode(compiled, [0x20, 0xFE])? == "jz 0x1000\n2\nCBRANCH - ram:1000:1 register:2:1"
+    assert decode(compiled, [0xFF])? == "halt\n1\nUNIMPLEMENTED -"
+    let unknown: Option<str> = try decode(compiled, [0x30, 0x00])
+    assert unknown == .None
+}
+
+test "a definition with every part of the language compiles to the same records as in Ghidra" {
+    provide { std.sys.Host } {
+        for name in ["features_le", "features_be"] {
+            let folder = "core/sleigh/testdata"
+            let compiled = compile<std.sys.IoError>("$folder/$name.slaspec", Options.new()) { path => .Some(std.sys.Fs.read(path)?) }?
+            assert messages_of(compiled) == "$folder/$name.slaspec: warning: 3 constructors have no effect"
+            let options = std.compress.deflate.Options { max_out: 0x10_0000, size_hint: 0x1_0000 }
+            let ours = std.compress.deflate.inflate_zlib((compiled.definition ?? []).view_of()[4..], options)?
+            let ghidras = std.compress.deflate.inflate_zlib(std.sys.Fs.read("$folder/$name.sla")?.view_of()[4..], options)?
+            assert ours.len() > 21_000
+            assert ours == ghidras
+        }
+    }
+}
+
+test "a message says what is wrong with a definition, where, and what was expected" {
+    assert messages_without("endian=big", "endian=middle") ==
+        "cpu.slaspec:1: error: expected \"big\" or \"little\" but found \"middle\"\ncpu.slaspec:1: error: a definition starts with \"define endian=big;\" or \"define endian=little;\""
+    assert messages_without(" size=1;", ";") == "cpu.slaspec:4: error: the space \"register\" needs a size between 1 and 8 bytes"
+    assert messages_without(" default", "") ==
+        "cpu.slaspec: error: no space is the default, add \"default\" to the definition of the one that holds instructions"
+    assert messages_without("[ a b zero ]", "[ a b B ]") == "cpu.slaspec:12: error: \"zero\" is not defined, expected a varnode, an operand or a temporary\ncpu.slaspec:5: error: \"B\" differs from \"b\" only in upper and lower case"
+    assert messages_without("op(8)", "op(12)") == "cpu.slaspec:6: error: the token \"op\" has 12 bits, expected a multiple of 8"
+    assert messages_without("hi=(4,7)", "hi=(4,8)") == "cpu.slaspec:6: error: \"hi\" ends at bit 8, but \"op\" has only 8 bits"
+    assert messages_without("[ a b ]", "[ a b zero ]") == "cpu.slaspec:8: error: \"reg\" has 2 values, but the list has 3 entries"
+    assert messages_with("define register offset=0xff size=2 [ late ];") ==
+        "cpu.slaspec:14: error: \"late\" does not fit in the space \"register\", whose last offset is 255"
+    assert messages_with("define register offset=1 size=1 [ again ];") == "cpu.slaspec:14: error: \"again\" is the same varnode as \"b\", defined at cpu.slaspec:5"
+    assert messages_with("define pcodeop a;") == "cpu.slaspec:14: error: \"a\" is defined twice, and the first definition is at cpu.slaspec:5"
+}
+
+test "a message says what is wrong with a pattern" {
+    assert messages_with(":x is code=0x40 & what { a = 1; }") == "cpu.slaspec:14: error: \"what\" is not defined, expected a field, an operand or a table"
+    assert messages_with(":x is hi=16 { a = 1; }") ==
+        "cpu.slaspec:14: error: no value of the field fulfils this comparison, whose highest value is 15"
+    assert messages_with(":x is hi=4 & hi=5 { a = 1; }") == "cpu.slaspec:14: error: the parts of the pattern contradict each other, so it never matches"
+    assert messages_with(":x is hi=4 & imm8=1 { a = 1; }") ==
+        "cpu.slaspec:14: error: two parts of the pattern for the same bytes use different tokens, perhaps \";\" is missing"
+    assert messages_with(":x is hi=4 & (reg=1 ; imm8=1) { a = 1; }") ==
+        "cpu.slaspec:14: error: a part of the pattern has 1 token, and another part for the same bytes has 2, perhaps \"...\" or \";\" is missing"
+    assert messages_with(":x y is code=0x40 { a = 1; }") ==
+        "cpu.slaspec:14: error: the operand \"y\" is printed, but neither the pattern nor a computation says what it is"
+    assert messages_with(":x is hi=2 & code=0x20 { a = 1; }") ==
+        "cpu.slaspec:14: error: this constructor has the same pattern as the constructor of \"instruction\" at cpu.slaspec:12: 00100000"
+    assert messages_with(":x is hi=2 & reg { a = 1; }\n:y is (code=0x40 | code=0x21 | code=0x31) & reg { a = 1; }") == ""
+    assert messages_with("lost: \"a\" is imm8 { a = 1; }") == "cpu.slaspec:14: warning: nothing uses the table \"lost\""
+}
+
+test "a message says what is wrong with an effect" {
+    assert messages_with(":x is code=0x40 { a = q; }") == "cpu.slaspec:14: error: \"q\" is not defined, expected a varnode, an operand or a temporary"
+    assert messages_with(":x is code=0x40 { local t:2 = 0; a = t; }") ==
+        "cpu.slaspec:14: error: the assignment needs the same size on both sides, but here 1 byte and 2 bytes"
+    assert messages_with(":x is code=0x40 {\n  a = zext(b);\n  local t:2 = 0;\n  a = zext(t);\n}") ==
+        "cpu.slaspec:17: error: \"zext\" needs a result that is larger than its operand, but here 1 byte and 2 bytes, in the constructor of \"instruction\" at cpu.slaspec:14"
+    assert messages_with(":x is code=0x40 { a = a[4,8]; }") == "cpu.slaspec:14: error: the bits end after bit 11, but \"a\" has only 8 bits"
+    assert messages_with(":x is code=0x40 { goto <end>; }") == "cpu.slaspec:14: error: the label \"end\" is not in this section"
+    assert messages_with(":x is code=0x40 { test(a, b); }") == "cpu.slaspec:14: error: \"test\" needs 1 operand but got 2"
+    assert messages_with(":x is code=0x40 { local t:1; a = t; }") == "cpu.slaspec:14: error: this reads a temporary that nothing writes to"
+    assert messages_with(":x is code=0x40 { export a; }") ==
+        "cpu.slaspec:14: error: an instruction cannot export anything, only the constructors of other tables can"
+    assert messages_with(":x is code=0x40 { a = b }") == "cpu.slaspec:14: error: expected \";\" or an operator but found \"}\""
+}
+
+test "the compiler goes on after an error" {
+    let text = ":x is code=0x40 { a = q; b = r; }\n:y is what { }\ndefine nothing here;\n:z is code=0x41 { a = 1 }\n:w is code=0x42 { a = s; }"
+    assert messages_with(text) == std.text.join([
+        "cpu.slaspec:14: error: \"q\" is not defined, expected a varnode, an operand or a temporary",
+        "cpu.slaspec:14: error: \"r\" is not defined, expected a varnode, an operand or a temporary",
+        "cpu.slaspec:15: error: \"what\" is not defined, expected a field, an operand or a table",
+        "cpu.slaspec:16: error: \"nothing\" is not defined, expected an address space",
+        "cpu.slaspec:17: error: expected \";\" or an operator but found \"}\"",
+        "cpu.slaspec:18: error: \"s\" is not defined, expected a varnode, an operand or a temporary",
+    ], "\n")
+    let compiled = compile_one("$SMALL\n:x is code=0x40 { a = q; }\n", Options.new())
+    assert compiled.definition is .None && compiled.errors == 1
+}
+
+test "constructors that overlap are an error unless the options allow it" {
+    let text = "$SMALL\n:x is hi=4 { a = 1; }\n:y is reg=1 { a = 2; }\n"
+    let overlap = "some instructions match both this constructor (.......1) and the constructor of \"instruction\" at cpu.slaspec:11 (0001....), and neither is a special case of the other"
+    assert messages_of(compile_one(text, Options.new())).starts_with("cpu.slaspec:15: error: $overlap")
+    let allowed = compile_one(text, Options { allow_conflicts: true, ..Options.new() })
+    assert allowed.errors == 0 && messages_of(allowed).starts_with("cpu.slaspec:15: warning: $overlap")
+    // The special case decides although it comes last.
+    let special = compile_one("$SMALL\n:x is hi=4 { a = 1; }\n:y is hi=4 & reg=1 { a = 2; }\n", Options.new())
+    assert decode(special, [0x40])? == "x\n1\nCOPY register:0:1 const:1:1"
+    assert decode(special, [0x41])? == "y\n1\nCOPY register:0:1 const:2:1"
+}
+
+test "each option for a warning gives the lines" {
+    let text = "$SMALL\n:x is code=0x40 {\n  local t:1 = a;\n  local u:1 = zext(b);\n  a = u + u;\n}\n:y is code=0x41 { }\n:z is code=0x42 { c = b; }\n"
+    assert messages_of(compile_one(text, Options.new())) == std.text.join([
+        "cpu.slaspec: warning: 1 constructor has no effect", "cpu.slaspec: warning: 1 extension or cut changes nothing"
+        "cpu.slaspec: warning: nothing reads 2 temporaries",
+    ], "\n")
+    let all = Options {
+        require_local: true, list_needless_operations: true, list_dead_temporaries: true, list_empty_effects: true, list_unused_fields: true
+        ..Options.new()
+    }
+    assert messages_of(compile_one(text, all)) == std.text.join([
+        "cpu.slaspec:19: warning: this constructor has no effect",
+        "cpu.slaspec:20: error: \"c\" is new, so \"local\" has to come before it",
+    ], "\n")
+    all.require_local = false
+    assert messages_of(compile_one(text, all)) == std.text.join([
+        "cpu.slaspec:19: warning: this constructor has no effect",
+        "cpu.slaspec:16: warning: \"zext\" changes nothing here, because the size stays the same",
+        "cpu.slaspec:15: warning: nothing reads this temporary",
+        "cpu.slaspec:20: warning: nothing reads this temporary",
+    ], "\n")
+    let similar = SMALL.replace("[ a b zero ]", "[ a A zero ]").replace("[ a b ]", "[ a A ]")
+    assert compile_one(similar, Options.new()).errors == 1
+    assert compile_one(similar, Options { allow_similar_names: true, ..Options.new() }).errors == 0
+    let unused = compile_one("$SMALL\ndefine token more(8) idle=(0,7);\n", Options { list_unused_fields: true, ..Options.new() })
+    assert messages_of(unused) == "cpu.slaspec:14: warning: nothing uses the field \"idle\""
+}
+
+test "two operands that share a temporary are reported" {
+    let shared = "value: \"v\" is imm8 { local t:1 = b; t = t + 1; export t; }\nother: value is value { export value; }\n:x value,other is code=0x40 ; value ; other { a = value + other; }\n"
+    let compiled = compile_one("$SMALL\n$shared", Options { list_collisions: true, ..Options.new() })
+    assert messages_of(compiled) == "cpu.slaspec:16: warning: \"value\" and \"other\" may use the same temporary for their values"
+}
