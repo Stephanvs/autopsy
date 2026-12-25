@@ -1,0 +1,250 @@
+namespace gutted.load.elf
+
+/// What the relocations are about.
+priv struct Linking {
+    header: Header
+    image: view Image
+    symbols: SymbolTable
+    thread_pointer: u64
+    /// Memory with addresses of functions that run before or after the program.
+    starters: Vec<gutted.model.Extent>
+}
+
+/// What the work on the relocations finds.
+priv struct Links {
+    /// The slots of `starters` that a relocation fills, and the functions in them.
+    filled: Vec<(u64, u64)> = []
+    /// The places of variables that get their first value from a library.
+    copied: Vec<u64> = []
+    highest_symbol: u64 = 0
+    /// How many more relocations there can be, because a small table can say more than its size.
+    left: u64
+}
+
+@derive(Copy)
+priv struct Relocation {
+    at: u64
+    symbol: u64
+    addend: Option<u64>
+    /// Where the file says it.
+    from: u64
+}
+
+@derive(Copy)
+priv struct Target { value: u64, to: Option<gutted.model.Address>, is_import: bool }
+
+/// Applies the tables in the order of the dynamic linker.
+priv fn relocate(with: Linking, mut links: Links, dynamic: Dynamic, mut loaded: gutted.load.Loaded) {
+    for (at_tag, size_tag) in [(RELR, RELR_SIZE), (ANDROID_RELR, ANDROID_RELR_SIZE)] {
+        if table_of(dynamic, with.image, at_tag, size_tag, "compact relocations", mut loaded) is .Some(table) { walk_compact(with, mut links, table, mut loaded) }
+    }
+    if table_of(dynamic, with.image, REL, REL_SIZE, "relocations", mut loaded) is .Some(table) { walk(with, mut links, table, false, mut loaded) }
+    if table_of(dynamic, with.image, RELA, RELA_SIZE, "relocations", mut loaded) is .Some(table) { walk(with, mut links, table, true, mut loaded) }
+    if table_of(dynamic, with.image, LINKAGE_RELOCATIONS, LINKAGE_RELOCATIONS_SIZE, "relocations of the linkage table", mut loaded) is .Some(table) {
+        walk(with, mut links, table, entry_of(dynamic, LINKAGE_RELOCATIONS_KIND) == .Some(RELA), mut loaded)
+    }
+    if with.header.machine == MACHINE_MIPS { fill_mips_slots(with, mut links, dynamic, mut loaded) }
+}
+
+/// A program without a dynamic linker chooses some functions itself when it starts. The linker leaves
+/// relocations for that and for nothing else in memory.
+priv fn relocate_static(with: Linking, mut links: Links, sections: [Section], mut loaded: gutted.load.Loaded) {
+    for section in sections {
+        if section.flags & IN_MEMORY == 0 || (section.kind != RELOCATIONS && section.kind != RELOCATIONS_WITH_ADDENDS) { continue }
+        if section_range(with.header, section) is .Some(table) { walk(with, mut links, table, section.kind == RELOCATIONS_WITH_ADDENDS, mut loaded) }
+    }
+}
+
+priv fn walk(with: Linking, mut links: Links, table: FileRange, has_addends: bool, mut loaded: gutted.load.Loaded) {
+    let (fields, word) = (with.header.fields, with.header.word)
+    let stride = if has_addends { 3 * word } else { 2 * word }
+    for i in 0..table.size / stride {
+        let from = table.start + i * stride
+        let info = fields.number(from + word, word) ?? return
+        let (symbol, kind) = if !with.header.is_wide {
+            (info >> 8, info & 0xFF)
+        } else if with.header.machine == MACHINE_MIPS {
+            mips_info(fields, from + word)
+        } else {
+            (info >> 32, info & 0xFFFF_FFFF)
+        }
+        let addend: Option<u64> = if has_addends { .Some(signed(fields.number(from + 2 * word, word) ?? 0, word)) } else { .None }
+        let relocation = Relocation { at: fields.number(from, word) ?? 0, symbol, addend, from }
+        let .Some(rule) = rule_of(with.header, kind, symbol) else {
+            loaded.problem(.Unsupported, "relocation of type $kind", from)
+            continue
+        }
+        if !apply(with, mut links, relocation, rule, mut loaded) { return }
+    }
+}
+
+/// A 64-bit file for MIPS has the symbol in the first four bytes and then one byte for each kind, the
+/// first kind last.
+priv fn mips_info(fields: gutted.load.Fields, at: u64) -> (u64, u64) {
+    let kind: u64 = 0
+    for i in 5..8 { kind = kind << 8 | (fields.number(at + i, 1) ?? 0) }
+    (fields.number(at, 4) ?? 0, kind)
+}
+
+priv fn signed(value: u64, word: u64) -> u64 { if word == 4 { value.to_u32().to_i32().to_i64().to_u64() } else { value } }
+
+/// Each even number is the address of a word to move with the file. Each odd one has a bit for every
+/// word behind the last.
+priv fn walk_compact(with: Linking, mut links: Links, table: FileRange, mut loaded: gutted.load.Loaded) {
+    let word = with.header.word
+    let rule = Rule { computes: .Base, size: word }
+    let next: u64 = 0
+    for i in 0..table.size / word {
+        let from = table.start + i * word
+        let entry = with.header.fields.number(from, word) ?? return
+        if entry & 1 == 0 {
+            if !apply(with, mut links, Relocation { at: entry, symbol: 0, addend: .None, from }, rule, mut loaded) { return }
+            next = entry.wrapping_add(word)
+            continue
+        }
+        for bit in 1..8 * word {
+            if entry >> bit & 1 == 0 { continue }
+            let at = in_space(with.header, next.wrapping_add((bit - 1) * word))
+            if !apply(with, mut links, Relocation { at, symbol: 0, addend: .None, from }, rule, mut loaded) { return }
+        }
+        next = next.wrapping_add((8 * word - 1) * word)
+    }
+}
+
+/// Cuts an address to the size that the processor has.
+priv fn in_space(header: Header, value: u64) -> u64 { if header.is_wide { value } else { value & 0xFFFF_FFFF } }
+
+/// Answers whether there is room for more.
+priv fn apply(with: Linking, mut links: Links, relocation: Relocation, rule: Rule, mut loaded: gutted.load.Loaded) -> bool {
+    if rule.computes == .Nothing { return true }
+    if links.left == 0 {
+        loaded.problem(.TooMany, "relocations", relocation.from)
+        return false
+    }
+    links.left -= 1
+    let at = relocation.at
+    if !holds(with.image, at, rule.size) {
+        loaded.problem(.OutOfRange, "place of a relocation", relocation.from)
+        return true
+    }
+    if relocation.symbol > links.highest_symbol && relocation.symbol < with.symbols.entries.size / symbol_size(with.header.is_wide) {
+        links.highest_symbol = relocation.symbol
+    }
+    let is_slot = rule.computes is .Slot | .CallSlot | .ThreadDescriptor
+    let addend = relocation.addend ?? (if is_slot { 0 } else { number_at(with.image, with.header.fields, at, rule.size) })
+    match rule.computes {
+        .Nothing => (),
+        .Copy => links.copied.push(at),
+        .Base => point_to(with, mut links, at, rule.size, addend, mut loaded),
+        .Choice => {
+            let _ = say_function(with.header, with.image, in_space(with.header, addend), false, mut loaded)
+            point_to(with, mut links, at, rule.size, addend, mut loaded)
+        }
+        .Symbol | .Slot | .CallSlot => {
+            let target = target_of(with, relocation, mut loaded)
+            if target.to is .Some(to) && target.is_import {
+                if rule.computes == .CallSlot { loaded.draft.say(.Function(to)) }
+                fix(with.header, at, rule.size, addend, .Some(to), mut loaded)
+            } else if target.to is .Some(to) && to.space == gutted.model.Space.main() {
+                point_to(with, mut links, at, rule.size, target.value.wrapping_add(addend), mut loaded)
+            } else {
+                fix(with.header, at, rule.size, target.value.wrapping_add(addend), target.to, mut loaded)
+            }
+        }
+        .Distance => {
+            let target = target_of(with, relocation, mut loaded)
+            let to = target.to
+            if !target.is_import && to.is_some() { to = .Some(gutted.model.Address.new(in_space(with.header, target.value.wrapping_add(addend)))) }
+            fix(with.header, at, rule.size, target.value.wrapping_add(addend).wrapping_sub(at), to, mut loaded)
+        }
+        // The program itself is the first one. The number of a library is known only when it runs.
+        .Module => (),
+        .InBlock(bias) => say_thread_offset(with, relocation, at, rule.size, addend, (0u64).wrapping_sub(bias), false, mut loaded),
+        .FromThreadPointer => say_thread_offset(with, relocation, at, rule.size, addend, with.thread_pointer, false, mut loaded),
+        .ToThreadPointer => say_thread_offset(with, relocation, at, rule.size, addend, with.thread_pointer, true, mut loaded),
+        .ThreadDescriptor => {
+            if holds(with.image, at, 2 * rule.size) { say_thread_offset(with, relocation, at + rule.size, rule.size, addend, with.thread_pointer, false, mut loaded) }
+        }
+    }
+    true
+}
+
+priv fn target_of(with: Linking, relocation: Relocation, mut loaded: gutted.load.Loaded) -> Target {
+    let nothing = Target { value: 0, to: .None, is_import: false }
+    if relocation.symbol == 0 { return nothing }
+    let .Some(symbol) = symbol_in(with.header, with.symbols, relocation.symbol) else {
+        loaded.problem(.OutOfRange, "symbol ${relocation.symbol} of a relocation", relocation.from)
+        return nothing
+    }
+    if symbol.section == UNDEFINED { return Target { value: 0, to: .Some(gutted.model.Space.external().at(relocation.symbol)), is_import: true } }
+    if symbol.kind == THREAD_VARIABLE { return Target { value: symbol.value, to: .Some(thread_space().at(symbol.value)), is_import: false } }
+    let is_number = symbol.section >= FIRST_RESERVED && symbol.section != NUMBER_ELSEWHERE
+    Target { value: symbol.value, to: if is_number { .None } else { .Some(gutted.model.Address.new(symbol.value)) }, is_import: false }
+}
+
+/// Writes the address of a place in this file.
+priv fn point_to(with: Linking, mut links: Links, at: u64, size: u64, value: u64, mut loaded: gutted.load.Loaded) {
+    let address = in_space(with.header, value)
+    let is_marked = address & 1 != 0 && mode_variable(with.header.machine).is_some() && is_code(with.image, address)
+    fix(with.header, at, size, value, .Some(gutted.model.Address.new(if is_marked { address - 1 } else { address })), mut loaded)
+    for extent in with.starters {
+        if extent.contains(gutted.model.Address.new(at)) {
+            links.filled.push((at, address))
+            break
+        }
+    }
+}
+
+/// Writes how far a variable is from a place in the data of its thread, or how far back when `is_negative`.
+priv fn say_thread_offset(
+    with: Linking, relocation: Relocation, at: u64, size: u64, addend: u64, distance: u64, is_negative: bool, mut loaded: gutted.load.Loaded,
+) {
+    let target = target_of(with, relocation, mut loaded)
+    if target.is_import {
+        fix(with.header, at, size, addend, target.to, mut loaded)
+        return
+    }
+    let (inside, moved) = if is_negative {
+        (target.value, addend.wrapping_sub(target.value.wrapping_add(distance)))
+    } else {
+        (target.value.wrapping_add(addend), target.value.wrapping_add(addend).wrapping_add(distance))
+    }
+    fix(with.header, at, size, moved, .Some(thread_space().at(in_space(with.header, inside))), mut loaded)
+}
+
+/// For a symbol of another file, `value` is only the distance from it, because nobody knows more yet.
+priv fn fix(header: Header, at: u64, size: u64, value: u64, to: Option<gutted.model.Address>, mut loaded: gutted.load.Loaded) {
+    let bytes: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    for i in 0..size { bytes[if header.is_big { size - 1 - i } else { i }] = (value >> 8 * i).to_u8() }
+    if gutted.model.Fixup.new(bytes[0..size], to) is .Some(fixup) { loaded.draft.say(.Fixup { at: gutted.model.Address.new(at), fixup }) }
+}
+
+/// The global offset table of MIPS needs no relocations. It has a part for addresses in this file, and
+/// then a slot for each of the last dynamic symbols.
+priv fn fill_mips_slots(with: Linking, mut links: Links, dynamic: Dynamic, mut loaded: gutted.load.Loaded) {
+    let (header, word) = (with.header, with.header.word)
+    let table = entry_of(dynamic, LINKAGE_TABLE) ?? return
+    let local_count = entry_of(dynamic, MIPS_LOCAL_SLOTS) ?? return
+    let first_symbol = entry_of(dynamic, MIPS_FIRST_SYMBOL_WITH_SLOT) ?? return
+    let symbol_count = entry_of(dynamic, MIPS_SYMBOL_COUNT) ?? return
+    let slots = if range_at(with.image, table) is .Some(range) { range.size / word } else { 0 }
+    let claimed = local_count.saturating_add(symbol_count.saturating_sub(first_symbol))
+    let from = if stretch_at(with.image, table) is .Some(stretch) { stretch.offset + (table - stretch.start) } else { 0 }
+    if slots < claimed { loaded.problem(.OutOfRange, "global offset table, $slots of $claimed slots are there", from) }
+    let highest_bit = 1u64 << (8 * word - 1)
+    for i in 0..std.num.min(slots, claimed) {
+        let at = table + i * word
+        let value = number_at(with.image, header.fields, at, word)
+        if i >= local_count {
+            let relocation = Relocation { at, symbol: first_symbol + (i - local_count), addend: .Some(0), from: from + i * word }
+            if !apply(with, mut links, relocation, Rule { computes: .Slot, size: word }, mut loaded) { return }
+            continue
+        }
+        // The dynamic linker keeps the first slot for itself, and the second one too when its highest bit is set.
+        let is_reserved = i == 0 || i == 1 && value & highest_bit != 0
+        // A slot for a page of 64 KB is half of an address, so it points to nothing.
+        if is_reserved || value & 0xFFFF == 0 || stretch_at(with.image, value).is_none() { continue }
+        let relocation = Relocation { at, symbol: 0, addend: .Some(value), from: from + i * word }
+        if !apply(with, mut links, relocation, Rule { computes: .Base, size: word }, mut loaded) { return }
+    }
+}

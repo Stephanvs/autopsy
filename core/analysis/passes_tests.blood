@@ -5,7 +5,7 @@ namespace gutted.analysis
 priv struct Shipped {}
 
 impl Roster for Shipped {
-    fn passes() -> Vec<Pass> { [known_pass(), thunks_pass(), flow_pass(), tail_calls_pass(), constants_pass()] }
+    fn passes() -> Vec<Pass> { [known_pass(), thunks_pass(), flow_pass(), tail_calls_pass(), constants_pass(), endless_pass()] }
 }
 
 layer Files: gutted.model.Library needs { std.sys.Fs } {
@@ -136,18 +136,66 @@ test "code that calls the next instruction to find out where it is goes on" {
     } }
 }
 
-test "code after a call that never returns is not reached" {
+test "code behind a call is only reached when the function comes back" {
     provide { Real } { provide { Files } {
-        // call 1006; int3; then exit, which only has a name.
-        assert found(X64, "e801000000 cc c3", [(0x1000, ""), (0x1006, "exit")])? == "body 1000 1000+5\nbody 1006 1006+1\ncall 1000 1006\nendless 1006"
+        // call 1006; int3; then exit, which only has a name. The name counts more than its return instruction.
+        assert found(X64, "e801000000 cc c3", [(0x1000, ""), (0x1006, "exit")])? == "body 1000 1000+5\nbody 1006 1006+1\ncall 1000 1006\nendless 1000\nendless 1006"
+        // call 1006; ret; 1006: jmp 1006
+        assert found(X64, "e801000000 c3 ebfe", [(0x1000, "")])? == "body 1000 1000+5\nbody 1006 1006+2\ncall 1000 1006\nendless 1000\nendless 1006\nfunction 1006\njump 1006 1006"
+        // The same call of a function that ends where nobody can follow: jmp rax, a byte that is no
+        // instruction, a jump out of the file, and the end of the file.
+        for ending in ["ffe0", "06", "e9000f0000", "90"] {
+            let open = found(X64, "e801000000 c3 $ending", [(0x1000, "")])?
+            assert open.contains("body 1000 1000+6") && !open.contains("endless")
+        }
     } }
 }
 
-test "functions that call each other in a circle are found once" {
+test "functions that call themselves or each other come back when there is a way out" {
     provide { Real } { provide { Files } {
+        // 1000: test edi,edi; je 100a; call 1000; ret; 100a: ret
+        assert found(X64, "85ff 7406 e8f7ffffff c3 c3", [(0x1000, "")])? == "body 1000 1000+11\ncall 1004 1000\njump 1002 100a"
+        // 1000: call 1000; ret
+        assert found(X64, "e8fbffffff c3", [(0x1000, "")])? == "body 1000 1000+5\ncall 1000 1000\nendless 1000"
         // 1000: test edi,edi; je 100a; call 1010; ret; 100a: ret; 1010: call 1000; ret
-        let circle = found(X64, "85ff 7406 e807000000 c3 c3 9090909090 e8ebffffff c3", [(0x1000, "")])?
-        assert circle == "body 1000 1000+11\nbody 1010 1010+6\ncall 1004 1010\ncall 1010 1000\nfunction 1010\njump 1002 100a"
+        let open = found(X64, "85ff 7406 e807000000 c3 c3 9090909090 e8ebffffff c3", [(0x1000, "")])?
+        assert open == "body 1000 1000+11\nbody 1010 1010+6\ncall 1004 1010\ncall 1010 1000\nfunction 1010\njump 1002 100a"
+        // 1000: call 1008; jmp 1000; 1008: call 1000; ret. Neither can come back.
+        let closed = found(X64, "e803000000 ebf9 90 e8f3ffffff c3", [(0x1000, "")])?
+        assert closed == "body 1000 1000+5\nbody 1008 1008+5\ncall 1000 1008\ncall 1008 1000\nendless 1000\nendless 1008\nfunction 1008"
+    } }
+}
+
+test "a person knows better whether a function comes back" {
+    provide { Real } { provide { Files } {
+        // call 1006; ret; 1006: jmp 1006; and the same with a return at 1006.
+        for (code, returns, body) in [("e801000000 c3 ebfe", true, "1000+6"), ("e801000000 c3 c3", false, "1000+5")] {
+            let s = subject(code_of(code))
+            describe_file(mut s, [(0x1000, "")])
+            let draft = gutted.model.Draft.new()
+            draft.say(.Returns { at: at(0x1006), returns })
+            tell_subject(mut s, "person", move draft)
+            provide { Monitor.Silent } { let _ = s.engine.run(mut s.program, knowledge_of(X64)?) }
+            assert findings(s).contains("body 1000 $body")
+        }
+    } }
+}
+
+test "a call through a pointer ends the function when the other file never comes back" {
+    provide { Real } { provide { Files } {
+        // call [1008]; ret; nop; and the pointer
+        for (name, body) in [("puts", "1000+7"), ("abort", "1000+6")] {
+            let s = subject(code_of("ff1502000000 c3 90 0000000000000000"))
+            describe_file(mut s, [(0x1000, "")])
+            let import = gutted.model.Space.external().at(1)
+            let draft = gutted.model.Draft.new()
+            draft.say(.Name { at: import, name: .{ text: name.clone(), role: .Import } })
+            if gutted.model.Fixup.number(0, 8, false, .Some(import)) is .Some(fixup) { draft.say(.Fixup { at: at(0x1008), fixup }) }
+            tell_subject(mut s, "person", move draft)
+            provide { Monitor.Silent } { let _ = s.engine.run(mut s.program, knowledge_of(X64)?) }
+            let code = findings(s)
+            assert code.contains("body 1000 $body\n") && code.contains("call 1000 external:1") && code.contains("endless 1000") == (name == "abort")
+        }
     } }
 }
 
@@ -268,6 +316,53 @@ test "a stub shows where it leads" {
         assert !found(X64, "89050a000000 eb04 90909090 c3 000000 00000000", [(0x1000, ""), (0x100C, "")])?.contains("stub")
         // One that leads to a function without an end has none either.
         assert found(X64, "ff2500000000 0e10000000000000 c3", [(0x1000, ""), (0x100E, "exit")])?.contains("endless 1000\nendless 100e")
+    } }
+}
+
+test "stubs of other processors lead to the function that the system fills in" {
+    provide { Real } { provide { Files } {
+        for (language, code, pointer, size) in [
+            // adr r12,1008; add r12,r12,#0x10000; ldr pc,[r12,#0x118]!, which clears the lowest bit
+            ("ARM:LE:32:v8", "00c68fe2 10ca8ce2 18f1bce5", 0x11120u64, 4u64)
+            // auipc t3,1; ld t3,0x1d8(t3); jalr t1,t3,0, a call that leaves the return address of the caller alone
+            ("RISCV:LE:64:default", "171e0000 033e8e1d 67030e00", 0x21D8, 8)
+            // lui t7,1; lw t9,0x120(t7); jr t9; nop
+            ("MIPS:BE:32:default", "3c0f0001 8df90120 03200008 00000000", 0x10120, 4)
+        ] {
+            let s = subject(code_of(code))
+            describe_file(mut s, [(0x1000, "")])
+            let import = gutted.model.Space.external().at(3)
+            let draft = gutted.model.Draft.new()
+            if gutted.model.Fixup.number(0, size, language.contains(":BE:"), .Some(import)) is .Some(fixup) { draft.say(.Fixup { at: at(pointer), fixup }) }
+            tell_subject(mut s, "person", move draft)
+            provide { Monitor.Silent } { let _ = s.engine.run(mut s.program, knowledge_of(language)?) }
+            let stub = findings(s)
+            assert stub.contains("body 1000 1000+${s.file_size}\n") && stub.contains("stub 1000 external:3") && !stub.contains("problem")
+        }
+    } }
+}
+
+test "a call that takes two instructions is a call" {
+    provide { Real } { provide { Files } {
+        // auipc ra,0; jalr ra,ra,12; ret; nop; ret
+        let far = found("RISCV:LE:64:default", "97000000 e780c000 8280 0100 8280", [(0x1000, "")])?
+        assert far == "body 1000 1000+10\nbody 100c 100c+2\ncall 1004 100c\nfunction 100c"
+        // The same jump without a way back, auipc t1,0; jr t1,12, ends in the other function.
+        let tail = found("RISCV:LE:64:default", "17030000 6700c300 8280 0100 8280", [(0x1000, "")])?
+        assert tail == "body 1000 1000+8\nbody 100c 100c+2\nfunction 100c\njump 1004 100c\nstub 1000 100c"
+        // ldr r12,[1008]; bx r12; 1008: 100d, which is Thumb code: bx lr
+        let modes = found("ARM:LE:32:v8", "00c09fe5 1cff2fe1 0d100000 7047", [(0x1000, "")])?
+        assert modes.contains("body 100c 100c+2") && modes.contains("mode 100c TMode=1")
+    } }
+}
+
+test "a function that tells its caller where it is gives the address of data" {
+    provide { Real } { provide { Files } {
+        // call 1009; mov eax,[ebx+11]; ret; 1009: mov ebx,[esp]; ret
+        let code = found("x86:LE:32:default", "e804000000 8b430b c3 8b1c24 c3 909090 00000000", [(0x1000, "")])?
+        assert code.contains("read 1005 1010")
+        // One that does more says nothing about the register: 1009: inc ebx; mov ebx,[esp]; ret
+        assert !found("x86:LE:32:default", "e804000000 8b430b c3 43 8b1c24 c3 9090 00000000", [(0x1000, "")])?.contains("read")
     } }
 }
 

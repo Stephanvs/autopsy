@@ -8,8 +8,8 @@ priv fn flow_run(mut work: Work) {
     let .Function(entry) = work.unit else { return }
     // Without a processor, every function would be a problem.
     if work.knowledge.processor.is_none() { return }
-    // The code of a stub leaves through a pointer, which only the analysis of stubs understands.
-    if work.lens.thunk_at(entry) is .Some(to) && work.lens.returns_at(to) == .Some(false) { work.draft.say(.Returns { at: entry, returns: false }) }
+    // Nobody can look into a function of another file.
+    if work.lens.region_at(entry).is_none() { return }
     let context = entry_context(work.knowledge, mut work.lens, entry)
     follow(mut work, entry, move context) { mut work, move at => decode_here(mut work, at) }
 }
@@ -24,11 +24,21 @@ priv struct Reached {
     /// Where each instruction leads, one after another.
     successors: Vec<gutted.model.Address>
     links: Vec<(gutted.model.Link, gutted.model.LinkKind)>
+    /// The targets of calls, and of jumps that can only lead out of the function.
+    functions: std.BTreeSet<gutted.model.Address>
     problems: Vec<(gutted.model.Address, gutted.model.Problem)>
     /// The jumps that always happen, with their targets.
     jumps: Vec<(gutted.model.Address, gutted.model.Address)>
     /// The targets of all jumps and calls, with the number of the context in which their code runs.
     entered: Vec<(gutted.model.Address, u32)>
+    entry: gutted.model.Address
+    /// The function that this one stands for. Its code leaves through a pointer, which only the analysis of
+    /// stubs understands.
+    stands_for: Option<gutted.model.Address>
+    /// The walk came to a return instruction, or to something behind which there may be one.
+    has_way_back: bool
+    /// What follows after the calls of the function by itself, with the number of the context.
+    behind_own_calls: Vec<(gutted.model.Address, u32)>
     /// Changes of the context at places that the walk did not come to yet.
     ahead: std.BTreeMap<gutted.model.Address, Vec<gutted.processors.ContextChange>>
     covered: Option<(gutted.model.Extent, bool)>
@@ -71,20 +81,30 @@ priv fn reach(
     decode: (mut Work, move gutted.model.Address) -> Option<Step>,
 ) -> Reached {
     let reached = Reached {
-        contexts: [move context], instructions: [], places: new_places(), successors: [], links: [], problems: [], jumps: [], entered: []
-        ahead: std.BTreeMap.new(), covered: .None
+        contexts: [move context], instructions: [], places: new_places(), successors: [], links: [], functions: std.BTreeSet.new(), problems: [], jumps: [], entered: []
+        entry, stands_for: work.lens.thunk_at(entry), has_way_back: false, behind_own_calls: [], ahead: std.BTreeMap.new(), covered: .None
     }
     let current: u32 = NOWHERE
+    // The latest instruction that only leads to the next one, and that one.
+    let before: Option<(gutted.model.Address, gutted.model.Address)> = .None
     let waiting: Vec<(gutted.model.Address, u32)> = [(entry, 0)]
-    while waiting.try_pop() is .Some(next) {
-        let (at, number) = next
+    while true {
+        // The lens hides what this unit says about its own function.
+        while waiting.is_empty() && reached.has_way_back && reached.behind_own_calls.try_pop() is .Some(behind) { waiting.push(behind) }
+        let (at, number) = waiting.try_pop() ?? break
         let old = number_at(mut reached.places, at)
         if old is .Some(known) && !reached.instructions[known].only_in_delay_slot { continue }
         if !work.lens.step() { break }
         // This does not ask for the functions that analyses found. They can depend on what this walk finds
         // behind them, and then the two would take turns forever.
-        if at != entry && work.lens.given_function_at(at) { continue }
-        if data == .Asked && is_other_than_code(mut work.lens, mut reached.covered, at) { continue }
+        if at != entry && work.lens.given_function_at(at) {
+            if work.lens.comes_back(at) { reached.has_way_back = true }
+            continue
+        }
+        if data == .Asked && is_other_than_code(mut work.lens, mut reached.covered, at) {
+            reached.has_way_back = true
+            continue
+        }
         let modes = work.lens.modes_at(at)
         if !modes.is_empty() {
             let changed = reached.contexts[number].clone()
@@ -98,9 +118,13 @@ priv fn reach(
             // A pointer can lead to a place without bytes, and that is no problem of the code there.
             let has_bytes = work.lens.region_at(at).is_some()
             if has_bytes { reached.problems.push((at, .{ cause: .BadInstruction, subject: "instruction" })) }
+            reached.has_way_back = true
             continue
         }
-        if step.size == 0 { continue }
+        if step.size == 0 {
+            reached.has_way_back = true
+            continue
+        }
         let first_successor = reached.successors.len().to_u32()
         match step.delay_slot {
             .None => (),
@@ -120,17 +144,25 @@ priv fn reach(
                     slot = place.plus(inside.size)
                 }
             }
-            .Missing => reached.problems.push((at, .{ cause: .Truncated, subject: "delay slot" })),
-            .Invalid => reached.problems.push((at, .{ cause: .BadInstruction, subject: "delay slot" })),
+            .Missing => {
+                reached.problems.push((at, .{ cause: .Truncated, subject: "delay slot" }))
+                reached.has_way_back = true
+            }
+            .Invalid => {
+                reached.problems.push((at, .{ cause: .BadInstruction, subject: "delay slot" }))
+                reached.has_way_back = true
+            }
         }
         for change in step.changes { note_change(mut reached, change.0, change.1) }
         let first = reached.successors.len()
-        add_successors(mut work, at, step, mut reached)
+        let is_behind_own_call = add_successors(mut work, if before is .Some(pair) && pair.1 == at { .Some(pair.0) } else { .None }, at, step, number, mut reached)
+        before = if step.kind is .Next && step.next is .Some(next) { .Some((at, next)) } else { .None }
         for to in step.targets { reached.entered.push((to, context_at(work.knowledge, mut reached, number, to))) }
         for i in first..reached.successors.len() {
             let to = reached.successors[i]
             waiting.push((to, context_at(work.knowledge, mut reached, number, to)))
         }
+        if is_behind_own_call && waiting.try_pop() is .Some(behind) { reached.behind_own_calls.push(behind) }
         let successor_count = reached.successors.len().to_u32() - first_successor
         add_node(mut reached, old, Node { at, size: step.size.to_u32(), context: number, first_successor, successor_count, only_in_delay_slot: false })
     }
@@ -157,36 +189,87 @@ priv fn is_other_than_code(mut lens: gutted.model.Lens, mut covered: Option<(gut
     is_other
 }
 
-/// Adds the places in the same function that can run after `step`.
-priv fn add_successors(mut work: Work, at: gutted.model.Address, step: Step, mut reached: Reached) {
+/// Adds the places in the same function that can run after `step`, which runs in context `number` right
+/// behind the instruction at `before`. It answers whether the last one follows a call of the function by itself.
+priv fn add_successors(
+    mut work: Work, before: Option<gutted.model.Address>, at: gutted.model.Address, step: Step, number: u32, mut reached: Reached,
+) -> bool {
     if step.kind is .Next {
-        if step.next is .Some(next) { reached.successors.push(next) }
-        return
+        if step.next is .Some(next) { reached.successors.push(next) } else { reached.has_way_back = true }
+        return false
     }
     let is_computed = step.kind is .ComputedJump | .ConditionalComputedJump | .ComputedCall | .ConditionalComputedCall | .ComputedCallThenEnd
     let is_call = step.kind is .Call | .ConditionalCall | .CallThenEnd | .ComputedCall | .ConditionalComputedCall | .ComputedCallThenEnd
-    // Other analyses find out where a computed jump or call goes. They also say that it is a reference.
+    if is_computed && reached.stands_for is .Some(to) {
+        if can_come_back(mut work.lens, to, false) { reached.has_way_back = true }
+        return false
+    }
     let targets = step.targets.clone()
-    if is_computed { for link in move work.lens.links_from(at) { if link.1 is .Call | .Jump { targets.push(link.0.to) } } }
-    let comes_back = !is_call || targets.is_empty() || step.kind is .ConditionalCall | .ConditionalComputedCall
+    // Other analyses find out where most computed jumps and calls go. They also say that it is a reference.
+    let is_found_here = !is_computed
+    if is_computed {
+        if near_target(mut work, before, at, reached.contexts[number]) is .Some(to) {
+            is_found_here = true
+            targets.push(to)
+            let context = reached.contexts[context_at(work.knowledge, mut reached, number, to)].clone()
+            set_modes_of_jump(work.knowledge, work.scratch.state, mut context)
+            reached.entered.push((to, context_number(mut reached, move context)))
+        } else {
+            for link in move work.lens.links_from(at) { if link.1 is .Call | .Jump { targets.push(link.0.to) } }
+        }
+    }
+    // Nobody computes a jump that always goes to the same place, except to leave the function.
+    let leaves = is_computed && !is_call && targets.len() == 1
+    let goes_on = !is_call || targets.is_empty() || step.kind is .ConditionalCall | .ConditionalComputedCall
+    let calls_itself = false
     for to in targets {
         // Code that needs its own address calls the next instruction, which is no function.
         if is_call && step.next == .Some(to) {
-            comes_back = true
+            goes_on = true
             continue
         }
-        if !is_computed { reached.links.push((gutted.model.Link { from: at, to }, if is_call { .Call } else { .Jump })) }
-        if is_call {
-            if work.lens.returns_at(to) != .Some(false) { comes_back = true }
-            continue
+        if is_found_here { reached.links.push((gutted.model.Link { from: at, to }, if is_call { .Call } else { .Jump })) }
+        if is_call || leaves { let _ = reached.functions.insert(to) }
+        if to == reached.entry && (is_call || leaves) {
+            if is_call { calls_itself = true }
+        } else if is_call || leaves {
+            if !can_come_back(mut work.lens, to, !is_found_here) { continue }
+            if is_call { goes_on = true } else { reached.has_way_back = true }
+        } else {
+            if step.kind is .Jump { reached.jumps.push((at, to)) }
+            reached.successors.push(to)
         }
-        if step.kind is .Jump { reached.jumps.push((at, to)) }
-        reached.successors.push(to)
     }
-    if step.kind.continues() && comes_back && step.next is .Some(next) { reached.successors.push(next) }
-    if targets.is_empty() && step.kind is .ComputedJump | .ConditionalComputedJump {
-        reached.problems.push((at, .{ cause: .Unsupported, subject: "computed jump" }))
+    let is_unknown_jump = targets.is_empty() && step.kind is .ComputedJump | .ConditionalComputedJump
+    if is_unknown_jump { reached.problems.push((at, .{ cause: .Unsupported, subject: "computed jump" })) }
+    let ends_after_call = step.kind is .CallThenEnd | .ComputedCallThenEnd
+    if is_unknown_jump || ends_after_call && goes_on || step.kind is .End | .ConditionalEnd | .JumpOrEnd | .Unclear { reached.has_way_back = true }
+    if !step.kind.continues() || !goes_on && !calls_itself { return false }
+    let .Some(next) = step.next else {
+        reached.has_way_back = true
+        return false
     }
+    reached.successors.push(next)
+    !goes_on
+}
+
+/// Where the jump or call at `at` goes, when that only depends on it and on the instruction right before it.
+/// So a processor with short instructions names a place that is far away, and so code calls a function
+/// through a pointer that nothing changes.
+priv fn near_target(
+    mut work: Work, before: Option<gutted.model.Address>, at: gutted.model.Address, context: gutted.processors.Context,
+) -> Option<gutted.model.Address> {
+    work.scratch.state.held.clear()
+    if before is .Some(first) { let _ = run_step(work.knowledge, mut work.lens, mut work.scratch, first, context) }
+    let to = run_step(work.knowledge, mut work.lens, mut work.scratch, at, context)?.target?
+    if can_run(mut work.lens, to) { .Some(to) } else { .None }
+}
+
+/// Whether to go on behind a call of `to`, or to count a jump there as a way back. Somebody has to have seen
+/// that `to` comes back. But before another analysis `found_late` where a computed call goes, the walk went
+/// on, so there it only stops when `to` never comes back.
+priv fn can_come_back(mut lens: gutted.model.Lens, to: gutted.model.Address, found_late: bool) -> bool {
+    if found_late { lens.returns_at(to) != .Some(false) } else { lens.comes_back(to) }
 }
 
 priv fn note_change(mut reached: Reached, to: gutted.model.Address, change: gutted.processors.ContextChange) {
@@ -213,28 +296,20 @@ priv fn context_number(mut reached: Reached, move context: gutted.processors.Con
 }
 
 priv fn say_reached(mut work: Work, entry: gutted.model.Address, mut reached: Reached) {
-    let others = callees_of(reached)
     // Repeating what the file or a person says would wake everybody who read it.
-    others.for_each { other => if !work.lens.given_function_at(other) { work.draft.say(.Function(other)) } }
+    reached.functions.for_each { other => if !work.lens.given_function_at(other) { work.draft.say(.Function(other)) } }
     for (to, context) in reached.entered {
-        if others.contains(to) || work.lens.function_at(to) { say_modes(work.knowledge, mut work.draft, to, reached.contexts[context]) }
+        if reached.functions.contains(to) || work.lens.function_at(to) { say_modes(work.knowledge, mut work.draft, to, reached.contexts[context]) }
     }
-    // Another unit describes what lies behind the start of another function.
-    let body = body_of(mut work, entry, mut reached, others)
-    for link in reached.links {
-        if is_inside(mut reached.places, body, link.0.from) { work.draft.say(.Link { link: link.0, kind: link.1 }) }
-    }
+    // Also those behind the start of another function, so that a function that gets split takes nothing back.
+    for link in reached.links { work.draft.say(.Link { link: link.0, kind: link.1 }) }
+    // A walk that had to stop early has not seen everything.
+    if reached.has_way_back || work.lens.is_exhausted() { work.draft.say(.Returns { at: entry, returns: true }) }
+    let body = body_of(mut work, entry, mut reached)
     for (at, problem) in reached.problems {
         if is_inside(mut reached.places, body, at) || number_at(mut reached.places, at).is_none() { work.draft.say(.Problem { at, problem: problem.clone() }) }
     }
     say_runs(mut work, reached, body, entry)
-}
-
-/// The functions that this one calls.
-priv fn callees_of(reached: Reached) -> std.BTreeSet<gutted.model.Address> {
-    let out: std.BTreeSet<gutted.model.Address> = std.BTreeSet.new()
-    for link in reached.links { if link.1 is .Call { let _ = out.insert(link.0.to) } }
-    out
 }
 
 priv fn is_inside(mut places: Places, body: Vec<bool>, at: gutted.model.Address) -> bool {
@@ -242,15 +317,13 @@ priv fn is_inside(mut places: Places, body: Vec<bool>, at: gutted.model.Address)
 }
 
 /// For each instruction, whether `entry` reaches it without a step onto the start of another function.
-priv fn body_of(
-    mut work: Work, entry: gutted.model.Address, mut reached: Reached, others: std.BTreeSet<gutted.model.Address>,
-) -> Vec<bool> {
+priv fn body_of(mut work: Work, entry: gutted.model.Address, mut reached: Reached) -> Vec<bool> {
     let body: Vec<bool> = Vec.filled(reached.instructions.len(), false)
     let waiting: Vec<gutted.model.Address> = [entry]
     while waiting.try_pop() is .Some(at) {
         let number = number_at(mut reached.places, at) ?? continue
         if body[number] || !work.lens.step() { continue }
-        if at != entry && (others.contains(at) || work.lens.function_at(at)) { continue }
+        if at != entry && (reached.functions.contains(at) || work.lens.function_at(at)) { continue }
         body[number] = true
         let node = reached.instructions[number]
         for i in node.first_successor..node.first_successor + node.successor_count { waiting.push(reached.successors[i]) }
