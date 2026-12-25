@@ -1,0 +1,91 @@
+namespace gutted.load.pe
+
+priv const BLOCK_HEADER: u64 = 8
+
+/// The program is read at its preferred base, so a relocation changes nothing. It says that a pointer is
+/// there, and where it leads.
+priv fn read_relocations(image: Image, mut found: Found) {
+    let directory = directory_of(image, RELOCATIONS) ?? return
+    let size = entries_at(image, mut found, directory.at, 1, directory.size, "base relocations")
+    let start = file_offset_of(image, directory.at) ?? return
+    let at: u64 = 0
+    while size - at >= BLOCK_HEADER {
+        let page = image.fields.number(start + at, 4) ?? 0
+        let block = image.fields.number(start + at + 4, 4) ?? 0
+        if block == 0 { break }
+        if block < BLOCK_HEADER || block > size - at {
+            found.loaded.problem(.OutOfRange, "size of a block of base relocations", start + at)
+            break
+        }
+        read_relocation_block(image, mut found, page, start + at + BLOCK_HEADER, (block - BLOCK_HEADER) / 2)
+        at += block
+    }
+}
+
+/// The entries are at `entries` in the file.
+priv fn read_relocation_block(image: Image, mut found: Found, page: u64, entries: u64, count: u64) {
+    let missing: u64 = 0
+    let unknown: u64 = 0
+    let skips = false
+    for i in 0..count {
+        if skips {
+            skips = false
+            continue
+        }
+        let entry = image.fields.number(entries + 2 * i, 2) ?? 0
+        let kind = entry >> 12
+        if kind == 0 { continue }
+        let at = page + (entry & 0xFFF)
+        let size = relocation_size(image.machine, kind)
+        // Its other half is in the next entry.
+        skips = kind == 4
+        if size == 0 {
+            unknown += 1
+            continue
+        }
+        let .Some(bytes) = number_at(image, at, size) else {
+            missing += 1
+            continue
+        }
+        if gutted.model.Fixup.number(bytes, size, false, relocated_target(image, kind, at, bytes)) is .Some(fixup) {
+            found.loaded.draft.say(.Fixup { at: address_of(image, at), fixup })
+        }
+    }
+    if missing > 0 { found.loaded.problem(.OutOfRange, "$missing base relocations of the page at ${address_of(image, page)}", entries) }
+    if unknown > 0 { found.loaded.problem(.Unsupported, "$unknown base relocations of the page at ${address_of(image, page)}", entries) }
+}
+
+/// How many bytes a relocation changes, or 0 for a type that this processor does not have.
+priv fn relocation_size(machine: Machine, kind: u64) -> u64 {
+    let is_arm = machine.has_thumb
+    let is_mips = machine.language.starts_with("MIPS")
+    match kind {
+        1 | 2 | 4 => 2,
+        3 => 4,
+        5 => if is_arm { 8 } else if is_mips || machine.language.starts_with("RISCV") { 4 } else { 0 },
+        7 => if is_arm { 8 } else if machine.language.starts_with("RISCV") { 4 } else { 0 },
+        8 => if machine.language.starts_with("RISCV") { 4 } else { 0 },
+        9 => if is_mips { 4 } else { 0 },
+        10 => 8,
+        _ => 0,
+    }
+}
+
+priv fn relocated_target(image: Image, kind: u64, at: u64, bytes: u64) -> Option<gutted.model.Address> {
+    match kind {
+        3 | 10 => .Some(pointed_at(image, bytes)),
+        5 if image.machine.has_thumb => .Some(pointed_at(image, arm_moved(bytes & 0xFFFF_FFFF) | arm_moved(bytes >> 32) << 16)),
+        7 if image.machine.has_thumb => .Some(pointed_at(image, thumb_moved(bytes & 0xFFFF_FFFF) | thumb_moved(bytes >> 32) << 16)),
+        // A jump keeps the highest bits of its own address.
+        5 if image.machine.language.starts_with("MIPS") => .Some(gutted.model.Address.new(address_of(image, at).offset() & 0xF000_0000 | (bytes & 0x3FF_FFFF) << 2)),
+        _ => .None,
+    }
+}
+
+/// The 16 bits that a `movw` or a `movt` of ARM loads.
+priv fn arm_moved(instruction: u64) -> u64 { instruction >> 4 & 0xF000 | instruction & 0xFFF }
+
+/// As `arm_moved`, for Thumb, whose first half stands in the low 16 bits.
+priv fn thumb_moved(instruction: u64) -> u64 {
+    (instruction & 0xF) << 12 | (instruction >> 10 & 1) << 11 | (instruction >> 28 & 7) << 8 | instruction >> 16 & 0xFF
+}

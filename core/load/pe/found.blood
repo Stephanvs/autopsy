@@ -1,0 +1,182 @@
+namespace gutted.load.pe
+
+/// What the parts of the loader say, and how much more they may say.
+///
+/// A table that others point to can be read many times, so reading one costs as many bytes as it has.
+/// Honest files hardly share bytes, and a hostile one runs out after four times its own size.
+priv struct Found {
+    loaded: gutted.load.Loaded
+    labels: Vec<Label> = []
+    /// Offsets in memory. The same one can be there many times.
+    functions: Vec<u64> = []
+    externals: Vec<External> = []
+    declared: Vec<str> = []
+    bytes_left: u64
+}
+
+/// A name for a place, which competes with the others for the same place. The lowest rank wins.
+priv struct Label { at: gutted.model.Address, rank: Rank, text: str, role: gutted.model.Role }
+
+@derive(Copy, Eq, Ord)
+priv enum Rank {
+    Import
+    /// A symbol of the linker, or an exported name.
+    Exported
+    Symbol
+    Local
+    /// Where the header says that something is, such as the entry point.
+    Entry
+    Header
+    /// The name of a group that the linker put here.
+    Group
+    /// A name that stands for a number.
+    Numbered
+}
+
+/// Something from another file, and the pointer in memory that leads to it.
+priv struct External {
+    library: str
+    /// Empty when only the ordinal is known.
+    name: str
+    ordinal: Option<u32> = .None
+    slot: Option<Slot> = .None
+    /// Text that names it, such as a forwarded export.
+    from: Option<gutted.model.Address> = .None
+}
+
+/// A pointer that the system or the program itself fills in.
+@derive(Copy)
+priv struct Slot { at: u64, size: u64, bytes: u64 }
+
+priv const FREE_BYTES: u64 = 0x1_0000
+
+priv fn found_in(move loaded: gutted.load.Loaded, file_size: u64) -> Found {
+    Found { loaded: move loaded, bytes_left: FREE_BYTES + 4 * file_size }
+}
+
+/// Pays for reading `size` bytes, or answers `false` when there were too many.
+priv fn pays(mut found: Found, size: u64, subject: str, at: u64) -> bool {
+    if size > found.bytes_left {
+        if found.bytes_left > 0 { found.loaded.problem(.TooMany, subject, at) }
+        found.bytes_left = 0
+        return false
+    }
+    found.bytes_left -= size
+    true
+}
+
+priv fn say_property(mut found: Found, name: str, move value: str) {
+    if !value.is_empty() { found.loaded.draft.say(.Property(.{ name: name.clone(), value: move value })) }
+}
+
+/// Says that `count` structures lie at `at` one after the other.
+priv fn lay(mut found: Found, at: gutted.model.Address, measured: Measured, count: u64) {
+    if count == 0 || measured.size == 0 { return }
+    if !found.declared.contains(measured.name) {
+        found.declared.push(measured.name.clone())
+        found.loaded.draft.say(.Type(declaration_of(measured)))
+    }
+    let one: gutted.model.Type = .Named(gutted.model.TypeId.of(measured.name))
+    lay_type(mut found, at, measured.size, move one, count)
+}
+
+priv fn lay_type(mut found: Found, at: gutted.model.Address, size: u64, move one: gutted.model.Type, count: u64) {
+    let all = (try size.checked_mul(count)).ok() ?? return
+    if gutted.model.Extent.new(at, all).is_none() { return }
+    let of: gutted.model.Type = if count == 1 { move one } else { .Array { of: move one, count } }
+    found.loaded.draft.say(.Cover { at, cover: .Data { size: all, of: move of } })
+}
+
+priv fn say_name(mut found: Found, at: gutted.model.Address, rank: Rank, move text: str, role: gutted.model.Role) {
+    if !text.is_empty() { found.labels.push(Label { at, rank, text: move text, role }) }
+}
+
+/// Says everything that needed all parts of the file, and hands back what the loader found.
+priv fn finish(move found: Found, has_thumb: bool) -> gutted.load.Loaded {
+    say_externals(mut found)
+    found.functions.sort()
+    found.functions.dedup()
+    for function in found.functions {
+        let at = gutted.model.Address.new(function)
+        found.loaded.draft.say(.Function(at))
+        if has_thumb { found.loaded.draft.say(.Mode { at, mode: .{ variable: "TMode", value: 1 } }) }
+    }
+    say_labels(mut found)
+    let Found { loaded, .. } = move found
+    loaded
+}
+
+/// One place for each symbol, however many pointers lead to it.
+priv fn say_externals(mut found: Found) {
+    let externals = std.mem.take(mut found.externals)
+    let order: Vec<u64> = [i for i in 0..externals.len()]
+    order.sort_by { a, b => compare_externals(externals[a], externals[b]) }
+    let count: u64 = 0
+    for i in 0..order.len() {
+        let external = externals[order[i]]
+        if i == 0 || compare_externals(externals[order[i - 1]], external) != .Equal {
+            count += 1
+            let at = gutted.model.Space.external().at(count)
+            found.loaded.draft.say(.Import { at, import: .{ library: external.library.clone(), ordinal: external.ordinal } })
+            if !is_data(external.name) { found.loaded.draft.say(.Function(at)) }
+            say_name(mut found, at, .Import, external_name(external), .Import)
+        }
+        let to = gutted.model.Space.external().at(count)
+        if external.from is .Some(from) { found.loaded.draft.say(.Link { link: .{ from, to }, kind: .Pointer }) }
+        if external.slot is .Some(slot) {
+            if gutted.model.Fixup.number(slot.bytes, slot.size, false, .Some(to)) is .Some(fixup) {
+                found.loaded.draft.say(.Fixup { at: gutted.model.Address.new(slot.at), fixup })
+            }
+        }
+    }
+}
+
+priv fn external_name(external: External) -> str {
+    if !external.name.is_empty() { return external.name.clone() }
+    let ordinal = external.ordinal ?? 0
+    ordinal_name(external.library, ordinal) ?? "Ordinal_$ordinal"
+}
+
+/// Windows ignores the case in the name of a library.
+priv fn compare_externals(a: External, b: External) -> Ordering {
+    let by_library = compare_without_case(a.library, b.library)
+    if by_library != .Equal { return by_library }
+    let by_name = std.bytes.cmp(a.name, b.name)
+    if by_name != .Equal { return by_name }
+    (a.ordinal ?? 0).cmp(b.ordinal ?? 0)
+}
+
+priv fn compare_without_case(a: [u8], b: [u8]) -> Ordering {
+    for i in 0..std.num.min(a.len(), b.len()) {
+        let by_letter = lower(a[i]).cmp(lower(b[i]))
+        if by_letter != .Equal { return by_letter }
+    }
+    a.len().cmp(b.len())
+}
+
+priv fn lower(letter: u8) -> u8 { if letter >= 'A' && letter <= 'Z' { letter + 32 } else { letter } }
+
+/// Names of Microsoft C++ say what they stand for behind the `@@` that ends the scope. 0 to 4 are
+/// variables, and 6 to 8 are tables of the compiler.
+priv fn is_data(name: str) -> bool {
+    if !name.starts_with("?") { return false }
+    let end = name.find("@@") catch { _ => return false }
+    if end + 2 >= name.len() { return false }
+    let code = name.byte(end + 2)
+    code >= '0' && code <= '8' && code != '5'
+}
+
+priv fn say_labels(mut found: Found) {
+    let labels = std.mem.take(mut found.labels)
+    labels.sort_by { a, b => if a.at == b.at { a.rank.cmp(b.rank) } else { a.at.cmp(b.at) } }
+    let last: Option<(gutted.model.Address, str)> = .None
+    for label in move labels {
+        let is_first = if last is .Some(before) { before.0 != label.at } else { true }
+        if is_first {
+            last = .Some((label.at, label.text.clone()))
+            found.loaded.draft.say(.Name { at: label.at, name: .{ text: label.text.clone(), role: label.role } })
+        } else if last is .Some(before) && before.1 != label.text {
+            found.loaded.draft.say(.Alias { at: label.at, name: .{ text: label.text.clone(), role: label.role } })
+        }
+    }
+}

@@ -1,0 +1,98 @@
+namespace gutted.load.pe
+
+/// What the lowest two bits say about the code of a range.
+priv const CODE_KINDS: [str; 4] = ["ARM64", "ARM64EC", "x64", "unknown"]
+priv const KIND_X64: u64 = 2
+
+/// A hybrid program has code for two processors. A table says which ranges belong to which.
+priv fn read_hybrid(image: Image, mut found: Found, config: Record) {
+    let pointer = field_of(image, config, "CHPEMetadataPointer")
+    if pointer == 0 { return }
+    let at = relative_to(image, pointer) ?? return
+    let is_x86 = image.pointer == 4
+    let record = record_at(at, if is_x86 { HYBRID_METADATA_X86 } else { HYBRID_METADATA }, 4)
+    if number_at(image, at, 4).is_none() {
+        found.loaded.problem(.OutOfRange, "hybrid metadata", trouble_at(image, config.at))
+        return
+    }
+    lay(mut found, address_of(image, at), record.measured, 1)
+    let map = field_of(image, record, if is_x86 { "CHPECodeAddressRangeOffset" } else { "CodeMap" })
+    let count = entries_at(image, mut found, map, 8, field_of(image, record, if is_x86 { "CHPECodeAddressRangeCount" } else { "CodeMapCount" }), "code ranges")
+    let sizes: Vec<u64> = [0, 0, 0, 0]
+    for i in 0..count {
+        let (start, size) = (number_at(image, map + 8 * i, 4) ?? 0, number_at(image, map + 8 * i + 4, 4) ?? 0)
+        // In an x86 program, the lowest bit marks ARM64 code.
+        sizes[if is_x86 { if start & 1 != 0 { 0 } else { KIND_X64 } } else { start & 3 }] += size
+    }
+    let parts = ["${sizes[i]} bytes of ${if is_x86 && i == KIND_X64 { "x86" } else { CODE_KINDS[i] }}" for i in 0..4 if sizes[i] > 0]
+    say_property(mut found, "hybrid code", std.text.join(parts, ", "))
+    if is_x86 { return }
+    // An ARM64EC program says that it is for x64, so that x64 programs can use it.
+    if image.machine.number == X64 && sizes[0] + sizes[1] > sizes[KIND_X64] { found.loaded.language = "AARCH64:LE:64:v8A" }
+    if sizes[KIND_X64] > 0 && sizes[0] + sizes[1] > 0 {
+        found.loaded.problem(.Unsupported, "code for a second processor, ${std.num.min(sizes[KIND_X64], sizes[0] + sizes[1])} bytes", trouble_at(image, map))
+    }
+    let entries = field_of(image, record, "CodeRangesToEntryPoints")
+    for i in 0..entries_at(image, mut found, entries, 12, field_of(image, record, "CodeRangesToEntryPointsCount"), "entry points of code ranges") {
+        let _ = say_function(image, mut found, number_at(image, entries + 12 * i + 8, 4) ?? 0)
+    }
+    let redirections = field_of(image, record, "RedirectionMetadata")
+    for i in 0..entries_at(image, mut found, redirections, 8, field_of(image, record, "RedirectionMetadataCount"), "redirections") {
+        for half in 0..2 { let _ = say_function(image, mut found, number_at(image, redirections + 8 * i + 4 * half, 4) ?? 0) }
+    }
+}
+
+priv const FUNCTION_OVERRIDE: u64 = 7
+
+/// What each group of dynamic relocations is for.
+priv const DYNAMIC_KINDS: [(u64, str); 8] = [
+    (1, "return guard prologs"), (2, "return guard epilogs"), (3, "import calls"), (4, "indirect calls"), (5, "jumps through tables")
+    (6, "ARM64X"), (FUNCTION_OVERRIDE, "function overrides"), (8, "kernel import calls"),
+]
+
+/// Places that the system patches when it loads the program, depending on the processor and on the fixes
+/// for speculative execution that it uses.
+priv fn read_dynamic_relocations(image: Image, mut found: Found, config: Record) {
+    let section = field_of(image, config, "DynamicValueRelocTableSection")
+    if section == 0 || section > image.sections.len() { return }
+    let table = image.sections[section - 1].at + field_of(image, config, "DynamicValueRelocTableOffset")
+    let version = number_at(image, table, 4) ?? 0
+    if version != 1 && version != 2 {
+        found.loaded.problem(.Unsupported, "version $version of the dynamic relocations", trouble_at(image, table))
+        return
+    }
+    let size = entries_at(image, mut found, table + 8, 1, number_at(image, table + 4, 4) ?? 0, "dynamic relocations")
+    let kinds: Vec<str> = []
+    let at: u64 = 0
+    // The first version has the symbol and the size, and the second one has sizes, symbol, group and flags.
+    let header = if version == 1 { image.pointer + 4 } else { 16 + image.pointer }
+    while size - at >= header {
+        let entry = table + 8 + at
+        let symbol = number_at(image, if version == 1 { entry } else { entry + 8 }, image.pointer) ?? 0
+        let bytes = number_at(image, if version == 1 { entry + image.pointer } else { entry + 4 }, 4) ?? 0
+        let behind = if version == 1 { header } else { std.num.max(number_at(image, entry, 4) ?? 0, header) }
+        if bytes > size - at || behind > size - at - bytes {
+            found.loaded.problem(.OutOfRange, "size of a group of dynamic relocations", trouble_at(image, entry))
+            break
+        }
+        let name = "group $symbol"
+        for (number, kind) in DYNAMIC_KINDS { if number == symbol { name = kind.clone() } }
+        if !kinds.contains(name) { kinds.push(move name) }
+        if symbol == FUNCTION_OVERRIDE { read_overrides(image, mut found, entry + behind, bytes) }
+        at += behind + bytes
+    }
+    say_property(mut found, "dynamic relocations", std.text.join(kinds, ", "))
+}
+
+/// Each override has the function that it is about, and others that can take its place.
+priv fn read_overrides(image: Image, mut found: Found, table: u64, size: u64) {
+    let end = table + std.num.min((number_at(image, table, 4) ?? 0) + 4, size)
+    let at = table + 4
+    while at + 16 <= end {
+        let _ = say_function(image, mut found, number_at(image, at, 4) ?? 0)
+        let (bytes, relocations) = (number_at(image, at + 8, 4) ?? 0, number_at(image, at + 12, 4) ?? 0)
+        if bytes > end - at - 16 || relocations > end - at - 16 - bytes { break }
+        for i in 0..bytes / 4 { let _ = say_function(image, mut found, number_at(image, at + 16 + 4 * i, 4) ?? 0) }
+        at += 16 + bytes + relocations
+    }
+}
