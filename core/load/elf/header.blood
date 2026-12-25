@@ -1,0 +1,209 @@
+namespace gutted.load.elf
+
+/// The file header, read in the class and the byte order that the system uses.
+@derive(Copy)
+priv struct Header {
+    fields: gutted.load.Fields
+    is_wide: bool
+    is_big: bool
+    /// The size of an address.
+    word: u64
+    kind: u64
+    machine: u64
+    flags: u64
+    entry: u64
+    segments: Entries
+    sections: Entries
+    /// The section with the names of the sections.
+    names_in: u64
+}
+
+/// Entries of one size. `count` of them are in the file, which claims to have more when it is damaged.
+@derive(Copy)
+priv struct Entries { start: u64 = 0, stride: u64 = 1, count: u64 = 0, claimed: u64 = 0 }
+
+@derive(Copy)
+priv struct Segment { kind: u64, access: gutted.model.Access, offset: u64, at: u64, file_size: u64, size: u64, alignment: u64 }
+
+@derive(Copy)
+priv struct Section { name_at: u64, kind: u64, flags: u64, at: u64, offset: u64, size: u64, link: u64 }
+
+priv const OBJECT_FILE: u64 = 1
+
+priv const MACHINE_386: u64 = 3
+priv const MACHINE_MIPS: u64 = 8
+priv const MACHINE_ARM: u64 = 40
+priv const MACHINE_X86_64: u64 = 62
+priv const MACHINE_AARCH64: u64 = 183
+priv const MACHINE_RISCV: u64 = 243
+
+priv const LOAD: u64 = 1
+priv const DYNAMIC: u64 = 2
+priv const INTERPRETER: u64 = 3
+priv const THREAD_DATA: u64 = 7
+priv const READ_ONLY_AFTER_START: u64 = 0x6474_E552
+
+priv const SYMBOLS: u64 = 2
+priv const RELOCATIONS_WITH_ADDENDS: u64 = 4
+priv const NO_BYTES: u64 = 8
+priv const RELOCATIONS: u64 = 9
+priv const DYNAMIC_SYMBOLS: u64 = 11
+priv const SECTION_NUMBERS: u64 = 18
+
+priv const WRITABLE: u64 = 1
+priv const IN_MEMORY: u64 = 2
+priv const INSTRUCTIONS: u64 = 4
+priv const PER_THREAD: u64 = 0x400
+
+/// The counts in the file header have 16 bits. With one of these, the first section has the number.
+priv const MANY_SEGMENTS: u64 = 0xFFFF
+priv const MANY_SECTIONS: u64 = 0
+priv const FAR_NAMES: u64 = 0xFFFF
+
+priv const LONGEST_NAME: u64 = 4096
+
+priv fn segment_header_size(is_wide: bool) -> u64 { if is_wide { 56 } else { 32 } }
+priv fn section_header_size(is_wide: bool) -> u64 { if is_wide { 64 } else { 40 } }
+priv fn symbol_size(is_wide: bool) -> u64 { if is_wide { 24 } else { 16 } }
+
+priv fn read_header(file: [u8]) -> Header {
+    let (is_wide, is_big) = shape_of(file)
+    let fields = gutted.load.Fields.new(file, is_big)
+    let word: u64 = if is_wide { 8 } else { 4 }
+    let behind_offsets = 24 + 3 * word
+    let header = Header {
+        fields, is_wide, is_big, word
+        kind: fields.number(16, 2) ?? 0
+        machine: fields.number(18, 2) ?? 0
+        flags: fields.number(behind_offsets, 4) ?? 0
+        entry: fields.number(24, word) ?? 0
+        segments: Entries {}
+        sections: Entries {}
+        names_in: fields.number(behind_offsets + 14, 2) ?? 0
+    }
+    let sections_at = fields.number(24 + 2 * word, word) ?? 0
+    let first = if sections_at == 0 { Option<Section>.None } else { read_section(header, sections_at) }
+    let section_count = fields.number(behind_offsets + 12, 2) ?? 0
+    let segment_count = fields.number(behind_offsets + 8, 2) ?? 0
+    if first is .Some(section) {
+        if section_count == MANY_SECTIONS { section_count = section.size }
+        if segment_count == MANY_SEGMENTS { segment_count = fields.number(sections_at + 12 + 4 * word, 4) ?? segment_count }
+        if header.names_in == FAR_NAMES { header.names_in = section.link }
+    }
+    header.segments = entries_in(fields, fields.number(24 + word, word) ?? 0, segment_header_size(is_wide), segment_count)
+    header.sections = entries_in(fields, sections_at, section_header_size(is_wide), section_count)
+    header
+}
+
+priv fn say_header_problems(file: [u8], header: Header, mut loaded: gutted.load.Loaded) {
+    let is_cut_off = file.len() < (if header.is_wide { 64 } else { 52 })
+    if is_cut_off { loaded.problem(.Truncated, "file header", 0) }
+    if (header.is_wide, header.is_big) != claimed_shape(file) { loaded.problem(.Contradiction, "class or byte order of the file header", 4) }
+    if loaded.language.is_empty() && !is_cut_off { loaded.problem(.Unsupported, "machine ${header.machine}", 18) }
+    for (entries, subject) in [(header.segments, "program headers"), (header.sections, "section headers")] {
+        if entries.count < entries.claimed { loaded.problem(.Truncated, "$subject, ${entries.count} of ${entries.claimed} are there", entries.start) }
+    }
+}
+
+priv fn claimed_shape(file: [u8]) -> (bool, bool) { (file.len() > 4 && file[4] == 2, file.len() > 5 && file[5] == 2) }
+
+/// Linux looks at neither the class nor the byte order of a program, and refuses it when the size of a
+/// program header is wrong. So a file can lie about the first two and run.
+priv fn shape_of(file: [u8]) -> (bool, bool) {
+    let claimed = claimed_shape(file)
+    for shape in [claimed, (claimed.0, !claimed.1), (!claimed.0, claimed.1), (!claimed.0, !claimed.1)] {
+        if has_shape(file, shape) { return shape }
+    }
+    claimed
+}
+
+priv fn has_shape(file: [u8], shape: (bool, bool)) -> bool {
+    let fields = gutted.load.Fields.new(file, shape.1)
+    let sizes_at: u64 = if shape.0 { 54 } else { 42 }
+    if fields.number(sizes_at + 2, 2) != .Some(0) { return fields.number(sizes_at, 2) == .Some(segment_header_size(shape.0)) }
+    fields.number(sizes_at + 4, 2) == .Some(section_header_size(shape.0))
+}
+
+priv fn entries_in(fields: gutted.load.Fields, start: u64, stride: u64, claimed: u64) -> Entries {
+    if start == 0 { return Entries {} }
+    Entries { start, stride, count: std.num.min(claimed, fields.len().saturating_sub(start) / stride), claimed }
+}
+
+priv fn read_segments(header: Header) -> Vec<Segment> {
+    let (fields, word) = (header.fields, header.word)
+    let out: Vec<Segment> = []
+    for i in 0..header.segments.count {
+        let at = header.segments.start + i * header.segments.stride
+        let flags = fields.number(at + (if header.is_wide { 4 } else { 24 }), 4) ?? 0
+        let numbers = at + word
+        out.push(Segment {
+            kind: fields.number(at, 4) ?? 0
+            access: .{ read: flags & 4 != 0, write: flags & 2 != 0, execute: flags & 1 != 0 }
+            offset: fields.number(numbers, word) ?? 0
+            at: fields.number(numbers + word, word) ?? 0
+            file_size: fields.number(numbers + 3 * word, word) ?? 0
+            size: fields.number(numbers + 4 * word, word) ?? 0
+            alignment: fields.number(numbers + (if header.is_wide { 5 } else { 6 }) * word, word) ?? 0
+        })
+    }
+    out
+}
+
+priv fn read_sections(header: Header) -> Vec<Section> {
+    let out: Vec<Section> = []
+    for i in 0..header.sections.count {
+        if read_section(header, header.sections.start + i * header.sections.stride) is .Some(section) { out.push(section) }
+    }
+    out
+}
+
+priv fn read_section(header: Header, at: u64) -> Option<Section> {
+    let (fields, word) = (header.fields, header.word)
+    if at > fields.len() { return .None }
+    .Some(Section {
+        name_at: fields.number(at, 4)?
+        kind: fields.number(at + 4, 4)?
+        flags: fields.number(at + 8, word)?
+        at: fields.number(at + 8 + word, word)?
+        offset: fields.number(at + 8 + 2 * word, word)?
+        size: fields.number(at + 8 + 3 * word, word)?
+        link: fields.number(at + 8 + 4 * word, 4)?
+    })
+}
+
+priv fn section_name(header: Header, sections: [Section], section: Section) -> Option<str> {
+    if header.names_in >= sections.len() { return .None }
+    let name = header.fields.text(sections[header.names_in].offset.saturating_add(section.name_at), LONGEST_NAME)?
+    if name.is_empty() { .None } else { .Some(move name) }
+}
+
+/// The part of the file that a section has, or `None` when it is outside of it.
+priv fn section_range(header: Header, section: Section) -> Option<FileRange> {
+    if section.kind == NO_BYTES || section.offset > header.fields.len() { return .None }
+    .Some(FileRange { start: section.offset, size: std.num.min(section.size, header.fields.len() - section.offset) })
+}
+
+priv fn language_of(header: Header) -> str {
+    let order = if header.is_big { "BE" } else { "LE" }
+    match header.machine {
+        MACHINE_386 => "x86:LE:32:default",
+        MACHINE_MIPS => if header.is_wide { "MIPS:$order:64:default" } else { "MIPS:$order:32:default" },
+        MACHINE_ARM => if header.is_big && header.flags & ARM_LITTLE_CODE != 0 { "ARM:LEBE:32:v8LEInstruction" } else { "ARM:$order:32:v8" },
+        MACHINE_X86_64 => "x86:LE:64:default",
+        MACHINE_AARCH64 => "AARCH64:$order:64:v8A",
+        MACHINE_RISCV => if header.is_wide { "RISCV:LE:64:default" } else { "RISCV:LE:32:default" },
+        _ => "",
+    }
+}
+
+/// The data is in the byte order of the file, and the instructions are little endian.
+priv const ARM_LITTLE_CODE: u64 = 0x0080_0000
+
+/// The variable of the processor that the lowest bit of a code address sets, if there is one.
+priv fn mode_variable(machine: u64) -> Option<str> {
+    match machine {
+        MACHINE_ARM => .Some("TMode"),
+        MACHINE_MIPS => .Some("ISA_MODE"),
+        _ => .None,
+    }
+}
