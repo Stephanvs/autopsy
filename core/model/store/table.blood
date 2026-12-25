@@ -63,7 +63,7 @@ pub fn Table.is_empty<K, V>(table: Table<K, V>) -> bool { table.claims.is_empty(
 
 /// The author's word on `key`. `except` leaves out what one unit says.
 pub fn Table.word<K: Copy + Ord + Eq + Storable, V>(table: Table<K, V>, key: K, except: Option<Unit>) -> Option<view V> {
-    .Some(table.claims.at(table.find(key, except)?)?.value)
+    table.claims.at(table.find(key, except)?)
 }
 
 /// Where the author's word on `key` is. `Table.at` has it, until the table changes.
@@ -77,19 +77,19 @@ pub fn Table.find<K: Copy + Ord + Eq + Storable, V>(table: Table<K, V>, key: K, 
     if table.claims.key_at(second)?.key == key { .Some(second) } else { .None }
 }
 
-pub fn Table.at<K, V>(table: Table<K, V>, cursor: Cursor) -> Option<view V> { .Some(table.claims.at(cursor)?.value) }
+pub fn Table.at<K, V>(table: Table<K, V>, cursor: Cursor) -> Option<view V> { table.claims.at(cursor) }
 
 /// How new the word on `key` is: the smallest `latest` of the units that say the same. A few of them
 /// are enough, because each one alone supports the word.
 pub fn Table.age<K: Copy + Ord + Eq + Storable, V: Eq + Storable>(table: Table<K, V>, key: K, except: Option<Unit>) -> Option<u32> {
-    let cursor = table.find(key, except)?
-    let spoken = table.claims.at(cursor)?
+    let spoken = table.find(key, except)?
+    let cursor = spoken
     let oldest = std.u32.MAX
     for _ in 0..MOST_SUPPORTERS {
-        let .Some(row) = table.claims.at(cursor) else { break }
-        if row.key.key != key { break }
-        if except != .Some(row.key.unit) && row.value == spoken.value {
-            if table.written.find(row.key.unit) is .Some(written) { oldest = std.num.min(oldest, written.latest) }
+        let claim = table.claims.key_at(cursor) ?? break
+        if claim.key != key { break }
+        if except != .Some(claim.unit) && table.agree(spoken, cursor) {
+            if table.written.find(claim.unit) is .Some(written) { oldest = std.num.min(oldest, written.latest) }
         }
         cursor = table.claims.after(cursor)
     }
@@ -115,12 +115,12 @@ pub fn Table.around<K: Copy + Ord + Eq + Storable, V>(table: Table<K, V>, key: K
 
 pub fn Table.below<K: Copy + Ord + Eq + Storable, V>(table: Table<K, V>, key: K) -> Option<K> {
     if table.claims.is_empty() { return .None }
-    .Some(table.claims.at(table.claims.before(table.claims.seek(Claim { key, unit: .Whole }))?)?.key.key)
+    .Some(table.claims.key_at(table.claims.before(table.claims.seek(Claim { key, unit: .Whole }))?)?.key)
 }
 
 pub fn Table.from<K: Copy + Ord + Eq + Storable, V>(table: Table<K, V>, key: K) -> Option<K> {
     if table.claims.is_empty() { return .None }
-    .Some(table.claims.at(table.claims.seek(Claim { key, unit: .Whole }))?.key.key)
+    .Some(table.claims.key_at(table.claims.seek(Claim { key, unit: .Whole }))?.key)
 }
 
 pub fn Table.above<K: Copy + Ord + Eq + Storable, V>(table: Table<K, V>, key: K) -> Option<K> {
@@ -161,7 +161,8 @@ pub fn Table.write<K: Copy + Ord + Eq + Storable + Near, V: Eq + Storable>(
 ) {
     let latest: u32 = 0
     let stale: Vec<K> = []
-    if table.written.remove(unit) is .Some(written) {
+    if table.written.is_empty() && rows.is_empty() { return }
+    if table.written.find(unit) is .Some(written) {
         latest = written.latest
         let next: u64 = 0
         for key in table.keys_of(unit, written.first, written.far) {
@@ -170,20 +171,28 @@ pub fn Table.write<K: Copy + Ord + Eq + Storable + Near, V: Eq + Storable>(
         }
     }
     for key in stale {
-        let old = table.claims.remove(Claim { key, unit })
-        heard(key, if table.is_news_to_nobody(key, unit, old) { .Thinned } else { .Removed }, old)
+        let cursor = table.claims.seek(Claim { key, unit })
+        let old = table.claims.remove_at(cursor)
+        let is_thinned = !table.is_alone(cursor, table.claims.key_at(table.claims.past_end_of_block(cursor)), key) && table.is_news_to_nobody(key, unit, old)
+        heard(key, if is_thinned { .Thinned } else { .Removed }, old)
     }
-    if rows.is_empty() { return }
+    if rows.is_empty() {
+        let _ = table.written.remove(unit)
+        return
+    }
     let first: K = rows[0].0.clone()
     let far: Vec<K> = []
     for i in 1..rows.len() { if !Near.near(rows[i - 1].0, rows[i].0) { far.push(rows[i].0.clone()) } }
     for row in move rows {
         let (key, value) = move row
-        let claim = Claim { key, unit }
-        let old = table.claims.put(claim, move value)
-        let is_same = if old is .Some(before) && table.claims.find(claim) is .Some(after) { before == after } else { false }
+        let (cursor, old) = table.claims.put_at(Claim { key, unit }, move value)
+        let is_same = if old is .Some(before) { table.says(cursor, before) } else { false }
         if is_same { continue }
         latest = short(now)
+        if table.is_alone(cursor, table.claims.key_at(table.claims.after(cursor)), key) {
+            heard(key, if old.is_some() { .Replaced } else { .Added }, old)
+            continue
+        }
         let is_silent = table.is_news_to_nobody(key, unit, old)
         if old.is_some() {
             heard(key, if is_silent { .Thinned } else { .Replaced }, old)
@@ -204,38 +213,50 @@ pub fn Table.rows_of<K: Copy + Ord + Eq + Storable + Near, V: std.Clone>(table: 
     out
 }
 
+/// Whether no unit has a row about `key` before `cursor`, or in `next`, the row behind it.
+priv fn Table.is_alone<K: Copy + Ord + Eq + Storable, V>(table: Table<K, V>, cursor: Cursor, next: Option<Claim<K>>, key: K) -> bool {
+    if next is .Some(claim) && claim.key == key { return false }
+    let before = table.claims.before(cursor) ?? return true
+    if table.claims.key_at(before) is .Some(claim) { claim.key != key } else { true }
+}
+
 /// Whether the units around `unit` say the same about `key`, or nothing.
 priv fn Table.agrees_with_all<K: Copy + Ord + Eq + Storable, V: Eq + Storable>(table: Table<K, V>, key: K, unit: Unit) -> bool {
     let first = table.claims.seek(Claim { key, unit: .Whole })
-    let .Some(speaking) = table.claims.at(first) else { return true }
     let second = table.claims.after(first)
-    let .Some(next) = table.claims.at(second) else { return true }
-    next.key.key != key || next.value == speaking.value
+    let next = table.claims.key_at(second) ?? return true
+    next.key != key || table.agree(first, second)
 }
 
 /// Whether every reader reads the same as before `unit` changed its word from `old`. A reader sees the
 /// first word that is not its own. So nobody sees a word behind two others, or one that says the same
 /// as two others.
 priv fn Table.is_news_to_nobody<K: Copy + Ord + Eq + Storable, V: Eq + Storable>(table: Table<K, V>, key: K, unit: Unit, old: Option<V>) -> bool {
-    let mine: Option<view V> = .None
-    let other: Option<view V> = .None
+    let mine: Option<Cursor> = .None
+    let other: Option<Cursor> = .None
     let cursor = table.claims.seek(Claim { key, unit: .Whole })
-    while table.claims.at(cursor) is .Some(row) && row.key.key == key {
-        if row.key.unit == unit {
-            mine = .Some(row.value)
+    while table.claims.key_at(cursor) is .Some(claim) && claim.key == key {
+        if claim.unit == unit {
+            mine = .Some(cursor)
         } else if other is .Some(first) {
-            if row.key.unit < unit { return true }
-            let agreed = first == row.value
-            return agreed && says_only(mine, first) && (if old is .Some(value) { value == first } else { true })
+            if claim.unit < unit { return true }
+            let agreed = table.agree(first, cursor) && (if mine is .Some(row) { table.agree(first, row) } else { true })
+            return agreed && (if old is .Some(value) { table.says(first, value) } else { true })
         } else {
-            other = .Some(row.value)
+            other = .Some(cursor)
         }
         cursor = table.claims.after(cursor)
     }
-    if old is .Some(value) && mine is .Some(now) { value == now } else { false }
+    if old is .Some(value) && mine is .Some(row) { table.says(row, value) } else { false }
 }
 
-priv fn says_only<V: Eq>(word: Option<view V>, value: V) -> bool { if word is .Some(said) { said == value } else { true } }
+priv fn Table.agree<K, V: Eq>(table: Table<K, V>, a: Cursor, b: Cursor) -> bool {
+    if table.claims.at(b) is .Some(value) { table.says(a, value) } else { false }
+}
+
+priv fn Table.says<K, V: Eq>(table: Table<K, V>, row: Cursor, value: V) -> bool {
+    if table.claims.at(row) is .Some(said) { said == value } else { false }
+}
 
 priv fn Table.keys_of<K: Copy + Ord + Eq + Storable + Near, V>(table: Table<K, V>, unit: Unit, first: K, far: Vec<K>) -> Vec<K> {
     let keys: Vec<K> = []
