@@ -27,15 +27,19 @@ priv fn find_jumps(mut lens: gutted.model.Lens, f: gutted.ir.Function, mut jumps
     is_new
 }
 
-/// An index, and the address that the jump goes to for each of its values from 0 on.
-priv struct Solved { index: gutted.ir.ValueId, targets: Vec<u64>, guard: Option<(gutted.ir.BlockId, gutted.ir.BlockId)> }
+/// An index, the values that it can have, and the address that the jump goes to for each. `guard` is the branch
+/// right in front that keeps all other values away, with the way that they take.
+priv struct Solved { index: gutted.ir.ValueId, numbers: Vec<u64>, targets: Vec<u64>, guard: Option<(gutted.ir.BlockId, gutted.ir.BlockId)> }
+
+/// Operations that finding one value may take. Hostile code can share operands so that a walk never ends.
+priv const MOST_STEPS: u32 = 200
 
 priv fn solve_jump(mut lens: gutted.model.Lens, f: gutted.ir.Function, parents: [u32], block: gutted.ir.BlockId, pointer: gutted.ir.ValueId) -> Option<Solved> {
     // An index that is known by now leaves one way.
     let nothing = gutted.ir.ValueId { index: gutted.ir.NOT_THERE }
-    if work_out(mut lens, f, pointer, nothing, 0, 0) is .Some(to) {
+    if work_out(mut lens, f, pointer, nothing, 0) is .Some(to) {
         let place = lens.region_at(gutted.model.Address.new(to))
-        return if place is .Some(there) && there.value.access.execute { .Some(Solved { index: pointer, targets: [to], guard: .None }) } else { .None }
+        return if place is .Some(there) && there.value.access.execute { .Some(Solved { index: pointer, numbers: [0], targets: [to], guard: .None }) } else { .None }
     }
     let parts: Vec<gutted.ir.ValueId> = [pointer]
     let at: u64 = 0
@@ -48,15 +52,54 @@ priv fn solve_jump(mut lens: gutted.model.Lens, f: gutted.ir.Function, parents: 
     for index in parts {
         if f.op(index) is .Constant | .Load && index == pointer { continue }
         let .Some((count, guard)) = count_of(f, parents, block, index) else { continue }
-        let targets: Vec<u64> = []
+        let (numbers, targets): (Vec<u64>, Vec<u64>) = ([], [])
+        let fits = true
         for number in 0..count {
-            let .Some(to) = work_out(mut lens, f, pointer, index, number, 0) else { break }
+            if guard.is_none() && kept_away(mut lens, f, parents, block, index, number) { continue }
+            let to = work_out(mut lens, f, pointer, index, number) ?? 0
             let place = lens.region_at(gutted.model.Address.new(to))
-            if place is .Some(there) && there.value.access.execute { targets.push(to) } else { break }
+            if !(place is .Some(there) && there.value.access.execute) {
+                fits = false
+                break
+            }
+            numbers.push(number)
+            targets.push(to)
         }
-        if targets.len() == count { return .Some(Solved { index, targets: move targets, guard }) }
+        if !fits || targets.is_empty() { continue }
+        if targets.len() < count { guard = guard_in_front(mut lens, f, block, index, count, numbers) }
+        return .Some(Solved { index, numbers: move numbers, targets: move targets, guard })
     }
     .None
+}
+
+/// Whether a branch on the way to `block` takes another way when `index` is `number`.
+priv fn kept_away(mut lens: gutted.model.Lens, f: gutted.ir.Function, parents: [u32], block: gutted.ir.BlockId, index: gutted.ir.ValueId, number: u64) -> bool {
+    let at = block
+    for _ in 0u32..16 {
+        let above = gutted.ir.BlockId { index: parents[at.index] }
+        if above == at { break }
+        if f.blocks[at.index].before.len() == 1 && way_for(mut lens, f, above, index, number) is .Some(way) && way != at { return true }
+        at = above
+    }
+    false
+}
+
+/// Where the branch at the end of `block` goes when `index` is `number`, if nothing else decides about it.
+priv fn way_for(mut lens: gutted.model.Lens, f: gutted.ir.Function, block: gutted.ir.BlockId, index: gutted.ir.ValueId, number: u64) -> Option<gutted.ir.BlockId> {
+    let .Branch { condition, yes, no } = f.blocks[block.index].end else { return .None }
+    .Some(if work_out(mut lens, f, f.settled(condition), index, number)? != 0 { yes } else { no })
+}
+
+/// The branch right in front of `block`, if it lets exactly `numbers` through and sends the others one way.
+priv fn guard_in_front(mut lens: gutted.model.Lens, f: gutted.ir.Function, block: gutted.ir.BlockId, index: gutted.ir.ValueId, count: u64, numbers: [u64]) -> Option<(gutted.ir.BlockId, gutted.ir.BlockId)> {
+    if f.blocks[block.index].before.len() != 1 { return .None }
+    let above = f.blocks[block.index].before[0]
+    let .Branch { yes, no, .. } = f.blocks[above.index].end else { return .None }
+    for number in 0..count {
+        let way = way_for(mut lens, f, above, index, number)?
+        if (way == block) != numbers.find_index({ n => n == number }).is_some() { return .None }
+    }
+    .Some((above, if yes == block { no } else { yes }))
 }
 
 /// How many values an index can have here, and the branch that says so with its way out.
@@ -79,13 +122,19 @@ priv fn count_of(f: gutted.ir.Function, parents: [u32], block: gutted.ir.BlockId
 }
 
 /// The value of `id` when `index` is `number`. Loads read the program, where nothing can write.
-priv fn work_out(mut lens: gutted.model.Lens, f: gutted.ir.Function, id: gutted.ir.ValueId, index: gutted.ir.ValueId, number: u64, depth: u32) -> Option<u64> {
+priv fn work_out(mut lens: gutted.model.Lens, f: gutted.ir.Function, id: gutted.ir.ValueId, index: gutted.ir.ValueId, number: u64) -> Option<u64> {
+    let steps = MOST_STEPS
+    work_out_in(mut lens, f, id, index, number, mut steps)
+}
+
+priv fn work_out_in(mut lens: gutted.model.Lens, f: gutted.ir.Function, id: gutted.ir.ValueId, index: gutted.ir.ValueId, number: u64, mut steps: u32) -> Option<u64> {
     if id == index { return .Some(number) }
     let v = f.values[id.index]
     if v.op is .Constant { return .Some(v.number) }
-    if depth > 16 || f.args(id).is_empty() || v.op is .Phi | .Call | .Named | .Store { return .None }
+    if steps == 0 || f.args(id).is_empty() || v.op is .Phi | .Call | .Named | .Store { return .None }
+    steps -= 1
     let numbers: [u64; 3] = [0, 0, 0]
-    for at in 0..std.num.min(f.args(id).len(), 3) { numbers[at] = work_out(mut lens, f, f.settled(f.args(id)[at]), index, number, depth + 1)? }
+    for at in 0..std.num.min(f.args(id).len(), 3) { numbers[at] = work_out_in(mut lens, f, f.settled(f.args(id)[at]), index, number, mut steps)? }
     if !(v.op is .Load) { return gutted.ir.fold(v.op, v.width, f.width(f.arg(id, 0)), numbers[0], numbers[1], numbers[2]) }
     let there = lens.region_at(gutted.model.Address.new(numbers[0]))?
     if there.value.access.write { return .None }
@@ -111,9 +160,9 @@ priv fn name_cases(mut lens: gutted.model.Lens, mut f: gutted.ir.Function) {
         }
         let old = f.tables[table].clone()
         let new = gutted.ir.Table { values: [], targets: [] }
-        for number in 0..solved.targets.len() {
-            let .Some(at) = old.values.find_index({ v => v == solved.targets[number] }) else { continue }
-            new.values.push(number)
+        for entry in 0..solved.targets.len() {
+            let .Some(at) = old.values.find_index({ v => v == solved.targets[entry] }) else { continue }
+            new.values.push(solved.numbers[entry])
             new.targets.push(old.targets[at])
         }
         f.tables[table] = move new
