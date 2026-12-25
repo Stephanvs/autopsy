@@ -3,21 +3,48 @@ namespace gutted.emulate
 priv const QUIET_DOUBLE: u64 = 0x7FF8_0000_0000_0000
 priv const QUIET_SINGLE: u64 = 0x7FC0_0000
 
-/// Without `limits`, conversions of numbers that do not fit give what Ghidra's emulator does.
-priv fn run_float(mut file: Vec<u8>, step: Step, limits: Option<Limits>) -> Verdict {
+/// How a processor differs from others in floating point operations.
+@derive(Copy)
+priv struct FloatRules { limits: Limits, nans: Option<NanRule> }
+
+/// Without `rules`, the result is that of Ghidra's emulator.
+priv fn run_float(mut file: Vec<u8>, step: Step, rules: Option<FloatRules>) -> Verdict {
     let size = step.a_size.to_u32()
     let out_size = step.out_size.to_u32()
     if size > 16 || out_size > 16 || (step.b_size != 0 && step.b_size != step.a_size) { return .Unsupported }
     let a = load_pair(file, step.a.to_u64(), size)
-    if step.opcode is .FloatTruncate && limits is .Some(bounds) {
+    if step.opcode is .FloatTruncate && rules is .Some(own) {
         let .Some(format) = float_format(size) else { return .Unsupported }
-        store_pair(mut file, step.out.to_u64(), out_size, truncate_within(format, a, out_size, step.c == UNSIGNED, bounds))
+        store_pair(mut file, step.out.to_u64(), out_size, truncate_within(format, a, out_size, step.c == UNSIGNED, own.limits))
         return .Done
     }
     let b = if step.b_size == 0 { ZERO_PAIR } else { load_pair(file, step.b.to_u64(), size) }
     let .Some(result) = compute_float(step.opcode, a, b, size, out_size) else { return .Unsupported }
+    if rules is .Some(own) { result = with_rules(result, step, a, b, own) }
     store_pair(mut file, step.out.to_u64(), out_size, result)
     .Done
+}
+
+/// `result` with the NaN that the processor gives.
+priv fn with_rules(result: Pair, step: Step, a: Pair, b: Pair, rules: FloatRules) -> Pair {
+    let size = step.a_size.to_u32()
+    let out_size = step.out_size.to_u32()
+    // These only change the sign, whatever the other bits are.
+    if step.opcode is .FloatNegate | .FloatAbs { return change_sign(step.opcode, a, size) }
+    if step.opcode is .FloatEqual | .FloatNotEqual | .FloatLess | .FloatLessEqual | .FloatIsNan | .FloatFromInt || size > 8 || out_size > 8 { return result }
+    let .Some(rule) = rules.nans else { return result }
+    let .Some(format) = float_format(out_size) else { return result }
+    if !is_nan_bits(result.low & ones(out_size), format) { return result }
+    if step.opcode is .FloatFromFloat {
+        let .Some(from) = float_format(size) else { return result }
+        return low_pair(moved_nan(a.low, from, format, rule))
+    }
+    low_pair(result_nan(if step.b_size == 0 { [a.low, a.low] } else { [a.low, b.low] }, format, rule))
+}
+
+priv fn change_sign(opcode: gutted.pcode.Opcode, a: Pair, size: u32) -> Pair {
+    let sign = if size > 8 { Pair { high: 1u64 << (8 * size - 65), low: 0 } } else { Pair { high: 0, low: 1u64 << (8 * size - 1) } }
+    if opcode is .FloatNegate { Pair { high: a.high ^ sign.high, low: a.low ^ sign.low } } else { Pair { high: a.high & ~sign.high, low: a.low & ~sign.low } }
 }
 
 /// The host is quicker, and most numbers fit.
@@ -46,13 +73,20 @@ priv fn run_rounding(mut file: Vec<u8>, step: Step, arguments: [Place], limits: 
 
 /// The sum of the third argument and the product of the first two. The numbers have up to ten bytes, so that the
 /// product is exact.
-priv fn run_fused(mut file: Vec<u8>, step: Step, arguments: [Place]) -> Verdict {
+priv fn run_fused(mut file: Vec<u8>, step: Step, arguments: [Place], nans: Option<NanRule>) -> Verdict {
     let size = step.a_size.to_u32()
     let .Some(format) = float_format(size) else { return .Unsupported }
     if size > 10 { return .Unsupported }
     let numbers = [decode_float(format, load_pair(file, argument.position.to_u64(), size)) for argument in arguments]
     let sum = fuse(numbers[0], numbers[1], numbers[2], step.c & NEGATES_PRODUCT != 0, step.c & NEGATES_ADDEND != 0)
-    store_pair(mut file, step.out.to_u64(), size, encode_float(format, sum))
+    let result = encode_float(format, sum)
+    if sum is .Nan(_) && size <= 8 && nans is .Some(rule) {
+        let bits = [load_number(file, argument.position.to_u64(), size) for argument in arguments]
+        // Arm looks at the number that is added first.
+        let ordered = if rule.keeps is .SignalingFirst { [bits[2], bits[0], bits[1]] } else { [bits[0], bits[1], bits[2]] }
+        result = low_pair(result_nan(ordered, format, rule))
+    }
+    store_pair(mut file, step.out.to_u64(), size, result)
     .Done
 }
 

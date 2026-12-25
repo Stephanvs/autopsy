@@ -24,7 +24,7 @@ blood run gutted.tools.emulate.main -- compare <Ghidra's Processors folder> <fol
 
 ## Rows for vector operations
 
-These rows test each entry of the tables in `core/emulate/lanes`. A row has the name of the operation in p-code, and then:
+These rows test each entry of the tables in `core/emulate/lanes`, and which NaN an operation gives. A row has the name of the operation in p-code, or of the instruction where p-code computes the result, and then:
 
 | File | Columns | Where the results come from |
 |---|---|---|
