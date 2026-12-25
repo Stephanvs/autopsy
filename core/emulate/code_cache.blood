@@ -5,6 +5,11 @@ priv struct Plan {
     context: u32
     first: u32
     end: u32
+    /// In `CodeCache.bytes`. Code of the caller has none.
+    first_byte: u64
+    end_byte: u64
+    /// Where a delay slot would start.
+    delay_slot: u64
     /// The address after the instruction and its delay slot.
     next: u64
     next_plan: u32
@@ -22,6 +27,7 @@ priv struct Plan {
     first_change: u64
     end_change: u64
     scratch: u32
+    sets_program_counter: bool
 }
 
 @derive(Copy)
@@ -31,6 +37,7 @@ priv const SLOTS: u64 = 0x4000
 priv const MOST_PLANS: u64 = 0x1_0000
 priv const MOST_STEPS: u64 = 0x8_0000
 priv const MOST_CONSTANT_BYTES: u64 = 0x100_0000
+priv const MOST_CODE_BYTES: u64 = 0x100_0000
 
 /// Only some jump tables of virtual machines have more bytes.
 priv const USUAL_CODE: u64 = 64
@@ -46,6 +53,7 @@ priv struct CodeCache {
     changes: Vec<gutted.processors.ContextChange>
     instruction: gutted.processors.Instruction
     code: gutted.pcode.Code
+    /// What each plan was made from.
     bytes: Vec<u8>
     targets: Vec<gutted.pcode.Address>
     is_stale: bool
@@ -67,12 +75,14 @@ priv fn clear_code(mut c: CodeCache) {
     c.t.arguments.clear()
     c.t.touched.clear()
     c.changes.clear()
+    c.bytes.clear()
     c.is_stale = false
     c.version = c.version.wrapping_add(1)
 }
 
 priv fn is_code_full(c: CodeCache, s: State) -> bool {
     c.plans.len() >= MOST_PLANS || c.t.steps.len() >= MOST_STEPS || s.file.len() - s.map.size.to_u64() >= MOST_CONSTANT_BYTES
+        || c.bytes.len() >= MOST_CODE_BYTES
 }
 
 @inline
@@ -102,42 +112,57 @@ priv fn connect_plans(mut c: CodeCache, link: Link, plan: u32) {
     }
 }
 
+/// Whether the memory still has the bytes that the plan was made from.
+priv fn has_same_bytes(c: CodeCache, m: Memory, space: u32, plan: u32) -> bool {
+    let bytes = c.bytes.view_of()[c.plans[plan].first_byte..c.plans[plan].end_byte]
+    let now: Vec<u8> = []
+    copy_known(m, space, c.plans[plan].address, bytes.len(), mut now)
+    now.view_of() == bytes
+}
+
 priv fn build_plan(
     mut c: CodeCache, mut s: State, p: gutted.processors.Processor, address: u64, context: gutted.processors.Context, context_number: u32,
+    program_counter: Option<gutted.pcode.Varnode>,
 ) -> u32 fails { Halt } {
     let space = p.code_space().index
+    let first_byte = c.bytes.len()
     let most = USUAL_CODE
     loop {
-        c.bytes.clear()
+        c.bytes.truncate(first_byte)
         copy_known(s.memory, space, address, most, mut c.bytes)
-        p.decode(c.bytes, address, context, mut c.instruction) catch {
+        let bytes = c.bytes.view_of()[first_byte..]
+        let count = bytes.len()
+        p.decode(bytes, address, context, mut c.instruction) catch {
             gutted.processors.Refusal.NoBytes => fail Halt { stop: .NoCode(address) },
             refusal => fail Halt { stop: .UnknownInstruction(refusal) },
         }
-        if c.instruction.length().to_u64() <= c.bytes.len() { break }
-        if c.bytes.len() < most || most >= MOST_CODE { fail Halt { stop: .NoCode(address.wrapping_add(c.bytes.len())) } }
+        if c.instruction.length().to_u64() <= count { break }
+        if count < most || most >= MOST_CODE { fail Halt { stop: .NoCode(address.wrapping_add(count)) } }
         most *= 8
     }
     let flow = p.flow(mut c.instruction, mut c.targets)
-    let length = c.instruction.length().to_u64() + match flow.delay_slot {
+    let length = c.instruction.length().to_u64()
+    let delay = match flow.delay_slot {
         .Bytes(count) => count.to_u64(),
-        .Missing => fail Halt { stop: .NoCode(address.wrapping_add(c.bytes.len())) },
+        .Missing => fail Halt { stop: .NoCode(address.wrapping_add(c.bytes.len() - first_byte)) },
         .None | .Invalid => 0,
     }
     c.code.clear()
     p.write_pcode(mut c.instruction, mut c.code)
     let first_touched = c.t.touched.len().to_u32()
-    let first = translate(mut c.t, mut s, p, c.code)
+    let first = translate(mut c.t, mut s, p, c.code, program_counter)
     let first_change = c.changes.len()
     for change in c.instruction.changes() { c.changes.push(change) }
-    let (first_page, last_page) = mark_code(mut s.memory, space, address, std.num.min(length + LOOK_AHEAD, c.bytes.len()))
+    c.bytes.truncate(std.num.min(c.bytes.len(), first_byte + length + delay + LOOK_AHEAD))
+    let (first_page, last_page) = mark_code(mut s.memory, space, address, c.bytes.len() - first_byte)
     let plan = c.plans.len().to_u32()
     c.plans.push(Plan {
-        address, context: context_number, first, end: c.t.steps.len().to_u32()
-        next: wrap_offset(s.memory, space, address.wrapping_add(length)), next_plan: NOWHERE
+        address, context: context_number, first, end: c.t.steps.len().to_u32(), first_byte, end_byte: c.bytes.len()
+        delay_slot: address.wrapping_add(length), next: wrap_offset(s.memory, space, address.wrapping_add(length + delay)), next_plan: NOWHERE
         jump_target: 0, jump_context: 0, jump_plan: NOWHERE, approved_at: 0
         first_page, last_page, first_version: s.memory.pages[first_page].code_version, last_version: s.memory.pages[last_page].code_version
         first_touched, end_touched: c.t.touched.len().to_u32(), first_change, end_change: c.changes.len(), scratch: c.t.scratch
+        sets_program_counter: c.t.sets_program_counter
     })
     c.slots[code_slot(address, context_number)] = plan
     plan

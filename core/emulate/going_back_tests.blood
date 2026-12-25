@@ -1,0 +1,297 @@
+namespace gutted.emulate
+
+/// What `run` does, one operation at a time.
+priv fn step_through(mut e: Emulator, p: gutted.processors.Processor) -> str {
+    for _ in 0..1000 {
+        if e.run_operation(p) is .Some(stop) { return "$stop" }
+        if !e.is_inside_instruction() { return "" }
+    }
+    "endless"
+}
+
+priv fn thumb(p: gutted.processors.Processor, address: u64) -> gutted.processors.Context fails { NotFound } {
+    let context = p.default_context(address)
+    let .Some(at) = p.context_variables().find_index({ variable => variable.name == "TMode" }) else { fail NotFound {} }
+    context.set(p.context_variables()[at], 1)
+    context
+}
+
+test "one operation at a time follows a branch forward" {
+    provide { std.sys.Host } {
+        let p = load_processor("AARCH64", "AARCH64.ldefs", "AARCH64:LE:64:v8A")?
+        // csel x0, x1, x2, eq
+        let e = start(p, "2000829a", "", Options {})?
+        e.state.set(named(p, "x1")?, 11)?
+        e.state.set(named(p, "x2")?, 22)?
+        for sample in [(1u64, 11u64), (0, 22)] {
+            e.state.set(named(p, "ZR")?, sample.0)?
+            e.state.unset(named(p, "x0")?)?
+            e.jump(p, CODE)
+            assert step_through(mut e, p) == ""
+            assert number(e, p, "x0") == .Some(sample.1)
+            assert e.program_counter() == CODE + 4
+        }
+    }
+}
+
+test "one operation at a time follows a branch back" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        // bsf eax, ecx
+        let e = start(p, "0fbcc1", "RAX", Options {})?
+        e.state.set(named(p, "RCX")?, 8)?
+        assert step_through(mut e, p) == ""
+        assert number(e, p, "EAX") == .Some(3)
+    }
+}
+
+test "one operation that jumps back ends there" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        let e = start(p, "90", "RAX", Options {})?
+        let eax = named(p, "EAX")?
+        let ebx = named(p, "EBX")?
+        let at = gutted.pcode.Address { space: p.code_space(), offset: CODE }
+        let constant = gutted.pcode.Varnode { space: gutted.pcode.CONSTANT, size: 4, offset: 1 }
+        let code = gutted.pcode.Code.new()
+        code.push(.IntAdd, at, 0, .Some(eax), [eax, constant])
+        code.push(.Copy, at, 1, .Some(named(p, "ECX")?), [ebx])
+        code.push(.Branch, at, 2, .None, [gutted.pcode.Varnode { offset: std.u64.MAX - 1, size: 8, ..constant }])
+        assert e.run_code(p, code, 0) == .Some(.Unset(ebx))
+        e.state.set(ebx, 5)?
+        // The copy, and then the branch.
+        assert e.run_operation(p) == .None
+        assert e.run_operation(p) == .None
+        assert number(e, p, "EAX") == .Some(1)
+        assert e.run_operation(p) == .None
+        assert number(e, p, "EAX") == .Some(2)
+    }
+}
+
+test "going back to any operation of a jump into Thumb code leads there again" {
+    provide { std.sys.Host } {
+        let p = load_processor("ARM", "ARM.ldefs", "ARM:LE:32:v8")?
+        // bx r0
+        let e = start(p, "10ff2fe1", "", Options {})?
+        e.state.set(named(p, "r0")?, 0x2001)?
+        let usual = e.context()
+        let begin = e.checkpoint()?
+        assert e.run(p, 1) == .Limit
+        assert e.program_counter() == 0x2000 && e.context() == thumb(p, 0x2000)?
+        let expected = fingerprint(e, p)
+        let middles: u64 = 0
+        for count in 1u64..10 {
+            assert e.go_back(p, begin)
+            for _ in 0..count { assert e.run_operation(p) == .None }
+            if !e.is_inside_instruction() { break }
+            middles += 1
+            assert e.context() == usual
+            let middle = e.checkpoint()?
+            assert e.go_back(p, middle)
+            assert e.run(p, 1) == .Limit
+            assert e.context() == thumb(p, 0x2000)?
+            assert fingerprint(e, p) == expected
+        }
+        assert middles == 4
+    }
+}
+
+test "going back into an instruction that has overwritten itself starts at its address" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        // add byte [rip - 7], 0x10 turns its own first byte into a nop.
+        let e = start(p, "8005f9ffffff10", "", Options {})?
+        while e.state.get(memory_at(p, CODE, 1)) == .Some(0x80) { assert e.run_operation(p) == .None }
+        let middle = e.checkpoint()?
+        assert e.run(p, 1) == .Limit
+        assert e.program_counter() == CODE + 7
+        assert !e.go_back(p, middle)
+        assert !e.is_inside_instruction()
+        assert e.program_counter() == CODE
+        assert e.state.get(memory_at(p, CODE, 1)) == .Some(0x90)
+    }
+}
+
+test "going back into an instruction works after a write to code next to it" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        // add byte [rip + 9], 0x10; and at the address that it changes: nop
+        let e = start(p, "800509000000100000000000000000009090909090909090", "", Options {})?
+        e.jump(p, CODE + 16)
+        assert e.run(p, 1) == .Limit
+        e.jump(p, CODE)
+        while e.state.get(memory_at(p, CODE + 16, 1)) == .Some(0x90) { assert e.run_operation(p) == .None }
+        assert e.is_inside_instruction()
+        let middle = e.checkpoint()?
+        assert e.go_back(p, middle)
+        assert e.is_inside_instruction()
+        assert e.run(p, 1) == .Limit
+        assert e.program_counter() == CODE + 7
+        assert number(e, p, "SF") == .Some(1)
+    }
+}
+
+test "going back into an instruction works after another state was in place" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        // push rax
+        let e = start(p, "50", "RAX", Options {})?
+        e.state.set(named(p, "RSP")?, STACK)?
+        while number(e, p, "RSP") == .Some(STACK) { assert e.run_operation(p) == .None }
+        assert e.is_inside_instruction()
+        let middle = e.checkpoint()?
+        let copy = e.state.clone()
+        assert e.run(p, 1) == .Limit
+        e.state = move copy
+        assert !e.is_inside_instruction()
+        assert e.go_back(p, middle)
+        assert e.is_inside_instruction()
+        assert e.run(p, 1) == .Limit
+        assert number(e, p, "RSP") == .Some(STACK - 8)
+    }
+}
+
+test "a moment of another state is not valid" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        // inc eax; inc eax
+        let e = start(p, "ffc0ffc0", "RAX", Options {})?
+        let copy = e.state.clone()
+        let before = e.checkpoint()?
+        assert e.run(p, 1) == .Limit
+        e.state = move copy
+        let other = e.state.checkpoint()?
+        assert !e.go_back(p, before)
+        assert e.program_counter() == CODE + 2
+        assert e.state.go_back(other)
+        assert number(e, p, "EAX") == .Some(0)
+    }
+}
+
+test "going back at a stop finds the same stop" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        // div cl; mov [rdi], eax
+        let e = start(p, "f6f18907", "RCX", Options {})?
+        e.state.set(named(p, "RAX")?, 100)?
+        e.state.set(named(p, "RDI")?, 0x5000)?
+        assert e.run(p, 1) == .DivisionByZero
+        let division = e.checkpoint()?
+        for _ in 0..2 {
+            assert e.answer([3, 0])?
+            assert e.run(p, 1) == .DivisionByZero
+            assert e.go_back(p, division)
+        }
+        assert e.answer([3])?
+        assert e.run(p, 1) == .DivisionByZero
+        assert e.answer([1])?
+        assert e.run(p, 1) == .Limit
+        e.set_watches([Watch { space: p.code_space(), first: 0x5000, last: 0x5000, access: .Write }])
+        assert e.run(p, 1) is .Watch { .. }
+        let watched = e.checkpoint()?
+        assert e.run(p, 1) == .Limit
+        assert e.go_back(p, watched)
+        assert e.run(p, 1) == .Limit
+        assert e.state.get(memory_at(p, 0x5000, 4)) == .Some(0x0103)
+        e.set_watches([])
+        e.set_breakpoints([CODE])
+        e.jump(p, CODE)
+        assert e.run(p, 1) == .Breakpoint(CODE)
+        let at_breakpoint = e.checkpoint()?
+        e.jump(p, CODE + 2)
+        assert e.go_back(p, at_breakpoint)
+        assert e.run(p, 1) == .DivisionByZero
+    }
+}
+
+test "the state of another emulator brings its own code" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        let ends: Vec<Emulator> = []
+        // mov eax, 2; ret, and mov eax, 1; ret
+        for hex in ["b802000000c3", "b801000000c3"] {
+            let e = start(p, hex, "", Options {})?
+            e.state.set(named(p, "RSP")?, STACK)?
+            e.state.set(memory_at(p, STACK, 8), 0x9999)?
+            e.finish_at(0x9999)
+            assert e.run(p, 10) == .Finished
+            ends.push(move e)
+        }
+        ends[1].state = ends[0].state.clone()
+        ends[1].state.set(named(p, "RSP")?, STACK)?
+        ends[1].jump(p, CODE)
+        assert ends[1].run(p, 10) == .Finished
+        assert number(ends[1], p, "EAX") == .Some(2)
+    }
+}
+
+test "the state of a copy of the emulator brings its own code" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        // mov eax, 1
+        let first = start(p, "b801000000", "", Options {})?
+        let second = first.clone()
+        second.state.write(memory_at(p, CODE + 1, 0), [2])?
+        assert first.run(p, 1) == .Limit
+        assert second.run(p, 1) == .Limit
+        first.state = second.state.clone()
+        first.jump(p, CODE)
+        assert first.run(p, 1) == .Limit
+        assert number(first, p, "EAX") == .Some(2)
+    }
+}
+
+test "a state with fewer pages can take the place of the current one" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        let long = Emulator.new(p, Options {})
+        long.state.write(memory_at(p, 0x8000, 0), [1])?
+        let short = Emulator.new(p, Options {})
+        long.state.write(memory_at(p, CODE, 0), [0x90, 0x90, 0x90])?
+        short.state.write(memory_at(p, CODE, 0), [0x90, 0x90, 0x90])?
+        long.jump(p, CODE)
+        short.jump(p, CODE)
+        assert long.run(p, 2) == .Limit
+        assert short.run(p, 2) == .Limit
+        long.state = short.state.clone()
+        long.jump(p, CODE)
+        assert long.run(p, 2) == .Limit
+    }
+}
+
+test "a state that stopped in an instruction does not go on in another one" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        let e = start(p, "90", "", Options {})?
+        let base = e.state.clone()
+        // mov eax, [rdi]
+        e.state.write(memory_at(p, CODE, 0), [0x8B, 0x07])?
+        assert e.run(p, 1) == .Unset(named(p, "RDI")?)
+        let kept = e.state.clone()
+        // mov ebx, [rsi]
+        e.state = move base
+        e.state.write(memory_at(p, CODE, 0), [0x8B, 0x1E])?
+        e.jump(p, CODE)
+        assert e.run(p, 1) == .Unset(named(p, "RSI")?)
+        e.state = move kept
+        assert e.run(p, 1) == .Unset(named(p, "RDI")?)
+    }
+}
+
+test "stepping back takes the time of what changed" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        // loop: inc eax; jmp loop
+        let e = start(p, "ffc0ebfc", "RAX", Options {})?
+        let moments: Vec<Moment> = []
+        for _ in 0..20_000 {
+            moments.push(e.checkpoint()?)
+            assert e.run(p, 1) == .Limit
+        }
+        assert number(e, p, "EAX") == .Some(10_000)
+        // A search from the oldest moment on takes more than ten times as long as the steps forward.
+        while (try moments.pop()).ok() is .Some(moment) { assert e.go_back(p, moment) }
+        assert number(e, p, "EAX") == .Some(0)
+        assert e.finished_instructions == 0
+    }
+}

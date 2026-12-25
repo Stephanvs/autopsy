@@ -1,0 +1,184 @@
+namespace gutted.emulate
+
+/// The opcode that `run_code` refuses for one operation, or `None` when it runs.
+priv fn refused(mut e: Emulator, p: gutted.processors.Processor, opcode: gutted.pcode.Opcode, output: Option<gutted.pcode.Varnode>, inputs: [gutted.pcode.Varnode]) -> Option<gutted.pcode.Opcode> {
+    let code = gutted.pcode.Code.new()
+    code.push(opcode, at_code(p), 0, output, inputs)
+    if e.run_code(p, code, 0) is .Some(.Unsupported(by)) { .Some(by) } else { .None }
+}
+
+test "signed operations on wide numbers need operands of one size" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        let e = start(p, "90", "RAX XMM0", Options {})?
+        let wide = named(p, "XMM0")?
+        let narrow = named(p, "EAX")?
+        let al = Option.Some(named(p, "AL")?)
+        for opcode in [gutted.pcode.Opcode.IntSignedLess, .IntSignedLessEqual, .IntSignedCarry, .IntSignedBorrow] {
+            assert refused(mut e, p, opcode, al, [wide, narrow]) == .Some(opcode)
+            assert refused(mut e, p, opcode, al, [narrow, wide]) == .Some(opcode)
+            assert refused(mut e, p, opcode, al, [wide, wide]) == .None
+        }
+        for opcode in [gutted.pcode.Opcode.IntSignedDiv, .IntSignedRem] { assert refused(mut e, p, opcode, .Some(wide), [wide, narrow]) == .Some(opcode) }
+        assert refused(mut e, p, .IntLess, al, [narrow, wide]) == .None
+    }
+}
+
+test "reading the constant space gives the pointer at every size" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        let e = start(p, "90", "", Options {})?
+        let which = constant(4, p.spaces()[0].code)
+        assert refused(mut e, p, .Load, .Some(named(p, "XMM0")?), [which, constant(4, 0x0403_0201)]) == .None
+        assert e.state.read(named(p, "XMM0")?) == .Some([1, 2, 3, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+        assert refused(mut e, p, .Load, .Some(named(p, "EAX")?), [which, named(p, "XMM0")?]) == .None
+        assert number(e, p, "EAX") == .Some(0x0403_0201)
+    }
+}
+
+test "ARM moves a constant into sixteen bytes" {
+    provide { std.sys.Host } {
+        let p = load_processor("ARM", "ARM.ldefs", "ARM:LE:32:v8")?
+        // The code, eight bytes of the result, and the upper half when it is another one.
+        for sample in [
+            ("5100c0f2", "vmov.i32 q8, #1", 0x0000_0001_0000_0001u64), ("510ec0f2", "vmov.i8 q8, #1", 0x0101_0101_0101_0101)
+            ("5108c0f2", "vmov.i16 q8, #1", 0x0001_0001_0001_0001), ("7100c0f2", "vmvn.i32 q8, #1", 0xFFFF_FFFE_FFFF_FFFE)
+            ("5101c0f2", "vorr.i32 q8, #1", 0x0000_0013_0000_0013), ("7101c0f2", "vbic.i32 q8, #1", 0x0000_0012_0000_0012)
+            ("710ec0f2", "vmov.i64 q8, #0xff", 0xFF), ("500fc7f2", "vmov.f32 q8, #1.0", 0x3F80_0000_3F80_0000),
+        ] {
+            let e = start(p, sample.0, "", Options {})?
+            e.state.write(named(p, "q8")?, [0x13, 0, 0, 0, 0x13, 0, 0, 0, 0x13, 0, 0, 0, 0x13, 0, 0, 0])?
+            let stop = e.run(p, 1)
+            assert "${sample.1}: $stop" == "${sample.1}: ${Stop.Limit}"
+            assert "${sample.1}: ${number(e, p, "d16")}" == "${sample.1}: ${Option.Some(sample.2)}"
+            assert number(e, p, "d17") == number(e, p, "d16")
+        }
+    }
+}
+
+test "a temporary that goes on after the end of its space is refused" {
+    provide { std.sys.Host } {
+        for which in [("MIPS", "mips.ldefs", "MIPS:BE:32:default"), ("x86", "x86.ldefs", "x86:LE:64:default")] {
+            let p = load_processor(which.0, which.1, which.2)?
+            let e = start(p, "00000000", "", Options {})?
+            assert refused(mut e, p, .Copy, .Some(temporary(p, std.u64.MAX - 1, 4)?), [constant(4, 7)]) is .Some(_)
+            assert refused(mut e, p, .Copy, .Some(temporary(p, std.u64.MAX - 4, 4)?), [constant(4, 7)]) == .None
+        }
+    }
+}
+
+test "a register operand wraps at the end of its space and stops at the last register" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        let e = start(p, "90", "", Options {})?
+        let eax = named(p, "EAX")?
+        let ebx = named(p, "EBX")?
+        let far = gutted.pcode.Varnode { offset: 0x1_0000_0000 + eax.offset, ..eax }
+        let code = gutted.pcode.Code.new()
+        code.push(.Copy, at_code(p), 0, .Some(ebx), [far])
+        assert e.run_code(p, code, 0) == .Some(.Unset(eax))
+        e.state.set(eax, 7)?
+        assert e.run(p, 1) == .Limit
+        assert e.state.get(ebx) == .Some(7)
+        let end = e.state.map.blocks[eax.space.index].1.to_u64()
+        let behind = gutted.pcode.Varnode { offset: end, ..eax }
+        assert refused(mut e, p, .Copy, .Some(behind), [constant(4, 9)]) == .None
+        assert e.state.get(behind) == .Some(9)
+        assert refused(mut e, p, .Copy, .Some(ebx), [behind]) == .None
+        assert e.state.get(ebx) == .Some(9)
+        let across = gutted.pcode.Varnode { offset: end - 2, ..eax }
+        assert refused(mut e, p, .Copy, .Some(across), [constant(4, 9)]) == .Some(.Copy)
+        e.state.set(across, 9)?
+        assert refused(mut e, p, .Copy, .Some(ebx), [across]) == .Some(.Copy)
+    }
+}
+
+test "a pointer to registers reads and writes what the names do" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        let e = start(p, "90", "", Options {})?
+        let ymm = named(p, "YMM0")?
+        let which = constant(4, p.spaces()[ymm.space.index].code)
+        let count = [at for at in 0u8..32]
+        for sample in [(0u64, 8u64), (8, 0)] {
+            let source = gutted.pcode.Varnode { size: 16, offset: ymm.offset + sample.0, ..ymm }
+            let target = gutted.pcode.Varnode { size: 16, offset: ymm.offset + sample.1, ..ymm }
+            let expected = count.slice(sample.0, sample.0 + 16)
+            e.state.write(ymm, count)?
+            assert refused(mut e, p, .Load, .Some(target), [which, constant(4, source.offset)]) == .None
+            assert e.state.read(target) == .Some(expected.clone())
+            e.state.write(ymm, count)?
+            assert refused(mut e, p, .Store, .None, [which, constant(4, target.offset), source]) == .None
+            assert e.state.read(target) == .Some(expected)
+        }
+        let end = e.state.map.blocks[ymm.space.index].1.to_u64()
+        assert refused(mut e, p, .Store, .None, [which, constant(4, end - 2), constant(4, 1)]) == .Some(.Store)
+        assert refused(mut e, p, .Load, .Some(named(p, "EAX")?), [which, constant(4, end - 2)]) == .Some(.Load)
+        assert refused(mut e, p, .Store, .None, [which, constant(4, end), constant(4, 6)]) == .None
+        assert e.state.get(gutted.pcode.Varnode { size: 4, offset: end, ..ymm }) == .Some(6)
+    }
+}
+
+test "accesses need a space, a pointer of eight bytes and the right operands" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        let e = start(p, "90", "RAX XMM0", Options {})?
+        let ram = constant(4, p.spaces()[p.code_space().index].code)
+        let eax = named(p, "EAX")?
+        let wide = named(p, "XMM0")?
+        let huge = temporary(p, 0x100, 257)?
+        assert refused(mut e, p, .Load, .Some(eax), [ram]) == .Some(.Load)
+        assert refused(mut e, p, .Load, .Some(eax), [ram, wide]) == .Some(.Load)
+        assert refused(mut e, p, .Load, .None, [ram, eax]) == .Some(.Load)
+        assert refused(mut e, p, .Load, .Some(huge), [ram, eax]) == .Some(.Load)
+        assert refused(mut e, p, .Load, .Some(constant(4, 0)), [ram, constant(8, CODE)]) == .Some(.Load)
+        assert refused(mut e, p, .Load, .Some(gutted.pcode.Varnode { size: 0, ..eax }), [ram, eax]) == .Some(.Load)
+        assert refused(mut e, p, .Store, .None, [ram, eax]) == .Some(.Store)
+        assert refused(mut e, p, .Store, .None, [ram, eax, gutted.pcode.Varnode { size: 0, ..eax }]) == .Some(.Store)
+        assert refused(mut e, p, .Store, .None, [ram, eax, huge]) == .Some(.Store)
+        assert refused(mut e, p, .Store, .None, [constant(4, p.spaces()[0].code), eax, eax]) == .Some(.Store)
+        assert refused(mut e, p, .Store, .None, [ram, constant(4, 0x5000), eax]) == .None
+    }
+}
+
+test "jumps need a target in the code space, a pointer of eight bytes and a place in the code" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        let e = start(p, "90", "RAX XMM0", Options {})?
+        let eax = named(p, "EAX")?
+        let wide = named(p, "XMM0")?
+        let target = memory_at(p, CODE, 8)
+        assert refused(mut e, p, .Branch, .None, []) == .Some(.Branch)
+        assert refused(mut e, p, .BranchIf, .None, [target]) == .Some(.BranchIf)
+        assert refused(mut e, p, .BranchIf, .None, [target, wide]) == .Some(.BranchIf)
+        assert refused(mut e, p, .Branch, .None, [eax]) == .Some(.Branch)
+        assert refused(mut e, p, .Call, .None, [eax]) == .Some(.Call)
+        assert refused(mut e, p, .BranchIndirect, .None, [wide]) == .Some(.BranchIndirect)
+        // The operation after the last one ends the instruction, and nothing comes behind it.
+        assert refused(mut e, p, .Branch, .None, [constant(8, 1)]) == .None
+        assert refused(mut e, p, .Branch, .None, [constant(8, 2)]) == .Some(.Branch)
+        assert refused(mut e, p, .Branch, .None, [constant(8, std.u64.MAX)]) == .Some(.Branch)
+        assert refused(mut e, p, .BranchIf, .None, [target, gutted.pcode.Varnode { size: 1, ..eax }]) == .None
+    }
+}
+
+test "operands can have up to 256 bytes" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        let e = start(p, "90", "", Options {})?
+        assert refused(mut e, p, .Copy, .Some(temporary(p, 0, 256)?), [constant(256, 1)]) == .None
+        assert refused(mut e, p, .Copy, .Some(temporary(p, 0, 257)?), [constant(4, 1)]) == .Some(.Copy)
+        assert refused(mut e, p, .Copy, .Some(named(p, "EAX")?), [constant(257, 1)]) == .Some(.Copy)
+    }
+}
+
+test "floating point results have the size of their operands" {
+    // 1.5 + 2.25
+    let (a, b) = (1.5f64.to_bits(), 2.25f64.to_bits())
+    assert evaluate(.FloatAdd, [(a, 8), (b, 8)], 8) == .Some(3.75f64.to_bits())
+    for size in [2u32, 4] { assert evaluate(.FloatAdd, [(a, 8), (b, 8)], size) == .None }
+    assert evaluate(.FloatAdd, [(1.5f32.to_bits().to_u64(), 4), (2.25f32.to_bits().to_u64(), 4)], 8) == .None
+    for opcode in [gutted.pcode.Opcode.FloatSqrt, .FloatNegate, .FloatAbs, .FloatCeil, .FloatFloor, .FloatRound] { assert evaluate(opcode, [(a, 8)], 4) == .None }
+    assert evaluate(.FloatLess, [(a, 8), (b, 8)], 1) == .Some(1)
+    assert evaluate(.FloatFromFloat, [(a, 8)], 4) == .Some(1.5f32.to_bits().to_u64())
+}

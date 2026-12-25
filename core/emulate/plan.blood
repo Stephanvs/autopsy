@@ -62,6 +62,8 @@ priv struct Translator {
     touched: Vec<Place>
     temporaries: Vec<Temporary>
     scratch: u32
+    /// Whether the operations get the program counter in its register first, because one of them uses it.
+    sets_program_counter: bool
     /// For each scratch byte, the stretch of straight code that wrote it last.
     written: Vec<u32>
     starts: Vec<u32>
@@ -70,15 +72,15 @@ priv struct Translator {
     is_target: Vec<bool>
 }
 
-/// Larger operands are refused. `load_long` has room for this many, and Ghidra's largest one has 256 bytes.
-priv const MOST_OPERAND: u32 = 1024
+/// The largest operand in Ghidra's definitions. Larger ones are refused.
+priv const MOST_OPERAND: u32 = 256
 /// The stretch before the first branch, which always runs.
 priv const ALWAYS: u32 = 1
 priv const SMALL_CONSTANTS: u64 = 256
 
 priv fn new_translator() -> Translator {
     Translator {
-        steps: [], arguments: [], touched: [], temporaries: [], scratch: 0
+        steps: [], arguments: [], touched: [], temporaries: [], scratch: 0, sets_program_counter: false
         written: Vec.filled(SCRATCH_SIZE.to_u64(), 0), starts: [], skips: [], is_target: []
     }
 }
@@ -111,12 +113,15 @@ priv fn constant_place(mut s: State, value: u64, size: u32) -> u32 {
 }
 
 /// Returns the index of the first step.
-priv fn translate(mut t: Translator, mut s: State, p: gutted.processors.Processor, code: gutted.pcode.Code) -> u32 {
+priv fn translate(
+    mut t: Translator, mut s: State, p: gutted.processors.Processor, code: gutted.pcode.Code, program_counter: Option<gutted.pcode.Varnode>,
+) -> u32 {
     let first = t.steps.len().to_u32()
     let count = code.ops.len()
     t.starts.clear()
     t.skips.clear()
     t.is_target.clear()
+    t.sets_program_counter = false
     for _ in 0..=count { t.is_target.push(false) }
     if count > std.u16.MAX || p.spaces().len() > MOST_SPACES || !t.place_temporaries(p, code) {
         t.steps.push(blank_step(.Refuse, 0))
@@ -124,7 +129,7 @@ priv fn translate(mut t: Translator, mut s: State, p: gutted.processors.Processo
     }
     for at in 0..count { if inner_target(code, at) is .Some(target) && target <= count { t.is_target[target] = true } }
     t.steps.push(blank_step(.Clear, 0))
-    t.set_program_counter(mut s, p, code)
+    if program_counter is .Some(register) { t.set_program_counter(mut s, p, code, register) }
     let stretch = ALWAYS
     let unwritten: u32 = 0
     for at in 0..count {
@@ -155,14 +160,14 @@ priv fn inner_target(code: gutted.pcode.Code, at: u64) -> Option<u64> {
     if target < 0 { .Some(std.u64.MAX) } else { .Some(target.to_u64()) }
 }
 
-/// `false` means that the scratch memory is too small.
+/// `false` means that the scratch memory is too small, or that a temporary goes on after the end of its space.
 priv fn Translator.place_temporaries(mut t: Translator, p: gutted.processors.Processor, code: gutted.pcode.Code) -> bool {
     t.temporaries.clear()
     t.scratch = 0
     let spaces = p.spaces()
     for op in code.ops {
-        if op.output is .Some(output) && spaces[output.space.index].kind is .Unique { t.note_temporary(output) }
-        for input in code.inputs(op) { if spaces[input.space.index].kind is .Unique { t.note_temporary(input) } }
+        if op.output is .Some(output) && spaces[output.space.index].kind is .Unique && !t.note_temporary(output) { return false }
+        for input in code.inputs(op) { if spaces[input.space.index].kind is .Unique && !t.note_temporary(input) { return false } }
     }
     t.temporaries.sort_by { a, b => a.first.cmp(b.first) }
     let kept: u64 = 0
@@ -186,9 +191,10 @@ priv fn Translator.place_temporaries(mut t: Translator, p: gutted.processors.Pro
     true
 }
 
-priv fn Translator.note_temporary(mut t: Translator, v: gutted.pcode.Varnode) {
-    if v.size == 0 { return }
-    t.temporaries.push(Temporary { first: v.offset, end: v.offset.saturating_add(v.size.to_u64()), position: 0 })
+priv fn Translator.note_temporary(mut t: Translator, v: gutted.pcode.Varnode) -> bool {
+    if v.size.to_u64() > std.u64.MAX - v.offset { return false }
+    if v.size > 0 { t.temporaries.push(Temporary { first: v.offset, end: v.offset + v.size.to_u64(), position: 0 }) }
+    true
 }
 
 priv fn Translator.scratch_offset(t: Translator, v: gutted.pcode.Varnode, big_endian: bool) -> u32 {
@@ -215,12 +221,14 @@ priv fn Translator.note_write(mut t: Translator, p: gutted.processors.Processor,
     for at in first..first + v.size { if t.written[at] != ALWAYS { t.written[at] = stretch } }
 }
 
-priv fn Translator.set_program_counter(mut t: Translator, mut s: State, p: gutted.processors.Processor, code: gutted.pcode.Code) {
-    let .Some(register) = s.map.program_counter else { return }
+priv fn Translator.set_program_counter(
+    mut t: Translator, mut s: State, p: gutted.processors.Processor, code: gutted.pcode.Code, register: gutted.pcode.Varnode,
+) {
     if code.ops.is_empty() || register.size > 8 { return }
     // A pointer can lead to a counter that is in memory.
     let is_used = position_of(s.map, register) is .None || (for op in code.ops {
-        if op.opcode is .Load && reads_registers(p, code.inputs(op)) { break true }
+        if op.opcode is .Load | .Store && names_registers(p, code.inputs(op)) { break true }
+        if op.output is .Some(output) && overlaps(output, register) { break true }
         if code.inputs(op).any({ input => overlaps(input, register) }) { break true }
     } else {
         false
@@ -230,14 +238,14 @@ priv fn Translator.set_program_counter(mut t: Translator, mut s: State, p: gutte
     let address = code.ops[0].address
     step.a = constant_place(mut s, p.spaces()[address.space.index].word_of(address.offset), 8)
     step.a_size = 8
-    let _ = t.finish_with_output(mut s, p, step, register)
+    t.sets_program_counter = t.finish_with_output(mut s, p, step, register)
 }
 
 priv fn overlaps(a: gutted.pcode.Varnode, b: gutted.pcode.Varnode) -> bool {
     a.space == b.space && a.offset < b.offset.saturating_add(b.size.to_u64()) && b.offset < a.offset.saturating_add(a.size.to_u64())
 }
 
-priv fn reads_registers(p: gutted.processors.Processor, inputs: [gutted.pcode.Varnode]) -> bool {
+priv fn names_registers(p: gutted.processors.Processor, inputs: [gutted.pcode.Varnode]) -> bool {
     p.spaces().any({ space => space.kind is .Register && !inputs.is_empty() && space.code == inputs[0].offset })
 }
 
@@ -255,26 +263,48 @@ priv fn Translator.input_place(mut t: Translator, mut s: State, p: gutted.proces
         .Constant => .Some(constant_place(mut s, v.offset, v.size)),
         .Unique => .Some(s.map.size + t.scratch_offset(v, s.map.big_endian)),
         _ => {
-            let register = t.register_place(s, v)
-            if register is .Some(_) { return register }
+            let offset = match t.home_of(s, v) {
+                .Position(position) => return .Some(position),
+                .Pages(offset) => offset,
+                .Both => return .None,
+            }
             let .Some(place) = t.take_scratch(s, v.size) else { return .None }
-            let step = blank_step(.Load, operation)
-            step.a = constant_place(mut s, v.offset, 8)
-            step.a_size = 8
-            step.b = 1
-            step.c = v.space.index
+            let step = access_step(.Load, mut s, v, offset, operation)
             step.out = place
-            step.out_size = v.size.to_u16()
             t.steps.push(step)
             .Some(place)
         },
     }
 }
 
-priv fn Translator.register_place(mut t: Translator, s: State, v: gutted.pcode.Varnode) -> Option<u32> {
-    let place = position_of(s.map, v)
-    if place is .Some(position) { t.touched.push(Place { position, size: v.size }) }
-    place
+@derive(Copy)
+priv enum Home {
+    /// In `State.file`.
+    Position(u32)
+    Pages(u64)
+    /// It starts in a register and goes on after the last one.
+    Both
+}
+
+/// For a varnode in a space of registers or of memory.
+priv fn Translator.home_of(mut t: Translator, s: State, v: gutted.pcode.Varnode) -> Home {
+    let inside = gutted.pcode.Varnode { offset: wrap_offset(s.memory, v.space.index, v.offset), ..v }
+    if position_of(s.map, inside) is .Some(position) {
+        t.touched.push(Place { position, size: v.size })
+        return .Position(position)
+    }
+    if starts_in_registers(s.map, inside) { .Both } else { .Pages(inside.offset) }
+}
+
+/// Between the pages and `State.file`, where `out` is still missing.
+priv fn access_step(kind: Kind, mut s: State, v: gutted.pcode.Varnode, offset: u64, operation: u64) -> Step {
+    let step = blank_step(kind, operation)
+    step.a = constant_place(mut s, offset, 8)
+    step.a_size = 8
+    step.b = 1
+    step.c = v.space.index
+    step.out_size = v.size.to_u16()
+    step
 }
 
 priv fn Translator.refuse(mut t: Translator, opcode: gutted.pcode.Opcode, operation: u64) {
@@ -312,6 +342,7 @@ priv fn Translator.try_operation(mut t: Translator, mut s: State, p: gutted.proc
         step.b_size = inputs[1].size.to_u16()
     }
     let largest = std.num.max(std.num.max(step.a_size, step.b_size), output.size.to_u16())
+    if largest > 8 && step.a_size != step.b_size && needs_equal_sizes(op.opcode) { return false }
     step.kind = if is_float { .Float } else if largest <= 8 { narrow_kind(op.opcode) } else { .Wide }
     t.finish_with_output(mut s, p, step, output)
 }
@@ -322,24 +353,18 @@ priv fn Translator.finish_with_output(mut t: Translator, mut s: State, p: gutted
     match p.spaces()[output.space.index].kind {
         .Constant => return false,
         .Unique => step.out = s.map.size + t.scratch_offset(output, s.map.big_endian),
-        _ => {
-            if t.register_place(s, output) is .Some(place) {
+        _ => match t.home_of(s, output) {
+            .Position(position) => step.out = position,
+            .Both => return false,
+            .Pages(offset) => {
+                let .Some(place) = t.take_scratch(s, output.size) else { return false }
                 step.out = place
                 t.steps.push(step)
+                let store = access_step(.Store, mut s, output, offset, step.operation.to_u64())
+                store.out = place
+                t.steps.push(store)
                 return true
-            }
-            let .Some(place) = t.take_scratch(s, output.size) else { return false }
-            step.out = place
-            t.steps.push(step)
-            let store = blank_step(.Store, step.operation.to_u64())
-            store.a = constant_place(mut s, output.offset, 8)
-            store.a_size = 8
-            store.b = 1
-            store.c = output.space.index
-            store.out = place
-            store.out_size = step.out_size
-            t.steps.push(store)
-            return true
+            },
         },
     }
     t.steps.push(step)
@@ -353,7 +378,8 @@ priv fn Translator.translate_access(mut t: Translator, mut s: State, p: gutted.p
     if inputs.len() != (if is_load { 2 } else { 3 }) { return false }
     let spaces = p.spaces()
     let .Some(space) = spaces.find_index({ space => space.code == inputs[0].offset }) else { return false }
-    if inputs[1].size > 8 { return false }
+    // Reading the constant space gives the pointer itself, which can have any size.
+    if inputs[1].size > 8 && !(spaces[space].kind is .Constant) { return false }
     let .Some(pointer) = t.input_place(mut s, p, inputs[1], at) else { return false }
     let step = blank_step(.Load, at)
     step.a = pointer
@@ -361,8 +387,7 @@ priv fn Translator.translate_access(mut t: Translator, mut s: State, p: gutted.p
     step.b = spaces[space].word_size
     step.c = space.to_u32()
     match (spaces[space].kind, is_load) {
-        // Reading the constant space gives the address itself.
-        (.Constant, true) => step.kind = .Copy,
+        (.Constant, true) => step.kind = if inputs[1].size <= 8 && op.output is .Some(output) && output.size <= 8 { .Copy } else { .Wide },
         (.Memory, true) => {},
         (.Memory, false) => step.kind = .Store,
         (.Register, true) => step.kind = .LoadRegister,
@@ -404,7 +429,7 @@ priv fn Translator.translate_jump(mut t: Translator, mut s: State, p: gutted.pro
     }
     if op.opcode is .Branch | .BranchIf | .Call {
         if inputs[0].space != p.code_space() { return false }
-        step.a = constant_place(mut s, inputs[0].offset, 8)
+        step.a = constant_place(mut s, wrap_offset(s.memory, inputs[0].space.index, inputs[0].offset), 8)
         step.a_size = 8
         step.kind = match op.opcode {
             .BranchIf => .JumpIf,
@@ -457,6 +482,10 @@ priv fn input_count(opcode: gutted.pcode.Opcode) -> u64 {
         | .Piece | .SubPiece | .PointerSub => 2,
         _ => 0,
     }
+}
+
+priv fn needs_equal_sizes(opcode: gutted.pcode.Opcode) -> bool {
+    opcode is .IntSignedLess | .IntSignedLessEqual | .IntSignedDiv | .IntSignedRem | .IntSignedCarry | .IntSignedBorrow
 }
 
 priv fn is_float_operation(opcode: gutted.pcode.Opcode) -> bool {
