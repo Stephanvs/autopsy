@@ -3,15 +3,11 @@ namespace gutted.load
 @derive(Copy)
 priv struct Layout {
     word: u64
-    /// Offsets in the file header.
     segments: u64
     sections: u64
     counts: u64
-    /// Flags, file offset, address, file size and memory size in a program header.
     segment: (u64, u64, u64, u64, u64)
-    /// File offset and link in a section header.
     section: (u64, u64)
-    /// Info, section index and value in a symbol, and the size of one.
     symbol: (u64, u64, u64, u64)
 }
 
@@ -26,6 +22,7 @@ priv const NARROW: Layout = Layout {
 priv struct Entries { start: u64, size: u64, count: u64 }
 
 priv const LONGEST_NAME: u64 = 4096
+priv const OBJECT_FILE: u64 = 1
 
 priv fn elf_load(file: [u8], mut loaded: Loaded) {
     let is_wide = file.len() > 4 && file[4] == 2
@@ -36,6 +33,10 @@ priv fn elf_load(file: [u8], mut loaded: Loaded) {
     loaded.language = elf_language(machine, is_wide, is_big)
     if loaded.language.is_empty() { loaded.problem(.Unsupported, "machine $machine", 18) }
     elf_segments(fields, layout, mut loaded)
+    if fields.number(16, 2) == .Some(OBJECT_FILE) {
+        loaded.problem(.Unsupported, "an object file, whose sections have no addresses yet", 16)
+        return
+    }
     let names = elf_symbols(fields, layout, mut loaded)
     match fields.number(24, layout.word) {
         .Some(entry) if entry != 0 => {
@@ -63,7 +64,6 @@ priv fn elf_language(machine: u64, wide: bool, big: bool) -> str {
     }
 }
 
-/// The table ends with the file, whatever the header claims.
 priv fn elf_entries(fields: Fields, layout: Layout, start_at: u64, count_at: u64) -> Entries {
     let start = fields.number(start_at, layout.word) ?? 0
     let size = fields.number(count_at, 2) ?? 0
@@ -76,7 +76,9 @@ priv fn elf_segments(fields: Fields, layout: Layout, mut loaded: Loaded) {
     let headers = elf_entries(fields, layout, layout.segments, layout.counts)
     let claimed = fields.number(layout.counts + 2, 2) ?? 0
     if headers.count < claimed { loaded.problem(.Truncated, "program headers, ${headers.count} of $claimed are there", headers.start) }
-    for i in 0..headers.count {
+    // The system maps them in the order of the file, so the last one wins.
+    for behind in 0..headers.count {
+        let i = headers.count - 1 - behind
         let header = headers.start + i * headers.size
         if fields.number(header, 4) != .Some(1) { continue }
         let flags = fields.number(header + layout.segment.0, 4) ?? 0
@@ -85,26 +87,25 @@ priv fn elf_segments(fields: Fields, layout: Layout, mut loaded: Loaded) {
         let file_size = fields.number(header + layout.segment.3, layout.word) ?? 0
         let size = fields.number(header + layout.segment.4, layout.word) ?? 0
         if file_offset > fields.len() || file_size > fields.len() - file_offset { loaded.problem(.OutOfRange, "bytes of segment $i", header) }
-        if size == 0 { continue }
-        loaded.draft.say(.Region { at: gutted.model.Address.new(start), mapped: .{
+        loaded.map(gutted.model.Address.new(start), .{
             name: "segment $i"
             size
             access: .{ read: flags & 4 != 0, write: flags & 2 != 0, execute: flags & 1 != 0 }
             file_offset
-            file_size: std.num.min(file_size, size)
-        } })
+            file_size
+        })
     }
 }
 
-/// The name with the lowest rank at an address counts there.
 @derive(Eq)
 priv struct ElfName { at: gutted.model.Address, rank: u8, text: str, role: gutted.model.Role }
 
 priv fn elf_symbols(fields: Fields, layout: Layout, mut loaded: Loaded) -> Vec<ElfName> {
     let headers = elf_entries(fields, layout, layout.sections, layout.counts + 4)
     let names: Vec<ElfName> = []
-    // Every symbol can point at the same long text, so the names together get a limit.
     let budget = 4 * fields.len()
+    // Many headers can point at one table, and nothing says that symbols have different places.
+    let symbols_left = fields.len() / layout.symbol.3
     for i in 0..headers.count {
         let header = headers.start + i * headers.size
         let kind = fields.number(header + 4, 4) ?? 0
@@ -123,6 +124,11 @@ priv fn elf_symbols(fields: Fields, layout: Layout, mut loaded: Loaded) -> Vec<E
         }
         for n in 0..bytes / layout.symbol.3 {
             let symbol = start + n * layout.symbol.3
+            if symbols_left == 0 {
+                loaded.problem(.TooMany, "symbols", symbol)
+                return names
+            }
+            symbols_left -= 1
             let info = fields.number(symbol + layout.symbol.0, 1) ?? 0
             let section = fields.number(symbol + layout.symbol.1, 2) ?? 0
             let value = fields.number(symbol + layout.symbol.2, layout.word) ?? 0

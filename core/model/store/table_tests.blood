@@ -6,14 +6,12 @@ priv fn unit(id: u64) -> Unit { .Place { at: at(id) } }
 
 priv fn unit_id(unit: Unit) -> u64 { if unit is .Place { at } { at.offset() } else { 0 } }
 
-/// Writes rows with plain numbers, and answers the keys that somebody reads differently now.
 priv fn write(mut table: Table<Address, u64>, id: u64, rows: Vec<(u64, u64)>) -> Vec<u64> {
     let heard: Vec<u64> = []
-    let _ = table.write(unit(id), [(at(row.0), row.1) for row in rows]) { key, _ => heard.push(key.offset()) }
+    table.write(unit(id), [(at(row.0), row.1) for row in rows], Revision { count: 1 }) { key, effect, _ => if !(effect is .Thinned) { heard.push(key.offset()) } }
     heard
 }
 
-/// Every row in order, as (key, unit, value).
 priv fn rows(table: Table<Address, u64>) -> Vec<(u64, u64, u64)> {
     let out: Vec<(u64, u64, u64)> = []
     table.for_each { key, unit, value => out.push((key.offset(), unit_id(unit), value)) }
@@ -33,10 +31,40 @@ priv fn said(table: Table<Address, u64>, key: u64, except: Option<Unit>) -> u64 
     if table.word(at(key), except) is .Some(value) { value.to_owned() } else { 0 }
 }
 
+test "a write says what became of each answer" {
+    let table: Table<Address, u64> = Table.new()
+    let effects: Vec<str> = []
+    let writes: Vec<(u64, Vec<(u64, u64)>)> = [
+        (2, [(10, 7)]), (3, [(10, 7)]), (4, [(10, 7)]), (4, []), (3, [(10, 8)]), (3, [(10, 9)]), (1, [(10, 5)]), (1, []), (3, []), (2, []),
+    ]
+    for write in writes {
+        let before = effects.len()
+        table.write(unit(write.0), [(at(row.0), row.1) for row in write.1], Revision { count: 1 }) { _, effect, old =>
+            let said = if old is .Some(value) { "$value" } else { "nothing" }
+            effects.push(match effect { .Added => "added after $said", .Replaced => "replaced $said", .Removed => "removed $said", .Thinned => "thinned $said" })
+        }
+        if effects.len() == before { effects.push("quiet") }
+    }
+    assert std.text.join(effects, ", ") == "added after nothing, added after nothing, quiet, thinned 7, replaced 7, replaced 8, replaced nothing, removed 5, removed 9, removed 7"
+}
+
+test "a word is as old as the oldest of its supporters" {
+    let table: Table<Address, u64> = Table.new()
+    let writes: Vec<(u64, u64, u64)> = [(1, 7, 30), (2, 7, 10), (3, 7, 20), (4, 8, 5)]
+    for write in writes { table.write(unit(write.0), [(at(1), write.1)], Revision { count: write.2 }) { _, _, _ => {} } }
+    assert table.age(at(1), .None) == .Some(10)
+    assert table.age(at(1), .Some(unit(2))) == .Some(20)
+    assert table.age(at(2), .None) == .None
+    // Saying the same again does not make a word new. Saying more does.
+    table.write(unit(2), [(at(1), 7)], Revision { count: 40 }) { _, _, _ => {} }
+    assert table.age(at(1), .None) == .Some(10)
+    table.write(unit(2), [(at(1), 7), (at(9), 7)], Revision { count: 50 }) { _, _, _ => {} }
+    assert table.age(at(1), .None) == .Some(20)
+}
+
 test "a third unit that agrees with two others is news to nobody" {
     let table: Table<Address, u64> = Table.new()
     assert write(mut table, 2, [(10, 7)]) == [10]
-    // Unit 2 itself did not see a word of another unit until now.
     assert write(mut table, 3, [(10, 7)]) == [10]
     assert write(mut table, 1, [(10, 7)]).is_empty()
     assert write(mut table, 1, []).is_empty()
@@ -45,7 +73,21 @@ test "a third unit that agrees with two others is news to nobody" {
     assert said(table, 10, .None) == 7 && said(table, 10, .Some(unit(2))) == 8
 }
 
-/// The same operations on a plain list, which is slow and obviously right.
+test "units that agree are found across the end of a block" {
+    let table: Table<Address, u64> = Table.new()
+    let filler: Vec<(u64, u64)> = [(i, 0) for i in 1..BLOCK_ROWS - 1]
+    let with_shared = filler.clone()
+    with_shared.push((300, 7))
+    // The row of unit 1 is the last one of the first block then, and the other two begin the next.
+    let _ = write(mut table, 1, filler)
+    let _ = write(mut table, 2, [(300, 7)])
+    let _ = write(mut table, 1, with_shared)
+    let _ = write(mut table, 3, [(300, 7)])
+    let effects: Vec<Effect> = []
+    table.write(unit(1), [(at(row.0), row.1) for row in filler], Revision { count: 1 }) { _, effect, _ => effects.push(effect) }
+    assert effects == [Effect.Thinned]
+}
+
 priv struct Plain { rows: Vec<(u64, u64, u64)> }
 
 priv fn Plain.write(mut plain: Plain, unit: u64, rows: Vec<(u64, u64)>) {
@@ -54,7 +96,6 @@ priv fn Plain.write(mut plain: Plain, unit: u64, rows: Vec<(u64, u64)>) {
     plain.rows.sort()
 }
 
-/// The first word on a key that is not from `except`.
 priv fn Plain.word(plain: Plain, key: u64, except: u64) -> Option<u64> {
     for row in plain.rows { if row.0 == key && row.1 != except { return .Some(row.2) } }
     .None
@@ -73,14 +114,13 @@ test "a table agrees with a plain list under random writes" (seed: u64) {
         let id = 1 + state % 12
         let base = state / 97 % 4000
         let count = if step % 40 > 25 { 0 } else { state / 7 % 90 }
-        // Some units write rows close together, and some all over the place.
         let stride = if id % 3 == 0 { 700 } else { 1 + state % 5 }
         let batch: Vec<(u64, u64)> = [(base + i * stride, (state + i) % 2) for i in 0..count]
         let before = plain.rows.clone()
         plain.write(id, batch)
         let heard = write(mut table, id, batch)
         ok = ok && rows(table) == plain.rows && table.len() == plain.rows.len()
-        // Everybody who reads something else now hears about it, whichever unit they are.
+        ok = ok && [(row.0.offset(), id, row.1) for row in table.rows_of(unit(id))] == [row for row in plain.rows if row.1 == id]
         let old = Plain { rows: move before }
         for i in 0..20 {
             let key = if i < batch.len() { batch[i].0 } else { base + i * 13 }
@@ -89,7 +129,9 @@ test "a table agrees with a plain list under random writes" (seed: u64) {
         let probe = state % 5000
         let below: Option<Address> = .None
         for row in plain.rows { if row.0 <= probe { below = .Some(at(row.0)) } }
-        ok = ok && table.around(at(probe)).0 == below
+        let above: Option<Address> = .None
+        for row in plain.rows { if row.0 > probe && above.is_none() { above = .Some(at(row.0)) } }
+        ok = ok && table.around(at(probe)) == (below, above) && table.above(at(probe)) == above
     }
     assert ok
 }
