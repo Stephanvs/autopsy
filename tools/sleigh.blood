@@ -104,7 +104,7 @@ pub enum Command {
         @cli.Command(positional: true, help: "Ghidra's Processors folder")
         definitions: str
     }
-    /// Compile a definition and run tests of its instructions in the emulator
+    /// Run tests of single instructions in the emulator. A definition without its source has to be compiled
     Test {
         @cli.Command(default: "20", help: "How many failures to show")
         show: u64
@@ -112,6 +112,21 @@ pub enum Command {
         languages: str
         @cli.Command(positional: true, help: "Files with one test in each line, as in \"language | bytes | text | values before | values after\"")
         tests: Vec<str>
+    }
+    /// Decode instructions and print their text and their effect
+    Decode {
+        @cli.Command(default: "library/Processors", help: "A folder with definitions, laid out like Ghidra's Processors")
+        definitions: str
+        @cli.Command(help: "Read the bytes from this file, with one instruction in each line")
+        file: Option<str>
+        @cli.Command(help: "A variable of the context, as in TMode=1")
+        set: Vec<str>
+        @cli.Command(help: "Leave out the effect")
+        brief: bool
+        @cli.Command(positional: true, help: "The language, as in x86:LE:64:default")
+        language: str
+        @cli.Command(positional: true, help: "Bytes in hexadecimal")
+        bytes: Vec<str>
     }
     /// Compile Ghidra's definitions with corrections, and test the result
     Correct {
@@ -367,6 +382,8 @@ priv fn run_tests(show: u64, languages: str, tests: Vec<str>) -> u8 needs { std.
     let folder = std.path.normalize(std.path.join(languages, ".."))
     let variants = gutted.processors.read_variants(std.sys.Fs.read(languages)?)?
     let processors: Map<str, gutted.processors.Processor> = Map.new()
+    // The language of the last test, with its emulator.
+    let current: Option<(str, Trial)> = .None
     let failures: u64 = 0
     let count: u64 = 0
     for path in tests {
@@ -378,16 +395,24 @@ priv fn run_tests(show: u64, languages: str, tests: Vec<str>) -> u8 needs { std.
             let problem: Option<str> = if read_test(number, line) is .Some(check) {
                 if processors.lookup(check.language) is .None {
                     if variants.find_index({ v => v.id == check.language }) is .Some(at) {
-                        let source = std.path.join(folder, "${variants[at].definition_file[0..variants[at].definition_file.len() - ".sla".len()]}$EXTENSION")
-                        let compiled = compile_file(source, gutted.sleigh.Options.new())?
-                        for message in compiled.messages { std.sys.Stdio.eprintln(message.describe()) }
-                        let .Some(definition) = compiled.definition else { return 1 }
+                        let file = variants[at].definition_file.clone()
+                        let source = std.path.join(folder, "${file[0..file.len() - ".sla".len()]}$EXTENSION")
+                        let definition: Vec<u8> = if std.sys.Fs.exists(source)? {
+                            let compiled = compile_file(source, gutted.sleigh.Options.new())?
+                            for message in compiled.messages { std.sys.Stdio.eprintln(message.describe()) }
+                            compiled.definition ?? return 1
+                        } else {
+                            std.sys.Fs.read(std.path.join(folder, file))?
+                        }
                         let settings = std.sys.Fs.read(std.path.join(folder, variants[at].specification_file))?
                         processors.insert(check.language.clone(), gutted.processors.Processor.load(variants[at], definition, settings)?)
                     }
                 }
                 if processors.lookup(check.language) is .Some(p) {
-                    run_test(p, variants.any({ v => v.id == check.language && v.big_endian }), check)
+                    let (_, trial) = if current.take() is .Some(kept) && kept.0 == check.language { kept } else { (check.language.clone(), Trial.new(p)) }
+                    let outcome = trial.run(p, variants.any({ v => v.id == check.language && v.big_endian }), check)
+                    current = .Some((check.language.clone(), move trial))
+                    outcome
                 } else {
                     .Some("the list has no language ${check.language}")
                 }
@@ -402,6 +427,38 @@ priv fn run_tests(show: u64, languages: str, tests: Vec<str>) -> u8 needs { std.
     }
     std.sys.Stdio.write_out("$count tests, $failures failures\n")?
     if failures == 0 { 0 } else { 1 }
+}
+
+priv fn run_decode(definitions: str, file: Option<str>, set: Vec<str>, brief: bool, language: str, bytes: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails {
+    std.sys.IoError, std.Malformed, gutted.processors.LoadError,
+} {
+    let languages = gutted.tools.oracle.find_languages(definitions)?
+    let .Some(at) = languages.find_index({ l => l.variant.id == language }) else {
+        std.sys.Stdio.eprintln("sleigh: $definitions has no language $language")
+        return 1
+    }
+    let p = gutted.tools.oracle.load(languages[at])?
+    let context = p.default_context(TEST_ADDRESS)
+    for text in set {
+        let equals = text.find("=") ?? text.len()
+        let .Some(variable) = p.context_variables().find_index({ v => v.name == text[0..equals] }) else {
+            std.sys.Stdio.eprintln("sleigh: there is no variable ${text[0..equals]}")
+            return 1
+        }
+        context.set(p.context_variables()[variable], (try std.num.parse_u64(text[std.num.min(equals + 1, text.len())..])).ok() ?? 0)
+    }
+    let lines = bytes.clone()
+    if file is .Some(path) { for line in std.sys.Fs.read_text(path)?.lines() { lines.push(line.clone()) } }
+    let decoder = new_decoder()
+    let out = ""
+    for line in lines {
+        let code: Vec<u8> = []
+        let _ = code.push_hex_decoded(line.trim())?
+        let (written, effect) = describe(mut decoder, p, code, context)
+        out.push("${line.trim()}\t${if written == "" { "no instruction" } else { written }}${if brief { "" } else { "\t$effect" }}\n")
+    }
+    std.sys.Stdio.write_out(out)?
+    0
 }
 
 priv fn run(command: Command) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, BadCorrection, gutted.processors.LoadError } {
@@ -419,6 +476,7 @@ priv fn run(command: Command) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { 
             }, definition, output)?
         },
         .Compare { only, out, show, parts, part, definitions } => run_compare(only, out, show, parts, part, definitions)?,
+        .Decode { definitions, file, set, brief, language, bytes } => run_decode(definitions, file, set, brief, language, bytes)?,
         .Test { show, languages, tests } => run_tests(show, languages, tests)?,
         .Correct { only, compare, oracle, definitions, corrections } => run_correct(only, compare, oracle, definitions, corrections)?,
     }

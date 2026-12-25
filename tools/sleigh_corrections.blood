@@ -16,7 +16,8 @@ pub struct Correction {
 
 /// An instruction with the values that it finds, and what it has to do with them. A place is a register or
 /// an address in square brackets. Registers have numbers, and memory has bytes in the order of their
-/// addresses. `address` is where the instruction is, and where the next one is. `@name` is a variable of the
+/// addresses. `address` is where the instruction is, and where the next one is. A test of several
+/// instructions has the address behind them as `until`. `@name` is a variable of the
 /// context that decodes the instruction. A cell without text accepts any. When p-code only names an operation, `name:2` is its input with the number 2.
 pub struct Check {
     pub line: u64
@@ -195,21 +196,48 @@ priv fn without_zeros(digits: str) -> str {
 }
 
 /// The place with the name of a register or of an address, and whether it is in memory.
-priv fn find_place(p: gutted.processors.Processor, name: str, size: u32) -> Option<(gutted.pcode.Varnode, bool)> {
+priv fn Trial.find_place(mut trial: Trial, p: gutted.processors.Processor, name: str, size: u32) -> Option<(gutted.pcode.Varnode, bool)> {
     if !name.starts_with("[") {
+        if trial.places.lookup(name) is .Some(known) { return .Some((known, false)) }
         let register = gutted.emulate.find_register(p, name)?
+        trial.places.insert(name.clone(), register)
         return .Some((register, false))
     }
     let bytes = value_bytes(name[1..name.len() - 1], 8, true)?
     .Some((gutted.pcode.Varnode { space: p.code_space(), size, offset: std.bytes.load_u64_be(bytes, 0) }, true))
 }
 
-/// Runs the instruction of a check, and says what went wrong.
+/// The most rounds of a loop in an instruction that a test waits for.
+priv const MOST_ROUNDS: u64 = 100_000
+
+/// An emulator that starts over for each test, which is much faster than a new one.
+pub struct Trial {
+    emulator: gutted.emulate.Emulator
+    empty: gutted.emulate.Checkpoint
+    /// The registers that tests named so far.
+    places: Map<str, gutted.pcode.Varnode>
+}
+
+pub fn Trial.new(p: gutted.processors.Processor) -> Trial {
+    let emulator = gutted.emulate.Emulator.new(p, gutted.emulate.Options {})
+    let empty = emulator.state.checkpoint()
+    Trial { emulator: move emulator, empty, places: Map.new() }
+}
+
+/// Runs the instruction of a test, and says what went wrong.
 pub fn run_test(p: gutted.processors.Processor, big_endian: bool, check: Check) -> Option<str> {
+    let trial = Trial.new(p)
+    trial.run(p, big_endian, check)
+}
+
+/// Runs the instruction of a test on a state without any values, and says what went wrong.
+pub fn Trial.run(mut trial: Trial, p: gutted.processors.Processor, big_endian: bool, check: Check) -> Option<str> {
     let instruction = gutted.processors.Instruction.new()
     let address = TEST_ADDRESS
+    let until: Option<u64> = .None
     for (name, digits) in check.before {
         if name == "address" { address = std.num.parse_u64_radix(digits, 16) ?? TEST_ADDRESS }
+        if name == "until" { until = .Some(std.num.parse_u64_radix(digits, 16) ?? TEST_ADDRESS) }
     }
     let context = p.default_context(address)
     for (name, digits) in check.before {
@@ -223,38 +251,45 @@ pub fn run_test(p: gutted.processors.Processor, big_endian: bool, check: Check) 
     let text = written.to_str() ?? ""
     if check.text != "" && text != check.text { return .Some("the text is \"$text\"") }
 
-    let e = gutted.emulate.Emulator.new(p, gutted.emulate.Options {})
+    let _ = trial.emulator.state.go_back(trial.empty)
     let code = gutted.pcode.Varnode { space: p.code_space(), size: 0, offset: address }
-    if !(try e.state.write(code, check.bytes)).is_ok() { return .Some("the state is full") }
+    if !(try trial.emulator.state.write(code, check.bytes)).is_ok() { return .Some("the state is full") }
     for (name, digits) in check.before {
-        if name == "address" || name.starts_with("@") { continue }
-        let .Some((place, in_memory)) = find_place(p, name, (digits.len() / 2).to_u32()) else { return .Some("there is no $name") }
+        if name == "address" || name == "until" || name.starts_with("@") { continue }
+        let .Some((place, in_memory)) = trial.find_place(p, name, (digits.len() / 2).to_u32()) else { return .Some("there is no $name") }
         let .Some(bytes) = value_bytes(digits, place.size.to_u64(), big_endian || in_memory) else { return .Some("$digits does not fit in $name") }
-        if !(try e.state.write(place, bytes)).is_ok() { return .Some("the state is full") }
+        if !(try trial.emulator.state.write(place, bytes)).is_ok() { return .Some("the state is full") }
     }
-    e.jump_with(p, address, context)
-    let stop = e.run(p, 1)
+    trial.emulator.jump_with(p, address, context)
+    let stop = trial.emulator.run(p, 1)
+    // An instruction can have a loop, and each round is a step.
+    for _ in 0..MOST_ROUNDS {
+        let is_done = !trial.emulator.is_inside_instruction() && (until ?? trial.emulator.program_counter()) == trial.emulator.program_counter()
+        if stop != .Limit || is_done { break }
+        stop = trial.emulator.run(p, 1)
+    }
     let operation = if stop is .NoModel { operation } { p.user_operation(operation.to_u64()) ?? "" } else { "" }
     if stop != .Limit && operation == "" { return .Some("the run stopped with $stop") }
+    let wrong: Vec<str> = []
     for (name, digits) in check.after {
         let found: Option<str> = if first_of(name, ":") is .Some(at) {
             if name[0..at] != operation { return .Some("the instruction has no operation ${name[0..at]}, it stopped at \"$operation\"") }
             let index = std.num.parse_u64(name[at + 1..]) catch { std.Malformed | std.Overflow => return .Some("$name has no number") }
-            if e.input(index) is .Some(bytes) { .Some(value_text(bytes, big_endian)) } else { .None }
+            if trial.emulator.input(index) is .Some(bytes) { .Some(value_text(bytes, big_endian)) } else { .None }
         } else {
             if operation != "" { return .Some("the run stopped at the operation $operation") }
             if name == "address" {
                 let next = std.bytes.Bytes.new()
-                next.push_hex(e.program_counter(), 1, .Lower)
+                next.push_hex(trial.emulator.program_counter(), 1, .Lower)
                 .Some(next.to_str() ?? "")
             } else {
-                let .Some((place, in_memory)) = find_place(p, name, (digits.len() / 2).to_u32()) else { return .Some("there is no $name") }
-                if e.state.read(place) is .Some(bytes) { .Some(if in_memory { std.text.to_hex(bytes) } else { value_text(bytes, big_endian) }) } else { .None }
+                let .Some((place, in_memory)) = trial.find_place(p, name, (digits.len() / 2).to_u32()) else { return .Some("there is no $name") }
+                if trial.emulator.state.read(place) is .Some(bytes) { .Some(if in_memory { std.text.to_hex(bytes) } else { value_text(bytes, big_endian) }) } else { .None }
             }
         }
-        if found != .Some(if name.starts_with("[") { digits.clone() } else { without_zeros(digits) }) { return .Some("$name is ${found ?? "not set"}, not $digits") }
+        if found != .Some(if name.starts_with("[") { digits.clone() } else { without_zeros(digits) }) { wrong.push("$name is ${found ?? "not set"}, not $digits") }
     }
-    .None
+    if wrong.is_empty() { .None } else { .Some(std.text.join(wrong, ", ")) }
 }
 
 /// How two definitions of a language decode the same bytes.
