@@ -1,0 +1,250 @@
+namespace gutted.decompile
+
+/// Whether a condition holds whenever control gets to `block`, because a branch on the only way there says so.
+priv fn is_known(mut b: gutted.ir.Builder, parents: [u32], block: gutted.ir.BlockId, condition: gutted.ir.ValueId) -> bool {
+    let opposite = b.opposite(condition, gutted.ir.NOWHERE)
+    let at = block.index
+    for _ in 0u32..64 {
+        let above = parents[at]
+        if above == at { return false }
+        if b.f.blocks[above].end is .Branch { condition: asked, yes, no } && yes != no {
+            for way in [(yes, condition), (no, opposite)] {
+                if way.1 == asked && b.f.blocks[way.0.index].before.len() == 1 && way.0.index == at { return true }
+            }
+            // A block with one way in that is the loop itself has the guard as its entry.
+            if yes.index == at && asked == condition && only_entry(b.f, parents, yes, above) { return true }
+            if no.index == at && asked == opposite && only_entry(b.f, parents, no, above) { return true }
+        }
+        at = above
+    }
+    false
+}
+
+/// Whether every way into `block` that does not come from the block itself comes from `from`.
+priv fn only_entry(f: gutted.ir.Function, parents: [u32], block: gutted.ir.BlockId, from: u32) -> bool {
+    for before in f.blocks[block.index].before {
+        if before.index == from { continue }
+        let at = before.index
+        while at != block.index { if at == parents[at] { return false } else { at = parents[at] } }
+    }
+    true
+}
+
+/// What holds at one place: conditions with what they are, and counters that never get negative.
+priv struct Known { conditions: Vec<(gutted.ir.ValueId, bool)>, counters: Set<gutted.ir.ValueId> }
+
+priv fn Known.and(known: Known, condition: gutted.ir.ValueId, holds: bool) -> Known {
+    let more = known.clone()
+    more.conditions.push((condition, holds))
+    more
+}
+
+/// Counters that start at 0 or above and go up by one as long as they are below something.
+priv fn rising_counters(f: gutted.ir.Function) -> Set<gutted.ir.ValueId> {
+    let rising: Set<gutted.ir.ValueId> = Set.new()
+    for l in simple_loops(f) {
+        let .Branch { condition, yes, no } = f.blocks[l.head.index].end else { continue }
+        if yes == no || !(f.op(condition) is .SignedLess | .SignedLessEqual) { continue }
+        // The loop goes on while the counter is below something, or until something is below the counter.
+        let goes_on = leads_back(f, yes, l)
+        let phi = f.arg(condition, if goes_on { 0 } else { 1 })
+        if goes_on == leads_back(f, no, l) || !f.blocks[l.head.index].phis.contains(phi) || !counts_by_one(f, phi, l) { continue }
+        // A counter that may be equal to the limit could still go over the top.
+        let limit = f.arg(condition, if goes_on { 1 } else { 0 })
+        if (f.op(condition) is .SignedLess) != goes_on && f.constant(limit).is_none() { continue }
+        if f.constant(limit) == .Some(gutted.ir.mask_of(f.width(phi)) >> 1) { continue }
+        let start = f.arg(phi, l.in_edge)
+        let is_above = f.bits(start) < 8 * f.width(start).to_u32() || (f.op(start) is .Add && rising.contains(f.arg(start, 0)) && f.constant(f.arg(start, 1)) == .Some(1))
+        if is_above { let _ = rising.insert(phi) }
+    }
+    rising
+}
+
+/// Whether control can get from `from` to the end of the loop without passing its start.
+priv fn leads_back(f: gutted.ir.Function, from: gutted.ir.BlockId, l: SimpleLoop) -> bool {
+    let seen: Set<u32> = Set.new()
+    let open: Vec<gutted.ir.BlockId> = [from]
+    while open.try_pop() is .Some(at) {
+        if at == l.head || !seen.insert(at.index) { continue }
+        if at == l.latch { return true }
+        for to in f.targets(at) { open.push(to) }
+    }
+    false
+}
+
+/// Compares with a sign where that gives the same. A program that has asked `x >= 0` can compare `x` either way, and
+/// compilers use that. A person would not.
+priv fn compare_with_sign(mut b: gutted.ir.Builder) {
+    let order = b.f.order()
+    let parents = b.f.dominators(order)
+    let counters = rising_counters(b.f)
+    for block in order {
+        let facts = Known { conditions: [], counters: counters.clone() }
+        let at = block
+        for _ in 0u32..64 {
+            let above = gutted.ir.BlockId { index: parents[at.index] }
+            if above == at { break }
+            if b.f.blocks[above.index].end is .Branch { condition, yes, no } && yes != no && b.f.blocks[at.index].before.len() == 1 {
+                if yes == at { facts.conditions.push((condition, true)) } else if no == at { facts.conditions.push((condition, false)) }
+            }
+            at = above
+        }
+        for effect in b.f.blocks[block.index].effects.clone() {
+            let args = b.f.args(effect).to_vec()
+            for arg in mut args { arg = refine(mut b, arg, facts, 0) }
+            b.f.set_args(effect, args)
+        }
+        b.f.blocks[block.index].end = match b.f.blocks[block.index].end {
+            .Branch { condition, yes, no } => .Branch { condition: refine(mut b, condition, facts, 0), yes, no },
+            .Switch { index, table, other } => .Switch { index: refine(mut b, index, facts, 0), table, other },
+            .Return { value: .Some(id) } => .Return { value: .Some(known_number(mut b, id, facts) ?? refine(mut b, id, facts, 0)) },
+            end => end,
+        }
+    }
+}
+
+/// The number that a value is where a branch has just asked for it.
+priv fn known_number(mut b: gutted.ir.Builder, id: gutted.ir.ValueId, facts: Known) -> Option<gutted.ir.ValueId> {
+    let whole = if b.f.op(id) is .Truncate { b.f.arg(id, 0) } else { id }
+    for fact in facts.conditions {
+        let op = b.f.op(fact.0)
+        if !(op is .Eq | .Ne) || (op is .Eq) != fact.1 || b.f.arg(fact.0, 0) != whole { continue }
+        if b.f.constant(b.f.arg(fact.0, 1)) is .Some(number) { return .Some(b.constant(b.f.width(id), number, b.f.values[id.index].origin)) }
+    }
+    .None
+}
+
+/// The same value for inputs that make every fact hold.
+priv fn refine(mut b: gutted.ir.Builder, id: gutted.ir.ValueId, facts: Known, depth: u32) -> gutted.ir.ValueId {
+    let v = b.f.values[id.index]
+    if depth > 10 || v.op.has_effect() || v.op is .Phi | .Constant | .Input | .Unknown { return id }
+    let args = b.f.args(id).to_vec()
+    match v.op {
+        // The number before a positive one can be extended with its sign.
+        .ZeroExtend if b.f.op(args[0]) is .Add && b.f.constant(b.f.arg(args[0], 1)) == .Some(gutted.ir.mask_of(b.f.width(args[0]))) => {
+            let next = b.f.arg(args[0], 0)
+            if !is_positive(b.f, next, facts) { return id }
+            let whole = b.make(.SignExtend, v.width, [next], 0, v.origin)
+            b.make(.Add, v.width, [whole, b.constant(v.width, std.u64.MAX, v.origin)], 0, v.origin)
+        },
+        .ZeroExtend if b.f.width(args[0]) == 4 && v.width == 8 && has_sign(b.f, args[0], facts) && is_not_negative(b.f, args[0], facts, 0) => {
+            b.make(.SignExtend, 8, args, 0, v.origin)
+        },
+        .Less | .LessEqual if b.f.width(args[0]) >= 4 => {
+            if !is_not_negative(b.f, args[0], facts, 0) || !is_not_negative(b.f, args[1], facts, 0) { return id }
+            // Two numbers that only occur without a sign stay as they are.
+            if !has_sign(b.f, args[0], facts) && !has_sign(b.f, args[1], facts) { return id }
+            b.make(if v.op is .Less { .SignedLess } else { .SignedLessEqual }, 1, args, 0, v.origin)
+        },
+        .Select => {
+            let yes = refine(mut b, args[1], facts.and(args[0], true), depth + 1)
+            let no = refine(mut b, args[2], facts.and(args[0], false), depth + 1)
+            let condition = refine(mut b, args[0], facts, depth + 1)
+            b.make(.Select, v.width, [condition, yes, no], 0, v.origin)
+        },
+        .And | .Or if v.width == 1 && b.f.is_bool(id) => {
+            let holds = v.op is .And
+            let first = refine(mut b, args[0], facts, depth + 1)
+            let second = refine(mut b, args[1], facts.and(args[0], holds), depth + 1)
+            b.make(v.op, 1, [first, second], 0, v.origin)
+        },
+        _ => {
+            for arg in mut args { arg = refine(mut b, arg, facts, depth + 1) }
+            b.make(v.op, v.width, args, v.number, v.origin)
+        },
+    }
+}
+
+/// The conditions that a fact consists of, each with what it is.
+priv fn split_fact(f: gutted.ir.Function, fact: (gutted.ir.ValueId, bool), mut out: Vec<(gutted.ir.ValueId, bool)>, depth: u32) {
+    let op = f.op(fact.0)
+    if depth < 8 && ((op is .And && fact.1) || (op is .Or && !fact.1)) && f.is_bool(f.arg(fact.0, 0)) {
+        split_fact(f, (f.arg(fact.0, 0), fact.1), mut out, depth + 1)
+        split_fact(f, (f.arg(fact.0, 1), fact.1), mut out, depth + 1)
+    } else {
+        out.push(fact)
+    }
+}
+
+priv fn is_positive(f: gutted.ir.Function, id: gutted.ir.ValueId, facts: Known) -> bool {
+    let all: Vec<(gutted.ir.ValueId, bool)> = []
+    for fact in facts.conditions { split_fact(f, fact, mut all, 0) }
+    for fact in all {
+        // `0 < id` holds, or `id <= 0` does not.
+        let op = f.op(fact.0)
+        if op is .SignedLess && fact.1 && f.arg(fact.0, 1) == id && is_not_negative(f, f.arg(fact.0, 0), facts, 0) { return true }
+        if op is .SignedLessEqual && !fact.1 && f.arg(fact.0, 0) == id && f.constant(f.arg(fact.0, 1)) == .Some(0) { return true }
+    }
+    false
+}
+
+priv fn is_not_negative(f: gutted.ir.Function, id: gutted.ir.ValueId, facts: Known, depth: u32) -> bool {
+    if f.bits(id) < 8 * f.width(id).to_u32() || facts.counters.contains(id) { return true }
+    if depth > 3 { return false }
+    let all: Vec<(gutted.ir.ValueId, bool)> = []
+    for fact in facts.conditions { split_fact(f, fact, mut all, 0) }
+    for fact in all {
+        if f.values[fact.0.index].count != 2 { continue }
+        // `low` is below `high`, or equal when that does not matter.
+        let (a, c) = (f.arg(fact.0, 0), f.arg(fact.0, 1))
+        let (low, high) = match f.op(fact.0) {
+            .SignedLess | .SignedLessEqual => if fact.1 { (a, c) } else { (c, a) },
+            _ => continue,
+        }
+        if high == id && low != id && is_not_negative(f, low, facts, depth + 1) { return true }
+    }
+    false
+}
+
+/// Whether one of the facts compares the value as a number with a sign.
+priv fn has_sign(f: gutted.ir.Function, id: gutted.ir.ValueId, facts: Known) -> bool {
+    let all: Vec<(gutted.ir.ValueId, bool)> = []
+    for fact in facts.conditions { split_fact(f, fact, mut all, 0) }
+    for fact in all { if f.op(fact.0) is .SignedLess | .SignedLessEqual && (f.arg(fact.0, 0) == id || f.arg(fact.0, 1) == id) { return true } }
+    false
+}
+
+/// A phi that gets a constant where a branch says that another of its values is that constant can get the value
+/// instead. The variable then has it already.
+priv fn reuse_known_values(mut f: gutted.ir.Function) {
+    for block in f.order() {
+        for phi in f.blocks[block.index].phis.clone() {
+            let args = f.args(phi).to_vec()
+            for at in 0..args.len() {
+                let .Some(number) = f.constant(args[at]) else { continue }
+                let from = f.blocks[block.index].before[at]
+                let above = if f.blocks[from.index].end is .Jump(_) && f.blocks[from.index].before.len() == 1 { f.blocks[from.index].before[0] } else { from }
+                let .Branch { condition, yes, no } = f.blocks[above.index].end else { continue }
+                if !(f.op(condition) is .Eq | .Ne) || f.constant(f.arg(condition, 1)) != .Some(number) { continue }
+                let holds = if f.op(condition) is .Eq { yes } else { no }
+                if yes == no || holds != (if above == from { block } else { from }) { continue }
+                let same = f.arg(condition, 0)
+                if f.width(same) == f.width(phi) && args.contains(same) { args[at] = same }
+            }
+            f.set_args(phi, args)
+        }
+    }
+}
+
+/// Asks `x / 10 != 0` instead of `x > 9` when the quotient is there anyway. A loop over digits then only needs
+/// the number that is left.
+priv fn ask_quotients(mut b: gutted.ir.Builder) {
+    let order = b.f.order()
+    let (_, is_live) = b.f.live_values(order)
+    for block in order {
+        let .Branch { condition, yes, no } = b.f.blocks[block.index].end else { continue }
+        if !(b.f.op(condition) is .Less) { continue }
+        let (left, right) = (b.f.arg(condition, 0), b.f.arg(condition, 1))
+        let is_below = b.f.constant(right).is_some()
+        let x = if is_below { left } else { right }
+        let number = if is_below { b.f.constant(right) ?? 0 } else { (b.f.constant(left) ?? continue).wrapping_add(1) }
+        for index in 0..is_live.len() {
+            let id = gutted.ir.ValueId { index: index.to_u32() }
+            if !is_live[index] || !(b.f.op(id) is .Div) || b.f.arg(id, 0) != x || b.f.constant(b.f.arg(id, 1)) != .Some(number) { continue }
+            let zero = b.constant(b.f.width(id), 0, gutted.ir.NOWHERE)
+            let check = b.make(if is_below { .Eq } else { .Ne }, 1, [id, zero], 0, b.f.values[condition.index].origin)
+            b.f.blocks[block.index].end = .Branch { condition: check, yes, no }
+            break
+        }
+    }
+}
