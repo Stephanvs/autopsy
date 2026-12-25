@@ -214,7 +214,114 @@ priv fn store_wide(from: Wide, mut file: Vec<u8>, at: u64, size: u32) {
 @derive(Copy, Eq)
 priv enum Verdict { Done, ZeroDivisor, Unsupported }
 
+/// Most numbers have up to 16 bytes, for which two halves are much quicker than a list of limbs.
 priv fn run_wide(mut u: WideUnit, mut file: Vec<u8>, step: Step) -> Verdict {
+    if step.a_size <= 16 && step.b_size <= 16 && step.out_size <= 16 {
+        if compute_exact(step.opcode, load_exact(file, step.a, step.a_size), load_exact(file, step.b, step.b_size), step) is .Some(result) {
+            store_exact(mut file, step.out, step.out_size, result)
+            return .Done
+        }
+    }
+    run_long(mut u, mut file, step)
+}
+
+priv fn load_exact(file: Vec<u8>, at: u32, size: u16) -> Exact {
+    if size == 0 { return NO_BITS }
+    if size <= 8 { return Exact { high: 0, low: load_number(file, at.to_u64(), size.to_u32()) } }
+    Exact { low: load_number(file, at.to_u64(), 8), high: load_number(file, at.to_u64() + 8, size.to_u32() - 8) }
+}
+
+priv fn store_exact(mut file: Vec<u8>, at: u32, size: u16, value: Exact) {
+    store_number(mut file, at.to_u64(), std.num.min(size.to_u32(), 8), value.low)
+    if size > 8 { store_number(mut file, at.to_u64() + 8, size.to_u32() - 8, value.high) }
+}
+
+/// `None` for a division that needs more than 64 bits or has no result, and for operations that `run_long` refuses.
+/// Bits above the size of the output can be set. The inputs have none above their sizes.
+priv fn compute_exact(opcode: gutted.pcode.Opcode, a: Exact, b: Exact, step: Step) -> Option<Exact> {
+    let size = step.a_size.to_u32()
+    let bits = 8 * size.to_u64()
+    let count = if b.high != 0 { bits } else { std.num.min(b.low, bits) }
+    .Some(match opcode {
+        .Copy | .Cast | .IntZeroExtend => a,
+        .IntSignExtend => extended(a, size),
+        .IntAdd | .PointerSub => exact_sum(a, b),
+        .IntSub => exact_difference(a, b),
+        .IntCarry if step.b_size <= step.a_size => truth(is_below(cut(exact_sum(a, b), size), a)),
+        .IntSignedCarry | .IntSignedBorrow => {
+            let is_sum = opcode is .IntSignedCarry
+            let after = is_below_zero(extended(if is_sum { exact_sum(a, b) } else { exact_difference(a, b) }, size))
+            let (before, second) = (is_below_zero(extended(a, size)), is_below_zero(extended(b, size)))
+            truth((before == second) == is_sum && after != before)
+        },
+        .IntNegate => exact_negative(a),
+        .IntNot => Exact { high: ~a.high, low: ~a.low },
+        .IntXor | .BoolXor => Exact { high: a.high ^ b.high, low: a.low ^ b.low },
+        .IntAnd | .BoolAnd => Exact { high: a.high & b.high, low: a.low & b.low },
+        .IntOr | .BoolOr => Exact { high: a.high | b.high, low: a.low | b.low },
+        .IntLeft => if count >= bits { NO_BITS } else { exact_left(a, count) },
+        .IntRight => if count >= bits { NO_BITS } else { shifted_down(a, count) },
+        .IntSignedRight => cut(exact_right(extended(a, size), std.num.min(count, 127)), size),
+        .IntMult => low_product(a, b),
+        .IntDiv | .IntRem | .IntSignedDiv | .IntSignedRem => return divide_exact(opcode, a, b, size),
+        .IntEqual => truth(a == b),
+        .IntNotEqual => truth(a != b),
+        .IntLess => truth(is_below(a, b)),
+        .IntLessEqual => truth(!is_below(b, a)),
+        .IntSignedLess => truth(exact_less_signed(extended(a, size), extended(b, size))),
+        .IntSignedLessEqual => truth(!exact_less_signed(extended(b, size), extended(a, size))),
+        .BoolNot => Exact { high: a.high, low: a.low ^ 1 },
+        .PopCount => Exact { high: 0, low: a.high.popcount() + a.low.popcount() },
+        .LeadingZeroCount => Exact { high: 0, low: (if a.high != 0 { a.high.leading_zeros() } else { 64 + a.low.leading_zeros() }) + bits - 128 },
+        .Piece => {
+            let above = exact_left(a, std.num.min(8 * step.b_size.to_u64(), 127))
+            if step.b_size == 16 { b } else { Exact { high: above.high | b.high, low: above.low | b.low } }
+        },
+        .SubPiece => if b.high != 0 || b.low >= size.to_u64() { NO_BITS } else { shifted_down(a, 8 * b.low) },
+        _ => return .None,
+    })
+}
+
+priv fn truth(holds: bool) -> Exact { Exact { high: 0, low: bit(holds) } }
+
+priv fn cut(a: Exact, size: u32) -> Exact { if size > 8 { Exact { high: a.high & ones(size - 8), low: a.low } } else { Exact { high: 0, low: a.low & ones(size) } } }
+
+priv fn extended(a: Exact, size: u32) -> Exact {
+    if size > 8 { return Exact { high: signed(a.high, size - 8).to_u64(), low: a.low } }
+    exact_of(a.low, size, .Signed)
+}
+
+/// Without a sign.
+priv fn is_below(a: Exact, b: Exact) -> bool { a.high < b.high || (a.high == b.high && a.low < b.low) }
+
+priv fn exact_less_signed(a: Exact, b: Exact) -> bool { if is_below_zero(a) != is_below_zero(b) { is_below_zero(a) } else { is_below(a, b) } }
+
+/// Fills with zeros. `count` is below 128.
+priv fn shifted_down(a: Exact, count: u64) -> Exact {
+    if count == 0 { return a }
+    if count >= 64 { return Exact { high: 0, low: a.high >> (count - 64) } }
+    Exact { high: a.high >> count, low: a.low >> count | a.high << (64 - count) }
+}
+
+@overflow(wrap)
+priv fn low_product(a: Exact, b: Exact) -> Exact {
+    Exact { high: a.low.mul_hi(b.low) + a.low * b.high + a.high * b.low, low: a.low * b.low }
+}
+
+priv fn divide_exact(opcode: gutted.pcode.Opcode, a: Exact, b: Exact, size: u32) -> Option<Exact> {
+    let is_signed = opcode is .IntSignedDiv | .IntSignedRem
+    let (x, y) = if is_signed { (extended(a, size), extended(b, size)) } else { (a, b) }
+    let is_minus = is_signed && is_below_zero(x)
+    let is_other_minus = is_signed && is_below_zero(y)
+    let dividend = if is_minus { exact_negative(x) } else { x }
+    let divisor = if is_other_minus { exact_negative(y) } else { y }
+    if dividend.high != 0 || divisor.high != 0 || divisor.low == 0 { return .None }
+    let is_quotient = opcode is .IntDiv | .IntSignedDiv
+    let result = Exact { high: 0, low: if is_quotient { dividend.low / divisor.low } else { dividend.low % divisor.low } }
+    .Some(if (if is_quotient { is_minus != is_other_minus } else { is_minus }) { cut(exact_negative(result), size) } else { result })
+}
+
+priv fn run_long(mut u: WideUnit, mut file: Vec<u8>, step: Step) -> Verdict {
     let size = step.a_size.to_u32()
     let other_size = step.b_size.to_u32()
     let out_size = step.out_size.to_u32()
@@ -259,8 +366,10 @@ priv fn run_wide(mut u: WideUnit, mut file: Vec<u8>, step: Step) -> Verdict {
             u.a.resize(widest)
             u.a.invert()
         },
-        .IntXor | .BoolXor => for at in 0..std.num.min(u.a.limbs.len(), u.b.limbs.len()) { u.a.limbs[at] = u.a.limbs[at] ^ u.b.limbs[at] },
-        .IntOr | .BoolOr => for at in 0..std.num.min(u.a.limbs.len(), u.b.limbs.len()) { u.a.limbs[at] = u.a.limbs[at] | u.b.limbs[at] },
+        .IntXor | .BoolXor | .IntOr | .BoolOr => {
+            u.a.resize(widest)
+            for at in 0..u.b.limbs.len() { u.a.limbs[at] = if step.opcode is .IntOr | .BoolOr { u.a.limbs[at] | u.b.limbs[at] } else { u.a.limbs[at] ^ u.b.limbs[at] } }
+        },
         .IntAnd | .BoolAnd => for at in 0..u.a.limbs.len() { u.a.limbs[at] = u.a.limbs[at] & if at < u.b.limbs.len() { u.b.limbs[at] } else { 0 } },
         .IntLeft => {
             let count = u.b.at_most(bits)
