@@ -1,0 +1,214 @@
+namespace gutted.debuginfo
+
+/// Where the description of the frame of a function is.
+@derive(Copy)
+priv struct FrameEntry { start: u64, at: u64, is_unwind: bool }
+
+/// What the first part of a frame description says for all functions that share it.
+priv struct FrameCommon { code_step: u64 = 1, address_size: u64 = 8, encoding: u8 = 0, has_data: bool = false, program: Vec<u8> = [] }
+
+/// Lists the functions that `.debug_frame` and `.eh_frame` describe, sorted by address.
+priv fn list_frames(sections: Sections, address_size: u64, mut work: Work) -> Vec<FrameEntry> {
+    let out: Vec<FrameEntry> = []
+    for is_unwind in [false, true] {
+        let c = sections.cursor(0, frame_part(is_unwind), 0)
+        while c.at < c.data.len() && work.spend(8) {
+            let at = c.at
+            let .Some((end, common_at)) = open_frame(mut c, is_unwind) else { break }
+            if common_at is .Some(common_at) {
+                if read_common(sections, is_unwind, common_at, address_size, mut work) is .Some(common) {
+                    let start = read_pointer(sections, mut c, is_unwind, common)
+                    if !c.broken { out.push(FrameEntry { start, at, is_unwind }) }
+                }
+            }
+            c.at = end
+            c.broken = false
+        }
+    }
+    out.sort_by { a, b => a.start.cmp(b.start) }
+    out
+}
+
+priv fn frame_part(is_unwind: bool) -> Part { if is_unwind { .UnwindFrames } else { .Frames } }
+
+/// Reads the start of a description: where it ends, and where the part is that it shares. That is
+/// `None` for the shared part itself.
+priv fn open_frame(mut c: Cursor, is_unwind: bool) -> Option<(u64, Option<u64>)> {
+    let size: u64 = 4
+    let length = c.u32().to_u64()
+    if length == 0xFFFF_FFFF {
+        size = 8
+        length = c.u64()
+    }
+    if c.broken || length == 0 && !is_unwind || length > c.data.len() - c.at { return .None }
+    let end = c.at + length
+    // An empty one ends the section, but linkers can join several sections.
+    if length == 0 { return .Some((end, .None)) }
+    let here = c.at
+    let id = c.number(if is_unwind { 4 } else { size })
+    if is_unwind { return .Some((end, if id == 0 || id > here { .None } else { .Some(here - id) })) }
+    let is_common = if size == 8 { id == std.u64.MAX } else { id == 0xFFFF_FFFF }
+    .Some((end, if is_common { .None } else { .Some(id) }))
+}
+
+priv fn read_common(sections: Sections, is_unwind: bool, at: u64, address_size: u64, mut work: Work) -> Option<FrameCommon> {
+    let c = sections.cursor(0, frame_part(is_unwind), at)
+    let (end, shared) = open_frame(mut c, is_unwind)?
+    if shared.is_some() { return .None }
+    let out = FrameCommon { address_size }
+    let version = c.u8()
+    let augmentation = c.text().to_vec()
+    if version >= 4 {
+        out.address_size = c.u8().to_u64()
+        c.skip(1)
+    }
+    out.code_step = c.leb()
+    let _ = c.signed_leb()
+    let _ = if version == 1 { c.u8().to_u64() } else { c.leb() }
+    if !augmentation.is_empty() && augmentation[0] == 'z' {
+        out.has_data = true
+        let data_end = c.leb().saturating_add(c.at)
+        for letter in augmentation[1..std.num.min(augmentation.len(), 8)] {
+            match letter {
+                'R' => out.encoding = c.u8(),
+                'L' => c.skip(1),
+                'P' => {
+                    let encoding = c.u8()
+                    c.skip(pointer_size(encoding, out.address_size))
+                }
+                _ => (),
+            }
+        }
+        c.at = data_end
+    }
+    if c.broken || c.at > end || !(out.address_size is 2 | 4 | 8) || !work.spend(8 + end - c.at) { return .None }
+    out.program = c.data[c.at..end].to_vec()
+    .Some(move out)
+}
+
+priv fn pointer_size(encoding: u8, address_size: u64) -> u64 { match encoding & 0x07 { 2 => 2, 3 => 4, 4 => 8, _ => address_size } }
+
+priv fn read_pointer(sections: Sections, mut c: Cursor, is_unwind: bool, common: FrameCommon) -> u64 {
+    let place = sections.address(0, frame_part(is_unwind)).wrapping_add(c.at)
+    let size = pointer_size(common.encoding, common.address_size)
+    let value = c.number(size)
+    if common.encoding & 0x08 != 0 { value = sign_extend(value, size).to_u64() }
+    if common.encoding & 0x70 == 0x10 { value = value.wrapping_add(place) }
+    if common.address_size == 4 { value &= 0xFFFF_FFFF }
+    value
+}
+
+/// Finds how far the register of the frame base is from the stack at the start of the function. The
+/// distance changes while the function saves registers, so the one that most of its code has counts.
+pub fn Dwarf.stack_rule(d: Dwarf, start: u64, end: u64, base: FrameBase) -> Option<StackRule> {
+    if base.lives.len() != 1 { return .None }
+    let wanted = match base.lives[0].location { .Register(name) => name.clone(), .Near { register, .. } | .Sum { register, .. } => register.clone(), _ => return .None }
+    let index = std.slice.partition_point(d.frames) { entry => entry.start <= start }
+    if index == 0 || d.frames[index - 1].start != start { return .None }
+    let found = d.frames[index - 1]
+    let c = d.sections.cursor(0, frame_part(found.is_unwind), found.at)
+    let machine = d.sections.files[0].machine
+    let (stop, common_at) = open_frame(mut c, found.is_unwind)?
+    let work = Work.new(4096)
+    let common = read_common(d.sections, found.is_unwind, common_at?, if d.is_wide { 8 } else { 4 }, mut work)?
+    let _ = read_pointer(d.sections, mut c, found.is_unwind, common)
+    c.skip(pointer_size(common.encoding, common.address_size))
+    if common.has_data {
+        let length = c.leb()
+        c.skip(length)
+    }
+    if c.broken || c.at > stop { return .None }
+    let run = FrameRun { machine, wanted: move wanted, at: start }
+    run.follow(Cursor { data: common.program, at: 0, big: c.big }, common, mut work)
+    run.follow(Cursor { data: c.data[..stop], at: c.at, big: c.big }, common, mut work)
+    run.move_to(std.num.max(end, run.at))
+    let best: u64 = 0
+    let distance: i64 = 0
+    for (offset, bytes) in run.seen {
+        if bytes > best {
+            best = bytes
+            distance = offset
+        }
+    }
+    if best == 0 { .None } else { .Some(StackRule { register: run.wanted, distance: distance.wrapping_sub(machine.frame_above_stack()) }) }
+}
+
+/// Follows the rule for the canonical frame address through a function.
+pub struct FrameRun {
+    machine: Machine
+    wanted: str
+    at: u64
+    register: u64 = std.u64.MAX
+    offset: i64 = 0
+    saved: Vec<(u64, i64)> = []
+    /// How many bytes of code have each distance.
+    seen: Vec<(i64, u64)> = []
+}
+
+priv const MOST_DISTANCES: u64 = 64
+
+pub fn FrameRun.move_to(mut run: FrameRun, at: u64) {
+    let bytes = at.saturating_sub(run.at)
+    run.at = at
+    if bytes == 0 || run.register == std.u64.MAX || dwarf_register(run.machine, run.register) != run.wanted { return }
+    for pair in mut run.seen {
+        if pair.0 == run.offset {
+            pair.1 = pair.1.saturating_add(bytes)
+            return
+        }
+    }
+    if run.seen.len() < MOST_DISTANCES { run.seen.push((run.offset, bytes)) }
+}
+
+pub fn FrameRun.follow(mut run: FrameRun, code: Cursor, common: FrameCommon, mut work: Work) {
+    let c = code
+    while c.at < c.data.len() && !c.broken && work.spend(4) {
+        let op = c.u8()
+        let step = common.code_step
+        match op {
+            _ if op >= 0x40 && op <= 0x7f => run.move_to(run.at.wrapping_add((op & 0x3f).to_u64().wrapping_mul(step))),
+            _ if op >= 0x80 && op <= 0xbf => { let _ = c.leb() }
+            0x01 => run.move_to(c.number(common.address_size)),
+            0x02 => run.move_to(run.at.wrapping_add(c.u8().to_u64().wrapping_mul(step))),
+            0x03 => run.move_to(run.at.wrapping_add(c.u16().to_u64().wrapping_mul(step))),
+            0x04 => run.move_to(run.at.wrapping_add(c.u32().to_u64().wrapping_mul(step))),
+            0x06 | 0x07 | 0x08 | 0x2e => { let _ = c.leb() }
+            0x05 | 0x09 | 0x14 | 0x15 | 0x11 | 0x2f => {
+                let _ = c.leb()
+                let _ = c.leb()
+            }
+            0x0a => if run.saved.len() < MOST_DISTANCES { run.saved.push((run.register, run.offset)) },
+            0x0b => if (try run.saved.pop()).ok() is .Some(state) {
+                run.register = state.0
+                run.offset = state.1
+            },
+            0x0c => {
+                run.register = c.leb()
+                run.offset = c.leb().to_i64()
+            }
+            0x0d => run.register = c.leb(),
+            0x0e => run.offset = c.leb().to_i64(),
+            // These two need the factor for data, and only processors that no compiler here uses have them.
+            0x12 => {
+                let _ = c.leb()
+                let _ = c.signed_leb()
+                run.register = std.u64.MAX
+            }
+            0x13 => {
+                let _ = c.signed_leb()
+                run.register = std.u64.MAX
+            }
+            0x0f => {
+                let length = c.leb()
+                c.skip(length)
+                run.register = std.u64.MAX
+            }
+            0x10 | 0x16 => {
+                let _ = c.leb()
+                let length = c.leb()
+                c.skip(length)
+            }
+            _ => (),
+        }
+    }
+}

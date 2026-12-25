@@ -1,0 +1,735 @@
+/// Works out what a program says from the tree that `readelf -W --debug-dump=info,decodedline,Ranges,loc`
+/// prints, without a look at the bytes.
+namespace gutted.tools.debuginfo
+
+/// A piece of the printed text.
+@derive(Copy)
+priv struct Words { from: u64, to: u64 }
+
+@derive(Copy)
+priv struct Node { at: u64, depth: u32, parent: u32, unit: u32, tag: Words, first: u32, count: u32 }
+
+@derive(Copy)
+priv struct Property { name: Words, value: Words }
+
+@derive(Copy)
+priv struct ListRow { list: u64, start: u64, end: u64, words: Words }
+
+priv struct Tree {
+    text: [u8]
+    /// In the order of their offsets. The upper half of an offset counts the sections of the dump.
+    nodes: Vec<Node>
+    properties: Vec<Property>
+    ranges: Vec<ListRow>
+    locations: Vec<ListRow>
+    /// The types that type units describe, by their signature.
+    signatures: Map<u64, u64>
+    /// The versions of the units, by the offset of their first entry.
+    versions: Map<u64, u64>
+    /// Where the entries of the file that `dwz` made start.
+    shared_from: u64 = 0
+    /// The strings of that file, by their offset.
+    shared_strings: Vec<(u64, Words)>
+    /// The addresses of a unit, by the unit and the index.
+    addresses: Map<(u64, u64), u64>
+    /// Whether address 0 is an address like any other.
+    target: Target
+}
+
+/// What the text does not say about the program.
+@derive(Copy)
+pub struct Target {
+    pub machine: gutted.debuginfo.Machine
+    pub is_big_endian: bool
+    pub has_code_at_zero: bool
+}
+
+/// How far the frame address of DWARF lies above the stack pointer at a call.
+priv fn above_stack(target: Target) -> i64 { match target.machine { .X86 => 4, .X86_64 => 8, .S390x => 160, _ => 0 } }
+
+priv const NO_NODE: u32 = 0xFFFF_FFFF
+/// Entries of the file that `dwz` made. Its dump follows behind a line `=== supplement`, its strings
+/// behind `=== strings`, and the table of addresses behind `=== addresses`.
+priv const SHARED_BASE: u64 = 1 << 41
+
+/// Which table of the text the lines belong to.
+@derive(Copy, Eq)
+priv enum Table { Other, Entries, Types, Lines, Ranges, Locations, Strings, Addresses }
+
+pub fn tell_readelf(text: [u8], target: Target) -> Said {
+    let tree = Tree { text, nodes: [], properties: [], ranges: [], locations: [], signatures: Map.new(), versions: Map.new(), shared_strings: [], addresses: Map.new(), target }
+    let lines: Vec<str> = []
+    let run: Vec<str> = []
+    let first_of_run: u64 = 0
+    // Runs that start before all code belong to functions that the linker threw away.
+    let runs: Vec<(u64, Vec<str>)> = []
+    let table: Table = .Other
+    let open: Vec<u32> = []
+    let list = Option<u64>.None
+    let base: u64 = 0
+    let unit: u64 = 0
+    let version: u64 = 0
+    let occurrence: u64 = 0
+    let signature = Option<u64>.None
+    let at: u64 = 0
+    while at < text.len() {
+        let from = at
+        let to = std.bytes.next_line(text, mut at)
+        let line = text[from..to]
+        if line.starts_with(b"=== ") {
+            table = if line.eq(b"=== strings") { .Strings } else if line.eq(b"=== addresses") { .Addresses } else { .Other }
+            if line.eq(b"=== supplement") {
+                base = SHARED_BASE
+                tree.shared_from = base + (occurrence + 1 << 32)
+            }
+            continue
+        }
+        if line.starts_with(b"Contents of the .debug_addr") { continue }
+        if line.starts_with(b"Contents of the ") {
+            table = if contains(line, b"debug_info") { .Entries } else if contains(line, b"debug_types") { .Types } else if contains(line, b"debug_line") { .Lines } else if contains(line, b"debug_ranges") || contains(line, b"debug_rnglists") { .Ranges } else if contains(line, b"debug_loc") { .Locations } else { .Other }
+            list = .None
+            // An object file can have the same section many times.
+            if table is .Entries | .Types { occurrence += 1 }
+            continue
+        }
+        match table {
+            .Entries | .Types => {
+                let start = base + (occurrence << 32)
+                if line.starts_with(b"  Compilation Unit @ offset ") { unit = start + number_in(line[28..]) }
+                if line.starts_with(b"   Version: ") { version = number_in(line[words_of(line)[1].from..]) }
+                if line.starts_with(b"   Signature: ") { signature = .Some(number_in(line[words_of(line)[1].from..])) }
+                if line.starts_with(b"   Type Offset: ") { if signature is .Some(key) { tree.signatures.insert(key, unit + number_in(line[words_of(line)[2].from..])) } }
+                if line.starts_with(b" <0><") { tree.versions.insert(start + hex_in(line[5..]), version) }
+                tree.add_entry(from, to, start, mut open)
+            }
+            .Strings => if line.starts_with(b"  [") {
+                let end = std.bytes.find_byte(line, 0, line.len(), ']')
+                let number = words_of(line[3..end])
+                if !number.is_empty() { tree.shared_strings.push((hex_in(line[3 + number[0].from..end]), Words { from: from + std.num.min(end + 3, line.len()), to })) }
+            },
+            .Addresses => {
+                let words = words_of(line)
+                if line.starts_with(b"  For compilation unit at offset ") { unit = number_in(line[33..]) }
+                if words.len() == 2 && line[words[0].to - 1] == ':' { tree.addresses.insert((unit, number_in(line[words[0].from..])), hex_in(line[words[1].from..])) }
+            }
+            .Lines => {
+                let words = words_of(line)
+                let n = words.len()
+                // The columns are file, line, address, sometimes a view, and a mark for statements.
+                let address_at = n
+                for i in 2..n { if line[words[i].from..].starts_with(b"0x") { address_at = i } }
+                // Address 0 has no prefix. Then the line number is in front of it.
+                if address_at == n { for i in 2..n { if address_at == n && line[words[i].from..words[i].to].eq(b"0") && line[words[i - 1].from] <= '9' { address_at = i } } }
+                if address_at == n { continue }
+                let start = number_in(line[words[address_at].from..words[address_at].to])
+                if run.is_empty() { first_of_run = start }
+                let number = line[words[address_at - 1].from..words[address_at - 1].to]
+                let file = std.text.from_utf8_lossy(line[words[0].from..words[address_at - 2].to])
+                if number.eq(b"-") || contains(line, b"END") {
+                    runs.push((first_of_run, std.mem.take(mut run)))
+                } else { run.push("${hex(start)} ${base_name(file)}:${number_in(number)}") }
+            }
+            .Ranges | .Locations => {
+                let words = words_of(line)
+                if words.len() < 3 || !is_hex(line[words[0].from..words[0].to]) { continue }
+                if contains(line, b" views at ") {
+                    list = .Some(list ?? hex_in(line[words[0].from..words[0].to]))
+                    continue
+                }
+                // The addresses follow on a line of their own.
+                if line.starts_with(b"             ") {
+                    if list is .Some(first) {
+                        tree.locations.push(ListRow {
+                            list: first, start: hex_in(line[words[0].from..words[0].to]), end: hex_in(line[words[1].from..words[1].to]), words: Words { from: from + words[1].to, to }
+                        })
+                    }
+                    continue
+                }
+                let offset = hex_in(line[words[0].from..words[0].to])
+                if contains(line, b"<End of list>") {
+                    list = .None
+                    continue
+                }
+                if contains(line, b"location view pair") { continue }
+                let first = list ?? offset
+                list = .Some(first)
+                if contains(line, b"base address") { continue }
+                if !is_hex(line[words[1].from..words[1].to]) || !is_hex(line[words[2].from..words[2].to]) { continue }
+                let row = ListRow {
+                    list: first, start: hex_in(line[words[1].from..words[1].to]), end: hex_in(line[words[2].from..words[2].to]), words: Words { from: from + words[2].to, to }
+                }
+                if table == .Ranges { tree.ranges.push(row) } else { tree.locations.push(row) }
+            }
+            .Other => (),
+        }
+    }
+    let lowest = tree.lowest_code()
+    for (start, rows) in move runs { if start >= lowest { lines.append_move(move rows) } }
+    let said = tree.tell()
+    said.topics.push(Topic { name: "line", lines: move lines })
+    said
+}
+
+priv fn contains(line: [u8], part: [u8]) -> bool { std.bytes.find(line, 0, line.len(), part) < line.len() }
+
+priv fn words_of(line: [u8]) -> Vec<Words> {
+    let out: Vec<Words> = []
+    let i: u64 = 0
+    while i < line.len() {
+        while i < line.len() && (line[i] == ' ' || line[i] == '\t') { i += 1 }
+        let from = i
+        while i < line.len() && line[i] != ' ' && line[i] != '\t' { i += 1 }
+        if i > from { out.push(Words { from, to: i }) }
+    }
+    out
+}
+
+priv fn digit_of(c: u8) -> u64 {
+    if c >= '0' && c <= '9' { (c - '0').to_u64() } else if c >= 'a' && c <= 'f' { (c - 'a').to_u64() + 10 } else { 16 }
+}
+
+priv fn is_hex(word: [u8]) -> bool {
+    for c in word { if digit_of(c) == 16 { return false } }
+    !word.is_empty()
+}
+
+priv fn hex_in(word: [u8]) -> u64 {
+    let value: u64 = 0
+    for c in word {
+        if digit_of(c) == 16 { break }
+        value = value << 4 | digit_of(c)
+    }
+    value
+}
+
+/// A decimal or hexadecimal number, with a sign.
+priv fn number_in(word: [u8]) -> u64 {
+    if word.starts_with(b"-") { return 0u64.wrapping_sub(number_in(word[1..])) }
+    if word.starts_with(b"0x") { return hex_in(word[2..]) }
+    let value: u64 = 0
+    for c in word {
+        if c < '0' || c > '9' { break }
+        value = value.wrapping_mul(10).wrapping_add((c - '0').to_u64())
+    }
+    value
+}
+
+/// Reads ` <1><2d>: Abbrev Number: 2 (DW_TAG_base_type)` or `    <2e>   DW_AT_name : (string) int`.
+pub fn Tree.add_entry(mut tree: Tree, from: u64, to: u64, base: u64, mut open: Vec<u32>) {
+    let line = tree.text[from..to]
+    if line.starts_with(b" <") {
+        let depth_end = std.bytes.find_byte(line, 0, line.len(), '>')
+        if depth_end + 2 >= line.len() { return }
+        let depth = number_in(line[2..depth_end]).to_u32()
+        let at = base + hex_in(line[depth_end + 2..])
+        let tag_at = std.bytes.find(line, 0, line.len(), b"(DW_TAG_")
+        if depth == 0 { open.clear() }
+        open.truncate(depth.to_u64())
+        if tag_at == line.len() { return }
+        let index = tree.nodes.len().to_u32()
+        let parent = if open.is_empty() { NO_NODE } else { open[open.len() - 1] }
+        open.push(index)
+        tree.nodes.push(Node {
+            at, depth, parent, unit: open[0], tag: Words { from: from + tag_at + 8, to: to - 1 }, first: tree.properties.len().to_u32(), count: 0
+        })
+        return
+    }
+    if !line.starts_with(b"    <") || tree.nodes.is_empty() { return }
+    let name = std.bytes.find(line, 0, line.len(), b"DW_AT_")
+    let colon = std.bytes.find(line, name, line.len(), b":")
+    if colon == line.len() { return }
+    let name_end = name
+    while line[name_end] != ' ' && line[name_end] != ':' { name_end += 1 }
+    let start = std.num.min(colon + 2, line.len())
+    // Skip the form in front of the value.
+    if line[start..].starts_with(b"(") { start = std.num.min(std.bytes.find_byte(line, start, line.len(), ')') + 2, line.len()) }
+    tree.properties.push(Property { name: Words { from: from + name + 6, to: from + name_end }, value: Words { from: from + start, to } })
+    tree.nodes[tree.nodes.len() - 1].count += 1
+}
+
+/// The first address that belongs to a unit.
+pub fn Tree.lowest_code(tree: Tree) -> u64 {
+    let lowest = std.u64.MAX
+    for i in 0..tree.nodes.len().to_u32() { if tree.nodes[i].depth == 0 { for (start, _) in tree.code_of(i) { lowest = std.num.min(lowest, start) } } }
+    lowest
+}
+
+pub fn Tree.tag(tree: Tree, node: u32) -> [u8] { tree.text[tree.nodes[node].tag.from..tree.nodes[node].tag.to] }
+
+pub fn Tree.value(tree: Tree, node: u32, name: [u8]) -> Option<Words> {
+    let n = tree.nodes[node]
+    for i in n.first..n.first + n.count {
+        let property = tree.properties[i]
+        if tree.text[property.name.from..property.name.to].eq(name) { return .Some(property.value) }
+    }
+    .None
+}
+
+pub fn Tree.number(tree: Tree, node: u32, name: [u8]) -> Option<u64> {
+    let value = tree.value(node, name)?
+    .Some(number_in(tree.text[value.from..value.to]))
+}
+
+/// The text behind `(offset: 0x387): ` or `(indexed string: 0x5): `.
+pub fn Tree.string(tree: Tree, node: u32, name: [u8]) -> str {
+    let .Some(value) = tree.value(node, name) else { return "" }
+    let words = tree.text[value.from..value.to]
+    // The other file has the text of this form.
+    if tree.text[std.num.max(value.from, 15) - 15..value.from].ends_with(b"(GNU_strp_alt) ") {
+        // A string can be the end of a longer one.
+        let wanted = number_in(words[9..])
+        let index = std.slice.partition_point(tree.shared_strings) { string => string.0 <= wanted }
+        if index == 0 { return "?" }
+        let (start, shared) = tree.shared_strings[index - 1]
+        return std.text.from_utf8_lossy(tree.text[std.num.min(shared.from + (wanted - start), shared.to)..shared.to])
+    }
+    if words.starts_with(b"(offset: ") || words.starts_with(b"(indexed string: ") || words.starts_with(b"(alt indirect") {
+        return std.text.from_utf8_lossy(words[std.num.min(std.bytes.find(words, 0, words.len(), b"): ") + 3, words.len())..])
+    }
+    std.text.from_utf8_lossy(words)
+}
+
+pub fn Tree.follow(tree: Tree, node: u32, name: [u8]) -> Option<u32> {
+    let value = tree.value(node, name)?
+    let words = tree.text[value.from..value.to]
+    let form = tree.text[std.num.max(value.from, 14) - 14..value.from]
+    let at: u64 = if form.ends_with(b"(ref_sig8) ") { tree.signatures.get_cloned(number_in(words[words_of(words)[1].from..]))? } else {
+        if !words.starts_with(b"<0x") { return .None }
+        let own = tree.nodes[node].at
+        if form.ends_with(b"(GNU_ref_alt) ") { tree.shared_from + hex_in(words[3..]) } else { (own >> 32 << 32) + hex_in(words[3..]) }
+    }
+    let index = std.slice.partition_point(tree.nodes) { n => n.at < at }
+    if index < tree.nodes.len() && tree.nodes[index].at == at { .Some(index.to_u32()) } else { .None }
+}
+
+/// The entry itself, and what it completes.
+pub fn Tree.chain(tree: Tree, node: u32) -> Vec<u32> {
+    let out: Vec<u32> = [node]
+    let at = node
+    for _ in 0..8u64 {
+        let next = tree.follow(at, b"abstract_origin")
+        if next.is_none() { next = tree.follow(at, b"specification") }
+        at = next ?? break
+        out.push(at)
+    }
+    out
+}
+
+pub fn Tree.name_of(tree: Tree, node: u32) -> str { tree.string_of(node, b"name") }
+
+pub fn Tree.string_of(tree: Tree, node: u32, name: [u8]) -> str {
+    for n in tree.chain(node) {
+        let own = tree.string(n, name)
+        if !own.is_empty() { return own }
+    }
+    ""
+}
+
+pub fn Tree.type_of(tree: Tree, node: u32) -> Option<u32> {
+    for n in tree.chain(node) { if tree.value(n, b"type").is_some() { return .Some(tree.described(tree.follow(n, b"type")?)) } }
+    .None
+}
+
+/// The entry in the type unit when this one only names its signature.
+pub fn Tree.described(tree: Tree, node: u32) -> u32 { if tree.value(node, b"signature").is_some() { tree.follow(node, b"signature") ?? node } else { node } }
+
+pub fn Tree.has_flag(tree: Tree, node: u32, name: [u8]) -> bool {
+    for n in tree.chain(node) { if (tree.number(n, name) ?? 0) != 0 { return true } }
+    false
+}
+
+pub fn Tree.scope(tree: Tree, node: u32, depth: u32) -> str {
+    let chain = tree.chain(node)
+    let at = tree.nodes[chain[chain.len() - 1]].parent
+    while at != NO_NODE && depth < 40 {
+        let tag = tree.tag(at)
+        for own in SCOPES {
+            if !tag.eq(own) { continue }
+            let name = tree.name_of(tree.described(at))
+            if name.is_empty() { name = if tag.eq(b"namespace") { "(anonymous namespace)" } else if tag.eq(b"union_type") { "(anonymous union)" } else if tag.eq(b"enumeration_type") { "(anonymous enum)" } else { "(anonymous struct)" } }
+            return gutted.debuginfo.qualified(tree.scope(at, depth + 1), name)
+        }
+        at = tree.nodes[at].parent
+    }
+    ""
+}
+
+priv const SCOPES: [str; 8] = ["namespace", "class_type", "structure_type", "union_type", "interface_type", "module", "subprogram", "enumeration_type"]
+
+pub fn Tree.full_name(tree: Tree, node: u32) -> str { gutted.debuginfo.qualified(tree.scope(node, 0), tree.name_of(node)) }
+
+pub fn Tree.code_of(tree: Tree, node: u32) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    if tree.value(node, b"ranges") is .Some(value) {
+        let words = tree.text[value.from..value.to]
+        for row in rows_of(tree.ranges, behind_index(words)) { if row.start < row.end && !(row.start == 0 && !tree.target.has_code_at_zero) { out.push((row.start, row.end)) } }
+        return out
+    }
+    let start = tree.address(node, b"low_pc") ?? return out
+    let end = tree.address(node, b"high_pc") ?? return out
+    if end < start || tree.is_length(node) { end = start + end }
+    if start < end && !(start == 0 && !tree.target.has_code_at_zero) { out.push((start, end)) }
+    out
+}
+
+/// Whether `DW_AT_high_pc` counts from `DW_AT_low_pc`. The form in front of the value says so.
+pub fn Tree.is_length(tree: Tree, node: u32) -> bool {
+    let .Some(value) = tree.value(node, b"high_pc") else { return false }
+    !tree.text[std.num.max(value.from, 8) - 8..value.from].ends_with(b"(addr) ")
+}
+
+pub fn Tree.address(tree: Tree, node: u32, name: [u8]) -> Option<u64> {
+    let value = tree.value(node, name)?
+    .Some(behind_index(tree.text[value.from..value.to]))
+}
+
+/// The number in `0x401000` or `(index: 0x3): 0x401000`.
+priv fn behind_index(words: [u8]) -> u64 {
+    let mark = std.bytes.find(words, 0, words.len(), b"): ")
+    number_in(if mark < words.len() { words[mark + 3..] } else { words })
+}
+
+/// The rows of a list. All lists are sorted by offset.
+priv fn rows_of(rows: [ListRow], list: u64) -> [ListRow] {
+    let from = std.slice.partition_point(rows) { row => row.list < list }
+    let to = std.slice.partition_point(rows) { row => row.list <= list }
+    rows[from..std.num.max(from, to)]
+}
+
+pub fn Tree.spell(tree: Tree, of: Option<u32>, depth: u32) -> str {
+    if depth > 8 { return "..." }
+    let .Some(node) = of else { return "void" }
+    let inner = depth + 1
+    match std.text.from_utf8_lossy(tree.tag(node)) {
+        "pointer_type" => "${tree.spell(tree.type_of(node), inner)}*",
+        "reference_type" => "${tree.spell(tree.type_of(node), inner)}&",
+        "rvalue_reference_type" => "${tree.spell(tree.type_of(node), inner)}&&",
+        "ptr_to_member_type" => "${tree.spell(tree.type_of(node), inner)} ${tree.spell(tree.follow(node, b"containing_type"), inner)}::*",
+        "const_type" => "${tree.spell(tree.type_of(node), inner)} const",
+        "volatile_type" => "${tree.spell(tree.type_of(node), inner)} volatile",
+        "restrict_type" => "${tree.spell(tree.type_of(node), inner)} restrict",
+        "atomic_type" => "${tree.spell(tree.type_of(node), inner)} atomic",
+        "array_type" => {
+            let out = tree.spell(tree.type_of(node), inner)
+            let count: u64 = 0
+            for child in tree.children(node) {
+                if !tree.tag(child).eq(b"subrange_type") { continue }
+                count += 1
+                out.push("[${tree.count_of(child)}]")
+            }
+            if count == 0 { out.push("[0]") }
+            out
+        }
+        "subroutine_type" | "subprogram" => {
+            let list: Vec<str> = []
+            for child in tree.children(node) {
+                if tree.tag(child).eq(b"formal_parameter") { list.push(tree.spell(tree.type_of(child), inner)) }
+                if tree.tag(child).eq(b"unspecified_parameters") { list.push("...") }
+            }
+            "${tree.spell(tree.type_of(node), inner)}(${std.text.join(list, ", ")})"
+        }
+        "structure_type" | "class_type" | "union_type" => {
+            let name = tree.name_of(node)
+            if name.is_empty() { "{${tree.number(node, b"byte_size") ?? 0}}" } else { name }
+        }
+        "enumeration_type" => {
+            let name = tree.name_of(node)
+            if name.is_empty() { "{enum}" } else { name }
+        }
+        "unspecified_type" => if tree.name_of(node).contains("nullptr") { "void*" } else { "void" },
+        "subrange_type" | "packed_type" | "immutable_type" | "shared_type" => tree.spell(tree.type_of(node), inner),
+        _ => tree.name_of(node),
+    }
+}
+
+pub fn Tree.count_of(tree: Tree, node: u32) -> u64 {
+    if tree.number(node, b"count") is .Some(count) { return count }
+    let .Some(highest) = tree.value(node, b"upper_bound") else { return 0 }
+    let words = tree.text[highest.from..highest.to]
+    // The bound of an array whose size only the running program knows is an expression or an entry.
+    if words.starts_with(b"<") || contains(words, b"DW_OP") || contains(words, b"location list") { return 0 }
+    let number = number_in(words)
+    if number == std.u64.MAX || number == 0xFFFF_FFFF { 0 } else { number + 1 }
+}
+
+pub fn Tree.children(tree: Tree, node: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let depth = tree.nodes[node].depth
+    let i = node + 1
+    while i < tree.nodes.len() && tree.nodes[i].depth > depth {
+        if tree.nodes[i].depth == depth + 1 { out.push(i) }
+        i += 1
+    }
+    out
+}
+
+pub fn Tree.tell(tree: Tree) -> Said {
+    let functions: Vec<str> = []
+    let variables: Vec<str> = []
+    let types: Vec<str> = []
+    // The function around each open level.
+    let inside: Vec<Option<u32>> = []
+    for i in 0..tree.nodes.len().to_u32() {
+        let node = tree.nodes[i]
+        inside.truncate(node.depth.to_u64())
+        let around: Option<u32> = if inside.is_empty() { .None } else { inside[inside.len() - 1] }
+        let here: Option<u32> = .None
+        match std.text.from_utf8_lossy(tree.tag(i)) {
+            "subprogram" => {
+                let code = tree.code_of(i)
+                if !code.is_empty() {
+                    here = .Some(i)
+                    let entry = tree.address(i, b"low_pc") ?? code[0].0
+                    let line = hex(entry)
+                    for (start, end) in code { line.push(" ${hex(start)}-${hex(end)}") }
+                    line.push(" ${tree.full_name(i)} ${tree.linkage_name(i)}")
+                    if tree.has_flag(i, b"noreturn") { line.push(" noreturn") }
+                    for child in tree.children(i) { if tree.tag(child).eq(b"unspecified_parameters") { line.push(" variadic") } }
+                    functions.push(move line)
+                }
+            }
+            "inlined_subroutine" | "lexical_block" | "try_block" | "catch_block" => here = around,
+            "formal_parameter" | "variable" => if around is .Some(function) && !(tree.has_flag(i, b"declaration") && tree.value(i, b"location").is_none()) {
+                if tree.variable_line(i, function) is .Some(line) { variables.push(line) }
+            },
+            "structure_type" | "class_type" | "union_type" | "enumeration_type" | "typedef" => types.push(tree.type_line(tree.described(i))),
+            _ => (),
+        }
+        inside.push(here)
+    }
+    Said { topics: [Topic { name: "function", lines: move functions }, Topic { name: "variable", lines: move variables }, Topic { name: "type", lines: move types }] }
+}
+
+pub fn Tree.linkage_name(tree: Tree, node: u32) -> str {
+    let name = tree.string_of(node, b"linkage_name")
+    if name.is_empty() { tree.string_of(node, b"MIPS_linkage_name") } else { name }
+}
+
+pub fn Tree.type_line(tree: Tree, node: u32) -> str {
+    let tag = std.text.from_utf8_lossy(tree.tag(node))
+    if tag == "typedef" { return "alias ${tree.string(node, b"name")} = ${tree.spell(tree.type_of(node), 0)}" }
+    let is_declaration = (tree.number(node, b"declaration") ?? 0) != 0
+    if tag == "enumeration_type" {
+        let size = tree.number(node, b"byte_size") ?? 0
+        let members: Vec<(str, u64)> = []
+        let is_signed = false
+        for child in tree.children(node) {
+            if !tree.tag(child).eq(b"enumerator") { continue }
+            let value = tree.number(child, b"const_value") ?? 0
+            if value > 1 << 63 { is_signed = true }
+            if size < 8 && size > 0 { value &= (1u64 << size * 8) - 1 }
+            members.push((tree.string(child, b"name"), value))
+        }
+        if tree.type_of(node) is .Some(number) { is_signed = tree.is_signed(number) }
+        let out = "enum ${tree.full_name(node)} $size${if is_signed { " signed" } else { "" }}"
+        for (name, value) in members { out.push(" $name=$value") }
+        return out
+    }
+    let word = match tag { "union_type" => "union", "class_type" => "class", _ => "struct" }
+    let out = "$word ${tree.full_name(node)} ${if is_declaration { "declared" } else { "${tree.number(node, b"byte_size") ?? 0}" }}"
+    tree.add_members(node, "", mut out)
+    out
+}
+
+pub fn Tree.is_signed(tree: Tree, node: u32) -> bool {
+    let at = node
+    for _ in 0..16u64 {
+        if tree.number(at, b"encoding") is .Some(encoding) { return encoding == 5 || encoding == 6 }
+        at = tree.type_of(at) ?? return false
+    }
+    false
+}
+
+pub fn Tree.add_members(tree: Tree, node: u32, role: str, mut out: str) {
+    for child in tree.children(node) {
+        let tag = std.text.from_utf8_lossy(tree.tag(child))
+        let own = role.clone()
+        match tag {
+            "member" => if tree.has_flag(child, b"external") && tree.has_flag(child, b"declaration") { own = "(static)" },
+            "variable" => own = "(static)",
+            "inheritance" => own = if tree.has_flag(child, b"virtuality") { "(virtual base)" } else { "(base)" },
+            "variant_part" => {
+                tree.add_members(child, "(discriminant)", mut out)
+                continue
+            }
+            "variant" => {
+                tree.add_members(child, if tree.value(child, b"discr_value") is .Some(_) { "(when ${tree.number(child, b"discr_value") ?? 0})" } else { "(otherwise)" }, mut out)
+                continue
+            }
+            _ => continue,
+        }
+        let name = if tag == "inheritance" { tree.name_of(tree.type_of(child) ?? child) } else { tree.string(child, b"name") }
+        let (offset, bits) = tree.place_of_member(child)
+        out.push(" $offset$bits$own $name:${tree.spell(tree.type_of(child), 0)};")
+    }
+}
+
+pub fn Tree.place_of_member(tree: Tree, node: u32) -> (u64, str) {
+    let offset: u64 = 0
+    if tree.value(node, b"data_member_location") is .Some(value) {
+        let words = tree.text[value.from..value.to]
+        let plus = std.bytes.find(words, 0, words.len(), b"plus_uconst: ")
+        if plus < words.len() { offset = number_in(words[plus + 13..]) } else if !contains(words, b"DW_OP") { offset = number_in(words) }
+    }
+    let count = tree.number(node, b"bit_size") ?? return (offset, "")
+    let size = tree.number(node, b"byte_size") ?? tree.size_of(tree.type_of(node))
+    let from = if tree.number(node, b"data_bit_offset") is .Some(bit) { offset * 8 + bit } else {
+        // Counted from the highest bit, which is the last one of a little-endian number.
+        let from_top = tree.number(node, b"bit_offset") ?? 0
+        if tree.target.is_big_endian { offset * 8 + from_top } else { offset * 8 + size * 8 - from_top - count }
+    }
+    let unit = size * 8
+    let start = from / unit * unit
+    if from - start + count > unit {
+        start = from / 8 * 8
+        unit = (from - start + count + 7) / 8 * 8
+    }
+    (start / 8, ".${if tree.target.is_big_endian { unit - (from - start) - count } else { from - start }}+$count")
+}
+
+pub fn Tree.size_of(tree: Tree, node: Option<u32>) -> u64 {
+    let at = node ?? return 1
+    for _ in 0..16u64 {
+        if tree.number(at, b"byte_size") is .Some(size) { return size }
+        at = tree.type_of(at) ?? return 1
+    }
+    1
+}
+
+pub fn Tree.variable_line(tree: Tree, node: u32, function: u32) -> Option<str> {
+    let code = tree.code_of(function)
+    let entry = tree.address(function, b"low_pc") ?? code[0].0
+    let word = if tree.tag(node).eq(b"formal_parameter") { "parameter" } else { "local" }
+    let out = "${hex(entry)} $word ${tree.name_of(node)}: ${tree.spell(tree.type_of(node), 0)} @"
+    let base = if tree.value(function, b"frame_base") is .Some(value) { tree.text[value.from..value.to] } else { tree.text[0..0] }
+    if tree.value(node, b"location") is .Some(value) {
+        let words = tree.text[value.from..value.to]
+        if contains(words, b"DW_OP") {
+            let place = place_in(words, base, tree.target, tree.versions.get_cloned(tree.nodes[tree.nodes[node].unit].at) ?? 5)
+            // The table of addresses counts units by their offset, which is before their first entry.
+            if place.starts_with("[index ") {
+                let first = tree.nodes[tree.nodes[node].unit].at & 0xFFFF_FFFF
+                let more = number_in(place[(place.find("+") ?? 0) + 1..])
+                for size in [12u64, 20, 24] { if tree.addresses.get_cloned((first.saturating_sub(size), number_in(place[7..]))) is .Some(at) { place = "[${hex(at + more)}]" } }
+            }
+            out.push(" $place")
+        } else {
+            for row in rows_of(tree.locations, behind_index(words)) {
+                if row.start >= row.end { continue }
+                out.push(" ${place_in(tree.text[row.words.from..row.words.to], base, tree.target, tree.versions.get_cloned(tree.nodes[tree.nodes[node].unit].at) ?? 5)}[${hex(row.start)}-${hex(row.end)}]")
+            }
+        }
+    } else if tree.value(node, b"const_value") is .Some(value) {
+        let words = tree.text[value.from..value.to]
+        let block = std.bytes.find(words, 0, words.len(), b" byte block: ")
+        let form = tree.text[std.num.max(value.from, 12) - 12..value.from]
+        if form.ends_with(b"(string) ") || form.ends_with(b"strp) ") { out.push(" =bytes ${tree.string(node, b"const_value").len()}") } else if block < words.len() { out.push(" ${constant(words, tree.target)}") } else { out.push(" =${number_in(words)}") }
+    }
+    .Some(move out)
+}
+
+/// The place that a printed expression such as `(DW_OP_breg7 (rsp): 8; DW_OP_piece: 4)` means, in the
+/// words of `place`.
+priv fn place_in(words: [u8], base: [u8], target: Target, version: u64) -> str {
+    let open = std.bytes.find(words, 0, words.len(), b"(DW_OP_")
+    if open == words.len() { return "gone" }
+    let pieces: Vec<str> = []
+    // What the steps so far lead to: the text in front of an offset, the offset, and whether the
+    // place is that value or the memory there.
+    let start = ""
+    let offset: i64 = 0
+    let has_value = false
+    let whole = ""
+    let literal = Option<i64>.None
+    // Before DWARF 4, a number alone is the value.
+    let is_value = false
+    for step in std.text.from_utf8_lossy(words[open + 1..words.len() - 1]).split("; ") {
+        let argument = number_in(after_colon(step)).to_i64()
+        if step.starts_with("DW_OP_piece") {
+            pieces.push("${if !whole.is_empty() { whole.clone() } else if has_value { if is_value { "=${offset.to_u64()}" } else { memory(start, offset) } } else { "gone" }}:${argument * 8}")
+            start = ""
+            offset = 0
+            has_value = false
+            is_value = false
+            whole = ""
+            continue
+        }
+        if !whole.is_empty() { return "?" }
+        if step.starts_with("DW_OP_stack_value") && has_value { whole = if start.is_empty() { "=${offset.to_u64()}" } else { "$start${signed(offset)}" } }
+        else if step.starts_with("DW_OP_plus_uconst") && has_value { offset += argument }
+        else if has_value && literal.is_none() && (step.starts_with("DW_OP_lit") || step.starts_with("DW_OP_const") && !step.starts_with("DW_OP_constx")) {
+            literal = .Some(if step.starts_with("DW_OP_lit") { number_in(step[9..]).to_i64() } else { argument })
+        } else if step == "DW_OP_plus" && literal is .Some(number) {
+            offset += number
+            literal = .None
+        } else if has_value { return "?" }
+        else if step.starts_with("DW_OP_implicit_value") {
+            whole = constant(step, target)
+        }
+        else if step.starts_with("DW_OP_reg") { whole = register_in(step, target.machine) }
+        else {
+            has_value = true
+            offset = argument
+            if step.starts_with("DW_OP_fbreg") {
+                let frame = std.text.from_utf8_lossy(base)
+                if frame.contains("DW_OP_call_frame_cfa") {
+                    start = "stack"
+                    offset += above_stack(target)
+                } else if frame.contains("DW_OP_reg") { start = register_in(frame[frame.find("DW_OP_reg") ?? 0..], target.machine) } else { return "?" }
+            } else if step.starts_with("DW_OP_call_frame_cfa") {
+                start = "stack"
+                offset = above_stack(target)
+            } else if step.starts_with("DW_OP_breg") { start = register_in(step, target.machine) }
+            else if step.starts_with("DW_OP_addrx") {
+                start = "index ${hex_in(step[(step.find("<0x") ?? return "?") + 3..])}"
+                offset = 0
+            }
+            else if step.starts_with("DW_OP_addr:") { offset = hex_in(after_colon(step)).to_i64() }
+            else if step.starts_with("DW_OP_lit") {
+                offset = number_in(step[9..]).to_i64()
+                is_value = version < 4
+            } else if !step.starts_with("DW_OP_const") || step.starts_with("DW_OP_constx") { return "?" } else { is_value = version < 4 }
+        }
+    }
+    if literal.is_some() { return "?" }
+    if !pieces.is_empty() { return std.text.join(pieces, ",") }
+    if !whole.is_empty() { whole } else if is_value { "=${offset.to_u64()}" } else { memory(start, offset) }
+}
+
+/// `8 byte block: 0 0 0 0 0 0 f0 3f` as a value.
+priv fn constant(words: [u8], target: Target) -> str {
+    let from = std.num.min(std.bytes.find(words, 0, words.len(), b"block: ") + 7, words.len())
+    let bytes = words_of(words[from..])
+    if bytes.len() > 8 { return "=bytes ${bytes.len()}" }
+    let value: u64 = 0
+    for i in 0..bytes.len() { value |= hex_in(words[from + bytes[i].from..from + bytes[i].to]) << (if target.is_big_endian { bytes.len() - 1 - i } else { i }) * 8 }
+    "=$value"
+}
+
+priv fn memory(start: str, offset: i64) -> str { if start.is_empty() { "[${hex(offset.to_u64())}]" } else { "[$start${signed(offset)}]" } }
+
+priv const MIPS_NAMES: str = "zero at v0 v1 a0 a1 a2 a3 t0 t1 t2 t3 t4 t5 t6 t7 s0 s1 s2 s3 s4 s5 s6 s7 t8 t9 k0 k1 gp sp s8 ra"
+
+/// `rdi` in `DW_OP_reg5 (rdi)`, in the spelling that Gutted uses for every processor.
+priv fn register_in(step: str, machine: gutted.debuginfo.Machine) -> str {
+    let start = (step.find("(") ?? return "register") + 1
+    let end = step.find_from(")", start) ?? return "register"
+    let name = std.text.from_utf8_lossy(step[start..end])
+    if name.starts_with("%") { return std.text.from_utf8_lossy(name[1..]) }
+    let number = number_in(name[1..])
+    match machine {
+        .Mips => if name.starts_with("r") {
+            let names = MIPS_NAMES.split(" ")
+            return if number < names.len() { names[number].clone() } else if number == 64 { "hi" } else if number == 65 { "lo" } else { "f${number - 32}" }
+        },
+        .Arm => match name { "r13" => return "sp", "r14" => return "lr", "r15" => return "pc", _ => if name.starts_with("r") && number >= 256 { return "d${number - 256}" } else if name.starts_with("r") && number >= 64 { return "s${number - 64}" } },
+        .PowerPc64 => if number > 110 { return "register $number" } else if number >= 32 && number < 64 { return "f${number - 32}" },
+        _ => (),
+    }
+    name
+}
+
+priv fn after_colon(step: str) -> str {
+    let at = step.find(": ") ?? return ""
+    step[at + 2..]
+}
