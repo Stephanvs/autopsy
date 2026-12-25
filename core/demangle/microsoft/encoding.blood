@@ -1,0 +1,144 @@
+namespace gutted.demangle
+
+priv fn microsoft_encoding(mut p: Microsoft, symbol: SymbolName) -> NodeId fails { Refused } {
+    let c = next_byte(mut p.s)?
+    if symbol.conversion.is_some() && (c < 'A' || c > 'X') && c != '$' { fail Refused {} }
+    if (c >= '6' && c <= '8') != is_record_name(p.s.tree, symbol) { fail Refused {} }
+    match c {
+        '0' | '1' | '2' => {
+            let access: Access = if c == '0' { .Private } else if c == '1' { .Protected } else { .Public }
+            microsoft_variable(mut p, symbol, .Some(access), .Static)?
+        },
+        '3' | '4' => microsoft_variable(mut p, symbol, .None, .Normal)?,
+        '5' => {
+            let guard = microsoft_join(mut p, symbol.parts)?
+            let (number, _) = microsoft_number(mut p)?
+            let bit = microsoft_decimal(mut p, number)?
+            add(mut p.s, .GuardBit { guard, bit })?
+        },
+        '6' | '7' => microsoft_table(mut p, symbol)?,
+        '8' => {
+            let name = microsoft_join(mut p, symbol.parts)?
+            add(mut p.s, .Record { name, qualifiers: UNQUALIFIED, bases: NOTHING })?
+        },
+        '9' => microsoft_join(mut p, symbol.parts)?,
+        '$' => microsoft_marked(mut p, symbol)?,
+        _ => microsoft_function_symbol(mut p, symbol, c)?,
+    }
+}
+
+priv fn is_record_name(t: Tree, symbol: SymbolName) -> bool {
+    if symbol.conversion.is_some() || symbol.parts.is_empty() { return false }
+    match t.at(symbol.parts[0]) {
+        .BaseClassDescriptor(_) => true,
+        .Helper(helper) => helper_kind(helper) is .VirtualTable | .VirtualBaseTable | .TypeInfo,
+        _ => false,
+    }
+}
+
+priv fn microsoft_variable(mut p: Microsoft, symbol: SymbolName, access: Option<Access>, storage: Storage) -> NodeId fails { Refused } {
+    let name = microsoft_join(mut p, symbol.parts)?
+    let of = microsoft_type(mut p)?
+    let words = microsoft_pointer_words(mut p)?
+    let (last, of_member) = microsoft_qualifiers(mut p)?
+    // The class of a pointer to a member comes a second time.
+    if of_member { let _ = microsoft_type_name(mut p)? }
+    // Behind a pointer, the qualifiers come a second time too: `?h6@@3PBHB` is `const int* h6`. undname
+    // takes them for those of the pointer.
+    let own = if p.s.tree.at(of) is .Pointer { .. } | .MemberPointer { .. } { UNQUALIFIED } else { last }
+    let qualifiers = Qualifiers { wide: words.wide, restrict: words.restrict, unaligned: words.unaligned, ..own }
+    let whole = microsoft_qualify(mut p, of, qualifiers)?
+    add(mut p.s, .Declaration { name, of: .Some(whole), access, storage })?
+}
+
+priv fn microsoft_table(mut p: Microsoft, symbol: SymbolName) -> NodeId fails { Refused } {
+    let name = microsoft_join(mut p, symbol.parts)?
+    let (qualifiers, _) = microsoft_qualifiers(mut p)?
+    let mark = start_list(p.s)
+    while !eat(mut p.s, '@') {
+        let base = microsoft_type_name(mut p)?
+        push_member(mut p.s, base)?
+    }
+    let bases = finish_list(mut p.s, mark)?
+    add(mut p.s, .Record { name, qualifiers, bases })?
+}
+
+priv fn microsoft_marked(mut p: Microsoft, symbol: SymbolName) -> NodeId fails { Refused } {
+    let c = next_byte(mut p.s)?
+    if c == 'B' {
+        let name = microsoft_join(mut p, symbol.parts)?
+        let (number, _) = microsoft_number(mut p)?
+        let offset = microsoft_decimal(mut p, number)?
+        expect(mut p.s, 'A')?
+        let code = next_byte(mut p.s)?
+        let convention = microsoft_convention(code)?
+        return add(mut p.s, .VirtualCall { name, offset, convention })?
+    }
+    if c == '$' {
+        // Functions of the common language runtime, and functions with the linkage of C.
+        let mark = next_byte(mut p.s)?
+        if mark == 'F' || mark == 'H' {
+            let kind = next_byte(mut p.s)?
+            return microsoft_function_symbol(mut p, symbol, kind)?
+        }
+        if mark == 'Q' {
+            enter(mut p.s)?
+            let root = microsoft_encoding(mut p, symbol)?
+            leave(mut p.s)
+            return root
+        }
+        if mark != 'J' && mark != 'N' && mark != 'O' { fail Refused {} }
+        let count = next_byte(mut p.s)?
+        if !is_digit(count) { fail Refused {} }
+        let _ = take(mut p.s, (count - '0').to_u64())?
+        let kind = next_byte(mut p.s)?
+        let declaration = microsoft_function_symbol(mut p, symbol, kind)?
+        return add(mut p.s, .ExternC(declaration))?
+    }
+    let extended = c == 'R'
+    let code = if extended { next_byte(mut p.s)? } else { c }
+    if code < '0' || code > '5' { fail Refused {} }
+    let access: Access = if code < '2' { .Private } else if code < '4' { .Protected } else { .Public }
+    let values = microsoft_integers(mut p, if extended { 4 } else { 2 })?
+    let declaration = microsoft_function_declaration(mut p, symbol, .Some(access), .Virtual, true)?
+    let sort: Adjustment = if extended { .ExtendedConstructorDisplacement } else { .ConstructorDisplacement }
+    add(mut p.s, .Adjusted { declaration, sort, values })?
+}
+
+/// The letters come in groups of eight for private, protected and public members, and in pairs for
+/// normal, static, virtual and adjusting functions.
+priv fn microsoft_function_symbol(mut p: Microsoft, symbol: SymbolName, code: u8) -> NodeId fails { Refused } {
+    if code < 'A' || code > 'Z' { fail Refused {} }
+    let index = code - 'A'
+    if index >= 24 { return microsoft_function_declaration(mut p, symbol, .None, .Normal, false)? }
+    let access: Access = if index < 8 { .Private } else if index < 16 { .Protected } else { .Public }
+    match (index % 8) / 2 {
+        0 => microsoft_function_declaration(mut p, symbol, .Some(access), .Normal, true)?,
+        1 => microsoft_function_declaration(mut p, symbol, .Some(access), .Static, false)?,
+        2 => microsoft_function_declaration(mut p, symbol, .Some(access), .Virtual, true)?,
+        _ => {
+            let values = microsoft_integers(mut p, 1)?
+            let declaration = microsoft_function_declaration(mut p, symbol, .Some(access), .Virtual, true)?
+            add(mut p.s, .Adjusted { declaration, sort: .Adjustor, values })?
+        },
+    }
+}
+
+priv fn microsoft_function_declaration(
+    mut p: Microsoft, symbol: SymbolName, access: Option<Access>, storage: Storage, of_member: bool,
+) -> NodeId fails { Refused } {
+    let signature = microsoft_signature(mut p, of_member)?
+    let parts: Vec<NodeId> = []
+    if symbol.conversion is .Some(note) {
+        // The type that a conversion gives is part of its name.
+        let .Some(to) = signature.result else { fail Refused {} }
+        signature.result = .None
+        let own = add(mut p.s, .Conversion(to))?
+        if note.arguments is .Some(arguments) { own = add(mut p.s, .Template { name: own, arguments })? }
+        parts.push(own)
+    }
+    parts.append_copy(symbol.parts)
+    let name = microsoft_join(mut p, parts)?
+    let of = add(mut p.s, .Function(signature))?
+    add(mut p.s, .Declaration { name, of: .Some(of), access, storage })?
+}

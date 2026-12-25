@@ -1,0 +1,172 @@
+namespace gutted.demangle
+
+/// How deep the readers can recurse.
+priv const MOST_LEVELS: u32 = 200
+
+priv struct Scan {
+    name: [u8]
+    at: u64
+    tree: Tree
+    /// The members of the lists that are not complete yet.
+    pending: Vec<NodeId>
+    levels: u32
+    /// Where `go_to` went last. The bytes read since then are not in `work` yet.
+    start: u64
+    work: u64
+}
+
+/// A name can repeat a part that repeats others, so that a short one would keep the reader busy for
+/// hours.
+priv fn most_work(length: u64) -> u64 { 1024 + 8 * length }
+
+priv fn new_scan(scheme: Scheme, name: [u8]) -> Scan {
+    Scan { name, at: 0, tree: new_tree(scheme, name), pending: [], levels: 0, start: 0, work: 0 }
+}
+
+@inline
+priv fn spend(mut s: Scan, work: u64) fails { Refused } {
+    s.work += work
+    if s.work > most_work(s.name.len()) { fail Refused {} }
+}
+
+priv fn go_to(mut s: Scan, place: u64) fails { Refused } {
+    spend(mut s, s.at - std.num.min(s.start, s.at) + 1)?
+    s.at = place
+    s.start = place
+}
+
+/// The next byte, or 0 at the end.
+@inline
+priv fn peek(s: Scan) -> u8 { if s.at < s.name.len() { s.name[s.at] } else { 0 } }
+
+/// The byte `ahead` places further, or 0 beyond the end.
+@inline
+priv fn peek_at(s: Scan, ahead: u64) -> u8 {
+    if s.at + ahead < s.name.len() { s.name[s.at + ahead] } else { 0 }
+}
+
+@inline
+priv fn at_end(s: Scan) -> bool { s.at >= s.name.len() }
+
+priv fn rest_of(s: Scan) -> [u8] { s.name[s.at..] }
+
+priv fn next_byte(mut s: Scan) -> u8 fails { Refused } {
+    if s.at >= s.name.len() { fail Refused {} }
+    s.at += 1
+    s.name[s.at - 1]
+}
+
+@inline
+priv fn eat(mut s: Scan, byte: u8) -> bool {
+    if s.at < s.name.len() && s.name[s.at] == byte {
+        s.at += 1
+        true
+    } else {
+        false
+    }
+}
+
+priv fn eat_all(mut s: Scan, bytes: [u8]) -> bool {
+    let found = s.name[s.at..].starts_with(bytes)
+    if found { s.at += bytes.len() }
+    found
+}
+
+priv fn expect(mut s: Scan, byte: u8) fails { Refused } {
+    if !eat(mut s, byte) { fail Refused {} }
+}
+
+@inline
+priv fn is_digit(byte: u8) -> bool { byte >= '0' && byte <= '9' }
+
+priv fn is_control(scalar: u32) -> bool { scalar < 0x20 || (scalar >= 0x7F && scalar < 0xA0) }
+
+/// Whether the two bytes are a control character in UTF-8, which the ones from 0x80 on are.
+priv fn is_long_control(first: u8, second: u8) -> bool { first == 0xC2 && second >= 0x80 && second < 0xA0 }
+
+/// No compiler writes a control character into a name.
+priv fn has_control(text: [u8]) -> bool {
+    // Nearly every name has only printable ASCII characters.
+    let is_plain = true
+    let at: u64 = 0
+    while at < text.len() {
+        is_plain = is_plain && std.simd.boolx32.all(std.simd.u8x32.in_range(std.simd.u8x32.load_tail(text, at, 'a'), 0x20, 0x7E))
+        at += 32
+    }
+    if is_plain { return false }
+    let before: u8 = 0
+    for c in text {
+        if c < 0x20 || c == 0x7F || is_long_control(before, c) { return true }
+        before = c
+    }
+    false
+}
+
+priv fn read_digits(mut s: Scan) -> Text {
+    let from = s.at
+    while is_digit(peek(s)) { s.at += 1 }
+    Text { from: from.to_u32(), to: s.at.to_u32() }
+}
+
+priv fn read_digit(mut s: Scan) -> Text {
+    let from = s.at
+    if is_digit(peek(s)) { s.at += 1 }
+    Text { from: from.to_u32(), to: s.at.to_u32() }
+}
+
+priv fn read_number(mut s: Scan) -> u64 fails { Refused } {
+    if !is_digit(peek(s)) { fail Refused {} }
+    let value: u64 = 0
+    while is_digit(peek(s)) {
+        if value > 0xFFFF_FFFF { fail Refused {} }
+        value = value * 10 + (peek(s) - '0').to_u64()
+        s.at += 1
+    }
+    value
+}
+
+priv fn take(mut s: Scan, count: u64) -> Text fails { Refused } {
+    if count > s.name.len() - s.at { fail Refused {} }
+    let from = s.at
+    s.at += count
+    Text { from: from.to_u32(), to: s.at.to_u32() }
+}
+
+/// Reads what a compiler adds behind a name. `$tlv$init` is for the first value of a thread-local
+/// variable on Apple systems.
+priv fn read_addition(mut s: Scan, of: NodeId) -> NodeId fails { Refused } {
+    if peek(s) != '.' && !rest_of(s).eq(b"$tlv$init") { return of }
+    let suffix = take(mut s, s.name.len() - s.at)?
+    add(mut s, .Suffixed { of, suffix })?
+}
+
+/// Each call needs a `leave`, except on the way to a refusal.
+@inline
+priv fn enter(mut s: Scan) fails { Refused } {
+    s.levels += 1
+    if s.levels > MOST_LEVELS { fail Refused {} }
+}
+
+@inline
+priv fn leave(mut s: Scan) { s.levels -= 1 }
+
+@inline
+priv fn add(mut s: Scan, node: Node) -> NodeId fails { Refused } { add_node(mut s.tree, node)? }
+
+/// Gives the mark with which `finish_list` takes what `push_member` got since.
+@inline
+priv fn start_list(s: Scan) -> u64 { s.pending.len() }
+
+@inline
+priv fn push_member(mut s: Scan, member: NodeId) fails { Refused } {
+    if s.pending.len() >= most_nodes(s.name.len()) { fail Refused {} }
+    s.pending.push(member)
+}
+
+priv fn count_members(s: Scan, mark: u64) -> u64 { s.pending.len() - mark }
+
+priv fn finish_list(mut s: Scan, mark: u64) -> List fails { Refused } {
+    let list = add_list(mut s.tree, s.pending, mark)?
+    s.pending.truncate(mark)
+    list
+}
