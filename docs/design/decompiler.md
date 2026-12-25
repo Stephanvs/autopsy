@@ -1,6 +1,6 @@
 # Design of the decompiler
 
-This page explains how the decompiler works, why it has this shape, and how several people can build it at the same time. A slice of it runs. It decompiles integer code for x86-64 and AArch64, and `core/ir`, `core/decompile` and `tools/decompile*.blood` contain it. Each section says what the slice does and what is only planned.
+The [command](../decompiler/README.md#try-it-in-gutted) decompiles integer and pointer code for x86-64 and little-endian AArch64. The implementation lives in [core/ir](../../core/ir) and [core/decompile](../../core/decompile). This design also describes planned work. Sections 12 to 15 cover the remaining integration work and open questions.
 
 Three ideas carry the design:
 
@@ -9,7 +9,7 @@ Three ideas carry the design:
 3. **Every stage can run.** The output of each stage is a function that an interpreter executes. Tests run it on the same inputs as the machine code, so a wrong stage is found where it is wrong.
 
 ```blood
-let decompiler = gutted.decompile.Decompiler.new(processor)?
+let decompiler = gutted.decompile.Decompiler.for_convention(processor, convention)?
 let result = decompiler.decompile(mut lens, address, { stage, f => () })
 result.text        // C as `Text`, where every name links to a `Slot`
 result.tree        // the same as statements and expressions
@@ -80,7 +80,7 @@ int function_1001b30(int *a, int b, int c) {
 | Variables, types | | Two values that are needed at the same time have two variables |
 | Tree | Statements to nested statements | |
 
-`Function.faults` checks what must hold after every stage: both ends of each edge, phi arguments, operand widths, and that control has passed every phi and effect that a value needs. The checker tool and the tests call it after each stage.
+`Function.faults` checks both ends of each edge, phi arguments, operand widths and whether every value is available where the code uses it. The decompiler runs the check at each stage. If it fails, the decompiler reports the stage and the address and returns no pseudocode.
 
 **Feedback.** A constant can reveal a jump table, and the table adds code. `find_jumps` looks at jumps to a calculated address after `stack`. It finds the index, takes the number of cases from the test in front of the jump or from a mask, and evaluates the address for each case. Numbers that a test in front of the jump keeps away are no cases. If that finds a way that no round before had, lifting starts again with it. A later round can add ways to a known jump, because the code behind a table can lead back to it with another index. A second loop repeats `stack`, because an index gets a limit only after its counter has become a value.
 
@@ -130,7 +130,7 @@ These tests refuted six of my own rows. One of them had passed about 20,000 runs
 
 ## 5. Calls
 
-`Convention` says which registers hold arguments and the result, which ones survive a call, and what a return takes off the stack. The slice has a table for two processors. The real one reads `.cspec` files. Its interface is one function from a prototype to a list of pieces for each parameter, where a piece is a register or a stack offset with a size. That covers structures in two registers and results through a hidden pointer.
+`Convention` says which registers hold arguments and the result, which ones survive a call, and what a return takes off the stack. A session obtains that information from the compiler's `.cspec` file. The decompiler accepts eight-byte general-purpose registers and stack slots on x86-64 and little-endian AArch64. Passing structures in multiple registers and returning them through a hidden pointer still require more information.
 
 **With a prototype,** a call gets exactly those arguments. **Without one,** it gets all argument registers, and `settle_calls` drops the last ones that hold what they held at the start or what another call left. Behind the fixed arguments of `printf`, the same rule finds the others, and the format text gives their types.
 
@@ -174,7 +174,9 @@ The tree of dominators decides where a block goes.
 - A block with several ways in goes behind the statement of its closest dominator.
 - A block behind a loop goes behind the loop.
 
-A jump is then nothing if its target comes next, `break` or `continue` if it leads there, and `goto` for everything else. This is the method that Norman Ramsey described for WebAssembly. It takes one walk, works for every graph, and cannot fail. A `goto` appears for a loop with two entries, for leaving two loops at once, and for statements that would nest deeper than 60 levels.
+A jump disappears if its target comes next. Other jumps become `break`, `continue` or `goto`. This follows the method Norman Ramsey described for WebAssembly. A loop with two entries or a jump out of two loops can still need a `goto`.
+
+The decompiler also builds a version with explicit labels and jumps. It puts each assignment to a merged variable on the edge that supplies its value. Before the final loop rewrites, [the flow check](../../core/decompile/flow.blood) compares statements, branch outcomes, switch cases and returns along both layouts. It uses the explicit version if they disagree or if the check reaches its work or nesting limit.
 
 **The version that reads best** comes from decisions with one reason each. The way with fewer statements goes into the `if`, and if it leaves, the other way needs no `else`. The exit that several breaks share comes behind the loop. A test at the start or the end of a loop becomes its condition, and what only the next round needs moves in front of a test at the end. An assignment, a test and a step on one variable become a `for`. Tests that lead to the same exit join with `||`.
 
@@ -188,9 +190,9 @@ I rejected matching shapes until the graph is one node, as Ghidra does, because 
 
 **Casts.** Every expression carries the type that C gives it, always with the width of its value. An operation that cares about a sign asks for a type, and `convert` adds a cast if the operand has another one. Assignments, arguments and mixed widths drop casts that C does by itself. So a cast is there because C needs it.
 
-**What the output assumes:** signed numbers wrap, pointers of different types may meet, and `char` has a sign on every processor. The first two are `-fwrapv` and `-fno-strict-aliasing`.
+The writer assumes signed integers wrap, pointers of different types can refer to the same bytes, and plain `char` is signed. The first two assumptions correspond to `-fwrapv` and `-fno-strict-aliasing` in Clang. A 16-byte access may be unaligned, so the writer uses byte pointers and compiler builtins for those reads and writes. Wide expressions can use the Clang and GCC extension `__int128`.
 
-**Numbers** are decimal when they are small or round, and characters next to a `char`. **Links:** every token has the lowest address of its value, and names have the `Slot` that an edit changes. Comments at an address go in front of the first statement that has the address in its origins. The slice does not print comments.
+Small or round numbers appear in decimal. Tokens can carry their source address, and editable names carry the `Slot` that an edit changes. The project writer puts entry comments above the signature. For other comments it prefers an expression with a more specific set of source instructions, breaking ties in reading order. Comment spans retain their original address and project slot.
 
 ## 10. Tests
 
@@ -202,17 +204,17 @@ I rejected matching shapes until the graph is one node, as Ghidra does, because 
 
 `tools/decompile_check.blood` compares the result, the calls with their arguments, and the memory. A wrong argument changes every later answer, so it does not stay hidden.
 
-I wrote 109 functions for this that are not in the samples, and compiled them for both processors with `-O0` and `-O2`, and most of them also with `-O1` and `-Os`. In the last complete run the compiled C agreed with the machine code in all 13,119 cases.
+Run `blood run gutted.tools.roundtrip.main` from the repository root with Clang and LLD on the path. Clang needs the x86-64 and AArch64 targets, plus headers and a linker for the host.
 
-**Random functions** find more than written ones. A generator makes C functions with loops, switches, calls and all widths of integers. The batches found more than 15 mistakes that no written function had shown, such as a jump table with entries of its neighbor, and a call that moved behind a `&&`. The last run had 778 functions in 136 builds. 12,159 of 12,161 cases agreed. The other two give an `unsigned char` parameter a number that does not fit, so machine code and C both write outside of the buffers. The generator is not in the repository yet. It belongs in the nightly run.
+1. The [driver](../../tools/roundtrip.blood) builds [15 functions](../../tools/roundtrip/functions.c) as freestanding Linux executables for both processors at `-O0` and `-O2`.
+2. It supplies the C signatures and asks the decompiler to recover each body. A warning or missing function fails the run.
+3. Clang builds the [comparison program](../../tools/roundtrip/compare.c) with the original and recovered C on the host. The program compares return values and entire caller buffers for 1,000 deterministic inputs per function. It runs the same 60,000 cases at both native optimization levels.
 
-**What this does not see.** A function printed as `void` has no result to compare. One real mistake stayed hidden that way until a separate check compared the signatures with the source. Inputs that never reach a branch prove nothing about it, so the tool should report which blocks ran.
-
-**Whether it reads well** needs numbers that only go down: lines, casts, `goto`, variables, and the distance to the source after renaming. For the 11 functions of `control_flow` without optimization on x86-64, Ghidra prints 211 lines with 18 casts and 25 variables. The slice prints 134 lines with 4 casts and 16 variables. For optimized ARM the two are equal in length, and the slice has 16 `goto` where Ghidra has 12. Most of these come from inlined code in `main`. The 89 tests of Ghidra should run too, with our own expected text.
+The comparison only covers the branches those inputs reach. It supplies the signatures, so [separate tests](../../tools/decompile_tests.blood) check inferred parameters, variable names and the printed code.
 
 ## 11. Size and hostility
 
-Measured with an optimized build on one thread, on generated functions:
+These historical timings used an optimized prototype on one thread and generated functions. They predate validation of the intermediate code and the control flow.
 
 | | 5,534 blocks | 21,561 blocks |
 |---|---|---|
@@ -224,7 +226,7 @@ Measured with an optimized build on one thread, on generated functions:
 | Tree and text | 0.34 s | 3.6 s |
 | Total | 2.6 s | 13.4 s |
 
-Other programs ran at the same time, and an earlier run on a quiet machine took 9 seconds for the larger one. Most stages grow as the size does. The tree and the text grow faster, and I have not looked for the reason. I estimate 40 seconds for 50,000 blocks. A function of the samples takes 1 to 2 milliseconds, so 100,000 functions of a usual size are some minutes on eight threads. `lift` creates 500,000 values to keep 33,000. Lifting straight through the builder, without the values for unread flags, should make it two or three times faster.
+The larger case took 9 seconds on a quieter machine. The cost of building the tree and text grew faster than the block count. The current implementation also validates every intermediate stage before using it.
 
 | Budget | When it runs out |
 |---|---|
@@ -242,9 +244,9 @@ The slice has all of these except the budget for time. A person sees troubles as
 
 ## 12. Use by analyses
 
-The first half of the pipeline is what analyses need, up to `calls`. It takes a third of the time and has no opinion about style.
+When the [flow pass](../../core/analysis/flow.blood) cannot resolve a computed jump in a function of up to 4,096 instructions, it asks the decompiler for the destinations. This runs the stages through stack recovery. The pass repeats its walk if a jump has several known destinations, so disassembly, references and graphs can all see the newly reached instructions. Existing links take precedence. If the decompiler reaches its limit, the original computed jump problem stays visible.
 
-`gutted.analysis` keeps the values of a function as `Kept<Function>`, with the areas that lifting read through the lens. An analysis asks for `values_of(function)`. The first one pays, and the others get the same result until a fact that it depends on changes. The store has a size limit and drops what was used least. That is safe, because the values are a function of the program alone.
+The longer-term plan is to share the values of a function as `Kept<Function>`, together with the areas that lifting read through the lens. An analysis could then reuse them until a relevant fact changes.
 
 | Analysis | What it reads | What it says |
 |---|---|---|
@@ -253,7 +255,7 @@ The first half of the pipeline is what analyses need, up to `calls`. It takes a 
 | Constant arguments, indirect calls | The arguments of each `Call` | `Link` facts |
 | Prototypes | Summaries, section 5 | `Prototype` |
 
-The lifter reads jumps from `Link` facts and solves only those that have none, so the work is done once and a person can correct a table. The stages after `calls` run only when somebody looks at the function, each behind `refresh`. A new name then prints again without a new analysis.
+The lifter still solves the tables again when a person asks for pseudocode. Reusing project links and refreshing only the stages affected by an edit are planned.
 
 ## 13. Building it in parallel
 
@@ -277,7 +279,6 @@ The first week should also settle two things together: the place that a value ke
 - `gutted.model`: facts for the prototype of one call, a joined or split variable, the field of a union, and a number format, each under an address and an operand.
 - `gutted.graph`: `Links` can only be made from a `Graph`, whose nodes hold text. With a constructor from pairs of numbers, the decompiler can use its dominators. The slice has 30 lines of its own.
 - `gutted.emulate`: `replace_calls` does not stop at a jump into a replaced function, which is how a last call looks. The tool uses a breakpoint.
-- `gutted.load`: a loader for Mach-O. The tool reads the segments itself.
 
 ## 15. What I am unsure about
 

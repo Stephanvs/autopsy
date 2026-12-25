@@ -4,6 +4,25 @@ A graph shows a program as boxes joined by lines. The boxes are pieces of the pr
 
 The full list is in [features.tsv](features.tsv), and the evidence for each row is in [sources.tsv](sources.tsv).
 
+## Draw a graph
+
+Open the [sample project](../cli.md#what-it-looks-like) and choose a function by name or by an address inside it.
+
+```sh
+gut graph flow gcd --format svg > gcd.svg
+gut graph flow countdown --format json --layout layered
+gut graph calls countdown
+gut graph callers puts --format csv
+```
+
+`flow` groups instructions into basic blocks. A returning call normally stays inside its block. Add `--split-calls` to start another block at the next instruction. An unresolved computed jump gets an explicit unknown target. The command reports an error for instructions with delay slots.
+
+`calls` and `callers` show one level of known calls. Each edge carries the address of the call instruction. Recursive calls can lead back to the same node. Calls through an import stub normally point to the imported function. An unresolved branch or indirect call can leave a call site out of the graph.
+
+The command writes DOT by default. Choose `--format svg` for an image, `json` for nodes and edges, `csv` for an edge list, or `adjacency` for one CSV row per node. The other formats are `graphml`, `gml`, `gdl` and Gutted's own `text` format.
+
+`--layout` accepts `layered`, `tree`, `radial`, `circle` or `force`. SVG uses the layered layout by default. JSON includes coordinates and routes only when you request a layout. Use `--format json` to get the graph itself. The global `--json` option wraps the exported text in a normal command response.
+
 ## What it covers
 
 - **Blocks and control flow.** Splitting code into basic blocks, joining them into a control flow graph, and labeling each edge with the kind of flow that it stands for.

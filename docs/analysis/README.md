@@ -64,15 +64,13 @@ The hard parts are these:
 - **Precision against coverage.** Each speculative analysis finds real code and creates false code. Every guess needs a mark, and guesses must run last.
 - **Repeatable results.** The same input should give the same output, including when several threads do the work.
 
-A sensible order to build in:
+## Try it in Gutted
 
-1. The queue, change events, and ordered phases, with settings for each analysis.
-2. Code from entry points, functions from calls, thunks, and the list of known non-returning functions.
-3. Constant tracking and the references it yields, then stack pointer tracking and stack variables.
-4. Switch recovery from patterns, then evidence for non-returning functions together with flow repair.
-5. Strings, pointers, and address tables.
-6. Byte patterns and speculative discovery, followed by the checks.
-7. Switch recovery by data-flow analysis, once the intermediate representation exists.
+Open `samples/bin/linux-x86_64/control_flow-O0` and run `gut graph flow countdown --format text`. Six computed edges lead to the arms of a switch. Run `gut graph calls countdown --format text` to see the seven calls to `puts` in the same function.
+
+The [flow pass](../../core/analysis/flow.blood) follows branches and calls from known starts. When it reaches an unresolved computed jump in a function with at most 4,096 instructions, it can ask the [decompiler](../../core/decompile/jumps.blood) to recover the table. The decompiler tracks the index, uses a bound from the code and checks the destinations. This works for integer code on x86-64 and little-endian AArch64. If it cannot establish a table within the budget, the first walk still supplies the known instructions. `gut list problems` shows the unresolved jump.
+
+The [analysis engine](../../core/analysis/engine.blood) tracks which answers each unit used. After an edit it revisits the affected units. The library can report progress and check for cancellation between batches. The CLI runs synchronously. See [the project guide](../cli.md#projects) for cache settings and full reanalysis.
 
 ## Terms
 

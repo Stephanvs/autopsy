@@ -4,6 +4,18 @@ A decompiler turns machine code back into something that reads like C source. It
 
 The complete list of features is in [features.tsv](features.tsv).
 
+## Try it in Gutted
+
+After you [open a project](../cli.md#projects), run `gut decompile NAME`. You can also give the start address or an address inside a function. When two functions share the same instructions, use the start address. To inspect an imported function, open the library that defines it.
+
+`gut --json decompile NAME` returns a `Pseudocode` object. Its `at` field identifies the function. The `text` object contains the code and a list of spans. A span gives byte offsets into the text, the kind of token and, when available, the contributing instruction and the fact you can edit. The `warnings` array lists incomplete parts. The terminal prints those warnings above the function.
+
+In the control flow sample, run `gut rename-local gcd b divisor` and decompile `gcd` again. The parameter and each use of it now read `divisor`. Select a variable by its current spelling in the output. Names that would break C syntax get a valid spelling in the output. The original names stay in the project. A rename applies only to that function and supports `undo`, `redo` and `--suggest`.
+
+Use `gut comment gcd "Greatest common divisor"` to annotate the function. Comments follow the function entry and the instructions behind expressions and branches. A comment on an instruction that disappeared during simplification can be absent from the pseudocode.
+
+The [decompiler](../design/decompiler.md) uses the program's calling convention to recover integer and pointer arguments on x86-64 and little-endian AArch64. It refuses known signatures with unsupported values, including floating-point parameters and structures passed by value. Pointers to unsupported types can appear as `void *`. The output omits `const` and `volatile`. Missing declarations, variadic calls, unusual stack layouts and many vector operations can give incomplete results. A function without warnings can still contain mistakes. Use `gut disassemble NAME` to check a result.
+
 ## What it covers
 
 **Representation and lifting.** The engine first rewrites every instruction as a few simple operations that mean the same thing on every processor. All later work happens on those operations.

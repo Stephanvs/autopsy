@@ -5,7 +5,7 @@ Gutted is a reverse engineering toolkit written in [Blood](https://github.com/an
 The goal is to do everything that Ghidra and IDA Pro do. That means loading any executable, disassembling it, finding its functions and data types, and turning the machine code back into code that a person can read.
 
 > [!NOTE]
-> Gutted is at the very start. The command recognizes a dozen file formats. The library behind it can already decode machine code of the processors that Ghidra knows, but no command uses that yet. The [feature scoreboard](docs/features.md) shows what is planned and what is done.
+> Gutted is under development. The command loads ELF, PE and Mach-O programs, finds functions and prints disassembly. The first [decompiler](docs/decompiler/README.md) handles integer and pointer code on x86-64 and AArch64. Check unfamiliar results against the instructions. The [feature scoreboard](docs/features.md) tracks coverage.
 
 ## Try it
 
@@ -24,9 +24,31 @@ samples/bin/linux-x86_64/crackme-O2: ELF
 samples/bin/windows-x86_64/crackme-O2.exe: PE
 ```
 
-On Windows, the same command makes `gut.exe`. Put the file in a folder on your `PATH` to call it as `gut` from anywhere.
+On Windows, the same command makes `gut.exe`. If you move the executable, put the `library` folder next to it or set `GUT_LIBRARY` to the absolute path of that folder.
 
-The [sample programs](samples/README.md) are small, and their source is next to them. One of them is a puzzle.
+Open the control flow sample from the repository root and compare a function with its instructions.
+
+```sh
+./gut open samples/bin/linux-x86_64/control_flow-O0
+./gut disassemble gcd
+./gut graph flow gcd --format svg > gcd.svg
+./gut decompile gcd
+```
+
+```c
+unsigned gcd(unsigned a, unsigned b) {
+    while (b != 0) {
+        unsigned next = a % b;
+        a = b;
+        b = next;
+    }
+    return a;
+}
+```
+
+The project is saved in `control_flow-O0.gut` in the current folder. Open `gcd.svg` to see the four blocks of the loop. Run `./gut --json decompile gcd` to get the text, the addresses behind it and any warnings separately.
+
+The [sample programs](samples/README.md) include source code so you can check what the decompiler recovered.
 
 ## The plan
 
@@ -42,11 +64,7 @@ We listed what the toolkit has to do before we started on the engine. The [featu
 
 Each area has a page that explains how the two tools approach it, and a table of its features.
 
-[The plan for the command line](docs/cli.md) shows how a person will use all of this. The work comes in this order:
-
-1. Load ELF and PE files, decode x86-64, find functions, and print a listing.
-2. Recover variables and types, and print pseudocode.
-3. Add more file formats and processors, then the other areas.
+The [command line guide](docs/cli.md) lists the available commands and the ones we plan to add.
 
 ## How it is built
 
@@ -69,7 +87,7 @@ The library cannot open files, use the network or start programs. Its package as
 | [`docs/`](docs) | The feature index, with a folder for each area |
 | [`samples/`](samples) | Small programs, compiled for ten systems |
 | [`tools/`](tools) | Programs that check the index, compile the samples and compare the processor engine with Ghidra |
-| [`third_party/ghidra/`](third_party/ghidra) | Processor definitions from Ghidra |
+| [`library/`](library) | Processor definitions and calling conventions |
 
 Before you send a change, run the checks that CI runs:
 
@@ -78,7 +96,10 @@ blood check
 blood lint
 blood test
 blood run gutted.tools.index.main
+blood run gutted.tools.samples.main -- --check
 ```
+
+To compare decompiled functions with their [C source](tools/roundtrip/functions.c), run `blood run gutted.tools.roundtrip.main`. This extra check needs Clang with x86-64 and AArch64 support, LLD, and a working native C toolchain. See [how the comparison works](docs/design/decompiler.md#10-tests).
 
 When a feature works and a test proves it, change its `status` in `docs/<area>/features.tsv` to `done`. Then update the scoreboard with `blood run gutted.tools.index.main -- --write`.
 
@@ -88,4 +109,4 @@ Ghidra is a project of the National Security Agency, and IDA Pro is a product of
 
 ## License
 
-[MIT](LICENSE). The processor definitions in `third_party/ghidra` come from Ghidra and are under the [Apache License 2.0](third_party/ghidra/LICENSE).
+[MIT](LICENSE). The [processor definitions](library/Processors) come from Ghidra and are under the [Apache License 2.0](library/LICENSE).

@@ -5,11 +5,16 @@ This is the plan for the `gut` command. The table under [What exists today](#wha
 ## What it looks like
 
 ```sh
-gut open crackme                        # make a project and analyze the file
+gut open samples/bin/linux-x86_64/control_flow-O0
 gut list functions
-gut decompile check_key
-gut rename function_401136 check_key
-gut show check_key                      # everything known there, and who says so
+gut disassemble gcd
+gut graph flow gcd --format svg > gcd.svg
+gut graph callers gcd --format json
+gut decompile gcd
+gut rename-local gcd b divisor
+gut rename gcd greatest_divisor
+gut --json decompile greatest_divisor
+gut undo
 gut undo
 ```
 
@@ -17,11 +22,19 @@ A command reads as a sentence: a verb, what it is about, and a place. A place is
 
 ## Projects
 
-`gut open FILE` makes a folder beside the file, `FILE.gut`. The folder holds a copy of the file and a journal of what people changed. Everything else in it can be worked out again.
+`gut open FILE` makes a project in the current folder. For example, opening `samples/bin/linux-x86_64/control_flow-O0` creates `control_flow-O0.gut`. The project holds a copy of the file and a journal of edits.
 
 A command uses the project in the current folder. If the folder has more than one project, the command lists them and stops, and `--project NAME` chooses. There is no hidden current project.
 
+Use `gut identify FILE` to see the choices in a universal Mach-O file or an archive. Use the printed selectors with `open`, for example `gut open lib.a:arm64:main.o`. The project stores the selected bytes. See [loading](loading/README.md#choose-an-architecture-or-archive-member) for duplicate names and thin archives.
+
+For a program with debug information, `gut disassemble push --source` adds file and line annotations. You can also use a source location as a place, for example `gut show data_types.c:49`. Use `gut show type specimen` for the member names and offsets of a type. See [symbols](symbols/README.md#use-debug-information) for companion files.
+
 Every change is on disk before the command says that it is done. `gut undo` therefore works on a change that another process made yesterday.
+
+`gut` keeps reusable analysis outside the project in your system cache. Set `GUT_CACHE` to an absolute path to choose its directory, or set it to an empty string to disable it. Use a private directory. Cache files can contain program data and edits. The project still opens if the cache is missing, damaged or from another build.
+
+`gut analyze` starts again from the program and the current journals, reads the installed library and refreshes the cache. Use `gut list problems` to inspect work that could not finish.
 
 ## Commands
 
@@ -39,6 +52,7 @@ The first group makes Gutted useful for reading a program. Each later group open
 | `references PLACE` | List what uses a place, or what a place uses | [search](search/README.md) |
 | `find bytes`, `find text`, `find instruction`, `find number` | Search the whole program | [search](search/README.md) |
 | **Change what is known** | | |
+| `rename-local FUNCTION VARIABLE NAME` | Rename a parameter or local variable using its current spelling in the pseudocode | [decompiler](decompiler/README.md) |
 | `rename`, `retype`, `comment`, `tag` | Give a place a name, a type, a comment or a tag | [types](types/README.md), [symbols](symbols/README.md) |
 | `define KIND PLACE`, `remove KIND PLACE` | Say that a function, code or data is there, or is not | [disassembly](disassembly/README.md) |
 | `patch PLACE BYTES` | Change bytes, or assemble an instruction in place | [disassembly](disassembly/README.md) |
@@ -81,11 +95,16 @@ The library has one type for everything that a front end can ask, `Request`, and
 3. It writes the new line of the journal, if there is one.
 4. It prints the `Answer`.
 
-The MCP server reads the same `Request` from a message, and a graphical interface makes one from a click. A command that exists in one of them exists in all three, with the same words in its error messages.
+The planned MCP server will read the same `Request` from a message. A graphical interface will be able to make one from a click.
 
 ## What exists today
 
 | Command | State |
 |---|---|
-| `identify` | Works |
-| Everything else | Planned |
+| `identify`, `open`, `analyze` | Identify files, make a project and repeat the full analysis |
+| `list`, `show`, `references`, `disassemble` | Inspect project facts, references and instructions |
+| `import symbols`, `show type`, `disassemble --source` | Read [debug information](symbols/README.md#use-debug-information) and inspect types and source locations |
+| `decompile` | Recover [C-like pseudocode](decompiler/README.md) on x86-64 and AArch64 |
+| `graph flow`, `graph calls`, `graph callers` | Export [basic blocks and call sites](graphs/README.md#draw-a-graph) in nine formats |
+| `rename`, `rename-local`, `comment`, `remove`, `accept`, `undo`, `redo` | Edit the project and review suggestions |
+| Other commands above | Planned |

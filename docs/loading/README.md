@@ -2,6 +2,18 @@
 
 Loading turns a file into a program that the other areas can study. A loader recognizes the format, decides which bytes go to which address, and records what the file says about itself: the processor, the entry points, the imports, and the values that change when the image moves. This area answers the question "what is this file, and what would it look like in memory?" It also covers the way back, which is writing bytes, listings and whole analyses to files.
 
+## Choose an architecture or archive member
+
+Run `gut identify FILE` to see the architectures in a universal Mach-O file or the members of an archive. Use the names it prints, including any escapes. A repeated name gets a suffix such as `#2`. Quote the argument if your shell treats any part of it specially.
+
+| Command | Project contents |
+|---|---|
+| `gut open both:x86_64` | The x86-64 image from a universal file |
+| `gut open objects.a:main.o` | One object from an archive |
+| `gut open both.a:arm64:main.o` | One object from the arm64 archive in a universal file |
+
+These are example file names. If several choices are possible, `open` asks you to choose one. The project keeps a copy of the selected bytes. Thin archives contain paths, so you need to open the object file itself. Reading a Mach-O signature shows metadata and does not verify its authenticity.
+
 ## What it covers
 
 The full list is in [features.tsv](features.tsv), and [sources.tsv](sources.tsv) shows the evidence for each row. The main groups are these.
