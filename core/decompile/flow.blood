@@ -1,0 +1,201 @@
+namespace gutted.decompile
+
+// Compare the transfers in a proposed layout with a direct transcription of the blocks. An assignment or
+// call is identified by its original statement, even when two statements happen to print the same way.
+priv enum Event {
+    Stop
+    Spin
+    Link(u32)
+    GoTo(u32)
+    Step { id: StatementId, next: u32 }
+    Test { condition: ExpressionId, yes: u32, no: u32 }
+    Select { on: ExpressionId, cases: Vec<(u64, u32)>, other: u32 }
+    Return(Option<ExpressionId>)
+}
+
+priv const FLOW_LIMIT: u32 = 262_144
+priv const FLOW_DEPTH: u32 = 192
+
+priv struct Flow {
+    code: Vec<Event> = [.Stop]
+    labels: Map<u32, u32> = Map.new()
+    first_new: u64
+    left: u32 = FLOW_LIMIT
+}
+
+@derive(Copy)
+priv struct Exits { next: u32 = 0, leave: Option<u32> = .None, repeat: Option<u32> = .None }
+
+priv fn Flow.add(mut flow: Flow, move event: Event) -> u32 {
+    let at = flow.code.len().to_u32()
+    flow.code.push(move event)
+    at
+}
+
+/// Separate the tests joined during layout, but leave the original expressions intact.
+priv fn Flow.branch(mut flow: Flow, tree: Tree, opposite: Map<u32, ExpressionId>, condition: ExpressionId, yes: u32, no: u32, depth: u32) -> Option<u32> {
+    if depth > FLOW_DEPTH || flow.left == 0 { return .None }
+    flow.left -= 1
+    if opposite.lookup(condition.index) is .Some(original) {
+        return flow.branch(tree, opposite, original, no, yes, depth + 1)
+    }
+    match tree.expressions[condition.index].form {
+        .Not(inner) => flow.branch(tree, opposite, inner, no, yes, depth + 1),
+        .Binary { operator: .And, left, right } if condition.index >= flow.first_new => {
+            let second = flow.branch(tree, opposite, right, yes, no, depth + 1)?
+            flow.branch(tree, opposite, left, second, no, depth + 1)
+        },
+        .Binary { operator: .Or, left, right } if condition.index >= flow.first_new => {
+            let second = flow.branch(tree, opposite, right, yes, no, depth + 1)?
+            flow.branch(tree, opposite, left, yes, second, depth + 1)
+        },
+        _ => .Some(flow.add(.Test { condition, yes, no })),
+    }
+}
+
+/// Walk backwards so each statement knows where falling through takes it. A loop reserves its back edge
+/// before its body, because a continue can arrive there from inside a nested switch.
+priv fn Flow.lower(mut flow: Flow, tree: Tree, opposite: Map<u32, ExpressionId>, list: [StatementId], exits: Exits, depth: u32) -> Option<u32> {
+    if depth > FLOW_DEPTH { return .None }
+    let next = exits.next
+    let at = list.len()
+    while at > 0 {
+        if flow.left == 0 { return .None }
+        flow.left -= 1
+        at -= 1
+        let id = list[at]
+        let after = Exits { next, ..exits }
+        next = match tree.statements[id.index] {
+            .Assign { .. } | .Do(_) | .Declare { .. } => flow.add(.Step { id, next }),
+            .Return(value) => flow.add(.Return(value)),
+            .GoTo(label) => flow.add(.GoTo(label)),
+            .Label(label) => {
+                if flow.labels.contains(label) { return .None }
+                flow.labels.insert(label, next)
+                next
+            },
+            .Break => exits.leave?,
+            .Continue => exits.repeat?,
+            .If { condition, yes, no } => {
+                let a = flow.lower(tree, opposite, yes, after, depth + 1)?
+                let b = flow.lower(tree, opposite, no, after, depth + 1)?
+                flow.branch(tree, opposite, condition, a, b, 0)?
+            },
+            .While { condition, body } => {
+                let back = flow.add(.Stop)
+                let inner = Exits { next: back, repeat: .Some(back), leave: .Some(next) }
+                let start = flow.lower(tree, opposite, body, inner, depth + 1)?
+                let head = if condition is .Some(check) { flow.branch(tree, opposite, check, start, next, 0)? } else { start }
+                flow.code[back] = .Link(head)
+                head
+            },
+            .DoWhile { condition, body } => {
+                let back = flow.add(.Stop)
+                let inner = Exits { next: back, repeat: .Some(back), leave: .Some(next) }
+                let start = flow.lower(tree, opposite, body, inner, depth + 1)?
+                let check = flow.branch(tree, opposite, condition, start, next, 0)?
+                flow.code[back] = .Link(check)
+                start
+            },
+            .For { first, condition, step, body } => {
+                let back = flow.add(.Stop)
+                let increment = flow.lower(tree, opposite, [step], Exits { next: back }, depth + 1)?
+                let inner = Exits { next: increment, repeat: .Some(increment), leave: .Some(next) }
+                let start = flow.lower(tree, opposite, body, inner, depth + 1)?
+                let head = flow.branch(tree, opposite, condition, start, next, 0)?
+                flow.code[back] = .Link(head)
+                flow.lower(tree, opposite, [first], Exits { next: head }, depth + 1)?
+            },
+            .Switch { on, cases } => {
+                let choices: Vec<(u64, u32)> = []
+                let other: Option<u32> = .None
+                let fall = next
+                let arm = cases.len()
+                while arm > 0 {
+                    arm -= 1
+                    let inner = Exits { next: fall, leave: .Some(next), ..exits }
+                    fall = flow.lower(tree, opposite, cases[arm].body, inner, depth + 1)?
+                    if cases[arm].values.is_empty() {
+                        if other.is_some() { return .None }
+                        other = .Some(fall)
+                    }
+                    for value in cases[arm].values {
+                        if flow.left == 0 { return .None }
+                        flow.left -= 1
+                        choices.push((value, fall))
+                    }
+                }
+                choices.sort_by { a, b => a.0.cmp(b.0) }
+                for i in 1..choices.len() { if choices[i - 1].0 == choices[i].0 { return .None } }
+                flow.add(.Select { on, cases: move choices, other: other ?? next })
+            },
+        }
+    }
+    .Some(next)
+}
+
+/// Collapse jumps once. A chain reaching itself runs forever, which differs from falling off the end.
+priv fn Flow.resolve(mut flow: Flow) -> bool {
+    for at in 0..flow.code.len() {
+        if flow.code[at] is .GoTo(label) {
+            let .Some(to) = flow.labels.lookup(label) else { return false }
+            flow.code[at] = .Link(to)
+        }
+    }
+    let path: Vec<u32> = []
+    for start in 0..flow.code.len().to_u32() {
+        let at = start
+        while flow.code[at] is .Link(to) {
+            path.push(at)
+            flow.code[at] = .Spin
+            at = to
+        }
+        for from in path { if from != at { flow.code[from] = .Link(at) } }
+        path.clear()
+    }
+    true
+}
+
+priv fn Flow.target(flow: Flow, at: u32) -> u32 { if flow.code[at] is .Link(to) { to } else { at } }
+
+/// Compare from entry, pairing both successors of each test and every value of each switch. Visited pairs
+/// close loops without unrolling them. Any unsupported layout falls back to the explicit one.
+priv fn same_flow(tree: Tree, plain: [StatementId], body: [StatementId], first_new: u64, opposite: Map<u32, ExpressionId>) -> bool {
+    let a = Flow { first_new }
+    let b = Flow { first_new }
+    let .Some(start) = a.lower(tree, opposite, plain, Exits {}, 0) else { return false }
+    let .Some(entry) = b.lower(tree, opposite, body, Exits {}, 0) else { return false }
+    if !a.resolve() || !b.resolve() { return false }
+    let seen: Set<(u32, u32)> = Set.new()
+    let open: Vec<(u32, u32)> = [(start, entry)]
+    let remaining = FLOW_LIMIT
+    while open.try_pop() is .Some((left, right)) {
+        if remaining == 0 { return false }
+        remaining -= 1
+        let (x, y) = (a.target(left), b.target(right))
+        if !seen.insert((x, y)) { continue }
+        match (a.code[x], b.code[y]) {
+            (.Stop, .Stop) | (.Spin, .Spin) | (.Return(.None), .Return(.None)) => {},
+            (.Return(.Some(p)), .Return(.Some(q))) => if !tree.same(p, q) { return false },
+            (.Step { id: p, next: u }, .Step { id: q, next: v }) => {
+                if p != q { return false }
+                open.push((u, v))
+            },
+            (.Test { condition: p, yes: u, no: v }, .Test { condition: q, yes: r, no: s }) => {
+                if p != q { return false }
+                open.push((u, r))
+                open.push((v, s))
+            },
+            (.Select { on: p, cases: u, other: v }, .Select { on: q, cases: r, other: s }) => {
+                if p != q || u.len() != r.len() || u.len() + open.len() >= remaining { return false }
+                for i in 0..u.len() {
+                    if u[i].0 != r[i].0 { return false }
+                    open.push((u[i].1, r[i].1))
+                }
+                open.push((v, s))
+            },
+            _ => return false,
+        }
+    }
+    true
+}
