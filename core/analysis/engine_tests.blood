@@ -6,12 +6,13 @@ priv fn toy_decode(mut work: Work, place: gutted.model.Address) -> Option<Step> 
     let bytes: Vec<u8> = [0, 0]
     let count = work.lens.read(place, mut bytes)
     let op = bytes[0] % 32
-    let size: u64 = if op < 16 || op == 30 { 1 } else { 2 }
+    // Calls and returns are about as frequent, so that some functions return and some never do.
+    let size: u64 = if op < 16 || op >= 28 { 1 } else { 2 }
     if op == 31 || count < size { return .None }
     let operand = bytes[1].to_u64()
     let near = at((place.offset() + operand) % CODE)
     let step = Step { size, kind: .Next, next: place.plus(size), delay_slot: .None, targets: [], changes: [] }
-    if op == 30 {
+    if op >= 28 {
         step.kind = .End
     } else if op >= 25 {
         step.kind = .Call
@@ -46,7 +47,7 @@ priv fn toy_names(mut work: Work) {
         for link in move work.lens.links_from(place) {
             if !(link.1 is .Call) { continue }
             let comment = work.lens.comment_at(.{ at: link.0.to, place: .Before }) ?? "nothing"
-            let ending = if work.lens.returns_at(link.0.to) { "" } else { "_forever" }
+            let ending = if work.lens.returns_at(link.0.to) == .Some(false) { "_forever" } else { "" }
             work.draft.say(.Name { at: entry, name: .{ text: "calls_${link.0.to.offset()}_$comment$ending" } })
             return
         }
@@ -73,11 +74,12 @@ priv fn toy_reach(mut work: Work) {
             work.draft.say(.Link { link: .{ from: place, to }, kind: if is_call { .Call } else { .Jump } })
             if is_call {
                 work.draft.say(.Function(to))
-                if work.lens.returns_at(to) { comes_back = true }
+                if work.lens.comes_back(to) { comes_back = true }
             } else {
                 waiting.push(to)
             }
         }
+        if step.kind is .End { work.draft.say(.Returns { at: entry, returns: true }) }
         if step.kind.continues() && comes_back && step.next is .Some(next) { waiting.push(next) }
         work.draft.say(.Cover { at: place, cover: .Code { size: step.size, context: [] } })
         let is_own = place == entry || !work.lens.function_at(place)
@@ -102,6 +104,12 @@ priv fn toy_marks(mut work: Work) {
         if is_marked { break }
     }
     if is_marked { work.draft.say(.Comment { remark: .{ at: entry, place: .After }, text: "marked" }) }
+}
+
+/// When nothing moves any more, a function of which nobody knows whether it returns never does.
+priv fn toy_endless(mut work: Work) {
+    let .Function(entry) = work.unit else { return }
+    if work.lens.returns_at(entry).is_none() { work.draft.say(.Returns { at: entry, returns: false }) }
 }
 
 priv fn marked_places(slot: gutted.model.Slot, mut units: Vec<gutted.model.Unit>) {
@@ -145,6 +153,7 @@ impl Roster for Circle {
         [
             Pass { name: "flow", about: "", strength: .Derived, phase: .Flow, wakes: each_function, run: toy_reach },
             Pass { name: "names", about: "", strength: .Derived, phase: .Shape, wakes: each_function, run: toy_names },
+            Pass { name: "endless", about: "", strength: .Guess, phase: .Shape, wakes: each_function, run: toy_endless },
             Pass { name: "marks", about: "", strength: .Derived, phase: .Shape, wakes: each_function, run: toy_marks },
             Pass { name: "places", about: "", strength: .Guess, phase: .Meaning, wakes: marked_places, run: toy_places },
             Pass { name: "total", about: "", strength: .Derived, phase: .Speculate, wakes: table_references, run: toy_total },
@@ -190,6 +199,7 @@ priv fn dump(program: gutted.model.Program, author: str) -> str {
     facts.cover.for_each { at, unit, cover => out.push("c${at.offset()}/${unit_text(unit)}:${cover.size()} ") }
     facts.functions.for_each { at, unit, _ => out.push("f${at.offset()}/${unit_text(unit)} ") }
     facts.bodies.for_each { part, unit, size => out.push("b${part.at.offset()}/${unit_text(unit)}:$size ") }
+    facts.returns.for_each { at, unit, returns => out.push("e${at.offset()}/${unit_text(unit)}=$returns ") }
     facts.links.for_each { link, unit, _ => out.push("l${link.from.offset()}>${link.to.offset()}/${unit_text(unit)} ") }
     facts.names.for_each { at, unit, name => out.push("n${at.offset()}/${unit_text(unit)}=${name.text} ") }
     facts.comments.for_each { remark, unit, text => out.push("r${remark.at.offset()}/${unit_text(unit)}=$text ") }
@@ -213,7 +223,7 @@ priv fn random_edit(mut state: u64, mut draft: gutted.model.Draft) {
         2 => draft.say(.Byte { at: at(TABLE + next_random(mut state) % 256), value: next_random(mut state).to_u8() }),
         3 | 4 => draft.deny(.Function(entry)),
         5 => draft.say(.Function(entry)),
-        6 | 7 => draft.say(.Returns { at: entry, returns: false }),
+        6 | 7 => draft.say(.Returns { at: entry, returns: next_random(mut state) % 2 == 0 }),
         _ => draft.say(.Comment { remark: .{ at: entry, place: .Before }, text: "note_${next_random(mut state) % 100}" }),
     }
 }
@@ -249,7 +259,7 @@ test "the result does not depend on the number of threads" (seed: u64) {
     provide { std.tasks.PoolTasks, Monitor.Silent } { assert wide.engine.run(mut wide.program, wide.knowledge) == .Finished }
     provide { std.tasks.Tasks.Deterministic, Monitor.Silent } { assert narrow.engine.run(mut narrow.program, narrow.knowledge) == .Finished }
     // Enough facts to mean something.
-    assert dump(wide.program, "flow").len() > 500 && dump(wide.program, "names").len() > 50
+    assert dump(wide.program, "flow").len() > 70
     for pass in Roster.passes<Circle>() { assert dump(wide.program, pass.name) == dump(narrow.program, pass.name) }
 }
 
@@ -260,8 +270,8 @@ layer Monitor.Impatient: Monitor {
 }
 
 test "a cancelled analysis goes on where it stopped" {
-    let whole = bench<Circle>(3)
-    let parts = bench<Circle>(3)
+    let whole = bench<Circle>(9)
+    let parts = bench<Circle>(9)
     provide { std.tasks.PoolTasks, Monitor.Silent } { let _ = whole.engine.run(mut whole.program, whole.knowledge) }
     let stops: u64 = 0
     provide { std.tasks.PoolTasks, Monitor.Impatient } {
@@ -309,7 +319,7 @@ test "a pass that cannot settle or stop ends with a problem" {
     let problems: Vec<str> = []
     bench.program.for_each_problem { _, place, problem => problems.push("$place ${problem.cause.name()} ${problem.subject}") }
     problems.sort()
-    assert std.text.join(problems, ", ") == "0x0 gave up names, 0x1 unstable flow"
+    assert std.text.join(problems, ", ") == "0x0 gave up names, 0x0 unstable flow"
 }
 
 /// A program without bytes for the passes of `R`, and the news of one draft after another.
@@ -486,4 +496,133 @@ test "functions that a table and code keep alive go away with the last caller" {
         }
     }
     assert found == ["0x0 0x10 ", "", "0x0 0x10 "]
+}
+
+/// Finds the next function, up to the one at 160.
+priv fn grow(mut work: Work) {
+    let .Function(entry) = work.unit else { return }
+    if entry < at(160) && entry.plus(16) is .Some(next) { work.draft.say(.Function(next)) }
+}
+
+/// Names a function after the one behind it, which only grows in the phase before.
+priv fn name_after_next(mut work: Work) {
+    let .Function(entry) = work.unit else { return }
+    let next = work.lens.function_from(entry.plus(1) ?? return)
+    work.draft.say(.Name { at: entry, name: .{ text: if next is .Some(place) { "before_$place" } else { "last" } } })
+}
+
+@derive(Copy)
+priv struct Staged {}
+
+impl Roster for Staged {
+    fn passes() -> Vec<Pass> {
+        [
+            Pass { name: "names", about: "", strength: .Derived, phase: .Shape, wakes: each_function, run: name_after_next },
+            Pass { name: "grow", about: "", strength: .Derived, phase: .Flow, wakes: each_function, run: grow },
+        ]
+    }
+}
+
+test "a phase waits until the one before it is done" {
+    let engine = Engine.new<Staged>()
+    let program = empty_program(engine)
+    provide { std.tasks.PoolTasks, Monitor.Silent } { assert outcomes_after(mut engine, mut program, "person", [functions_draft(1)]) == [.Finished] }
+    let names = [if program.name_at(at(place)) is .Some(known) { known.value.text.clone() } else { "" } for place in [0u64, 144, 160]]
+    assert names == ["before_0x10", "before_0xa0", "last"]
+    // Each analysis looks at each of the 11 functions once.
+    assert engine.finished == 22
+}
+
+test "a unit that runs again for each of many edits is not restless" {
+    let engine = Engine.new<Echoing>()
+    let program = empty_program(engine)
+    let drafts: Vec<gutted.model.Draft> = []
+    for i in 0..600 { drafts.push(if i % 2 == 0 { comment_draft(0) } else { gutted.model.Draft.new() }) }
+    provide { std.tasks.PoolTasks, Monitor.Silent } { assert !outcomes_after(mut engine, mut program, "person", drafts).any({ outcome => outcome != .Finished }) }
+    let problems: u64 = 0
+    program.for_each_problem { _, _, _ => problems += 1 }
+    assert problems == 0
+}
+
+/// Says "open" behind each function without a comment.
+priv fn note_open(mut work: Work) {
+    let .Function(entry) = work.unit else { return }
+    if work.lens.comment_at(.{ at: entry, place: .Before }).is_some() { return }
+    if entry.plus(1) is .Some(behind) { work.draft.say(.Name { at: behind, name: .{ text: "open" } }) }
+}
+
+/// Says "seen" two addresses behind each function that is open.
+priv fn note_seen(mut work: Work) {
+    let .Function(entry) = work.unit else { return }
+    let .Some(behind) = entry.plus(1) else { return }
+    if work.lens.name_at(behind).is_some() && entry.plus(2) is .Some(next) { work.draft.say(.Name { at: next, name: .{ text: "seen" } }) }
+}
+
+@derive(Copy)
+priv struct Opened {}
+
+impl Roster for Opened {
+    fn passes() -> Vec<Pass> {
+        [
+            Pass { name: "open", about: "", strength: .Derived, phase: .Flow, wakes: each_function, run: note_open },
+            Pass { name: "seen", about: "", strength: .Derived, phase: .Shape, wakes: each_function, run: note_seen },
+        ]
+    }
+}
+
+test "what a unit takes back because there is more to read reaches the next phase" {
+    let engine = Engine.new<Opened>()
+    let program = empty_program(engine)
+    let commented = functions_draft(1)
+    commented.say(.Comment { remark: .{ at: at(0), place: .Before }, text: "note" })
+    let named: Vec<(bool, bool)> = []
+    provide { std.tasks.PoolTasks, Monitor.Silent } {
+        for draft in [functions_draft(1), move commented] {
+            assert outcomes_after(mut engine, mut program, "person", [draft.clone()]) == [.Finished]
+            named.push((program.name_at(at(1)).is_some(), program.name_at(at(2)).is_some()))
+        }
+    }
+    assert named == [(true, true), (false, false)]
+}
+
+priv fn once(slot: gutted.model.Slot, mut units: Vec<gutted.model.Unit>) { if slot is .Function(_) { units.push(.Whole) } }
+
+@derive(Copy)
+priv struct Overall {}
+
+impl Roster for Overall {
+    fn passes() -> Vec<Pass> { [Pass { name: "overall", about: "", strength: .Derived, phase: .Flow, wakes: once, run: endless }] }
+}
+
+test "a problem of the whole program is at its beginning" {
+    let engine = Engine.new<Overall>()
+    let program = empty_program(engine)
+    provide { std.tasks.PoolTasks, Monitor.Silent } { let _ = outcomes_after(mut engine, mut program, "person", [functions_draft(2)]) }
+    let problems: Vec<str> = []
+    program.for_each_problem { _, place, problem => problems.push("$place ${problem.cause.name()} ${problem.subject}") }
+    assert problems == ["0x0 gave up overall"]
+}
+
+/// The names of all functions after a person said one thing after another.
+priv fn names_after(drafts: Vec<gutted.model.Draft>) -> Vec<str> needs { std.tasks.Tasks, Monitor } {
+    let engine = Engine.new<Staged>()
+    let program = empty_program(engine)
+    if outcomes_after(mut engine, mut program, "person", drafts).any({ outcome => outcome != .Finished }) { return ["not finished"] }
+    let out: Vec<str> = []
+    if program.layer_of("names") is .Some(by) { program.layer(by).facts.names.for_each { at, _, name => out.push("$at ${name.text}") } }
+    out
+}
+
+test "thousands of changes in one round reach everybody who has to hear of them" {
+    let all = functions_draft(9000)
+    let without = gutted.model.Draft.new()
+    for i in 0..9000 { if i % 3 != 1 { without.say(.Function(at(i * 16))) } }
+    let (edited, fresh, alone) = provide { Monitor.Silent } {
+        let edited = provide { std.tasks.PoolTasks } { names_after([all.clone(), without.clone(), all.clone(), without.clone()]) }
+        let fresh = provide { std.tasks.PoolTasks } { names_after([without.clone()]) }
+        (move edited, move fresh, provide { std.tasks.Tasks.Deterministic } { names_after([move all, move without]) })
+    }
+    // The other analysis finds four of the 3,000 by itself, up to the one at 160.
+    assert fresh.len() == 6004 && fresh[0] == "0x0 before_0x10" && fresh[5000] == "0x1d460 before_0x1d480"
+    assert edited == fresh && alone == fresh
 }
