@@ -82,9 +82,9 @@ int function_1001b30(int *a, int b, int c) {
 
 `Function.faults` checks what must hold after every stage: both ends of each edge, phi arguments, operand widths, and that control has passed every phi and effect that a value needs. The checker tool and the tests call it after each stage.
 
-**Feedback.** A constant can reveal a jump table, and the table adds code. `find_jumps` looks at jumps to a calculated address after `stack`. It finds the index, takes the number of cases from the test in front of the jump, and evaluates the address for each case. If that solves a jump that no round before had, lifting starts again with it. A second loop repeats `stack`, because an index gets a limit only after its counter has become a value.
+**Feedback.** A constant can reveal a jump table, and the table adds code. `find_jumps` looks at jumps to a calculated address after `stack`. It finds the index, takes the number of cases from the test in front of the jump or from a mask, and evaluates the address for each case. Numbers that a test in front of the jump keeps away are no cases. If that finds a way that no round before had, lifting starts again with it. A later round can add ways to a known jump, because the code behind a table can lead back to it with another index. A second loop repeats `stack`, because an index gets a limit only after its counter has become a value.
 
-**Why it ends.** Rewriting ends by the order in section 3. Each round of `stack` has to promote a slot, and each round of jumps has to solve a new one, and both are finite. All loops also have a fixed limit. A real function needs two or three rounds.
+**Why it ends.** Rewriting ends by the order in section 3. Each round of `stack` has to promote a slot, and each round of jumps has to add a way, and both are finite. All loops also have a fixed limit. A real function needs two or three rounds.
 
 **Everything after `calls` is optional.** Each later stage keeps the meaning. If time runs out, the decompiler skips them, and the output is longer but still right. The slice does not do this yet.
 
@@ -106,9 +106,9 @@ Small letters stand for any value, `p` and `q` for conditions, and capitals for 
 - **Both sides are equal.** The test runs both sides for all bytes when a rule has one or two letters, and for numbers at the edges in every combination at 4 and 8 bytes. It also fails when `when` never holds.
 - **The right side is smaller.** The test compares both sides in the order of Knuth and Bendix, with one table of weights. No infinite sequence of terms gets smaller at every step. So the whole set ends, whatever rows other authors add.
 
-These tests refuted five of my own rows. One of them had passed about 20,000 runs of real functions, because it was wrong only where a constant plus one wraps to 0.
+These tests refuted six of my own rows. One of them had passed about 20,000 runs of real functions, because it was wrong only where a constant plus one wraps to 0.
 
-**Rewrites that need more than a pattern** are functions in the builder: widths, sums with common parts, and divisions by constants. They follow the same order by hand, and a depth limit protects against mistakes. The proof of termination does not cover them. `divide.blood` puts a division back only after it has checked that the fraction gives the right quotient for every number of that width.
+**Rewrites that need more than a pattern** are functions in the builder: widths, sums with common parts, and divisions by constants. They follow the same order by hand, and a depth limit protects against mistakes. The proof of termination does not cover them. A test builds 3,000 random expressions twice, once as they are and once through the builder, and both have to give the same numbers. It finds a wrong rewrite in seconds and names the expression. I wrote it late, and it should have been the first test. `divide.blood` puts a division back only after it has checked that the fraction gives the right quotient for every number of that width.
 
 **Rules for the end.** A row with `is_late` hides a shape that other rows need, such as `x < 1` becoming `x == 0`.
 
@@ -176,7 +176,7 @@ The tree of dominators decides where a block goes.
 
 A jump is then nothing if its target comes next, `break` or `continue` if it leads there, and `goto` for everything else. This is the method that Norman Ramsey described for WebAssembly. It takes one walk, works for every graph, and cannot fail. A `goto` appears for a loop with two entries, for leaving two loops at once, and for statements that would nest deeper than 60 levels.
 
-**The version that reads best** comes from decisions with one reason each. The way with fewer statements goes into the `if`, and if it leaves, the other way needs no `else`. The exit that several breaks share comes behind the loop. A test at the start or the end of a loop becomes its condition. An assignment, a test and a step on one variable become a `for`. Tests that lead to the same exit join with `||`.
+**The version that reads best** comes from decisions with one reason each. The way with fewer statements goes into the `if`, and if it leaves, the other way needs no `else`. The exit that several breaks share comes behind the loop. A test at the start or the end of a loop becomes its condition, and what only the next round needs moves in front of a test at the end. An assignment, a test and a step on one variable become a `for`. Tests that lead to the same exit join with `||`.
 
 Most of the quality comes from the stages before. `a && b` with plain operands is one value long before there are statements, and `loops` works on values, where "the same test" is a comparison of two ids.
 
@@ -202,7 +202,9 @@ I rejected matching shapes until the graph is one node, as Ghidra does, because 
 
 `tools/decompile_check.blood` compares the result, the calls with their arguments, and the memory. A wrong argument changes every later answer, so it does not stay hidden.
 
-I wrote 88 functions for this that are not in the samples, and compiled them for both processors with `-O0`, `-O1`, `-O2` and `-Os`. In the last complete run the compiled C agreed with the machine code in every case. The report has the counts.
+I wrote 105 functions for this that are not in the samples, and compiled them for both processors with `-O0` and `-O2`, and most of them also with `-O1` and `-Os`. In the last complete run the compiled C agreed with the machine code in all 16,021 cases.
+
+**Random functions** find more than written ones. A generator makes C functions with loops, switches, calls and all widths of integers. The batches found more than 15 mistakes that no written function had shown, such as a jump table with entries of its neighbor, and a call that moved behind a `&&`. The last run had 778 functions in 136 builds. 15,376 of 15,378 cases agreed. The other two give an `unsigned char` parameter a number that does not fit, so machine code and C both write outside of the buffers. The generator is not in the repository yet. It belongs in the nightly run.
 
 **What this does not see.** A function printed as `void` has no result to compare. One real mistake stayed hidden that way until a separate check compared the signatures with the source. Inputs that never reach a branch prove nothing about it, so the tool should report which blocks ran.
 
@@ -214,16 +216,15 @@ Measured with an optimized build on one thread, on generated functions:
 
 | | 5,534 blocks | 21,561 blocks |
 |---|---|---|
-| `lift` | 0.25 s | 1.3 s |
-| `simplify` and `stack` | 0.33 s | 1.6 s |
-| `cases`, `calls`, `narrow` | 0.22 s | 1.0 s |
-| `choices` and `loops` | 0.26 s | 1.4 s |
-| `counters` | 0.48 s | 2.3 s |
-| `signs` and `edges` | 0.08 s | 0.4 s |
-| Tree and text | 0.15 s | 1.2 s |
-| Total | 1.8 s | 9.2 s |
+| `lift`, `simplify` and `stack`, all rounds | 0.74 s | 3.9 s |
+| `cases`, `calls`, `narrow` | 0.29 s | 1.1 s |
+| `choices` and `loops` | 0.40 s | 1.8 s |
+| `counters` | 0.71 s | 2.5 s |
+| `signs` and `edges` | 0.12 s | 0.4 s |
+| Tree and text | 0.34 s | 3.6 s |
+| Total | 2.6 s | 13.4 s |
 
-Time grows about as the size does. I estimate 25 seconds for 50,000 blocks. A function of the samples takes 1 to 2 milliseconds, so 100,000 functions of a usual size are some minutes on eight threads. `lift` creates 500,000 values to keep 33,000. Lifting straight through the builder, without the values for unread flags, should make it two or three times faster.
+Other programs ran at the same time, and an earlier run on a quiet machine took 9 seconds for the larger one. Most stages grow as the size does. The tree and the text grow faster, and I have not looked for the reason. I estimate 40 seconds for 50,000 blocks. A function of the samples takes 1 to 2 milliseconds, so 100,000 functions of a usual size are some minutes on eight threads. `lift` creates 500,000 values to keep 33,000. Lifting straight through the builder, without the values for unread flags, should make it two or three times faster.
 
 | Budget | When it runs out |
 |---|---|
@@ -237,7 +238,7 @@ Time grows about as the size does. I estimate 25 seconds for 50,000 blocks. A fu
 
 The slice has all of these except the budget for time. A person sees troubles as comments above the function, because a missing part that nobody mentions is worse than an ugly one.
 
-**Hostile code.** I started the slice at 1,300 addresses in the samples, most of them inside of instructions. That found one trap, which is fixed. Nothing walks the graph with recursion except nested statements, which have a limit. A hash map with chosen keys is no danger, because the keys are ids. The rest needs a fuzzer that changes bytes, in the nightly run.
+**Hostile code.** I started the slice at 1,700 addresses, most of them inside of instructions. That found one trap, and random functions found two more. All three are fixed. Nothing walks the graph with recursion except nested statements, which have a limit. A hash map with chosen keys is no danger, because the keys are ids. The rest needs a fuzzer that changes bytes, in the nightly run.
 
 ## 12. Use by analyses
 
@@ -285,4 +286,4 @@ The first week should also settle two things together: the place that a value ke
 - **`char` with a sign everywhere** is wrong for a person who compiles the output for ARM on Linux.
 - **Loops with two entries** print correctly, but no pass over loops touches them.
 - **Flags that a compiler keeps in a register** across a join print as a `bool` that is tested right after. Sending the jump on needs new phis, because the values around it have no place.
-- **The size of the slice.** The core has about 7,000 lines without tests. That is more than an hour of reading. For the borders alone, read `function.blood`, `rules.blood`, `decompile.blood`, `plan.blood` and `tree.blood`, about 1,100 lines.
+- **The size of the slice.** The core has about 8,300 lines without tests. That is more than an hour of reading. For the borders alone, read `function.blood`, `rules.blood`, `decompile.blood`, `plan.blood` and `tree.blood`, about 1,100 lines.
