@@ -7,11 +7,20 @@ priv fn say_starts(known: Known, range: gutted.load.FileRange, mut loaded: gutte
     let cursor = gutted.load.Cursor.over(known.header.fields, range)
     let at = known.base
     let (inside, outside): (u64, u64) = (0, 0)
-    while cursor.leb(false) is .Some(distance) {
+    while cursor.at < cursor.end {
+        let .Some(distance) = cursor.leb(false) else {
+            loaded.problem(.Truncated, "function start distance", cursor.at)
+            break
+        }
         // Zeros fill the table up to a full word.
         if distance == 0 { break }
-        at = at.wrapping_add(distance)
+        if distance > std.u64.MAX - at {
+            loaded.problem(.OutOfRange, "function start address", cursor.at)
+            break
+        }
+        at += distance
         let start = in_space(known.header, at)
+        if known.header.processor == ARM { at &= ~1u64 }
         if !known.image.is_code(start & ~1u64) {
             outside += 1
             continue
@@ -31,6 +40,7 @@ priv const JUMPS_4: u64 = 4
 /// Each row has 32 bits for the distance from the header, then 16 for the size and 16 for the kind.
 priv fn say_data_in_code(known: Known, range: gutted.load.FileRange, mut loaded: gutted.load.Loaded) {
     let fields = known.header.fields
+    if range.size % 8 != 0 { loaded.problem(.Truncated, "data between instructions", range.start + range.size - range.size % 8) }
     // An object file counts from the first section, which is at 0.
     for i in 0..range.size / 8 {
         let row = range.start + 8 * i
@@ -57,26 +67,44 @@ priv const SHORT_PAGE: u64 = 3
 
 /// The table for exceptions that replaced `.eh_frame`. It has a page for each 4096 bytes of the table, and a row
 /// where a function begins or where the way to leave it changes. All distances count from the header.
-priv fn compact_starts(known: Known, section: Section) -> Vec<u64> {
+priv fn compact_starts(known: Known, section: Section, mut loaded: gutted.load.Loaded) -> Vec<u64> {
     let out: Vec<u64> = []
     let fields = known.header.fields
     let table = known.image.range_at(section.at) ?? return out
     let end = std.num.min(table.size, section.size)
+    if end < 28 || fields.number(table.start, 4) != .Some(1) {
+        loaded.problem(if end < 28 { .Truncated } else { .Unsupported }, "compact unwind header", table.start)
+        return out
+    }
     let index = fields.number(table.start + 20, 4) ?? return out
     let pages = fields.number(table.start + 24, 4) ?? return out
     // Many pages can lie over each other in a damaged file.
     let left = end / 4
-    for i in 0..std.num.min(pages, end.saturating_sub(index) / 12) {
+    let present = std.num.min(pages, end.saturating_sub(index) / 12)
+    if present != pages { loaded.problem(.Truncated, "compact unwind index", table.start + 20) }
+    for i in 0..present {
         let row = table.start + index + 12 * i
         let first = fields.number(row, 4) ?? return out
         let page = fields.number(row + 4, 4) ?? return out
-        if page == 0 || page >= end { continue }
+        if page == 0 { continue }
+        if page + 8 > end {
+            loaded.problem(.OutOfRange, "compact unwind page", row)
+            continue
+        }
         let at = table.start + page
         let kind = fields.number(at, 4) ?? return out
-        if kind != LONG_PAGE && kind != SHORT_PAGE { continue }
+        if kind != LONG_PAGE && kind != SHORT_PAGE {
+            loaded.problem(.Unsupported, "compact unwind page kind $kind", at)
+            continue
+        }
         let rows = fields.number(at + 4, 2) ?? return out
         let count = fields.number(at + 6, 2) ?? return out
-        for n in 0..std.num.min(count, left) {
+        let stride: u64 = if kind == LONG_PAGE { 8 } else { 4 }
+        if count > left || page + rows + count * stride > end {
+            loaded.problem(.OutOfRange, "compact unwind entries", at)
+            continue
+        }
+        for n in 0..count {
             let distance = if kind == LONG_PAGE { fields.number(at + rows + 8 * n, 4) ?? return out } else { first + ((fields.number(at + rows + 4 * n, 4) ?? return out) & 0xFF_FFFF) }
             out.push(in_space(known.header, known.base.wrapping_add(distance)))
         }
@@ -98,7 +126,7 @@ priv fn say_unwound(known: Known, mut loaded: gutted.load.Loaded) {
         }
         left -= size
         let starts = match section.name {
-            "__unwind_info" => compact_starts(known, section),
+            "__unwind_info" => compact_starts(known, section, mut loaded),
             "__eh_frame" => {
                 let table = gutted.load.FrameTable { at: .Some(section.at), size: .Some(size) }
                 table.functions(known.header.fields, known.header.word, known.image)

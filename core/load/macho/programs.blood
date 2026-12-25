@@ -13,6 +13,7 @@ priv struct Machine {
     /// For pointers that are linked with each other, the symbols by number.
     symbols: Vec<Target> = []
     is_threaded: bool = false
+    kind: PointerKind = .Pointer
 }
 
 /// What a pointer gets: a place, and a distance from it when the place is in another file.
@@ -22,8 +23,20 @@ priv struct Target { to: Option<gutted.model.Address>, addend: u64 }
 /// The address that a segment number and a distance stand for.
 priv fn place_in(known: Known, mut cursor: gutted.load.Cursor, segment: u64) -> Option<u64> {
     let distance = cursor.leb(false)?
-    if segment >= known.segments.len() { return .None }
-    .Some(in_space(known.header, known.segments[segment].at.wrapping_add(distance)))
+    if segment >= known.segments.len() || distance > known.segments[segment].size || distance > std.u64.MAX - known.segments[segment].at { return .None }
+    .Some(in_space(known.header, known.segments[segment].at + distance))
+}
+
+@derive(Copy, Eq)
+priv enum PointerKind { Pointer, Absolute32, Relative32 }
+
+priv fn pointer_kind(number: u64) -> Option<PointerKind> {
+    match number {
+        1 => .Some(.Pointer),
+        2 => .Some(.Absolute32),
+        3 => .Some(.Relative32),
+        _ => .None,
+    }
 }
 
 /// Runs the program that adds the distance between the wanted and the real address to pointers. Without such
@@ -32,11 +45,15 @@ priv fn run_rebases(known: Known, range: gutted.load.FileRange, mut work: Work, 
     let word = known.header.word
     let cursor = gutted.load.Cursor.over(known.header.fields, range)
     let at: u64 = 0
+    let kind = PointerKind.Pointer
     while cursor.take(1) is .Some(byte) {
         let small = byte & 15
         let (count, skipped): (u64, u64) = match byte >> 4 {
             0 => return,
-            1 => continue,
+            1 => {
+                kind = pointer_kind(small) ?? break
+                continue
+            }
             2 => {
                 at = place_in(known, mut cursor, small) ?? break
                 continue
@@ -57,11 +74,17 @@ priv fn run_rebases(known: Known, range: gutted.load.FileRange, mut work: Work, 
         }
         for _ in 0..count {
             let place = in_space(known.header, at)
-            if !point_inside(known, mut work, place, known.image.number_at(known.header.fields, place, word), mut loaded) { return }
+            let raw = known.image.number_at(known.header.fields, place, if kind == .Pointer { word } else { 4 })
+            if kind == .Pointer {
+                if !point_inside(known, mut work, place, raw, mut loaded) { return }
+            } else {
+                let target = if kind == .Relative32 { place.wrapping_add(4).wrapping_add(gutted.load.with_sign(raw, 32)) } else { raw }
+                if !point(known, mut work, place, raw, .Some(gutted.model.Address.new(in_space(known.header, target))), mut loaded, 4) { return }
+            }
             at = at.wrapping_add(word).wrapping_add(skipped)
         }
     }
-    if cursor.at < cursor.end { loaded.problem(.OutOfRange, "program that moves pointers", cursor.at) }
+    loaded.problem(.OutOfRange, "program that moves pointers", cursor.at)
 }
 
 /// How the programs for symbols differ.
@@ -82,7 +105,11 @@ priv fn run_bindings(known: Known, range: gutted.load.FileRange, binding: Bindin
         let small = byte & 15
         let (count, skipped): (u64, u64) = match byte >> 4 {
             0 => {
-                if binding == .Lazy { continue }
+                if binding == .Lazy {
+                    if machine.cursor.at == machine.cursor.end { return }
+                    machine = Machine { cursor: machine.cursor }
+                    continue
+                }
                 return
             }
             1 => {
@@ -109,7 +136,10 @@ priv fn run_bindings(known: Known, range: gutted.load.FileRange, binding: Bindin
                 }
                 continue
             }
-            5 => continue,
+            5 => {
+                machine.kind = pointer_kind(small) ?? break
+                continue
+            }
             6 => {
                 machine.addend = machine.cursor.leb(true) ?? break
                 continue
@@ -130,6 +160,8 @@ priv fn run_bindings(known: Known, range: gutted.load.FileRange, binding: Bindin
                 if small == 0 {
                     machine.is_threaded = true
                     let _ = machine.cursor.leb(false) ?? break
+                } else if small != 1 || !machine.is_threaded {
+                    break
                 } else if !walk_chain(known, CHAIN_ARM64E, machine.at, machine.symbols, mut work, mut loaded) {
                     return
                 }
@@ -150,7 +182,7 @@ priv fn run_bindings(known: Known, range: gutted.load.FileRange, binding: Bindin
         }
         for _ in 0..count {
             let place = in_space(known.header, machine.at)
-            if target is .Some(found) && !bind(known, mut work, place, found, mut loaded) { return }
+            if target is .Some(found) && !bind(known, mut work, place, found, mut loaded, machine.kind) { return }
             // This image has the symbol too, and the pointer leads there already.
             if target.is_none() {
                 if work.pointers_left == 0 {
@@ -162,7 +194,7 @@ priv fn run_bindings(known: Known, range: gutted.load.FileRange, binding: Bindin
             machine.at = machine.at.wrapping_add(word).wrapping_add(skipped)
         }
     }
-    if machine.cursor.at < machine.cursor.end { loaded.problem(.OutOfRange, "program that fills pointers", machine.cursor.at) }
+    loaded.problem(.OutOfRange, "program that fills pointers", machine.cursor.at)
 }
 
 /// The table has 16 bits for a number.
@@ -185,8 +217,15 @@ priv fn target_of(
 priv fn defined_at(work: Work, name: str) -> Option<u64> { if work.defined.find(digest(ANY_NAME, name)) is .Some(at) { .Some(at.to_owned()) } else { .None } }
 
 /// Fills one pointer with a symbol.
-priv fn bind(known: Known, mut work: Work, at: u64, target: Target, mut loaded: gutted.load.Loaded) -> bool {
+priv fn bind(known: Known, mut work: Work, at: u64, target: Target, mut loaded: gutted.load.Loaded, kind: PointerKind = .Pointer) -> bool {
     let to = target.to ?? return true
+    if kind != .Pointer {
+        let external = to.space == gutted.model.Space.external()
+        let value = if external { target.addend } else { to.offset().wrapping_add(target.addend) }
+        let written = if kind == .Relative32 { value.wrapping_sub(at).wrapping_sub(4) } else { value }
+        let address = if external { to } else { gutted.model.Address.new(in_space(known.header, value)) }
+        return point(known, mut work, at, written, .Some(address), mut loaded, 4)
+    }
     if to.space == gutted.model.Space.external() { return point(known, mut work, at, target.addend, .Some(to), mut loaded) }
     point_inside(known, mut work, at, to.offset().wrapping_add(target.addend), mut loaded)
 }
