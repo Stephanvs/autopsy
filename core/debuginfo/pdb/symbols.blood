@@ -23,7 +23,6 @@ priv const S_BUILD: u16 = 0x114c
 priv const S_INLINED: u16 = 0x114d
 priv const S_INLINED_END: u16 = 0x114e
 priv const S_FUNCTION_END: u16 = 0x114f
-priv const S_FILE_STATIC: u16 = 0x1153
 priv const S_INLINED_2: u16 = 0x115d
 /// LLVM writes this one since version 22, and Microsoft does not document it.
 priv const S_PLACE_BEHIND: u16 = 0x1177
@@ -64,12 +63,13 @@ pub fn Pdb.read_contents(p: Pdb, id: UnitId, mut session: Session) -> Contents {
     // Optimized functions have precise records, and less precise ones of the same variables behind
     // them for old debuggers.
     let has_precise_places = false
-    // Records about places belong to the last variable that needs one.
+    // Records about places belong to the variable directly in front of them.
     let is_placing = false
     while reader.step() is .Some((kind, from, to)) {
         if !session.work.spend(4 + (to - from) / 4) { break }
         let c = Cursor { data: chunk.bytes()[..to], at: from }
         let level = if open.is_empty() { OUTSIDE } else { open[open.len() - 1].level }
+        is_placing = is_placing && says_place(kind)
         match kind {
             S_LOCAL_FUNCTION | S_GLOBAL_FUNCTION | S_LOCAL_FUNCTION_ID | S_GLOBAL_FUNCTION_ID | 0x1155 | 0x1156 => {
                 frame = find_frame(reader, mut session.work)
@@ -115,10 +115,7 @@ pub fn Pdb.read_contents(p: Pdb, id: UnitId, mut session: Session) -> Contents {
                 let inner = add_block(mut out, level, Block { parent: level.block, extents: extents_of_rows(rows), inlined: .Some(move inlined) })
                 open.push(OpenScope { level: inner, rows: move rows })
             }
-            S_END | S_INLINED_END | S_FUNCTION_END => {
-                is_placing = false
-                open.truncate(std.num.max(open.len(), 1) - 1)
-            }
+            S_END | S_INLINED_END | S_FUNCTION_END => open.truncate(std.num.max(open.len(), 1) - 1),
             S_LOCAL => {
                 is_placing = level.function != NOTHING
                 if !is_placing { continue }
@@ -129,7 +126,6 @@ pub fn Pdb.read_contents(p: Pdb, id: UnitId, mut session: Session) -> Contents {
                     name: session.work.text(c.text()), of, role: if flags & 1 != 0 { .Parameter } else { .Local }, block: level.block, lives: [], is_artificial: flags & 4 != 0
                 })
             }
-            S_FILE_STATIC => is_placing = false,
             S_REGISTER_RELATIVE | S_FRAME_RELATIVE | S_REGISTER => {
                 if level.function == NOTHING { continue }
                 let offset = if kind == S_REGISTER { 0 } else { c.u32().to_i32().to_i64() }
@@ -158,7 +154,7 @@ pub fn Pdb.read_contents(p: Pdb, id: UnitId, mut session: Session) -> Contents {
                     out.globals.push(move own)
                 }
             }
-            _ => if is_placing && (kind >= 0x113f && kind <= 0x1145 || kind == S_PLACE_BEHIND) {
+            _ => if is_placing {
                 let last = out.functions[level.function].variables.len() - 1
                 let variable = std.mem.take(mut out.functions[level.function].variables[last].lives)
                 let is_parameter = out.functions[level.function].variables[last].role == .Parameter
@@ -170,6 +166,8 @@ pub fn Pdb.read_contents(p: Pdb, id: UnitId, mut session: Session) -> Contents {
     for f in mut out.functions { for v in mut f.variables { join_pieces(mut v.lives) } }
     out
 }
+
+priv fn says_place(kind: u16) -> bool { kind >= 0x113f && kind <= 0x1145 || kind == S_PLACE_BEHIND }
 
 priv fn has_variable(f: Function, name: str, of: TypeRef) -> bool {
     for v in f.variables { if v.of == of && v.name == name { return true } }
@@ -197,23 +195,7 @@ priv fn add_block(mut out: Contents, level: Level, move block: Block) -> Level {
     Level { function: level.function, block: index }
 }
 
-priv fn extents_of_rows(rows: [SiteRow]) -> Vec<gutted.model.Extent> {
-    let spans = [Span { start: row.start, end: row.end, value: 0 } for row in rows]
-    spans.sort_by { a, b => a.start.cmp(b.start) }
-    let out: Vec<gutted.model.Extent> = []
-    let i: u64 = 0
-    while i < spans.len() {
-        let end = spans[i].end
-        let next = i + 1
-        while next < spans.len() && spans[next].start <= end {
-            end = std.num.max(end, spans[next].end)
-            next += 1
-        }
-        if extent_of(spans[i].start, end) is .Some(extent) { out.push(extent) }
-        i = next
-    }
-    out
-}
+priv fn extents_of_rows(rows: [SiteRow]) -> Vec<gutted.model.Extent> { joined_extents([Span { start: row.start, end: row.end, value: 0 } for row in rows]) }
 
 pub fn ModuleLines.position_at(lines: ModuleLines, at: u64) -> Option<Position> { row_at(lines.rows, at) }
 
@@ -514,7 +496,8 @@ priv fn codeview_language(code: u32) -> Language {
     }
 }
 
-/// The types of the whole program. Records that only name a type that has a definition are left out.
+/// The types with a name of the whole program. Records that only name a type that has a definition
+/// are left out.
 pub fn Pdb.list_types(p: Pdb, mut work: Work) -> Vec<TypeRef> {
     let out: Vec<TypeRef> = []
     let at = p.types.from
@@ -528,7 +511,12 @@ pub fn Pdb.list_types(p: Pdb, mut work: Work) -> Vec<TypeRef> {
             let number = p.types.lowest + i
             let flags = p.container.u16_at(stream, at + 6)
             let is_named = flags.to_u16() & IS_FORWARD != 0
-            if !is_named || p.definition_of(number, p.types.record(p.container, number).bytes(), mut work).is_none() { out.push(TypeRef { key: number.to_u64() }) }
+            let chunk = p.types.record(p.container, number)
+            let _ = work.spend(STEPS_FOR_A_RECORD)
+            let has_name = if read_named_record(chunk.bytes()) is .Some(record) {
+                !is_no_name(split_name(work.text(chunk.bytes()[record.name.0..record.name.1])).1)
+            } else { false }
+            if has_name && (!is_named || p.definition_of(number, chunk.bytes(), mut work).is_none()) { out.push(TypeRef { key: number.to_u64() }) }
         }
         at += 2 + size
     }
