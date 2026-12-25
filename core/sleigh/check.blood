@@ -77,6 +77,10 @@ priv fn misfit_text(misfit: Misfit) -> str {
 /// How the author writes an operation.
 priv fn operator_text(opcode: gutted.pcode.Opcode) -> str {
     for entry in BUILT_IN { if entry.1 == opcode { return "\"${entry.0}\"" } }
+    let spellings: Vec<str> = []
+    for entry in SYMBOLS { if operator_of(entry.1) is .Some(found) && found.opcode == opcode { spellings.push("\"${entry.0}\"") } }
+    for entry in LETTER_SYMBOLS { if operator_of(entry.1) is .Some(found) && found.opcode == opcode { spellings.push("\"${entry.0}\"") } }
+    if !spellings.is_empty() { return std.text.join(spellings, " or ") }
     match opcode {
         .Copy => "the assignment",
         .Load => "reading memory with \"*\"",
@@ -95,7 +99,7 @@ priv fn operator_text(opcode: gutted.pcode.Opcode) -> str {
 priv fn size_text(c: Compiler, v: Option<Varnode>) -> str {
     let .Some(v) = v else { return "nothing" }
     let size = part_size(c, v.size)
-    let bytes = if size is .Some(found) { "$found bytes" } else { "no value" }
+    let bytes = if size is .Some(found) { counted(found, "byte") } else { "no value" }
     if v.size is .Handle { operand, .. } { "\"${operand_name(c, operand)}\" has $bytes" } else { bytes }
 }
 
@@ -268,7 +272,7 @@ priv fn check_table(mut c: Compiler, table: u32) fails { Stopped } {
         }
         let size = if part_size(c, result.size) is .Some(bytes) { bytes.to_u32() } else { NONE }
         if first is .Some(before) && before != size {
-            error_at(mut c, place, "this constructor of \"${table_name(c, table)}\" exports $size bytes, but the ones before it export $before")
+            error_at(mut c, place, "this constructor of \"${table_name(c, table)}\" exports ${counted(size.to_u64(), "byte")}, but the ones before it export $before")
         }
         if first is .None { first = .Some(size) }
     }
@@ -308,62 +312,78 @@ priv fn settle_cut(mut c: Compiler, v: Varnode, place: Place) -> Varnode {
         return v
     }
     if plus > whole || bytes > whole - plus || whole > 0xFFFF {
-        error_at(mut c, place, "the part ends after byte ${plus + bytes}, but \"${operand_name(c, operand)}\" has only $whole bytes")
+        error_at(mut c, place, "the part ends after byte ${plus + bytes}, but \"${operand_name(c, operand)}\" has only ${counted(whole, "byte")}")
         return v
     }
     let start = if c.big_endian { whole - plus - bytes } else { plus }
     Varnode { offset: .Handle { operand, field: .OffsetPlus, plus: plus << 16 | start }, ..v }
 }
 
-/// Constructors with two operands that may export the same temporary. Building one of them then
-/// overwrites the value of the other.
-priv fn find_collisions(mut c: Compiler) fails { Stopped } {
+/// Temporaries of a table that the search for collisions looks at.
+priv const MOST_EXPORTED: u64 = 256
+
+/// Finds constructors with two operands that may export the same temporary. Building one of them then
+/// overwrites the value of the other. `order` has each table after the ones that it uses.
+priv fn find_collisions(mut c: Compiler, order: Vec<u32>) fails { Stopped } {
     let found: u64 = 0
-    for constructor in 0..c.constructors.len() {
-        let count = c.constructors[constructor].operands.len()
-        let does_something = if c.constructors[constructor].effect is .Some(template) { template.steps.any({ step => !(step.action is .Build(_)) }) } else { false }
-        if !does_something || count < 2 { continue }
-        let owners: Map<u64, u32> = Map.new()
-        for operand in c.constructors[constructor].operands.clone() {
-            let exported: Vec<u64> = []
-            gather_exports(mut c, operand, 0, mut exported)?
-            let other = NONE
-            for temporary in exported {
-                let owner = owners.lookup(temporary) ?? operand
-                if owner != operand { other = owner }
-                owners.insert(temporary, owner)
+    for table in order {
+        gather_exports(mut c, table)?
+        for constructor in c.tables[table].constructors.clone() {
+            let is_active = if c.constructors[constructor].effect is .Some(template) {
+                template.steps.any({ step => !(step.action is .Build(_)) })
+            } else {
+                false
             }
-            if other == NONE { continue }
+            if !is_active { continue }
+            let .Some(pair) = colliding_operands(mut c, constructor)? else { continue }
             found += 1
             if c.options.list_collisions {
-                warn(mut c.report, c.constructors[constructor].place, "\"${operand_name(c, other)}\" and \"${operand_name(c, operand)}\" may use the same temporary for their values")
+                warn(mut c.report, c.constructors[constructor].place, "\"${operand_name(c, pair.0)}\" and \"${operand_name(c, pair.1)}\" may use the same temporary for their values")
             }
-            break
         }
     }
-    if found > 0 && !c.options.list_collisions { warn(mut c.report, EVERYWHERE, "$found constructors have two operands that may use the same temporary for their values") }
+    if found > 0 && !c.options.list_collisions {
+        warn(mut c.report, EVERYWHERE, "${counted(found, "constructor")} with operands that may use the same temporary for their values")
+    }
+}
+
+priv fn colliding_operands(mut c: Compiler, constructor: u32) -> Option<(u32, u32)> fails { Stopped } {
+    let owners: Map<u64, u32> = Map.new()
+    for operand in c.constructors[constructor].operands.clone() {
+        let table = table_of(c, operand)
+        if table == NONE { continue }
+        spend(mut c, 8 * c.tables[table].exported.len())?
+        for temporary in c.tables[table].exported {
+            if owners.lookup(temporary) is .Some(owner) && owner != operand { return .Some((owner, operand)) }
+            owners.insert(temporary, operand)
+        }
+    }
+    .None
+}
+
+/// Notes the temporaries that hold what a table exports, its own and those of the tables that it passes on.
+priv fn gather_exports(mut c: Compiler, table: u32) fails { Stopped } {
+    let unique = Part.Space(UNIQUE_SPACE)
+    let all: Vec<u64> = []
+    for constructor in c.tables[table].constructors {
+        let .Some(result) = exported_by(c, constructor) else { continue }
+        if result.space == Part.Space(CONSTANT_SPACE) { continue }
+        if !(result.pointer_space is .Real(_)) {
+            if result.temporary_space == unique && result.temporary_offset is .Real(offset) { all.push(offset) }
+        } else if result.space == unique {
+            if result.pointer_offset is .Real(offset) { all.push(offset) }
+        } else if result.space is .Handle { operand, .. } {
+            let inner = table_of(c, operand)
+            if inner != NONE { all.append_copy(c.tables[inner].exported) }
+        }
+    }
+    spend(mut c, 16 * all.len())?
+    all.sort()
+    all.dedup()
+    all.truncate(MOST_EXPORTED)
+    c.tables[table].exported = move all
 }
 
 priv fn exported_by(c: Compiler, constructor: u32) -> Option<Export> {
     if c.constructors[constructor].effect is .Some(template) { template.result } else { .None }
-}
-
-/// The temporaries that an operand may export.
-priv fn gather_exports(mut c: Compiler, operand: u32, depth: u32, mut out: Vec<u64>) fails { Stopped } {
-    spend(mut c, 4)?
-    let table = table_of(c, operand)
-    if table == NONE || depth > DEEPEST { return }
-    for at in 0..c.tables[table].constructors.len() {
-        let constructor = c.tables[table].constructors[at]
-        let .Some(result) = exported_by(c, constructor) else { continue }
-        if result.space == Part.Space(CONSTANT_SPACE) { continue }
-        let unique = Part.Space(UNIQUE_SPACE)
-        if !(result.pointer_space is .Real(_)) {
-            if result.temporary_space == unique && result.temporary_offset is .Real(offset) { out.push(offset) }
-        } else if result.space == unique {
-            if result.pointer_offset is .Real(offset) { out.push(offset) }
-        } else if result.space is .Handle { operand: inner, .. } {
-            gather_exports(mut c, inner, depth + 1, mut out)?
-        }
-    }
 }
