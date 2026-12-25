@@ -10,12 +10,12 @@ Try the [debug fixture](../../core/debuginfo/testdata/README.md) built from `dat
 
 ```sh
 gut open core/debuginfo/testdata/data_types-x86_64-v5-O0
-gut show push
-gut show type specimen
-gut show data_types.c:49
+gut --project data_types-x86_64-v5-O0 show push
+gut --project data_types-x86_64-v5-O0 show type specimen
+gut --project data_types-x86_64-v5-O0 show data_types.c:49
 ```
 
-For a program with code, `gut disassemble FUNCTION --source` shows the recorded paths and line numbers. Gutted does not open the source paths inside a program. User edits take precedence over names from the compiler. Optimized locals and inline ranges can be incomplete. Mach-O dSYM bundles and network symbol servers are still planned.
+To disassemble or decompile a function you need the program bytes. Open the matching executable and supply the debug file if Gutted did not find it automatically. `gut disassemble FUNCTION --source` shows the recorded paths and line numbers. Gutted does not open the source paths inside a program. User edits take precedence over names from the compiler. Optimized locals and inline ranges can be incomplete. Mach-O dSYM bundles and network symbol servers are still planned.
 
 ## What it covers
 

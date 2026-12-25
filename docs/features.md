@@ -19,18 +19,18 @@ Each area links to an explanation. Each total links to the table of features.
 | [Decompiler](decompiler/README.md) | [317](decompiler/features.tsv) | 207 | 31 | 79 | 33 | 53 |
 | [Disassembly](disassembly/README.md) | [202](disassembly/features.tsv) | 132 | 45 | 25 | 0 | 0 |
 | [Emulation](emulation/README.md) | [149](emulation/features.tsv) | 57 | 53 | 39 | 0 | 0 |
-| [Graphs](graphs/README.md) | [202](graphs/features.tsv) | 99 | 64 | 39 | 24 | 5 |
+| [Graphs](graphs/README.md) | [202](graphs/features.tsv) | 99 | 64 | 39 | 24 | 6 |
 | [Interface](interface/README.md) | [162](interface/features.tsv) | 98 | 43 | 21 | 0 | 0 |
 | [Languages and runtimes](languages/README.md) | [175](languages/features.tsv) | 94 | 23 | 58 | 0 | 0 |
 | [Loading](loading/README.md) | [376](loading/features.tsv) | 167 | 102 | 107 | 9 | 13 |
 | [Malware](malware/README.md) | [90](malware/features.tsv) | 6 | 2 | 82 | 0 | 0 |
-| [Processors](processors/README.md) | [314](processors/features.tsv) | 142 | 74 | 98 | 4 | 130 |
+| [Processors](processors/README.md) | [314](processors/features.tsv) | 142 | 74 | 98 | 22 | 135 |
 | [Scripting and extensions](scripting/README.md) | [256](scripting/features.tsv) | 169 | 47 | 40 | 0 | 0 |
 | [Search and navigation](search/README.md) | [159](search/features.tsv) | 83 | 67 | 9 | 0 | 0 |
 | [Signatures](signatures/README.md) | [184](signatures/features.tsv) | 77 | 52 | 55 | 0 | 0 |
 | [Symbols](symbols/README.md) | [193](symbols/features.tsv) | 96 | 64 | 33 | 10 | 12 |
 | [Types](types/README.md) | [252](types/features.tsv) | 147 | 51 | 54 | 0 | 0 |
-| **Total** | 3950 | 1967 | 931 | 1052 | 87 | 237 |
+| **Total** | 3950 | 1967 | 931 | 1052 | 105 | 243 |
 
 ## By layer
 
@@ -38,7 +38,7 @@ The layer is the lowest part of Gutted that has to implement the feature.
 
 | Layer | Features | In both | Ghidra only | IDA Pro only | Done | Partial |
 |---|---:|---:|---:|---:|---:|---:|
-| Core library | 3262 | 1679 | 779 | 804 | 86 | 235 |
-| Command line | 78 | 34 | 17 | 27 | 0 | 1 |
+| Core library | 3262 | 1679 | 779 | 804 | 104 | 240 |
+| Command line | 78 | 34 | 17 | 27 | 0 | 2 |
 | Graphical interface | 414 | 219 | 113 | 82 | 1 | 1 |
 | Server or network service | 196 | 35 | 22 | 139 | 0 | 0 |

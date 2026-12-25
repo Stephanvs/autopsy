@@ -48,7 +48,7 @@ An engine runs the analyses in rounds. The units of a round run in parallel and 
 
 When a unit runs again, its new words replace its old ones. What it no longer says is gone.
 
-The host can [cache a session](../host/cache.blood) outside the project. The cache key depends on the executable and the input file. Before reusing a session, the core checks the library files it read, including files that were absent. It also checks the journal history when the order of earlier changes mattered. If a check fails it rebuilds the analysis. Pseudocode and graphs are generated on demand from the current facts.
+The host can [cache a session](../host/cache.blood) outside the project. The key includes the build of `gut`, the program bytes and the digests of the companion symbol files in import order. Before reusing a session, the core checks the library files it read, including files that were absent. It also checks the journal history when the order of earlier changes mattered. If a check fails it rebuilds the analysis. Pseudocode and graphs are generated on demand from the current facts.
 
 ## From bytes to pseudocode
 

@@ -10,6 +10,7 @@ gut list functions
 gut disassemble gcd
 gut graph flow gcd --format svg > gcd.svg
 gut graph callers gcd --format json
+gut graph neighborhood copy_twice --depth 2 --format svg > calls.svg
 gut decompile gcd
 gut rename-local gcd b divisor
 gut rename gcd greatest_divisor
@@ -105,6 +106,6 @@ The planned MCP server will read the same `Request` from a message. A graphical 
 | `list`, `show`, `references`, `disassemble` | Inspect project facts, references and instructions |
 | `import symbols`, `show type`, `disassemble --source` | Read [debug information](symbols/README.md#use-debug-information) and inspect types and source locations |
 | `decompile` | Recover [C-like pseudocode](decompiler/README.md) on x86-64 and AArch64 |
-| `graph flow`, `graph calls`, `graph callers` | Export [basic blocks and call sites](graphs/README.md#draw-a-graph) in nine formats |
+| `graph flow`, `graph calls`, `graph callers`, `graph neighborhood` | Export [basic blocks and call sites](graphs/README.md#draw-a-graph) in nine formats. Use `--depth` to follow calls through several functions. |
 | `rename`, `rename-local`, `comment`, `remove`, `accept`, `undo`, `redo` | Edit the project and review suggestions |
 | Other commands above | Planned |

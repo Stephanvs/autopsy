@@ -14,7 +14,11 @@ In the control flow sample, run `gut rename-local gcd b divisor` and decompile `
 
 Use `gut comment gcd "Greatest common divisor"` to annotate the function. Comments follow the function entry and the instructions behind expressions and branches. A comment on an instruction that disappeared during simplification can be absent from the pseudocode.
 
-The [decompiler](../design/decompiler.md) uses the program's calling convention to recover integer and pointer arguments on x86-64 and little-endian AArch64. It refuses known signatures with unsupported values, including floating-point parameters and structures passed by value. Pointers to unsupported types can appear as `void *`. The output omits `const` and `volatile`. Missing declarations, variadic calls, unusual stack layouts and many vector operations can give incomplete results. A function without warnings can still contain mistakes. Use `gut disassemble NAME` to check a result.
+The [decompiler](../design/decompiler.md) uses the program's calling convention to recover integer and pointer arguments on x86-64 and little-endian AArch64. It follows typedefs and uses the width and signedness of enums. For example, `gut show push` can retain `uint32_t id` from DWARF while the pseudocode prints `unsigned id`. The output omits `const` and `volatile`.
+
+For known `printf` family prototypes, a literal format can tell Gutted how many arguments to recover. It counts width and precision arguments such as the two stars in `%*.*s`. Positional arguments, floating-point conversions and formats computed at run time can leave a call incomplete.
+
+The decompiler refuses known signatures with unsupported values, including floating-point parameters and structures passed by value. Pointers to unsupported types can appear as `void *`. Missing declarations, unusual stack layouts and many vector operations can give incomplete results. A function without warnings can still contain mistakes. Use `gut disassemble NAME` to check a result.
 
 ## What it covers
 
