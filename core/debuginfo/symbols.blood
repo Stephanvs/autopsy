@@ -1,0 +1,144 @@
+namespace gutted.debuginfo
+
+pub struct Symbols {
+    pub draft: gutted.model.Draft = gutted.model.Draft.new()
+    pub sources: SourceIndex = SourceIndex {}
+    pub wanted: Vec<Companion> = []
+}
+
+/// A program and optional companion files. None means a companion did not match.
+pub fn read_symbols(file: [u8], extra: [Vec<u8>], resolve: str -> Option<gutted.model.Storage>) -> Option<Symbols> {
+    let main = binary(file)
+    let sections: Vec<Section> = []
+    let parts: Vec<(u64, u64, u64)> = []
+    let primary = Option<u64>.None
+    for i in 0..extra.len() {
+        if extra[i].view_of().starts_with(b"Microsoft C/C++") {
+            if extra.len() != 1 { return .None }
+            for companion in main.companions {
+                let .Pdb { identity, .. } = companion else { continue }
+                if identity.fit(pdb_identity(extra[i])?) != .Same { return .None }
+                let pdb = open_pdb(extra[i], main.base)?
+                if pdb.unit_count() == 0 { return .None }
+                if pdb.source is .Pdb(p) && p.machine != main.machine { return .None }
+                return .Some(collect_symbols(pdb, resolve))
+            }
+            return .None
+        }
+        let other = binary_at(extra, i)
+        if other.machine != main.machine || other.big != main.big || other.wide != main.wide || !other.has_info { return .None }
+        if !other.split {
+            if primary.is_some() || !linked_file(main, other, extra[i]) { return .None }
+            primary = .Some(i)
+        }
+        let start = sections.len()
+        for section in move other.sections { sections.push(move section) }
+        let size = extra[i].len()
+        if primary == .Some(i) {
+            // A separate debug file often leaves the unwind tables in the executable.
+            for section in main.sections {
+                if section.name.eq(b".eh_frame") {
+                    sections.push(Section { file_offset: .Some(size), ..section })
+                    size += section.data.len()
+                    break
+                }
+            }
+        }
+        parts.push((start, sections.len(), size))
+    }
+    let base = if primary is .Some(i) { image_at(main, sections, parts[i], .Program) } else { debug_image(main, .Program) }
+    if primary.is_none() && !main.has_info {
+        if !extra.is_empty() { return .None }
+        return .Some(Symbols { wanted: main.companions.clone() })
+    }
+    let images: Vec<Image> = [base]
+    for i in 0..parts.len() { if primary != .Some(i) { images.push(image_at(main, sections, parts[i], .Split)) } }
+    let info = open_dwarf(images)
+    if !extra.is_empty() && info.unit_count() == 0 { return .None }
+    if images.len() > 1 && !all_matched(info, images.len() - 1) { return .None }
+    let symbols = collect_symbols(info, resolve)
+    if primary.is_none() { symbols.wanted.append_move(main.companions.clone()) }
+    .Some(move symbols)
+}
+
+/// Select each requested unit once, in order of preference. The caller still has to verify the
+/// complete set against the skeletons in the program when reading it.
+pub fn matching_splits(file: [u8], wanted: [Companion], move candidates: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    let ids: Vec<u64> = []
+    for companion in wanted { if companion is .Split { id, .. } && id != 0 { ids.push(id) } }
+    ids.sort()
+    let found = Vec.filled(ids.len(), false)
+    let main = binary(file)
+    let files: Vec<Vec<u8>> = []
+    for bytes in move candidates {
+        let other = binary(bytes)
+        if !other.split || other.machine != main.machine || other.big != main.big || other.wide != main.wide { continue }
+        let dwarf = open_images([debug_image(other, .Split)])
+        let keep = false
+        for unit in dwarf.units {
+            if unit.kind != UNIT_SPLIT_COMPILE { continue }
+            let i = std.slice.partition_point(ids) { id => id < unit.signature }
+            if i < ids.len() && ids[i] == unit.signature && !found[i] {
+                found[i] = true
+                keep = true
+            }
+        }
+        if keep { files.push(move bytes) }
+    }
+    files
+}
+
+priv fn binary_at(files: [Vec<u8>], i: u64) -> Binary { binary(files[i]) }
+
+priv fn image_at(main: Binary, sections: [Section], part: (u64, u64, u64), role: ImageRole) -> Image {
+    let (start, end, file_size) = part
+    Image { role, machine: main.machine, is_big_endian: main.big, is_wide: main.wide, sections: sections[start..end], file_size }
+}
+
+priv fn linked_file(main: Binary, other: Binary, file: [u8]) -> bool {
+    let same = false
+    for wanted in main.companions {
+        if wanted is .Linked { checksum, .. } {
+            if std.hash.crc32(file) != checksum { return false }
+            same = true
+        }
+        if wanted is .BuildId(id) {
+            for found in other.companions {
+                if found is .BuildId(own) {
+                    if own != id { return false }
+                    same = true
+                }
+            }
+        }
+    }
+    same
+}
+
+/// Each split file must supply a unit named by a skeleton in this program.
+priv fn all_matched(info: Info, count: u64) -> bool {
+    let .Dwarf(d) = info.source else { return false }
+    let matched: Set<u32> = []
+    for unit in d.units {
+        if unit.kind != UNIT_SPLIT_COMPILE || unit.partner == NO_UNIT || unit.signature == 0 { continue }
+        if d.units[unit.partner].file == 0 && d.sections.files[unit.file].role == .Split {
+            let _ = matched.insert(d.sections.files[unit.file].rest)
+        }
+    }
+    matched.len() == count
+}
+
+priv fn collect_symbols(info: Info, resolve: str -> Option<gutted.model.Storage>) -> Symbols {
+    let names = match info.source { .Dwarf(d) => d.registers.names.view_of(), .Pdb(p) => p.registers.names.view_of() }
+    let registers: Vec<RegisterPlace> = []
+    for name in names {
+        if !name.starts_with("register ") && resolve(name) is .Some(place) {
+            registers.push(RegisterPlace { name: name.clone(), at: place.at, size: place.size })
+        }
+    }
+    let session = whole_pass(info)
+    let wanted = info.missing_files(mut session)
+    let draft = info.facts(Choice { types: .All }, registers)
+    let sources = source_index(info, mut draft)
+    say_problems(session.take_problems(), mut draft)
+    Symbols { draft: move draft, sources: move sources, wanted: move wanted }
+}

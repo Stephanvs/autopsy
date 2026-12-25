@@ -1,0 +1,149 @@
+namespace gutted.debuginfo
+
+/// Non-allocatable debug sections and the identities used to find companion files.
+priv struct Binary {
+    machine: Machine = .Unknown
+    wide: bool = false
+    big: bool = false
+    base: u64 = 0
+    size: u64
+    sections: Vec<Section> = []
+    companions: Vec<Companion> = []
+    has_info: bool = false
+    split: bool = false
+}
+
+priv fn binary(file: [u8]) -> Binary {
+    let b = Binary { size: file.len() }
+    if file.starts_with(b"\x7fELF") && file.len() >= 52 { elf_debug(file, mut b) }
+    if file.starts_with(b"MZ") && file.len() >= 64 { pe_debug(file, mut b) }
+    b
+}
+
+priv fn debug_image(b: Binary, role: ImageRole) -> Image {
+    Image { role, machine: b.machine, is_big_endian: b.big, is_wide: b.wide, sections: b.sections, file_size: b.size }
+}
+
+priv fn elf_debug(file: [u8], mut b: Binary) {
+    b.wide = file[4] == 2
+    b.big = file[5] == 2
+    let word: u64 = if b.wide { 8 } else { 4 }
+    let c = Cursor { data: file, at: 16, big: b.big }
+    let kind = c.u16()
+    b.machine = match c.u16() {
+        3 => .X86, 62 => .X86_64, 40 => .Arm, 183 => .Aarch64, 8 => .Mips, 243 => .RiscV, 20 => .PowerPc, 21 => .PowerPc64,
+        2 | 18 | 43 => .Sparc, 22 => .S390x, _ => .Unknown,
+    }
+    c.at = 24 + 2 * word
+    let start = c.number(word)
+    c.at = if b.wide { 58 } else { 46 }
+    let stride = c.u16().to_u64()
+    let count = c.u16().to_u64()
+    let names = c.u16().to_u64()
+    if c.broken || stride < 16 + 6 * word || start > file.len() || count > (file.len() - start) / stride || names >= count { return }
+    c.at = start + names * stride + 8 + 2 * word
+    let strings_at = c.number(word)
+    let strings = c.number(word)
+    if strings_at > file.len() || strings > file.len() - strings_at { return }
+    let texts = file[strings_at..strings_at + strings]
+    let has_id = false
+    let has_link = false
+    let notes_left = file.len()
+    for i in 0..count {
+        c.at = start + i * stride
+        let name_at = c.u32().to_u64()
+        let section_type = c.u32()
+        let flags = c.number(word)
+        let address = c.number(word)
+        let at = c.number(word)
+        let size = c.number(word)
+        if c.broken || section_type == 8 || at > file.len() || size > file.len() - at || size == 0 { continue }
+        let name = until_zero(part_of(texts, name_at, name_at + 64))
+        let data = file[at..at + size]
+        if section_type == 7 && !has_id && size <= notes_left {
+            notes_left -= size
+            if read_build_id(data, b.big) is .Some(id) {
+                b.companions.push(id.clone())
+                has_id = true
+            }
+        }
+        if name.eq(b".gnu_debuglink") && !has_link {
+            has_link = true
+            if read_debug_link(data, b.big) is .Some(link) { b.companions.push(link.clone()) }
+        }
+        let .Some(SectionName { part, split, .. }) = part_named(name) else { continue }
+        // A relocatable object needs the loader's final addresses before it can name places.
+        if kind == 1 && !split { continue }
+        if part == .Info {
+            b.has_info = true
+            b.split = split
+        }
+        b.sections.push(Section { name, data, file_offset: .Some(at), address, is_compressed: flags & 0x800 != 0 })
+    }
+}
+
+priv fn pe_debug(file: [u8], mut b: Binary) {
+    let c = Cursor { data: file, at: 60 }
+    let header = c.u32().to_u64()
+    c.at = header
+    if c.u32() != 0x4550 { return }
+    b.machine = match c.u16() { 0x14c => .X86, 0x8664 => .X86_64, 0xaa64 | 0xa641 | 0xa64e => .Aarch64, 0x1c0 | 0x1c2 | 0x1c4 => .Arm, _ => .Unknown }
+    let count = c.u16().to_u64()
+    c.skip(4)
+    let strings = c.u32().to_u64() + c.u32().to_u64() * 18
+    let size = c.u16().to_u64()
+    let optional = header + 24
+    let sections = optional + size
+    c.at = optional
+    let magic = c.u16()
+    if !(magic is 0x10b | 0x20b) || sections + count * 40 > file.len() { return }
+    b.wide = magic == 0x20b
+    c.at = optional + if b.wide { 24 } else { 28 }
+    b.base = c.number(if b.wide { 8 } else { 4 })
+    let directories = if b.wide { 112u64 } else { 96u64 }
+    c.at = optional + directories - 4
+    let has_debug = size >= directories + 56 && c.u32() > 6
+    c.at = optional + directories + 48
+    let rva = if has_debug { c.u32().to_u64() } else { 0 }
+    let length = if has_debug { c.u32().to_u64() } else { 0 }
+    let found = false
+    for i in 0..count {
+        c.at = sections + i * 40
+        let short = until_zero(file[c.at..c.at + 8])
+        c.skip(8)
+        let virtual = c.u32().to_u64()
+        let address = c.u32().to_u64()
+        let bytes = c.u32().to_u64()
+        let at = c.u32().to_u64()
+        if at > file.len() || bytes > file.len() - at { continue }
+        if !found && rva >= address && rva - address <= bytes && length >= 28 && length <= bytes - (rva - address) {
+            found = true
+            let directory = at + (rva - address)
+            for n in 0..length / 28 {
+                c.at = directory + n * 28 + 12
+                if c.u32() != 2 { continue }
+                let amount = c.u32().to_u64()
+                c.skip(4)
+                let offset = c.u32().to_u64()
+                if offset + amount > file.len() { continue }
+                if read_codeview_entry(file[offset..offset + amount]) is .Some(link) {
+                    b.companions.push(link.clone())
+                    break
+                }
+            }
+        }
+        let name = short
+        if short.starts_with(b"/") && strings != 0 {
+            let index: u64 = 0
+            for digit in short[1..] {
+                if digit < '0' || digit > '9' { break }
+                index = index * 10 + (digit - '0').to_u64()
+            }
+            name = until_zero(part_of(file, strings + index, strings + index + 64))
+        }
+        let .Some(SectionName { part, .. }) = part_named(name) else { continue }
+        if part == .Info { b.has_info = true }
+        let end = at + if virtual == 0 { bytes } else { std.num.min(bytes, virtual) }
+        b.sections.push(Section { name, data: file[at..end], file_offset: .Some(at), address: b.base.wrapping_add(address) })
+    }
+}
