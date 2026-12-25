@@ -1,0 +1,219 @@
+/// The tables that exceptions need, in the form of `.eh_frame`. A stripped program keeps them.
+namespace gutted.load
+
+/// Where the table is, how large it is if the file says so, and its index.
+pub struct FrameTable { pub at: Option<u64> = .None, pub size: Option<u64> = .None, pub index: Option<u64> = .None }
+
+/// How the file writes addresses.
+@derive(Copy)
+priv struct Words { fields: Fields, size: u64 }
+
+/// Cuts an address to the size that the processor has.
+priv fn Words.cut(words: Words, value: u64) -> u64 { if words.size == 8 { value } else { value & 0xFFFF_FFFF } }
+
+/// How a table writes an address: the low four bits name a format, the next three what it counts from,
+/// and the highest one that the address leads to another one.
+priv const FROM_PLACE: u64 = 0x10
+priv const FROM_TABLE: u64 = 0x30
+priv const OMITTED: u64 = 0xFF
+
+/// `place` is the address of the number under the cursor, and `table` the one of the table.
+priv fn take_pointer(mut cursor: Cursor, words: Words, encoding: u64, place: u64, table: u64) -> Option<u64> {
+    let value = match encoding & 15 {
+        0 => cursor.take(words.size)?,
+        1 => cursor.leb(false)?,
+        2 => cursor.take(2)?,
+        3 => cursor.take(4)?,
+        4 | 12 => cursor.take(8)?,
+        9 => cursor.leb(true)?,
+        10 => cursor.take(2)?.to_u16().to_i16().to_i64().to_u64(),
+        11 => cursor.take(4)?.to_u32().to_i32().to_i64().to_u64(),
+        _ => return .None,
+    }
+    let base = match encoding & 0x70 {
+        0 => 0,
+        FROM_PLACE => place,
+        FROM_TABLE => table,
+        _ => return .None,
+    }
+    .Some(words.cut(base.wrapping_add(value)))
+}
+
+/// The addresses where functions start, as the entries say.
+pub fn FrameTable.functions(table: FrameTable, fields: Fields, word: u64, image: Image) -> Vec<u64> {
+    let words = Words { fields, size: word }
+    let out: Vec<u64> = []
+    let last_rules: Option<(u64, FrameRules)> = .None
+    for frame in find_frames(words, table, image) {
+        let entry = open_entry(words, frame.offset) ?? continue
+        if entry.id == 0 || entry.id > entry.id_at { continue }
+        let rules_at = entry.id_at - entry.id
+        if !(last_rules is .Some(last) && last.0 == rules_at) { last_rules = .Some((rules_at, read_rules(words, rules_at) ?? continue)) }
+        let .Some((_, rules)) = last_rules else { continue }
+        out.push(function_of_frame(words, frame, entry, rules) ?? continue)
+    }
+    out
+}
+
+/// An entry of the table with the places of the stack frames.
+@derive(Copy, Eq)
+priv struct Frame { offset: u64, at: u64 }
+
+/// The entries that follow each other in the table, and those that only its index has. The system looks
+/// into the index.
+priv fn find_frames(words: Words, table: FrameTable, image: Image) -> Vec<Frame> {
+    let (start, size) = (table.at, table.size)
+    let indexed: Vec<Frame> = []
+    if table.index is .Some(at) && read_index(words, image, at) is .Some(index) {
+        if start != .Some(index.table) {
+            start = .Some(index.table)
+            size = .None
+        }
+        indexed = index.frames.clone()
+    }
+    let found = if start is .Some(at) { walk_frames(words, image, at, size) } else { [] }
+    let walked = found.len()
+    for frame in indexed {
+        let (low, high): (u64, u64) = (0, walked)
+        while low < high {
+            let middle = low + (high - low) / 2
+            if found[middle].offset < frame.offset { low = middle + 1 } else { high = middle }
+        }
+        if low == walked || found[low].offset != frame.offset { found.push(frame) }
+    }
+    found
+}
+
+/// A sorted index of the table, for a quick search.
+priv struct FrameIndex { table: u64, frames: Vec<Frame> }
+
+priv fn read_index(words: Words, image: Image, at: u64) -> Option<FrameIndex> {
+    let range = image.range_at(at)?
+    let cursor = Cursor { fields: words.fields, at: range.start, end: range.start + range.size }
+    let place = at.wrapping_sub(range.start)
+    if cursor.take(1)? != 1 { return .None }
+    let (table_encoding, count_encoding, frame_encoding) = (cursor.take(1)?, cursor.take(1)?, cursor.take(1)?)
+    let index = FrameIndex { table: take_pointer(mut cursor, words, table_encoding, place.wrapping_add(cursor.at), at)?, frames: [] }
+    if count_encoding == OMITTED || frame_encoding == OMITTED { return .Some(index) }
+    let count = take_pointer(mut cursor, words, count_encoding, place.wrapping_add(cursor.at), at)?
+    for _ in 0..count {
+        if take_pointer(mut cursor, words, frame_encoding, place.wrapping_add(cursor.at), at).is_none() { break }
+        let frame = take_pointer(mut cursor, words, frame_encoding, place.wrapping_add(cursor.at), at) ?? break
+        if image.range_at(frame) is .Some(entry) { index.frames.push(Frame { offset: entry.start, at: frame }) }
+    }
+    .Some(index)
+}
+
+/// Without a size, the table ends with an entry of the length 0. A linker can leave such an entry in the
+/// middle too, where it joined two tables.
+priv fn walk_frames(words: Words, image: Image, at: u64, size: Option<u64>) -> Vec<Frame> {
+    let found: Vec<Frame> = []
+    let range = image.range_at(at) ?? return found
+    let end = range.start + std.num.min(size ?? range.size, range.size)
+    let next = range.start
+    while next < end {
+        let entry = open_entry(words, next) ?? break
+        if entry.end == next + 4 {
+            if size.is_none() { break }
+            next = entry.end
+            continue
+        }
+        if entry.id != 0 { found.push(Frame { offset: next, at: at.wrapping_add(next - range.start) }) }
+        next = entry.end
+    }
+    found
+}
+
+/// One entry. Its id is 0 for shared rules, and otherwise the distance from the id back to them.
+@derive(Copy)
+priv struct FrameEntry { id_at: u64, id: u64, end: u64 }
+
+priv fn open_entry(words: Words, offset: u64) -> Option<FrameEntry> {
+    let cursor = Cursor { fields: words.fields, at: offset, end: words.fields.len() }
+    let length = cursor.take(4)?
+    if length == 0 { return .Some(FrameEntry { id_at: cursor.at, id: 0, end: cursor.at }) }
+    if length == 0xFFFF_FFFF { length = cursor.take(8)? }
+    if length < 4 || length > cursor.end - cursor.at { return .None }
+    let id_at = cursor.at
+    .Some(FrameEntry { id_at, id: cursor.take(4)?, end: id_at + length })
+}
+
+/// What entries for the functions of one source file share.
+@derive(Copy)
+priv struct FrameRules { encoding: u64 = 0, has_details: bool = false, is_signal: bool = false }
+
+/// More letters than any compiler writes.
+priv const LONGEST_AUGMENTATION: u64 = 16
+
+priv fn read_rules(words: Words, offset: u64) -> Option<FrameRules> {
+    let entry = open_entry(words, offset)?
+    if entry.id != 0 { return .None }
+    let cursor = Cursor { fields: words.fields, at: entry.id_at + 4, end: entry.end }
+    let version = cursor.take(1)?
+    let letters: Vec<u64> = []
+    while true {
+        let letter = cursor.take(1)?
+        if letter == 0 { break }
+        if letters.len() == LONGEST_AUGMENTATION { return .None }
+        letters.push(letter)
+    }
+    let _ = cursor.leb(false)?
+    let _ = cursor.leb(true)?
+    let _ = if version == 1 { cursor.take(1)? } else { cursor.leb(false)? }
+    let rules = FrameRules {}
+    if letters.is_empty() { return .Some(rules) }
+    if letters[0] != 'z' { return .None }
+    rules.has_details = true
+    let _ = cursor.leb(false)?
+    for letter in letters {
+        match letter {
+            'R' => rules.encoding = cursor.take(1)?,
+            'L' => { let _ = cursor.take(1)? }
+            'P' => {
+                let encoding = cursor.take(1)?
+                let _ = take_pointer(mut cursor, words, encoding & 15, 0, 0)?
+            }
+            'S' => rules.is_signal = true,
+            _ => (),
+        }
+    }
+    .Some(rules)
+}
+
+/// Where the function of an entry starts, or `None` when the entry is about other code: the part of a
+/// function that its compiler put elsewhere, the stubs of a linker, or the return from a signal.
+priv fn function_of_frame(words: Words, frame: Frame, entry: FrameEntry, rules: FrameRules) -> Option<u64> {
+    if rules.is_signal { return .None }
+    let cursor = Cursor { fields: words.fields, at: entry.id_at + 4, end: entry.end }
+    let place = frame.at.wrapping_add(cursor.at - frame.offset)
+    let start = take_pointer(mut cursor, words, rules.encoding & 0x7F, place, 0)?
+    let size = take_pointer(mut cursor, words, rules.encoding & 15, 0, 0)?
+    if size == 0 { return .None }
+    if rules.has_details {
+        let details = cursor.leb(false)?
+        cursor.skip(details)?
+    }
+    if begins_with_frame(mut cursor) { .None } else { .Some(start) }
+}
+
+/// Whether the first instruction already has a stack frame. A caller cannot make one, so nobody calls
+/// this code.
+priv fn begins_with_frame(mut cursor: Cursor) -> bool {
+    while cursor.take(1) is .Some(operation) {
+        match operation >> 6 {
+            1 => return false,
+            2 | 3 => return true,
+            _ => (),
+        }
+        match operation {
+            // Nothing, and a note to come back to the present state.
+            0 | 10 => (),
+            // The register with the return address has no value, or the one of the caller.
+            7 | 8 => if cursor.leb(false).is_none() { return false },
+            1 | 2 | 3 | 4 => return false,
+            _ => return true,
+        }
+    }
+    false
+}
+
