@@ -4,10 +4,12 @@
 /// compiles every definition below Ghidra's `Processors` folder and compares it with the `.sla` file that
 /// Ghidra ships. Both hold the same records when nothing differs, down to the last byte. With `--out`, it
 /// also writes what it compiled to a folder that `tools/oracle.blood` can read in place of Ghidra's.
+/// `sleigh correct` applies the patches of a folder to Ghidra's sources before it compiles them, runs the
+/// tests in the patches, and looks for instructions that changed although no patch names them.
 namespace gutted.tools.sleigh
 
 /// A definition below Ghidra's `Processors` folder.
-pub struct Specification { pub family: str, pub path: str, pub name: str }
+pub struct Specification { pub family: str, pub folder: str, pub path: str, pub name: str }
 
 /// How a definition compares with what Ghidra made of it.
 pub enum Verdict {
@@ -41,7 +43,7 @@ pub fn find_specifications(definitions: str) -> Vec<Specification> needs { std.s
         for entry in std.sys.Fs.list(folder)? {
             if !entry.name.ends_with(EXTENSION) { continue }
             found.push(Specification {
-                family: family.name.clone(), path: std.path.join(folder, entry.name)
+                family: family.name.clone(), folder: folder.clone(), path: std.path.join(folder, entry.name)
                 name: entry.name[0..entry.name.len() - EXTENSION.len()].clone()
             })
         }
@@ -99,6 +101,21 @@ pub enum Command {
         part: u64
         @cli.Command(positional: true, help: "Ghidra's Processors folder")
         definitions: str
+    }
+    /// Compile Ghidra's definitions with corrections, and test the result
+    Correct {
+        @cli.Command(help: "Only definitions whose name contains this text")
+        only: Option<str>
+        @cli.Command(help: "Write what was compiled to this folder, laid out like Ghidra's, with a list of the changes")
+        out: Option<str>
+        @cli.Command(default: "100000", help: "How many instructions to compare for each changed definition")
+        compare: u64
+        @cli.Command(help: "Also compare the instructions in random/<language>.tsv of this folder, which tools/oracle.blood describes")
+        oracle: Option<str>
+        @cli.Command(positional: true, help: "Ghidra's Processors folder")
+        definitions: str
+        @cli.Command(positional: true, help: "The folder with the patches")
+        corrections: str
     }
 }
 
@@ -173,7 +190,163 @@ priv fn run_compare(only: Option<str>, out: Option<str>, show: u64, parts: u64, 
     if same == compared { 0 } else { 1 }
 }
 
-priv fn run(command: Command) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+/// What stands behind the name of a corrected source file in the definition.
+priv const NOTE: str = "changed by Gutted"
+
+priv fn read_corrections(folder: str) -> Vec<Correction> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, BadCorrection } {
+    let names = [entry.name.clone() for entry in std.sys.Fs.list(folder)? if entry.name.ends_with(".patch")]
+    names.sort_by { a, b => a.cmp(b) }
+    let corrections: Vec<Correction> = []
+    for name in names {
+        let text = std.sys.Fs.read_text(std.path.join(folder, name))?
+        let correction = read_correction(name[0..name.len() - ".patch".len()].clone(), text)?
+        corrections.push(move correction)
+    }
+    corrections
+}
+
+/// The corrected files by their paths.
+priv fn correct_sources(corrections: Vec<Correction>, definitions: str) -> Map<str, Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, BadCorrection } {
+    let sources: Map<str, Vec<u8>> = Map.new()
+    for correction in corrections {
+        for change in correction.changes {
+            let path = std.path.normalize(std.path.join(definitions, change.path))
+            if sources.lookup(path) is .Some(_) { continue }
+            sources.insert(path.clone(), std.bytes.of_str(corrected(corrections, change.path, std.sys.Fs.read_text(path)?)?))
+        }
+    }
+    sources
+}
+
+/// A definition that was compiled from corrected sources, and the numbers of the corrections that it has.
+priv struct Changed { specification: Specification, file: Vec<u8>, corrections: Vec<u64> }
+
+/// Compiles a definition with the corrected files in place of Ghidra's, and gives the corrected ones that it read.
+priv fn compile_corrected(own: Specification, sources: Map<str, Vec<u8>>, definitions: str) -> (gutted.sleigh.Compiled, Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let notes = [(path.clone(), NOTE.clone()) for path in sources.keys_view()]
+    let options = gutted.sleigh.Options { allow_conflicts: allows_conflicts(definitions, own.family)?, notes: move notes, ..gutted.sleigh.Options.new() }
+    let used: Vec<str> = []
+    let compiled = gutted.sleigh.compile<std.sys.IoError>(std.path.normalize(own.path), options) { name =>
+        let path = std.path.normalize(name)
+        if sources.lookup(path) is .Some(text) {
+            used.push(path)
+            .Some(text)
+        } else if std.sys.Fs.exists(path)? {
+            .Some(std.sys.Fs.read(path)?)
+        } else {
+            .None
+        }
+    }?
+    (move compiled, move used)
+}
+
+/// Turns the bytes in each whole group of `size` around.
+priv fn swap_bytes(bytes: [u8], size: u64) -> Vec<u8> {
+    [bytes[if at / size * size + size <= bytes.len() { at / size * size + size - 1 - at % size } else { at }] for at in 0..bytes.len()]
+}
+
+/// The bytes of the instructions that the oracle has for a language.
+priv fn read_rows(oracle: Option<str>, id: str) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let rows: Vec<Vec<u8>> = []
+    let .Some(folder) = oracle else { return rows }
+    let path = std.path.join(folder, std.path.join("random", gutted.tools.oracle.file_name(id)))
+    if !std.sys.Fs.exists(path)? { return rows }
+    for line in std.sys.Fs.read_text(path)?.lines() {
+        let bytes: Vec<u8> = []
+        let _ = bytes.push_hex_decoded(line.split("\t")[0])?
+        rows.push(move bytes)
+    }
+    rows
+}
+
+/// Runs the tests of a language, and compares one language of each definition with Ghidra's. It adds the
+/// tests that it ran to `tested`, and answers how many things went wrong.
+priv fn test_changed(
+    own: Changed, corrections: Vec<Correction>, languages: Vec<gutted.tools.oracle.Language>, count: u64, oracle: Option<str>
+    mut tested: Vec<(str, u64)>,
+) -> u64 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, gutted.processors.LoadError } {
+    let failures: u64 = 0
+    let names: Vec<str> = []
+    let seeds: Vec<Vec<u8>> = []
+    for number in own.corrections {
+        for name in corrections[number].instructions { names.push(name.clone()) }
+        for check in corrections[number].tests {
+            // The other sizes give the same instruction in the other order of bytes.
+            for size in [1u64, 4, 2] { seeds.push(swap_bytes(check.bytes, size)) }
+        }
+    }
+    let is_compared = count == 0
+    for language in languages {
+        if language.folder != own.specification.folder || language.variant.definition_file != "${own.specification.name}.sla" { continue }
+        let settings = std.sys.Fs.read(std.path.join(language.folder, language.variant.specification_file))?
+        let after = gutted.processors.Processor.load(language.variant, own.file, settings)?
+        for number in own.corrections {
+            for check in corrections[number].tests {
+                if check.language != language.variant.id { continue }
+                tested.push((corrections[number].name.clone(), check.line))
+                let .Some(problem) = run_test(after, language.variant.big_endian, check) else { continue }
+                failures += 1
+                std.sys.Stdio.write_out("${corrections[number].name}.patch:${check.line}: $problem\n")?
+            }
+        }
+        if is_compared { continue }
+        is_compared = true
+        let result = compare_definitions(gutted.tools.oracle.load(language)?, after, names, seeds, read_rows(oracle, language.variant.id)?, count)
+        let words = [word.clone() for word in result.expected.keys_view()]
+        words.sort_by { a, b => a.cmp(b) }
+        std.sys.Stdio.write_out("${language.variant.id}: ${result.compared} compared, ${result.unexpected_count} differ without a correction, changed: ${std.text.join(words, " ")}\n")?
+        for text in result.unexpected { std.sys.Stdio.write_out("  $text\n")? }
+        if result.unexpected_count > 0 { failures += 1 }
+    }
+    failures
+}
+
+priv fn run_correct(only: Option<str>, out: Option<str>, count: u64, oracle: Option<str>, definitions: str, folder: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails {
+    std.sys.IoError, std.Malformed, BadCorrection, gutted.processors.LoadError,
+} {
+    let corrections = read_corrections(folder)?
+    let sources = correct_sources(corrections, definitions)?
+    let changed: Vec<Changed> = []
+    let failures: u64 = 0
+    let list = "Gutted compiled these definitions from Ghidra's sources and changed some of the sources before.\n"
+    for own in find_specifications(definitions)? {
+        if only is .Some(text) && !own.name.contains(text) { continue }
+        let (compiled, used) = compile_corrected(own, sources, definitions)?
+        let .Some(file) = compiled.definition else {
+            std.sys.Stdio.write_out("${own.name}: refused with ${compiled.errors} errors\n")?
+            show_messages(compiled.messages, 9)?
+            failures += 1
+            continue
+        }
+        if out is .Some(target) {
+            let place = std.path.join(target, std.path.join(own.family, "data/languages"))
+            std.sys.Fs.make_dir_all(place)?
+            std.sys.Fs.write(std.path.join(place, "${own.name}.sla"), file)?
+        }
+        if used.is_empty() { continue }
+        let applied = [n for n in 0..corrections.len() if corrections[n].changes.any({ change => used.contains(std.path.normalize(std.path.join(definitions, change.path))) })]
+        list.push("\n${own.family}/data/languages/${own.name}.sla\n")
+        for number in applied { list.push("  ${corrections[number].name}: ${corrections[number].subject}\n") }
+        changed.push(Changed { specification: own.clone(), file: file.clone(), corrections: move applied })
+    }
+    if out is .Some(target) { std.sys.write_text(std.path.join(target, "CHANGES.txt"), list)? }
+    std.sys.Stdio.write_out("${changed.len()} definitions changed\n")?
+
+    let languages = gutted.tools.oracle.find_languages(definitions)?
+    let tested: Vec<(str, u64)> = []
+    for own in changed { failures += test_changed(own, corrections, languages, count, oracle, mut tested)? }
+    for correction in corrections {
+        for check in correction.tests {
+            if only is .Some(_) || tested.contains((correction.name.clone(), check.line)) { continue }
+            failures += 1
+            std.sys.Stdio.write_out("${correction.name}.patch:${check.line}: no changed definition is for ${check.language}\n")?
+        }
+    }
+    std.sys.Stdio.write_out("${corrections.len()} corrections, ${tested.len()} tests, $failures failures\n")?
+    if failures == 0 { 0 } else { 1 }
+}
+
+priv fn run(command: Command) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, BadCorrection, gutted.processors.LoadError } {
     match command {
         .Compile { define, allow_conflicts, allow_similar_names, require_local, verbose, definition, output } => {
             let macros: Vec<(str, str)> = []
@@ -182,12 +355,13 @@ priv fn run(command: Command) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { 
                 macros.push((text[0..at].clone(), text[std.num.min(at + 1, text.len())..].clone()))
             }
             run_compile(gutted.sleigh.Options {
-                macros: move macros, allow_conflicts, allow_similar_names, require_local
+                macros: move macros, notes: [], allow_conflicts, allow_similar_names, require_local
                 list_needless_operations: verbose, list_dead_temporaries: verbose, list_empty_effects: verbose
                 list_collisions: verbose, list_unused_fields: verbose
             }, definition, output)?
         },
         .Compare { only, out, show, parts, part, definitions } => run_compare(only, out, show, parts, part, definitions)?,
+        .Correct { only, out, compare, oracle, definitions, corrections } => run_correct(only, out, compare, oracle, definitions, corrections)?,
     }
 }
 
@@ -197,6 +371,18 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     } catch {
         std.sys.IoError { path, kind } => {
             std.sys.Stdio.eprintln("sleigh: $path: $kind")
+            1
+        },
+        BadCorrection { name, line, reason } => {
+            std.sys.Stdio.eprintln("sleigh: $name:$line: $reason")
+            1
+        },
+        std.Malformed { at } => {
+            std.sys.Stdio.eprintln("sleigh: a file is not UTF-8 at byte $at")
+            1
+        },
+        gutted.processors.LoadError { defect, offset } => {
+            std.sys.Stdio.eprintln("sleigh: a file of Ghidra is damaged: $defect at $offset")
             1
         },
         usage => cli.report(usage),
