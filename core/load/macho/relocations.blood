@@ -1,0 +1,406 @@
+/// Relocations of object files, and of images from before macOS 10.6. The loader leaves every section of an
+/// object file at the address that the file gives it. So only relocations with a symbol change bytes, and
+/// the others only say what the bytes mean.
+namespace gutted.load.macho
+
+@derive(Copy)
+priv struct Relocation {
+    at: u64
+    kind: u64
+    /// Two bits, which most often say how many bytes it changes.
+    length: u64
+    is_distance: bool
+    has_symbol: bool
+    /// The number of a symbol or of a section.
+    symbol: u64
+    /// The address that a scattered one names instead.
+    value: u64
+    is_scattered: bool
+    /// The lowest bits of the field for the place, which the second one of a pair uses for a number.
+    low: u64
+    from: u64
+}
+
+priv const RELOCATION_SIZE: u64 = 8
+
+/// `base` is what the places count from.
+priv fn relocation_in(header: Header, range: gutted.load.FileRange, i: u64, base: u64) -> Option<Relocation> {
+    let from = range.start + i * RELOCATION_SIZE
+    if (i + 1) * RELOCATION_SIZE > range.size { return .None }
+    let (first, second) = (header.fields.number(from, 4)?, header.fields.number(from + 4, 4)?)
+    let is_new = header.processor == X86_64 || header.processor == ARM64 || header.processor == ARM64_32
+    if first & 0x8000_0000 != 0 && !is_new {
+        return .Some(Relocation {
+            at: in_space(header, base.wrapping_add(first & 0xFF_FFFF)), kind: first >> 24 & 15, length: first >> 28 & 3, is_distance: first >> 30 & 1 != 0
+            has_symbol: false, symbol: 0, value: second, is_scattered: true, low: first & 0xFF_FFFF, from
+        })
+    }
+    // The fields begin at the first bit in memory, which is the highest one of a big endian number.
+    let (symbol, flags) = if header.is_big { (second >> 8, second & 0xFF) } else { (second & 0xFF_FFFF, second >> 24) }
+    let (is_distance, length, has_symbol, kind) = if header.is_big {
+        (flags >> 7 != 0, flags >> 5 & 3, flags >> 4 & 1 != 0, flags & 15)
+    } else {
+        (flags & 1 != 0, flags >> 1 & 3, flags >> 3 & 1 != 0, flags >> 4)
+    }
+    .Some(Relocation { at: in_space(header, base.wrapping_add(first)), kind, length, is_distance, has_symbol, symbol, value: 0, is_scattered: false, low: first, from })
+}
+
+/// What the number in the bytes counts from.
+@derive(Copy, Eq)
+priv enum From {
+    Nothing
+    /// The place, and as many bytes as the processor is ahead of it.
+    Place { ahead: u64 }
+    /// The page of the place.
+    Page
+}
+
+/// What the bytes hold, and how.
+priv struct Use {
+    size: u64
+    /// The parts that the processor reads one after another.
+    unit: u64
+    from: From = .Nothing
+    /// Empty when the number takes all bytes.
+    pieces: Vec<gutted.load.Piece> = []
+    /// Whether it leads to a pointer, which the linker makes, and not to the symbol itself.
+    is_slot: bool = false
+    calls: bool = false
+    is_thumb_branch: bool = false
+    /// Whether the number in the file counts from the place already, although the symbol is not known.
+    has_place: bool = false
+    /// What the compiler took away from the addend, because the instruction goes on behind the number.
+    behind: u64 = 0
+}
+
+priv fn data(size: u64) -> Use { Use { size, unit: size } }
+
+priv fn code(from: From, move pieces: Vec<gutted.load.Piece>) -> Use { Use { size: 4, unit: 4, from, pieces: move pieces } }
+
+priv fn piece(shift: u64, mask: u64) -> gutted.load.Piece { gutted.load.Piece { shift, mask } }
+
+/// `None` for a type that nobody knows. The types that come in pairs have functions of their own.
+priv fn use_of(known: Known, relocation: Relocation) -> Option<Use> {
+    let size: u64 = 1 << relocation.length
+    let word = known.header.word
+    .Some(match (known.header.processor, relocation.kind) {
+        (0x0100_0007, 0) => data(size),
+        (0x0100_0007, 1) => Use { from: .Place { ahead: 4 }, ..data(4) },
+        (0x0100_0007, 2) => Use { from: .Place { ahead: 4 }, calls: true, ..data(4) },
+        (0x0100_0007, 3 | 4 | 9) => Use { from: .Place { ahead: 4 }, is_slot: true, ..data(4) },
+        (0x0100_0007, 6 | 7 | 8) => {
+            let behind: u64 = match relocation.kind { 6 => 1, 7 => 2, _ => 4 }
+            Use { from: .Place { ahead: 4 + behind }, behind, ..data(4) }
+        }
+        (7 | 12 | 18 | 0x0100_0012, 0) => if relocation.is_distance {
+            Use { from: .Place { ahead: size }, has_place: true, calls: known.header.processor == X86, ..data(size) }
+        } else { data(size) },
+        (7, 5) => Use { is_slot: true, ..data(4) },
+        (12, 5) => Use { has_place: true, calls: true, ..code(.Place { ahead: 8 }, [piece(2, 0x00FF_FFFF)]) },
+        (12, 6) => Use {
+            unit: 2, has_place: true, calls: true, is_thumb_branch: true
+            ..code(.Place { ahead: 4 }, [piece(1, 0x7FF), piece(12, 0x03FF_0000), piece(22, 0x0800), piece(23, 0x2000), piece(24, 0x0400_0000)])
+        },
+        (0x0100_000C | 0x0200_000C, 0 | 11) => data(size),
+        (0x0100_000C | 0x0200_000C, 2) => Use { calls: true, ..code(.Place { ahead: 0 }, [piece(2, 0x03FF_FFFF)]) },
+        (0x0100_000C | 0x0200_000C, 3) => code(.Page, page_pieces()),
+        (0x0100_000C | 0x0200_000C, 4) => code(.Nothing, [low_piece(known, relocation.at)]),
+        (0x0100_000C | 0x0200_000C, 5 | 8) => Use { is_slot: true, ..code(.Page, page_pieces()) },
+        (0x0100_000C | 0x0200_000C, 6 | 9) => Use { is_slot: true, ..code(.Nothing, [low_piece(known, relocation.at)]) },
+        (0x0100_000C | 0x0200_000C, 7) => Use { is_slot: true, from: if relocation.is_distance { .Place { ahead: 0 } } else { .Nothing }, ..data(if relocation.is_distance { 4 } else { word }) },
+        (18 | 0x0100_0012, 2) => Use { has_place: true, ..code(.Place { ahead: 0 }, [piece(2, 0xFFFC)]) },
+        (18 | 0x0100_0012, 3) => Use { has_place: true, calls: true, ..code(.Place { ahead: 0 }, [piece(2, 0x03FF_FFFC)]) },
+        _ => return .None,
+    })
+}
+
+priv fn page_pieces() -> Vec<gutted.load.Piece> { [piece(12, 0x6000_0000), piece(14, 0xFF_FFE0)] }
+
+/// The lowest 12 bits of an address. A load or a store counts in steps of what it moves.
+priv fn low_piece(known: Known, at: u64) -> gutted.load.Piece {
+    let instruction = known.image.number_at(known.header.fields, at, 4)
+    let shift = if instruction & 0x3B00_0000 != 0x3900_0000 { 0 } else if instruction & 0xFF80_0000 == 0x3D80_0000 { 4 } else { instruction >> 30 }
+    piece(shift, 0x3F_FC00 >> shift & 0x3F_FC00)
+}
+
+/// Where a symbol is, and the bit for Thumb code on top of its address.
+@derive(Copy)
+priv struct Place { value: u64 = 0, to: Option<gutted.model.Address> = .None, is_missing: bool = false }
+
+/// What the relocations of one image share.
+priv struct Links {
+    symbols: SymbolTable
+    /// Variables that only have a size, by the number of the symbol, with the places that they got.
+    given: Vec<(u64, u64)> = []
+    /// Where pointers go that a linker would make, and the number of the pointer for each symbol.
+    slots_at: u64 = 0
+    slots: gutted.model.Track<u64, u64> = gutted.model.Track.new()
+}
+
+priv fn symbol_place(known: Known, links: Links, mut work: Work, relocation: Relocation, mut loaded: gutted.load.Loaded) -> Place {
+    let .Some(symbol) = symbol_in(known.header, links.symbols, relocation.symbol) else {
+        loaded.problem(.OutOfRange, "symbol ${relocation.symbol} of a relocation", relocation.from)
+        return Place {}
+    }
+    if is_defined(symbol) {
+        let is_thumb = known.header.processor == ARM && symbol.description & THUMB != 0
+        return Place { value: symbol.value | (if is_thumb { 1u64 } else { 0 }), to: .Some(gutted.model.Address.new(symbol.value)) }
+    }
+    if gutted.load.find_row(links.given, relocation.symbol) is .Some(at) { return Place { value: at, to: .Some(gutted.model.Address.new(at)) } }
+    if is_missing(symbol) { return Place { to: place_of(known, mut work, links.symbols, relocation.symbol), is_missing: true } }
+    Place { value: symbol.value }
+}
+
+/// The pointer to a symbol. The first use fills it.
+priv fn slot_place(known: Known, mut links: Links, mut work: Work, relocation: Relocation, mut loaded: gutted.load.Loaded) -> Place {
+    let place = symbol_place(known, links, mut work, relocation, mut loaded)
+    let word = known.header.word
+    let found: Option<u64> = if links.slots.find(relocation.symbol) is .Some(number) { .Some(number.to_owned()) } else { .None }
+    let number = found ?? links.slots.len()
+    let at = links.slots_at + number * word
+    if found.is_none() {
+        let _ = links.slots.put(relocation.symbol, number)
+        loaded.fix(at, in_space(known.header, place.value), word, word, known.header.is_big, place.to)
+    }
+    Place { value: at, to: .Some(gutted.model.Address.new(at)) }
+}
+
+/// A number in memory whose parts of `unit` bytes the processor reads one after another.
+priv fn stored(known: Known, at: u64, size: u64, unit: u64) -> u64 {
+    let out: u64 = 0
+    for i in 0..size / unit { out = (if unit == 8 { 0 } else { out << 8 * unit }) | known.image.number_at(known.header.fields, at + i * unit, unit) }
+    out
+}
+
+/// Reads a table of relocations. Answers whether there is room for more.
+priv fn relocate(known: Known, mut links: Links, mut work: Work, range: gutted.load.FileRange, base: u64, mut loaded: gutted.load.Loaded) -> bool {
+    let i: u64 = 0
+    // An ARM64 instruction has no room for an addend, so it comes before.
+    let addend: u64 = 0
+    while relocation_in(known.header, range, i, base) is .Some(relocation) {
+        if work.pointers_left == 0 {
+            loaded.problem(.TooMany, "relocations", relocation.from)
+            return false
+        }
+        work.pointers_left -= 1
+        i += 1
+        if known.header.processor & 0xFF_FFFF == ARM && known.header.processor != ARM && relocation.kind == 10 {
+            addend = gutted.load.with_sign(relocation.symbol, 24)
+            continue
+        }
+        let second = relocation_in(known.header, range, i, base)
+        if needs_second(known.header, relocation) {
+            i += 1
+            let .Some(partner) = second else {
+                loaded.problem(.Truncated, "second relocation of a pair", relocation.from)
+                return true
+            }
+            apply_pair(known, mut links, mut work, relocation, partner, mut loaded)
+        } else if use_of(known, relocation) is .Some(use_) {
+            apply(known, mut links, mut work, relocation, use_, addend, mut loaded)
+        } else {
+            loaded.problem(.Unsupported, "relocation of type ${relocation.kind}", relocation.from)
+        }
+        addend = 0
+    }
+    true
+}
+
+/// Whether the relocation is the first one of two that belong together.
+priv fn needs_second(header: Header, relocation: Relocation) -> bool {
+    match header.processor {
+        X86 => relocation.kind == 2 || relocation.kind == 4,
+        X86_64 => relocation.kind == 5,
+        ARM => relocation.kind == 2 || relocation.kind == 3 || relocation.kind == 8 || relocation.kind == 9,
+        ARM64 | ARM64_32 => relocation.kind == 1,
+        POWERPC | POWERPC64 => relocation.kind >= 4 && relocation.kind != 9,
+        _ => false,
+    }
+}
+
+priv fn is_in_memory(known: Known, at: u64, size: u64, from: u64, mut loaded: gutted.load.Loaded) -> bool {
+    let is_there = known.image.holds(at, size)
+    if !is_there { loaded.problem(.OutOfRange, "place of a relocation", from) }
+    is_there
+}
+
+priv fn apply(known: Known, mut links: Links, mut work: Work, relocation: Relocation, use_: Use, given: u64, mut loaded: gutted.load.Loaded) {
+    let (header, at) = (known.header, relocation.at)
+    if !is_in_memory(known, at, use_.size, relocation.from, mut loaded) { return }
+    let old = stored(known, at, use_.size, use_.unit)
+    let inside = if use_.pieces.is_empty() { gutted.load.with_sign(old, 8 * use_.size) } else {
+        let (value, width) = gutted.load.read_pieces(use_.pieces, old)
+        gutted.load.with_sign(if use_.is_thumb_branch { gutted.load.twist_thumb(value) } else { value }, width)
+    }
+    let ahead: u64 = if use_.from is .Place(bytes) { bytes } else { 0 }
+    let is_pointer = !use_.pieces.is_empty() || use_.size == header.word || use_.from != .Nothing
+    if !relocation.has_symbol {
+        if !is_pointer || use_.is_slot || use_.from == .Page { return }
+        let target = if use_.from == .Nothing { inside } else { inside.wrapping_add(at).wrapping_add(ahead) }
+        // A scattered one names the variable, from which the target can be some bytes away.
+        say_target(known, mut work, at, old, use_.size, use_.unit, in_space(header, target), mut loaded)
+        return
+    }
+    let place = if use_.is_slot { slot_place(known, mut links, mut work, relocation, mut loaded) } else { symbol_place(known, links, mut work, relocation, mut loaded) }
+    // A signed pointer has its key in the highest bits.
+    let addend = if relocation.kind == 11 { gutted.load.with_sign(old & 0xFFFF_FFFF, 32) } else { inside.wrapping_add(given).wrapping_add(use_.behind) }
+    if use_.has_place { addend = addend.wrapping_add(at).wrapping_add(ahead) }
+    let whole = place.value.wrapping_add(addend)
+    let value = match use_.from {
+        .Nothing => whole,
+        .Place(_) => whole.wrapping_sub(at).wrapping_sub(ahead),
+        .Page => (whole & ~0xFFFu64).wrapping_sub(at & ~0xFFFu64),
+    }
+    if use_.calls && place.is_missing && place.to is .Some(to) { loaded.draft.say(.Function(to)) }
+    let can_switch = header.processor == ARM && use_.calls && place.to.is_some() && !place.is_missing
+    let (word, distance) = if can_switch { gutted.load.switch_mode(use_.is_thumb_branch, at, old, value) } else { (old, value) }
+    if use_.is_thumb_branch { distance = gutted.load.twist_thumb(distance) }
+    let written = if use_.pieces.is_empty() { distance } else { gutted.load.write_pieces(use_.pieces, word, distance) }
+    if place.is_missing || place.to.is_none() {
+        let to: Option<gutted.model.Address> = if is_pointer { place.to } else { .None }
+        loaded.fix(at, written, use_.size, use_.unit, header.is_big, to)
+    } else if is_pointer {
+        say_target(known, mut work, at, written, use_.size, use_.unit, in_space(header, whole), mut loaded)
+    } else {
+        loaded.fix(at, written, use_.size, use_.unit, header.is_big, .None)
+    }
+}
+
+/// Writes bytes that lead to an address of this file.
+priv fn say_target(known: Known, mut work: Work, at: u64, written: u64, size: u64, unit: u64, target: u64, mut loaded: gutted.load.Loaded) {
+    let is_thumb = known.header.processor == ARM && target & 1 != 0 && known.image.is_code(target)
+    loaded.fix(at, written, size, unit, known.header.is_big, .Some(gutted.model.Address.new(if is_thumb { target - 1 } else { target })))
+    note_filled(mut work, at, target)
+}
+
+/// Two relocations for one place. Either they are the two ends of a distance, or the second one has the half
+/// of an address that does not fit into the instruction.
+priv fn apply_pair(known: Known, mut links: Links, mut work: Work, first: Relocation, second: Relocation, mut loaded: gutted.load.Loaded) {
+    let (header, at) = (known.header, first.at)
+    let is_64 = header.processor == X86_64 || header.processor == ARM64 || header.processor == ARM64_32
+    if is_64 {
+        let size: u64 = 1 << first.length
+        if !is_in_memory(known, at, size, first.from, mut loaded) { return }
+        let start = if first.has_symbol { symbol_place(known, links, mut work, first, mut loaded).value } else { 0 }
+        let end = if second.has_symbol { symbol_place(known, links, mut work, second, mut loaded).value } else { 0 }
+        loaded.fix(at, stored(known, at, size, size).wrapping_add(end).wrapping_sub(start), size, size, header.is_big, .None)
+        return
+    }
+    let half = half_of(known, first)
+    if half is .None {
+        let size: u64 = 1 << first.length
+        if header.processor == POWERPC && first.kind == 13 { size = 4 }
+        if !is_in_memory(known, at, size, first.from, mut loaded) { return }
+        let old = stored(known, at, size, size)
+        if header.processor == POWERPC && first.kind == 13 {
+            // The call goes to a stub that the compiler made, and leads to the symbol.
+            let to: Option<gutted.model.Address> = if first.has_symbol { symbol_place(known, links, mut work, first, mut loaded).to } else { .Some(gutted.model.Address.new(second.value)) }
+            loaded.fix(at, old, 4, 4, true, to)
+        } else if size == header.word {
+            say_target(known, mut work, at, old, size, size, in_space(header, old.wrapping_add(second.value)), mut loaded)
+        }
+        return
+    }
+    let .Some(part) = half else { return }
+    if !is_in_memory(known, at, 4, first.from, mut loaded) { return }
+    let old = stored(known, at, 4, part.unit)
+    let (kept, _) = gutted.load.read_pieces(part.pieces, old)
+    // The pieces say where the bits belong in the whole address.
+    let other = second.low & 0xFFFF
+    let whole = if part.is_high { kept.wrapping_add(if part.has_sign { gutted.load.with_sign(other, 16) } else { other }) } else { other << 16 | kept }
+    if first.is_scattered || !first.has_symbol {
+        let target = if first.is_scattered && part.is_difference { whole.wrapping_add(second.value) } else { whole }
+        say_target(known, mut work, at, old, 4, part.unit, in_space(header, target), mut loaded)
+        return
+    }
+    let place = symbol_place(known, links, mut work, first, mut loaded)
+    let value = in_space(header, place.value.wrapping_add(whole))
+    let written = gutted.load.write_pieces(part.pieces, old, value)
+    if place.is_missing || place.to.is_none() { loaded.fix(at, written, 4, part.unit, header.is_big, place.to) } else { say_target(known, mut work, at, written, 4, part.unit, value, mut loaded) }
+}
+
+/// An instruction with 16 bits of an address.
+priv struct Half { unit: u64, is_high: bool, has_sign: bool = false, is_difference: bool, pieces: Vec<gutted.load.Piece> }
+
+priv fn half_of(known: Known, first: Relocation) -> Option<Half> {
+    if known.header.processor == ARM {
+        if first.kind != 8 && first.kind != 9 { return .None }
+        let shift: u64 = if first.length & 1 != 0 { 16 } else { 0 }
+        let is_thumb = first.length & 2 != 0
+        let pieces: Vec<gutted.load.Piece> = if is_thumb {
+            [piece(shift, 0xFF), piece(shift + 8, 0x7000), piece(shift + 11, 0x0400_0000), piece(shift + 12, 0xF_0000)]
+        } else {
+            [piece(shift, 0xFFF), piece(shift + 12, 0xF_0000)]
+        }
+        return .Some(Half { unit: if is_thumb { 2 } else { 4 }, is_high: shift != 0, is_difference: first.kind == 9, pieces: move pieces })
+    }
+    if known.header.processor != POWERPC && known.header.processor != POWERPC64 { return .None }
+    let (mask, is_high, has_sign, is_difference): (u64, bool, bool, bool) = match first.kind {
+        4 => (0xFFFF, true, false, false),
+        5 => (0xFFFF, false, false, false),
+        6 => (0xFFFF, true, true, false),
+        7 => (0xFFFC, false, false, false),
+        10 => (0xFFFF, true, false, true),
+        11 => (0xFFFF, false, false, true),
+        12 => (0xFFFF, true, true, true),
+        14 => (0xFFFC, false, false, true),
+        _ => return .None,
+    }
+    let shift: u64 = if is_high { 16 } else if mask == 0xFFFC { 2 } else { 0 }
+    .Some(Half { unit: 4, is_high, has_sign, is_difference, pieces: [gutted.load.Piece { shift, mask, add: if has_sign { 0x8000 } else { 0 } }] })
+}
+
+/// Loads what is special about an object file: variables without a place, and pointers that a linker makes.
+priv fn link_object(known: Known, symbols: SymbolTable, mut work: Work, mut loaded: gutted.load.Loaded) {
+    let header = known.header
+    let end: u64 = 0
+    for section in known.sections { end = std.num.max(end, section.at.saturating_add(section.size)) }
+    let highest: u64 = if header.is_wide { 1 << 62 } else { 0xFFF0_0000 }
+    let links = Links { symbols }
+    let start = std.num.min(end, highest) + 15 & ~15u64
+    let next = start
+    for n in 0..symbols.entries.size / symbol_size(header) {
+        let symbol = symbol_in(header, symbols, n) ?? break
+        if symbol.kind & NOTES != 0 || symbol.kind & PLACE_BITS != UNDEFINED || symbol.kind & SHARED == 0 || symbol.value == 0 { continue }
+        let alignment: u64 = 1 << (symbol.description >> 8 & 15)
+        let at = next + alignment - 1 & ~(alignment - 1)
+        if at > highest || symbol.value > highest - at {
+            loaded.problem(.OutOfRange, "size of symbol $n", symbols.entries.start + n * symbol_size(header))
+            continue
+        }
+        links.given.push((n, at))
+        next = at + symbol.value
+        if !work.names.is_full(symbols.entries.start, mut loaded) {
+            work.names.add(gutted.model.Address.new(at), 0, name_in(header, symbols.strings, symbol.name), if symbol.kind & PRIVATE == 0 { .Export } else { .Label })
+        }
+    }
+    if next > start { loaded.map(gutted.model.Address.new(start), .{ name: "common", size: next - start, access: .{ read: true, write: true }, file_offset: 0, file_size: 0 }) }
+    links.slots_at = next + 15 & ~15u64
+    for section in known.sections {
+        if section.relocations.size == 0 || section.size == 0 || !known.image.holds(section.at, section.size) { continue }
+        if section.relocations.size > header.fields.len().saturating_sub(section.relocations.start) { loaded.problem(.OutOfRange, "relocations of ${section.segment},${section.name}", section.from) }
+        if !relocate(known, mut links, mut work, section.relocations, section.at, mut loaded) { break }
+    }
+    let used = links.slots.len() * header.word
+    if used > 0 { loaded.map(gutted.model.Address.new(links.slots_at), .{ name: "global offset table", size: used, access: .{ read: true }, file_offset: 0, file_size: 0 }) }
+}
+
+/// Fills the pointers of an image from before the programs for pointers, and of a kernel extension.
+priv fn relocate_image(known: Known, symbols: SymbolTable, mut work: Work, mut loaded: gutted.load.Loaded) {
+    let command = find_command(known.commands, DYNAMIC_SYMBOL_TABLE) ?? return
+    let base = known.base
+    // The places count from the first segment that can change, when the image can be far from its data.
+    let counts_from_data = if known.header.is_wide { known.header.kind != KERNEL_EXTENSION } else { known.header.flags & SPLIT_SEGMENTS != 0 }
+    if counts_from_data {
+        for segment in known.segments {
+            if !segment.access.write { continue }
+            base = segment.at
+            break
+        }
+    }
+    let links = Links { symbols }
+    for i in [16u64, 18] {
+        let (start, count) = (number_in(known.header, command, i), number_in(known.header, command, i + 1))
+        if count > 0 && !relocate(known, mut links, mut work, gutted.load.FileRange { start, size: count * RELOCATION_SIZE }, base, mut loaded) { return }
+    }
+}
