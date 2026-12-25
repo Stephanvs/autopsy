@@ -1,17 +1,16 @@
 # Corrections of Ghidra's processor definitions
 
-Real programs found instructions that Ghidra 12.2 describes wrongly. Each patch here corrects one kind of defect in Ghidra's SLEIGH sources. A patch refers to the files as they are in the release, below `Ghidra/Processors`. All patches can be applied together, in any order with our tool and in the order of their names with `patch -p1`.
+Real programs found instructions that Ghidra 12.2 describes wrongly. Each patch here corrects one kind of defect in Ghidra's SLEIGH sources. A patch refers to the files as they are in the release, below `Ghidra/Processors`. Our tool applies them in any order, and `patch -p1` in the order of their names.
 
-The patches contain lines of Ghidra's sources. Ghidra is available under the Apache License 2.0, see [LICENSE](../../../third_party/ghidra/LICENSE), and so are these changes of it. The license asks a changed file to say so. A definition that was compiled with a patch has `(changed by Gutted)` behind the names of the changed sources, and `CHANGES.txt` next to the definitions lists the patches that each of them has.
+The patches contain lines of Ghidra's sources. Ghidra is available under the Apache License 2.0, see [LICENSE](../LICENSE), and so are these changes of it. The license asks a changed file to say so. A definition that was compiled with a patch has `(changed by Gutted)` behind the names of the changed sources, and [`CHANGES.txt`](../CHANGES.txt) lists the patches that each of them has.
 
-## Apply them
+## Try them
 
 ```sh
-blood build gutted.tools.sleigh.main -o build/sleigh.exe
-build/sleigh.exe correct --out build/definitions <Ghidra>/Ghidra/Processors core/sleigh/corrections
+blood run gutted.tools.sleigh.main -- correct <Ghidra's Processors folder> library/corrections
 ```
 
-The command compiles every definition of Ghidra, with the patches where they apply. Then it runs the tests in the patches with our emulator. It also decodes many instructions with Ghidra's definition and with the corrected one, and reports each one that differs although no patch names it. `--oracle` adds the instructions of an oracle folder to that comparison.
+The command compiles the definitions that a patch changes, and runs the tests in the patches with our emulator. It also decodes many instructions with Ghidra's definition and with the corrected one, and reports each one that differs although no patch names it. `--oracle` adds the instructions of an oracle folder to that comparison. It writes no files. [Update the library](../README.md#update-the-library) when it finds nothing wrong.
 
 ## Write one
 

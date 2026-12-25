@@ -1,8 +1,17 @@
-/// Copies the processor definitions of a Ghidra release into `library`, and writes the two tables with
-/// which the core finds a language.
+/// Makes `library` from a Ghidra release, the corrections in `library/corrections`, and the processors that
+/// only Gutted has. The result is the same on every computer, down to the last byte.
+///
+/// `files.tsv` has the hash of each file that comes from Ghidra or from one of its sources. So without
+/// Ghidra the tool can still tell when somebody changed such a file, or a correction and not the
+/// definitions that it belongs to. It compiles our own definitions each time.
 namespace gutted.tools.library
 
 priv const FOLDER: str = "library"
+priv const CORRECTIONS: str = "corrections"
+priv const FILES: str = "files.tsv"
+priv const FILE_HEADER: str = "file\tsha256\tcorrections\n"
+priv const CHANGES: str = "CHANGES.txt"
+priv const SOURCE_ENDING: str = ".slaspec"
 priv const WANTED: [str; 6] = [".sla", ".pspec", ".cspec", ".ldefs", ".opinion", ".xml"]
 
 /// Ghidra's names for the loaders whose files the core can ask about.
@@ -48,26 +57,30 @@ priv struct Failure { message: str }
 
 priv struct Language { id: str, file: str, processor: str, order: str, bits: str, variant: str, compilers: Vec<str> }
 
-/// Files whose names end in `ending`, below `library`.
-priv fn files(ending: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
-    let out: Vec<str> = []
-    for family in std.sys.Fs.list("$FOLDER/Processors")? {
-        let folder = "Processors/${family.name}/data/languages"
-        if !std.sys.Fs.exists("$FOLDER/$folder")? { continue }
-        for entry in std.sys.Fs.list("$FOLDER/$folder")? { if entry.name.ends_with(ending) { out.push("$folder/${entry.name}") } }
-    }
+/// The files of a library by their paths in it.
+priv struct Contents {
+    files: Map<str, Vec<u8>>
+    /// The definitions that differ from Ghidra's, with the names of their corrections.
+    corrected: Map<str, Vec<str>>
+}
+
+/// The paths of the files whose names end in `ending`, in order.
+priv fn Contents.paths(contents: Contents, ending: str) -> Vec<str> {
+    let out = [path.clone() for path in contents.files.keys_view() if path.ends_with(ending)]
     out.sort()
     out
 }
 
-priv fn read_languages() -> Vec<Language> needs { std.sys.Fs } fails { std.sys.IoError, Failure } {
+priv fn Contents.read(contents: Contents, path: str) -> Vec<u8> fails { Failure } { contents.files.lookup(path) ?? fail Failure { message: "there is no $path" } }
+
+priv fn read_languages(contents: Contents) -> Vec<Language> fails { Failure } {
     let out: Vec<Language> = []
-    for file in files(".ldefs")? {
-        for element in elements(std.sys.Fs.read("$FOLDER/$file")?, ["id", "processor", "endian", "size", "variant", "slafile", "processorspec"])? {
+    for file in contents.paths(".ldefs") {
+        for element in elements(contents.read(file)?, ["id", "processor", "endian", "size", "variant", "slafile", "processorspec"])? {
             if element.kind is .Language {
                 for part in ["slafile", "processorspec"] {
-                    let path = "$FOLDER/${std.path.parent(file) ?? ""}/${element.get(part)}"
-                    if !std.sys.Fs.exists(path)? { fail Failure { message: "${element.get("id")} needs $path" } }
+                    let path = "${std.path.parent(file) ?? ""}/${element.get(part)}"
+                    if contents.files.lookup(path) is .None { fail Failure { message: "${element.get("id")} needs $path" } }
                 }
                 out.push(Language {
                     id: element.get("id"), file: file.clone(), processor: element.get("processor"), order: element.get("endian")
@@ -106,13 +119,13 @@ priv fn language_table(languages: Vec<Language>) -> str {
 
 priv const INHERITED: [str; 8] = ["loader", "compilerSpecID", "primary", "secondary", "processor", "endian", "size", "variant"]
 
-priv fn machine_table(languages: Vec<Language>) -> str needs { std.sys.Fs } fails { std.sys.IoError, Failure } {
+priv fn machine_table(contents: Contents, languages: Vec<Language>) -> str fails { Failure } {
     let exact: Vec<str> = []
     let general: Vec<str> = []
-    for file in files(".opinion")? {
+    for file in contents.paths(".opinion") {
         // An element has the attributes of the ones around it, unless it sets them again.
         let around: Vec<Element> = []
-        let all = elements(std.sys.Fs.read("$FOLDER/$file")?, INHERITED)?
+        let all = elements(contents.read(file)?, INHERITED)?
         for i in 0..all.len() {
             around.truncate(all[i].depth)
             let full = Element { kind: .Other, depth: 0, attributes: [] }
@@ -159,49 +172,199 @@ priv fn add_first(mut rows: Vec<str>, machine: str, row: str) {
 
 priv fn offset(value: u64) -> str { gutted.model.Address.new(value).offset_text() }
 
-priv fn copy_from(source: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
-    let count: u64 = 0
-    std.sys.Fs.remove_tree("$FOLDER/Processors")?
+/// Every file below a folder, by its path in `library`.
+priv fn read_tree(folder: str, mut files: Map<str, Vec<u8>>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists("$FOLDER/$folder")? { return }
+    for entry in std.sys.Fs.list("$FOLDER/$folder")? {
+        let path = "$folder/${entry.name}"
+        if entry.kind is .Dir { read_tree(path, mut files)? } else { files.insert(path.clone(), std.sys.Fs.read("$FOLDER/$path")?) }
+    }
+}
+
+/// The folder of a family, as in "Processors/x86/".
+priv fn family_of(path: str) -> str {
+    let parts = path.split("/")
+    if parts.len() < 3 { "" } else { "${parts[0]}/${parts[1]}/" }
+}
+
+/// The folders of the processors that Ghidra does not have. We keep the source of a definition only for those.
+priv fn own_families(files: Map<str, Vec<u8>>) -> Vec<str> {
+    let out: Vec<str> = []
+    for path in files.keys_view() {
+        let family = family_of(path)
+        if path.ends_with(SOURCE_ENDING) && !out.contains(family) { out.push(move family) }
+    }
+    out.sort()
+    out
+}
+
+/// What Ghidra ships, with our definitions where a correction changes them.
+priv fn from_ghidra(source: str, corrections: Vec<gutted.tools.sleigh.Correction>) -> Contents needs { std.sys.Fs } fails {
+    std.sys.IoError, std.Malformed, Failure, gutted.tools.sleigh.BadCorrection,
+} {
+    let contents = Contents { files: Map.new(), corrected: Map.new() }
     for family in std.sys.Fs.list(source)? {
         for part in ["languages", "patterns"] {
             let from = "$source/${family.name}/data/$part"
             if !std.sys.Fs.exists(from)? { continue }
             for entry in std.sys.Fs.list(from)? {
                 if !WANTED.any({ ending => entry.name.ends_with(ending) }) { continue }
-                let to = "$FOLDER/Processors/${family.name}/data/$part"
-                std.sys.Fs.make_dir_all(to)?
-                std.sys.Fs.write("$to/${entry.name}", std.sys.Fs.read("$from/${entry.name}")?)?
-                count += 1
+                contents.files.insert("Processors/${family.name}/data/$part/${entry.name}", std.sys.Fs.read("$from/${entry.name}")?)
             }
         }
     }
-    count
+    let sources = gutted.tools.sleigh.correct_sources(corrections, source)?
+    for definition in gutted.tools.sleigh.find_specifications(source)? {
+        if !corrections.any({ c => c.changes.any({ change => change.path.starts_with("${definition.family}/") }) }) { continue }
+        let path = "Processors/${definition.family}/data/languages/${definition.name}.sla"
+        if !gutted.tools.sleigh.is_affected(definition, sources, source)? { continue }
+        let (compiled, used) = gutted.tools.sleigh.compile_corrected(definition, sources, source)?
+        let .Some(file) = compiled.definition else { fail Failure { message: "${definition.name} does not compile: ${first_error(compiled)}" } }
+        let applied = [c.name.clone() for c in corrections if c.changes.any({ change => used.contains(std.path.normalize(std.path.join(source, change.path))) })]
+        contents.files.insert(path.clone(), file.clone())
+        contents.corrected.insert(path, move applied)
+    }
+    contents
 }
 
-priv fn tables_of(languages: Vec<Language>) -> Vec<(str, str)> needs { std.sys.Fs } fails { std.sys.IoError, Failure } {
-    [(gutted.library.LANGUAGES, language_table(languages)), (gutted.library.MACHINES, machine_table(languages)?)]
+priv fn first_error(compiled: gutted.sleigh.Compiled) -> str {
+    for message in compiled.messages { if message.severity is .Error { return message.describe() } }
+    ""
 }
 
-/// Update the library from a Ghidra release
+/// What `library` has from Ghidra now, if every file still has the hash in `files.tsv`.
+priv fn from_library(files: Map<str, Vec<u8>>, own: Vec<str>, corrections: Vec<gutted.tools.sleigh.Correction>) -> Contents needs { std.sys.Fs } fails {
+    std.sys.IoError, std.Malformed, Failure,
+} {
+    let contents = Contents { files: Map.new(), corrected: Map.new() }
+    let hashes: Map<str, str> = Map.new()
+    for line in std.sys.Fs.read_text("$FOLDER/$FILES")?.lines() {
+        let cells = line.split("\t")
+        if cells.len() != 3 || cells[1] == "sha256" { continue }
+        hashes.insert(cells[0].clone(), cells[1].clone())
+        if !cells[2].is_empty() { contents.corrected.insert(cells[0].clone(), cells[2].split(",")) }
+    }
+    let known: u64 = 0
+    for correction in corrections {
+        let path = "$CORRECTIONS/${correction.name}.patch"
+        if hashes.lookup(path) != .Some(correction.hash.clone()) { fail Failure { message: "$path changed, so the library has to be made again from Ghidra" } }
+        known += 1
+    }
+    for path in files.keys_view() {
+        if own.contains(family_of(path)) { continue }
+        let bytes = files.lookup(path) ?? []
+        if hashes.lookup(path) != .Some(gutted.tools.sleigh.hash_of(bytes)) { fail Failure { message: "$path is not the file that $FILES has the hash of" } }
+        contents.files.insert(path.clone(), bytes)
+        known += 1
+    }
+    if known != hashes.len() { fail Failure { message: "$FILES has ${hashes.len()} files, and $known of them are there" } }
+    contents
+}
+
+/// Adds our own processors, and compiles their definitions.
+priv fn add_own(mut contents: Contents, files: Map<str, Vec<u8>>, own: Vec<str>) fails { Failure } {
+    for path in contents.files.keys_view() {
+        if own.contains(family_of(path)) { fail Failure { message: "Ghidra has ${family_of(path)} too" } }
+    }
+    for path in files.keys_view() {
+        if !own.contains(family_of(path)) || path.ends_with(".sla") { continue }
+        contents.files.insert(path.clone(), files.lookup(path) ?? [])
+        if !path.ends_with(SOURCE_ENDING) { continue }
+        let compiled = gutted.sleigh.compile<std.NotFound>(path, gutted.sleigh.Options.new()) { name => files.lookup(name) }
+        let .Some(file) = compiled.definition else { fail Failure { message: "$path does not compile: ${first_error(compiled)}" } }
+        contents.files.insert("${path[0..path.len() - SOURCE_ENDING.len()]}.sla", file.clone())
+    }
+}
+
+/// The tables and the list of changes, which follow from the other files.
+priv fn tables_of(contents: Contents, own: Vec<str>, corrections: Vec<gutted.tools.sleigh.Correction>) -> Vec<(str, str)> fails { Failure } {
+    let languages = read_languages(contents)?
+    let rows = ["$CORRECTIONS/${c.name}.patch\t${c.hash}\t\n" for c in corrections]
+    let list = "Gutted compiled these definitions from Ghidra's sources and changed some of the sources before. The\nchanges are in the folder $CORRECTIONS.\n"
+    for path in contents.paths("") {
+        if own.contains(family_of(path)) { continue }
+        let applied = contents.corrected.lookup(path) ?? []
+        rows.push("$path\t${gutted.tools.sleigh.hash_of(contents.read(path)?)}\t${std.text.join(applied, ",")}\n")
+        if applied.is_empty() { continue }
+        list.push("\n$path\n")
+        for c in corrections { if applied.contains(c.name) { list.push("  ${c.name}: ${c.subject}\n") } }
+    }
+    [
+        (gutted.library.LANGUAGES.clone(), language_table(languages)), (gutted.library.MACHINES.clone(), machine_table(contents, languages)?)
+        (FILES.clone(), "$FILE_HEADER${std.text.join(rows, "")}"), (CHANGES.clone(), move list)
+    ]
+}
+
+/// The whole library as it has to be, from a folder of Ghidra or from the files that are there.
+priv fn make_library(source: Option<str>, files: Map<str, Vec<u8>>) -> Contents needs { std.sys.Fs } fails {
+    std.sys.IoError, std.Malformed, Failure, gutted.tools.sleigh.BadCorrection,
+} {
+    let corrections = gutted.tools.sleigh.read_corrections("$FOLDER/$CORRECTIONS")?
+    let own = own_families(files)
+    let contents = if source is .Some(folder) { from_ghidra(folder, corrections)? } else { from_library(files, own, corrections)? }
+    add_own(mut contents, files, own)?
+    for (path, text) in tables_of(contents, own, corrections)? { contents.files.insert(path.clone(), std.bytes.of_str(text)) }
+    contents
+}
+
+/// The files of `library` that this tool makes, as they are now.
+priv fn read_library() -> Map<str, Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files: Map<str, Vec<u8>> = Map.new()
+    read_tree("Processors", mut files)?
+    files
+}
+
+/// The paths at which `wanted` differs from what is there, with how.
+priv fn differences(wanted: Contents, files: Map<str, Vec<u8>>) -> Vec<(str, str)> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<(str, str)> = []
+    for path in wanted.paths("") {
+        let there: Option<Vec<u8>> = if path.starts_with("Processors/") {
+            files.lookup(path)
+        } else if std.sys.Fs.exists("$FOLDER/$path")? {
+            .Some(std.sys.Fs.read("$FOLDER/$path")?)
+        } else {
+            .None
+        }
+        if there is .Some(bytes) {
+            if bytes != (wanted.files.lookup(path) ?? []) { out.push((path.clone(), "differs")) }
+        } else {
+            out.push((path.clone(), "is missing"))
+        }
+    }
+    for path in files.keys_view() { if wanted.files.lookup(path) is .None { out.push((path.clone(), "does not belong there")) } }
+    out.sort_by { a, b => a.0.cmp(b.0) }
+    out
+}
+
+priv fn store(wanted: Contents, changes: Vec<(str, str)>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for (path, _) in changes {
+        if wanted.files.lookup(path) is .Some(bytes) {
+            std.sys.Fs.make_dir_all(std.path.parent("$FOLDER/$path") ?? FOLDER)?
+            std.sys.Fs.write("$FOLDER/$path", bytes)?
+        } else {
+            std.sys.Fs.remove("$FOLDER/$path")?
+        }
+    }
+}
+
+/// Bring the library up to date
 @derive(cli.Command)
 @cli.Command(name: "library")
 priv struct Args {
-    @cli.Command(positional: true, help: "Ghidra's Processors folder. Without it, the tables are checked against the files")
+    @cli.Command(help: "Only say what differs, and change nothing")
+    check: bool
+    @cli.Command(positional: true, help: "Ghidra's Processors folder. Without it, the files from Ghidra stay as they are, and the tool only checks their hashes")
     source: Option<str>
 }
 
-priv fn run(args: Args) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, Failure } {
-    if args.source is .Some(source) { std.sys.Stdio.write_out("copied ${copy_from(source)?} files\n")? }
-    let languages = read_languages()?
-    for table in tables_of(languages)? {
-        let path = "$FOLDER/${table.0}"
-        if args.source.is_some() {
-            std.sys.write_text(path, table.1)?
-        } else if std.sys.Fs.read_text(path)? != table.1 {
-            fail Failure { message: "$path does not fit the files in $FOLDER/Processors" }
-        }
-    }
-    std.sys.Stdio.write_out("${languages.len()} languages\n")?
+priv fn run(args: Args) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, Failure, gutted.tools.sleigh.BadCorrection } {
+    let files = read_library()?
+    let wanted = make_library(args.source, files)?
+    let changes = differences(wanted, files)?
+    for (path, how) in changes { std.sys.Stdio.write_out("$path $how\n")? }
+    std.sys.Stdio.write_out("${wanted.files.len()} files, ${changes.len()} ${if args.check { "wrong" } else { "changed" }}\n")?
+    if args.check { return if changes.is_empty() { 0 } else { 1 } }
+    store(wanted, changes)?
     0
 }
 
@@ -214,7 +377,11 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
             1
         },
         std.Malformed { .. } => {
-            std.sys.Stdio.eprintln("library: a table is not valid UTF-8")
+            std.sys.Stdio.eprintln("library: a table or a source is not valid UTF-8")
+            1
+        },
+        gutted.tools.sleigh.BadCorrection { name, line, reason } => {
+            std.sys.Stdio.eprintln("library: $CORRECTIONS/$name.patch:$line: $reason")
             1
         },
         Failure { message } => {

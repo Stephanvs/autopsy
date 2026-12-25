@@ -69,7 +69,7 @@ The library cannot open files, use the network or start programs. Its package as
 | [`docs/`](docs) | The feature index, with a folder for each area |
 | [`samples/`](samples) | Small programs, compiled for ten systems |
 | [`tools/`](tools) | Programs that check the index, compile the samples and compare the processor engine with Ghidra |
-| [`third_party/ghidra/`](third_party/ghidra) | Processor definitions from Ghidra |
+| [`library/`](library) | Processor definitions from Ghidra with our corrections, and our own |
 
 Before you send a change, run the checks that CI runs:
 
@@ -88,4 +88,4 @@ Ghidra is a project of the National Security Agency, and IDA Pro is a product of
 
 ## License
 
-[MIT](LICENSE). The processor definitions in `third_party/ghidra` come from Ghidra and are under the [Apache License 2.0](third_party/ghidra/LICENSE).
+[MIT](LICENSE). The processor definitions in `library` come from Ghidra and are under the [Apache License 2.0](library/LICENSE), except for those that `library/README.md` names as our own.
