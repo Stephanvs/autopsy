@@ -23,8 +23,18 @@ impl Near for Address {
     fn near(a: Address, b: Address) -> bool { (b.since(a) ?? std.u64.MAX) <= NEAR }
 }
 
-@derive(Copy, Eq, Ord)
+@derive(Copy, Eq)
 priv struct Claim<K> { key: K, unit: Unit }
+
+/// Most of the time in a table goes into this, and the compiler does not inline a derived order.
+impl<K: Ord> Ord for Claim<K> {
+    @inline
+    fn cmp(a: Claim<K>, b: Claim<K>) -> Ordering {
+        let by_key = a.key.cmp(b.key)
+        if by_key != .Equal { by_key } else { a.unit.cmp(b.unit) }
+    }
+    fn unordered(v: Claim<K>) -> bool { false }
+}
 
 /// What one author says, by key.
 ///
@@ -32,21 +42,37 @@ priv struct Claim<K> { key: K, unit: Unit }
 /// back leaves the others. The unit that comes first speaks for the author, which does not depend on
 /// the order in which the units ran.
 pub struct Table<K, V> {
-    priv claims: Track<Claim<K>, V>
+    priv claims: Track<Claim<K>, Word<V>>
     priv written: Track<Unit, Written<K>>
 }
+
+/// What a unit says about a key, and the revision in which it began to say just that.
+priv struct Word<V> { value: V, age: u32 }
+
+/// The rows that a reader does without. The words of a unit rest on nothing as new as themselves, and to
+/// check that, a reader can leave out what is new.
+@derive(Copy, Eq)
+pub struct Hidden {
+    pub unit: Option<Unit> = .None
+    /// The age of the newest rows that it sees.
+    pub newest: u32 = std.u32.MAX
+}
+
+priv const NOTHING_HIDDEN: Hidden = Hidden {}
+
+/// The ages from the first one to the last one.
+@derive(Copy, Eq)
+pub struct Ages { first: u32, last: u32 }
 
 /// Where the rows of a unit are. Without this, a unit with rows at both ends of the program would search
 /// all rows between them.
 priv struct Written<K> {
     first: Run<K>
     far: Vec<Run<K>>
-    /// When the unit last added or replaced a row.
-    latest: u32
 }
 
 /// Keys of one unit, each near the one before.
-@derive(Copy)
+@derive(Copy, Eq)
 priv struct Run<K> { start: K, count: u32 }
 
 /// What a write did to the answer about a key.
@@ -57,7 +83,7 @@ pub enum Effect {
     Replaced
     /// The unit took its word back. Another word can take its place.
     Removed
-    /// Everybody reads the same answer as before, and one unit less stands behind it.
+    /// Everybody reads the same answer as before, and what is left behind it is newer.
     Thinned
 }
 
@@ -67,45 +93,36 @@ pub fn Table.len<K, V>(table: Table<K, V>) -> u64 { table.claims.len() }
 
 pub fn Table.is_empty<K, V>(table: Table<K, V>) -> bool { table.claims.is_empty() }
 
-/// The author's word on `key`. `except` leaves out what one unit says.
-pub fn Table.word<K: Copy + Ord + Eq + Storable, V>(table: Table<K, V>, key: K, except: Option<Unit>) -> Option<view V> {
-    table.claims.at(table.find(key, except)?)
+/// The author's word on `key`.
+pub fn Table.word<K: Copy + Ord + Eq + Storable, V>(table: Table<K, V>, key: K, hidden: Hidden) -> Option<view V> {
+    table.at(table.find(key, hidden)?)
 }
+
+/// How many units with the same key a reader looks at that does without new rows.
+priv const MOST_SUPPORTERS: u64 = 1024
 
 /// Where the author's word on `key` is. `Table.at` has it, until the table changes.
-pub fn Table.find<K: Copy + Ord + Eq + Storable, V>(table: Table<K, V>, key: K, except: Option<Unit>) -> Option<Cursor> {
+pub fn Table.find<K: Copy + Ord + Eq + Storable, V>(table: Table<K, V>, key: K, hidden: Hidden) -> Option<Cursor> {
     if table.claims.is_empty() { return .None }
     let cursor = table.claims.seek(Claim { key, unit: .Whole })
-    let claim = table.claims.key_at(cursor)?
-    if claim.key != key { return .None }
-    if except != .Some(claim.unit) { return .Some(cursor) }
-    let second = table.claims.after(cursor)
-    if table.claims.key_at(second)?.key == key { .Some(second) } else { .None }
-}
-
-pub fn Table.at<K, V>(table: Table<K, V>, cursor: Cursor) -> Option<view V> { table.claims.at(cursor) }
-
-/// How new the word on `key` is: the smallest `latest` of the units that say the same. A few of them
-/// are enough, because each one alone supports the word.
-pub fn Table.age<K: Copy + Ord + Eq + Storable, V: Eq + Storable>(table: Table<K, V>, key: K, except: Option<Unit>) -> Option<u32> {
-    let spoken = table.find(key, except)?
-    let cursor = spoken
-    let oldest = std.u32.MAX
     for _ in 0..MOST_SUPPORTERS {
-        let claim = table.claims.key_at(cursor) ?? break
-        if claim.key != key { break }
-        if except != .Some(claim.unit) && table.agree(spoken, cursor) {
-            if table.written.find(claim.unit) is .Some(written) { oldest = std.num.min(oldest, written.latest) }
-        }
+        let claim = table.claims.key_at(cursor)?
+        if claim.key != key { return .None }
+        if hidden.unit != .Some(claim.unit) && (hidden.newest == std.u32.MAX || table.age_at(cursor) <= hidden.newest) { return .Some(cursor) }
         cursor = table.claims.after(cursor)
     }
-    .Some(oldest)
+    .None
 }
 
-priv const MOST_SUPPORTERS: u64 = 16
+pub fn Table.at<K, V>(table: Table<K, V>, cursor: Cursor) -> Option<view V> {
+    let word = table.claims.at(cursor)?
+    .Some(word.value)
+}
+
+priv fn Table.age_at<K, V>(table: Table<K, V>, cursor: Cursor) -> u32 { if table.claims.at(cursor) is .Some(word) { word.age } else { 0 } }
 
 pub fn Table.speaker<K: Copy + Ord + Eq + Storable, V>(table: Table<K, V>, key: K) -> Option<Unit> {
-    .Some(table.claims.key_at(table.find(key, .None)?)?.unit)
+    .Some(table.claims.key_at(table.find(key, NOTHING_HIDDEN)?)?.unit)
 }
 
 /// The last key that is not above `key`, and the first one that is.
@@ -139,32 +156,95 @@ pub fn Table.above<K: Copy + Ord + Eq + Storable, V>(table: Table<K, V>, key: K)
 
 /// Visits every row in `from..=to`, in the order of the keys and then of the units.
 pub fn Table.for_each_in<K: Copy + Ord + Eq + Storable, V>(table: Table<K, V>, from: K, to: K, visit: (K, Unit, V) -> ()) {
+    table.for_each_seen(from, to, NOTHING_HIDDEN) { key, unit, value => visit(key, unit, value) }
+}
+
+/// As `for_each_in`, without what is hidden.
+pub fn Table.for_each_seen<K: Copy + Ord + Eq + Storable, V>(table: Table<K, V>, from: K, to: K, hidden: Hidden, visit: (K, Unit, V) -> ()) {
     if table.claims.is_empty() { return }
-    table.claims.for_each_from(table.claims.seek(Claim { key: from, unit: .Whole })) { claim, value =>
+    table.claims.for_each_from(table.claims.seek(Claim { key: from, unit: .Whole })) { claim, word =>
         let is_inside = claim.key <= to
-        if is_inside { visit(claim.key, claim.unit, value) }
+        if is_inside && hidden.unit != .Some(claim.unit) && word.age <= hidden.newest { visit(claim.key, claim.unit, word.value) }
         is_inside
     }
 }
 
 pub fn Table.for_each<K, V>(table: Table<K, V>, visit: (K, Unit, V) -> ()) {
-    table.claims.for_each_from(table.claims.start()) { claim, value =>
-        visit(claim.key, claim.unit, value)
+    table.claims.for_each_from(table.claims.start()) { claim, word =>
+        visit(claim.key, claim.unit, word.value)
         true
     }
 }
 
-/// What one of several units says about a key from now on. `None` takes its word back.
-pub struct Step<K, V> {
-    key: K
-    /// The number of the unit among those that write together.
-    by: u32
-    /// Of the words of a unit on one key, the one with the highest number counts.
-    order: u32
-    value: Option<V>
+/// How the rows of a unit change. `None` takes a word back.
+pub struct Diff<K, V> {
+    /// Sorted by key.
+    changes: Vec<(K, Option<V>)>
+    /// Where the rows of the unit are then, unless they stay where they are.
+    runs: Option<Vec<Run<K>>>
 }
 
-pub fn Step.say<K, V>(by: u32, order: u32, move key: K, move value: V) -> Step<K, V> { Step { key: move key, by, order: order + 1, value: .Some(move value) } }
+pub fn Diff.is_empty<K, V>(edit: Diff<K, V>) -> bool { edit.changes.is_empty() }
+
+/// What has to change so that `rows` is everything that `unit` says. The last word on a key counts.
+/// Several threads can do this at the same time, and most of the time there is little to change.
+pub fn Table.compare<K: Copy + Ord + Eq + Storable + Near, V: Eq + Storable>(table: Table<K, V>, unit: Unit, move rows: Vec<(K, V)>) -> Diff<K, V> {
+    let changes: Vec<(K, Option<V>)> = []
+    let runs: Vec<Run<K>> = []
+    let last: Option<K> = .None
+    let old = table.positions_of(unit)
+    let next: u64 = 0
+    for row in move sorted_keeping_last<K, V>(move rows) {
+        let (key, value) = move row
+        while next < old.len() && table.claims.key_at(old[next]) is .Some(claim) && claim.key < key {
+            changes.push((claim.key, .None))
+            next += 1
+        }
+        count_key<K>(mut runs, mut last, key)
+        let is_there = next < old.len() && table.claims.key_at(old[next]) == .Some(Claim { key, unit })
+        let is_same = is_there && table.says(old[next], value)
+        if is_there { next += 1 }
+        if !is_same { changes.push((key, .Some(move value))) }
+    }
+    for i in next..old.len() { if table.claims.key_at(old[i]) is .Some(claim) { changes.push((claim.key, .None)) } }
+    Diff { changes: move changes, runs: table.moved_to(unit, move runs) }
+}
+
+/// What goes when `unit` looks again at what it said. A row stays when the look for its age has the same.
+pub fn Table.confirm<K: Copy + Ord + Eq + Storable + Near, V: Eq + Storable>(table: Table<K, V>, unit: Unit, move looks: Vec<(Ages, Vec<(K, V)>)>) -> Diff<K, V> {
+    let changes: Vec<(K, Option<V>)> = []
+    let runs: Vec<Run<K>> = []
+    let last: Option<K> = .None
+    let sorted: Vec<(Ages, Vec<(K, V)>)> = []
+    for look in move looks {
+        let (ages, rows) = move look
+        sorted.push((ages, sorted_keeping_last<K, V>(move rows)))
+    }
+    for place in table.positions_of(unit) {
+        let .Some(claim) = table.claims.key_at(place) else { continue }
+        let age = table.age_at(place)
+        let is_confirmed = false
+        for look in sorted {
+            if age < look.0.first || age > look.0.last { continue }
+            let at = look.1.view_of().partition_point({ row => row.0 < claim.key })
+            is_confirmed = at < look.1.len() && look.1[at].0 == claim.key && table.says(place, look.1[at].1)
+        }
+        if is_confirmed { count_key<K>(mut runs, mut last, claim.key) } else { changes.push((claim.key, .None)) }
+    }
+    Diff { changes: move changes, runs: table.moved_to(unit, move runs) }
+}
+
+/// `runs`, unless the rows of the unit are there already.
+priv fn Table.moved_to<K: Copy + Ord + Eq + Storable, V>(table: Table<K, V>, unit: Unit, move runs: Vec<Run<K>>) -> Option<Vec<Run<K>>> {
+    let before: Vec<Run<K>> = if table.written.find(unit) is .Some(written) { runs_of(written) } else { [] }
+    if before == runs { .None } else { .Some(move runs) }
+}
+
+priv fn runs_of<K: Copy>(written: Written<K>) -> Vec<Run<K>> {
+    let runs: Vec<Run<K>> = [written.first.clone()]
+    for run in written.far { runs.push(run.clone()) }
+    runs
+}
 
 /// Makes `rows` everything that `unit` says.
 ///
@@ -173,55 +253,57 @@ pub fn Step.say<K, V>(by: u32, order: u32, move key: K, move value: V) -> Step<K
 pub fn Table.write<K: Copy + Ord + Eq + Storable + Near, V: Eq + Storable>(
     mut table: Table<K, V>, unit: Unit, move rows: Vec<(K, V)>, now: Revision, heard: (K, Effect, Option<V>) -> (),
 ) {
-    let steps: Vec<Step<K, V>> = Vec.with_capacity(rows.len())
-    for row in move rows {
-        let (key, value) = move row
-        steps.push(Step.say<K, V>(0, steps.len().to_u32(), move key, move value))
-    }
-    table.write_all([unit], [0], move steps, now) { _, _, key, effect, old => heard(key, effect, old) }
+    let edit = table.compare(unit, move rows)
+    table.apply([unit], [(0u32, move edit)], now) { _, _, key, effect, old => heard(key, effect, old) }
 }
 
-/// Makes the steps of each unit everything that it says, as if one unit after another wrote, with one
-/// revision each from `now` on. The units are sorted. `known` has the numbers of all units that can have
-/// rows here already.
+/// Changes the rows of several units, as if one after another wrote, with one revision each from `now` on.
+/// The units are sorted, each edit has the number of its unit, and the table is still as it was when the
+/// edits were made.
 ///
 /// This goes through the table once, in the order of the keys. Each unit on its own would go through all
 /// of it, and most of that time is waiting for memory. `heard` also gets the table right after the step,
 /// and the number of the unit.
-pub fn Table.write_all<K: Copy + Ord + Eq + Storable + Near, V: Eq + Storable>(
-    mut table: Table<K, V>, units: Vec<Unit>, known: Vec<u32>, move steps: Vec<Step<K, V>>, now: Revision,
+pub fn Table.apply<K: Copy + Ord + Eq + Storable + Near, V: Eq + Storable>(
+    mut table: Table<K, V>, units: Vec<Unit>, move edits: Vec<(u32, Diff<K, V>)>, now: Revision,
     heard: (Table<K, V>, u32, K, Effect, Option<V>) -> (),
 ) {
-    let latest: Vec<u32> = Vec.filled(units.len(), 0)
-    for by in known {
-        let .Some(written) = table.written.find(units[by]) else { continue }
-        latest[by] = written.latest
-        for row in table.positions_of(units[by], written) {
-            if table.claims.key_at(row) is .Some(claim) { steps.push(Step { key: claim.key, by, order: 0, value: .None }) }
+    let steps: Vec<Step<K, V>> = []
+    for edit in move edits {
+        let (by, what) = move edit
+        let Diff { changes, runs } = move what
+        for change in move changes {
+            let (key, value) = move change
+            steps.push(Step { key, by, value: move value })
+        }
+        let .Some(places) = move runs else { continue }
+        if places.is_empty() {
+            let _ = table.written.remove(units[by])
+        } else {
+            let far = [places[i].clone() for i in 1..places.len()]
+            let _ = table.written.put(units[by], Written { first: places[0].clone(), far: move far })
         }
     }
-    if steps.is_empty() { return }
     sort_steps<K, V>(mut steps)
-
-    let last: Vec<Option<K>> = Vec.filled(units.len(), .None)
-    let runs: Vec<Vec<Run<K>>> = Vec.filled(units.len(), [])
     let place = table.claims.start()
     for step in move steps {
-        let Step { key, by, value, .. } = move step
+        let Step { key, by, value } = move step
+        let claim = Claim { key, unit: units[by] }
         let .Some(said) = move value else {
-            place = table.claims.seek_from(place, Claim { key, unit: units[by] })
-            let old = table.claims.remove_at(place)
-            heard(table, by, key, if table.is_news_to_nobody(key, units[by], old) { .Thinned } else { .Removed }, old)
+            place = table.claims.seek_from(place, claim)
+            let age = table.age_at(place)
+            let old = word_value<V>(table.claims.remove_at(place))
+            if !table.is_news_to_nobody(key, units[by], old) {
+                heard(table, by, key, .Removed, old)
+            } else if !table.is_as_old(key, age, old) {
+                heard(table, by, key, .Thinned, old)
+            }
             continue
         }
-        let is_near = if last[by] is .Some(before) { Near.near(before, key) } else { false }
-        if is_near { runs[by][runs[by].len() - 1].count += 1 } else { runs[by].push(Run { start: key.clone(), count: 1 }) }
-        last[by] = .Some(key.clone())
-        let (cursor, old) = table.claims.put_from(place, Claim { key, unit: units[by] }, move said)
+        let age = short(Revision { count: now.count + by.to_u64() })
+        let (cursor, before) = table.claims.put_from(place, claim, Word { value: move said, age })
+        let old = word_value<V>(move before)
         place = cursor
-        let is_same = if old is .Some(before) { table.says(cursor, before) } else { false }
-        if is_same { continue }
-        latest[by] = short(Revision { count: now.count + by.to_u64() })
         if table.is_alone(cursor, key) {
             heard(table, by, key, if old.is_some() { .Replaced } else { .Added }, old)
             continue
@@ -233,40 +315,61 @@ pub fn Table.write_all<K: Copy + Ord + Eq + Storable + Near, V: Eq + Storable>(
             heard(table, by, key, if table.agrees_with_all(key, units[by]) { .Added } else { .Replaced }, old)
         }
     }
-    for by in known { if runs[by].is_empty() { let _ = table.written.remove(units[by]) } }
-    for by in 0..units.len() {
-        if runs[by].is_empty() { continue }
-        let far = [runs[by][i].clone() for i in 1..runs[by].len()]
-        let _ = table.written.put(units[by], Written { first: runs[by][0].clone(), far: move far, latest: latest[by] })
-    }
 }
 
-/// Sorts by key and unit, and keeps the last word of each unit on a key.
+/// One change, and the number of the unit that makes it.
+priv struct Step<K, V> { key: K, by: u32, value: Option<V> }
+
+priv fn word_value<V>(move word: Option<Word<V>>) -> Option<V> {
+    let .Some(there) = move word else { return .None }
+    let Word { value, .. } = move there
+    .Some(move value)
+}
+
+/// Adds a key to the runs of a unit. `last` is the one before it.
+priv fn count_key<K: Copy + Near>(mut runs: Vec<Run<K>>, mut last: Option<K>, key: K) {
+    let is_near = if last is .Some(before) { Near.near(before, key) } else { false }
+    if is_near { runs[runs.len() - 1].count += 1 } else { runs.push(Run { start: key.clone(), count: 1 }) }
+    last = .Some(key.clone())
+}
+
+priv fn sorted_keeping_last<K: Copy + Ord + Eq + Storable, V>(move rows: Vec<(K, V)>) -> Vec<(K, V)> {
+    let is_sorted = true
+    for i in 1..rows.len() { is_sorted = is_sorted && rows[i - 1].0 < rows[i].0 }
+    if is_sorted { return rows }
+    rows.reverse()
+    rows.sort_by { a, b => a.0.cmp(b.0) }
+    rows.dedup_by({ a, b => a.0 == b.0 })
+    rows
+}
+
 priv fn sort_steps<K: Copy + Ord + Eq + Storable, V>(mut steps: Vec<Step<K, V>>) {
     let is_sorted = true
     for i in 1..steps.len() { is_sorted = is_sorted && (steps[i - 1].key < steps[i].key || steps[i - 1].key == steps[i].key && steps[i - 1].by < steps[i].by) }
     if is_sorted { return }
-    steps.sort_by { a, b =>
-        if a.key != b.key { a.key.cmp(b.key) } else if a.by != b.by { a.by.cmp(b.by) } else { b.order.cmp(a.order) }
-    }
-    steps.dedup_by({ a, b => a.key == b.key && a.by == b.by })
+    steps.sort_by { a, b => if a.key != b.key { a.key.cmp(b.key) } else { a.by.cmp(b.by) } }
 }
 
 /// Everything that one unit says.
 pub fn Table.rows_of<K: Copy + Ord + Eq + Storable + Near, V: std.Clone>(table: Table<K, V>, unit: Unit) -> Vec<(K, V)> {
     let out: Vec<(K, V)> = []
-    let .Some(written) = table.written.find(unit) else { return out }
-    for row in table.positions_of(unit, written) {
-        if table.claims.key_at(row) is .Some(claim) && table.claims.value_at(row) is .Some(value) { out.push((claim.key, move value)) }
+    for row in table.positions_of(unit) {
+        if table.claims.key_at(row) is .Some(claim) && word_value<V>(table.claims.value_at(row)) is .Some(value) { out.push((claim.key, move value)) }
     }
     out
+}
+
+/// Adds the ages of everything that one unit says.
+pub fn Table.collect_ages<K: Copy + Ord + Eq + Storable + Near, V>(table: Table<K, V>, unit: Unit, mut ages: Vec<u32>) {
+    for row in table.positions_of(unit) { ages.push(table.age_at(row)) }
 }
 
 /// Rows of other units that a search passes one by one before it jumps over them.
 priv const MOST_PASSED: u64 = 8
 
-priv fn Table.positions_of<K: Copy + Ord + Eq + Storable + Near, V>(table: Table<K, V>, unit: Unit, written: Written<K>) -> Vec<Cursor> {
+priv fn Table.positions_of<K: Copy + Ord + Eq + Storable + Near, V>(table: Table<K, V>, unit: Unit) -> Vec<Cursor> {
     let out: Vec<Cursor> = []
+    let .Some(written) = table.written.find(unit) else { return out }
     let cursor = table.claims.start()
     for i in 0..=written.far.len() {
         let Run { start, count } = if i == 0 { written.first.clone() } else { written.far[i - 1].clone() }
@@ -329,10 +432,29 @@ priv fn Table.is_news_to_nobody<K: Copy + Ord + Eq + Storable, V: Eq + Storable>
     if old is .Some(value) && mine is .Some(row) { table.says(row, value) } else { false }
 }
 
+/// How many rows about a key `is_as_old` looks at.
+priv const MOST_COMPARED: u64 = 16
+
+/// Whether two units say `value` about `key` that are no newer than `age`. Then nobody can tell that a word
+/// of that age is gone, because each of the two has the other.
+priv fn Table.is_as_old<K: Copy + Ord + Eq + Storable, V: Eq + Storable>(table: Table<K, V>, key: K, age: u32, value: Option<V>) -> bool {
+    let .Some(wanted) = value else { return true }
+    let found: u64 = 0
+    let cursor = table.claims.seek(Claim { key, unit: .Whole })
+    for _ in 0..MOST_COMPARED {
+        let claim = table.claims.key_at(cursor) ?? return false
+        if claim.key != key { return false }
+        if table.age_at(cursor) <= age && table.says(cursor, wanted) { found += 1 }
+        if found == 2 { return true }
+        cursor = table.claims.after(cursor)
+    }
+    false
+}
+
 priv fn Table.agree<K, V: Eq>(table: Table<K, V>, a: Cursor, b: Cursor) -> bool {
-    if table.claims.at(b) is .Some(value) { table.says(a, value) } else { false }
+    if table.at(b) is .Some(value) { table.says(a, value) } else { false }
 }
 
 priv fn Table.says<K, V: Eq>(table: Table<K, V>, row: Cursor, value: V) -> bool {
-    if table.claims.at(row) is .Some(said) { said == value } else { false }
+    if table.at(row) is .Some(said) { said == value } else { false }
 }

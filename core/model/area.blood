@@ -29,11 +29,16 @@ pub struct Change {
     pub effect: Effect
     /// The last offset for which the answer can differ.
     priv last: u64
+    /// Whether a word went or gave way to another one. A new word can also hide older ones, which stay.
+    priv is_loss: bool = false
     /// For `Slot.Returns`: whether somebody says or said that the function comes back.
     priv is_about_return: bool = false
 }
 
 priv fn change_at(slot: Slot, effect: Effect) -> Change { Change { slot, effect, last: slot.area().last } }
+
+/// Whether somebody lost what their words may rest on, and did not only get something new to read.
+pub fn Change.takes_back(change: Change) -> bool { change.is_loss }
 
 /// Visits every area where a reader could have seen this slot.
 pub fn Change.for_each_area(change: Change, visit: Area -> ()) {
@@ -55,26 +60,37 @@ priv fn melted(move areas: Vec<Area>) -> Vec<Area> {
     out
 }
 
-/// What the units of one analysis asked about, so that a change finds them without a search.
-///
+/// What the units of one analysis asked about, so that a change finds them without a search. Most analyses
+/// ask about a few topics only, and each has a table of its own, which threads can write at the same time.
+pub struct Reads { priv topics: Vec<TopicReads> }
+
 /// Areas are cut at fixed lines. A line has 1024 cells. On the lowest level a cell is one address,
 /// and on each further level it is 64 times as large. A long area goes to a level where it takes a few
 /// rows, and a lookup asks each level that is in use.
-pub struct Reads {
-    priv rows: Table<Reading, CellCount>
-    priv used_levels: u32
+priv struct TopicReads {
+    topic: Topic
+    rows: Table<Reading, CellCount>
+    used_levels: u32
+    /// What the next write brings, with the number of the unit.
+    edits: Vec<(u32, Diff<Reading, CellCount>)>
 }
 
 /// A piece of an area on one line.
-@derive(Copy, Eq, Ord)
-priv struct Reading { topic: Topic, level: u8, start: Address }
+@derive(Copy, Eq)
+priv struct Reading { level: u8, start: Address }
+
+impl Ord for Reading {
+    @inline
+    fn cmp(a: Reading, b: Reading) -> Ordering { if a.level != b.level { a.level.cmp(b.level) } else { a.start.cmp(b.start) } }
+    fn unordered(v: Reading) -> bool { false }
+}
 
 /// The cells behind the first one that belong to the piece too.
 @derive(Copy, Eq, Ord)
 priv struct CellCount { behind_first: u16 }
 
 impl Near for Reading {
-    fn near(a: Reading, b: Reading) -> bool { a.topic == b.topic && a.level == b.level && Near.near(a.start, b.start) }
+    fn near(a: Reading, b: Reading) -> bool { a.level == b.level && Near.near(a.start, b.start) }
 }
 
 priv const LEVELS: u8 = 10
@@ -91,68 +107,112 @@ priv fn line_of(offset: u64, level: u8) -> u64 {
 
 priv fn first_offset(line: u64, level: u8) -> u64 { if level + 1 == LEVELS { 0 } else { line << (BITS_OF_LOWEST_LINE + cell_bits(level)) } }
 
-pub fn Reads.new() -> Reads { Reads { rows: Table.new(), used_levels: 0 } }
+pub fn Reads.new() -> Reads { Reads { topics: [] } }
 
-pub fn Reads.len(reads: Reads) -> u64 { reads.rows.len() }
+pub fn Reads.len(reads: Reads) -> u64 {
+    let count: u64 = 0
+    for one in reads.topics { count += one.rows.len() }
+    count
+}
 
 /// Makes `areas` everything that `unit` asked about, as `Lens.asked` answers them. With `keeps`, what
 /// it asked before counts too.
 pub fn Reads.write(mut reads: Reads, unit: Unit, areas: Vec<Area>, keeps: bool) {
-    reads.write_all([unit], [reads.prepare(unit, areas, keeps)])
+    let asked = reads.prepare(unit, areas, keeps)
+    sort_into_topics(mut reads, [move asked])
+    for i in 0..reads.topics.len() { write_topic(mut reads.topics[i], [unit]) }
 }
 
-/// What a unit asked about, ready to write. Preparing it takes longer than writing, and several threads
+/// How the questions of a unit change. Finding that out takes longer than writing it, and several threads
 /// can do it at the same time.
-pub struct Asked { priv rows: Vec<(Reading, CellCount)> }
+pub struct Asked { priv edits: Vec<(Topic, Diff<Reading, CellCount>)> }
+
+pub fn Asked.nothing() -> Asked { Asked { edits: [] } }
 
 /// See `Reads.write`. The reads may not change until the answer is written.
 pub fn Reads.prepare(reads: Reads, unit: Unit, areas: Vec<Area>, keeps: bool) -> Asked {
-    Asked { rows: readings(areas, if keeps { reads.rows.rows_of(unit) } else { [] }) }
+    let rows: Vec<(Topic, Reading, CellCount)> = []
+    if keeps { for one in reads.topics { for row in one.rows.rows_of(unit) { rows.push((one.topic, row.0, row.1)) } } }
+    for area in areas { cut_area(area, mut rows) }
+    // The longest of several pieces at one place comes first, and stays.
+    rows.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else if a.1 != b.1 { a.1.cmp(b.1) } else { b.2.cmp(a.2) } }
+    rows.dedup_by({ a, b => a.0 == b.0 && a.1 == b.1 })
+    let edits: Vec<(Topic, Diff<Reading, CellCount>)> = []
+    let nothing: Table<Reading, CellCount> = Table.new()
+    // Topics that the unit asks about now, and those that it asked about before.
+    let topics = [row.0 for row in rows]
+    for one in reads.topics { topics.push(one.topic) }
+    topics.sort()
+    topics.dedup()
+    for topic in topics {
+        let said = [(row.1, row.2) for row in rows if row.0 == topic]
+        let edit = if find_topic(reads, topic) is .Some(index) { reads.topics[index].rows.compare(unit, move said) } else { nothing.compare(unit, move said) }
+        if !edit.is_empty() { edits.push((topic, move edit)) }
+    }
+    Asked { edits: move edits }
+}
+
+priv fn find_topic(reads: Reads, topic: Topic) -> Option<u64> {
+    for i in 0..reads.topics.len() { if reads.topics[i].topic == topic { return .Some(i) } }
+    .None
 }
 
 /// Makes `asked[i]` everything that `units[i]` asked about. The units are sorted.
-pub fn Reads.write_all(mut reads: Reads, units: Vec<Unit>, asked: Vec<Asked>) {
-    let steps: Vec<Step<Reading, CellCount>> = []
-    let known: Vec<u32> = []
-    for i in 0..units.len() {
-        let by = i.to_u32()
-        known.push(by)
-        for row in asked[i].rows {
-            reads.used_levels |= 1u32 << row.0.level.to_u32()
-            steps.push(Step.say<Reading, CellCount>(by, 0, row.0, row.1))
-        }
-    }
-    reads.rows.write_all(units, known, move steps, Revision { count: 0 }) { _, _, _, _, _ => {} }
+pub fn Reads.write_all(mut reads: Reads, units: Vec<Unit>, move asked: Vec<Asked>) needs { std.tasks.Tasks } {
+    sort_into_topics(mut reads, move asked)
+    std.tasks.par_for_chunks_mut(mut reads.topics, 1) { _, mut chunk => write_topic(mut chunk[0], units) }
 }
 
-/// The rows for `areas` and those in `rows`, sorted, each place once.
-priv fn readings(areas: Vec<Area>, move rows: Vec<(Reading, CellCount)>) -> Vec<(Reading, CellCount)> {
-    for area in areas {
-        let first = area.start.offset()
-        let level: u8 = 0
-        while line_of(area.last, level) - line_of(first, level) >= MOST_LINES { level += 1 }
-        while true {
-            let line = line_of(first, level)
-            let last = if line == line_of(area.last, level) { area.last } else { first_offset(line + 1, level) - 1 }
-            let behind_first = ((last - first) >> cell_bits(level)).to_u16()
-            rows.push((Reading { topic: area.topic, level, start: area.start.space.at(first) }, CellCount { behind_first }))
-            if last == area.last { break }
-            first = last + 1
+priv fn sort_into_topics(mut reads: Reads, move asked: Vec<Asked>) {
+    let by: u32 = 0
+    for one in move asked {
+        let Asked { edits } = move one
+        for row in move edits {
+            let (topic, edit) = move row
+            let index = find_topic(reads, topic) ?? add_topic(mut reads, topic)
+            for change in edit.changes { reads.topics[index].used_levels |= 1u32 << change.0.level.to_u32() }
+            reads.topics[index].edits.push((by, move edit))
         }
+        by += 1
     }
-    rows.sort_by { a, b => if a.0 == b.0 { b.1.cmp(a.1) } else { a.0.cmp(b.0) } }
-    rows.dedup_by({ a, b => a.0 == b.0 })
-    rows
+}
+
+priv fn add_topic(mut reads: Reads, topic: Topic) -> u64 {
+    reads.topics.push(TopicReads { topic, rows: Table.new(), used_levels: 0, edits: [] })
+    reads.topics.len() - 1
+}
+
+priv fn write_topic(mut one: TopicReads, units: Vec<Unit>) {
+    one.rows.apply(units, std.mem.replace(mut one.edits, []), Revision { count: 0 }) { _, _, _, _, _ => {} }
+}
+
+/// Adds the pieces of an area, one for each line that it touches.
+priv fn cut_area(area: Area, mut rows: Vec<(Topic, Reading, CellCount)>) {
+    let first = area.start.offset()
+    let level: u8 = 0
+    while line_of(area.last, level) - line_of(first, level) >= MOST_LINES { level += 1 }
+    while true {
+        let line = line_of(first, level)
+        let last = if line == line_of(area.last, level) { area.last } else { first_offset(line + 1, level) - 1 }
+        let behind_first = ((last - first) >> cell_bits(level)).to_u16()
+        rows.push((area.topic, Reading { level, start: area.start.space.at(first) }, CellCount { behind_first }))
+        if last == area.last { return }
+        first = last + 1
+    }
 }
 
 /// Adds every unit that asked about a part of `area`.
 pub fn Reads.collect(reads: Reads, area: Area, mut units: Vec<Unit>) {
+    for one in reads.topics { if one.topic == area.topic { collect_topic(one, area, mut units) } }
+}
+
+priv fn collect_topic(one: TopicReads, area: Area, mut units: Vec<Unit>) {
     let first = area.start.offset()
     for level in 0..LEVELS {
-        if reads.used_levels >> level.to_u32() & 1 == 0 { continue }
-        let from = Reading { topic: area.topic, level, start: area.start.space.at(first_offset(line_of(first, level), level)) }
-        let to = Reading { topic: area.topic, level, start: area.start.space.at(area.last) }
-        reads.rows.for_each_in(from, to) { reading, unit, cells =>
+        if one.used_levels >> level.to_u32() & 1 == 0 { continue }
+        let from = Reading { level, start: area.start.space.at(first_offset(line_of(first, level), level)) }
+        let to = Reading { level, start: area.start.space.at(area.last) }
+        one.rows.for_each_in(from, to) { reading, unit, cells =>
             let start = reading.start.offset()
             if start >= first || (first - start) >> cell_bits(level) <= cells.behind_first.to_u64() { units.push(unit) }
         }

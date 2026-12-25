@@ -19,11 +19,11 @@ pub struct Progress {
 
 /// Runs the analyses of the roster `R` until they agree.
 ///
-/// The result is the same as that of an analysis from the start, whatever happened before. New facts
-/// only ever add to it. When a fact goes away, the units that read it are in doubt: what they said can
-/// rest on each other alone. A unit in doubt runs again, and keeps its words if everything that it was
-/// told is older than they are. Otherwise it falls silent, which can put more units in doubt, and
-/// runs once more later. So in the end, all words rest on older ones.
+/// The result is the same as that of an analysis from the start, whatever happened before. Every word
+/// rests on older ones, down to the file and what people say. New facts keep that so. When a fact goes
+/// away, the units that read it are in doubt, because what they said can rest on each other alone. A unit
+/// in doubt looks again at what is older than its words, and keeps those that it would still say. What it
+/// drops can put more units in doubt. Then it runs like any other, and can say the rest again.
 pub struct Engine<R: Roster> {
     priv passes: Vec<Pass>
     /// For each pass, what its units asked about, and what made the engine look at them. Workers read
@@ -32,11 +32,12 @@ pub struct Engine<R: Roster> {
     priv callers: Vec<gutted.model.Callers>
     /// Units that read something which is lost.
     priv in_doubt: std.BTreeSet<Job>
-    /// Units that read something which a growing unit took back. That is often gone only until the
-    /// units of its phase are done, because one of them says it instead.
+    /// Units that read something which a growing unit took back or replaced. That can wait until the units
+    /// of their phase are done, and by then another one often says it instead.
     priv in_doubt_later: std.BTreeSet<Job>
     priv waiting: std.BTreeSet<Job>
-    priv runs_since_news: std.BTreeMap<Job, u32>
+    /// How often each unit took back something that it had said, without being in doubt.
+    priv turns_since_news: std.BTreeMap<Job, u32>
     priv cost_since_news: u64
     priv finished: u64
 }
@@ -49,15 +50,18 @@ priv struct Job {
 }
 
 /// Jobs that run at the same time and read the same program.
-priv struct Round { jobs: Vec<Job>, is_doubt: bool }
+priv struct Round {
+    jobs: Vec<Job>
+    is_doubt: bool
+    /// Units that took back their words too often. Nobody listens to them any more.
+    restless: std.BTreeSet<Job>
+}
 
 priv struct Result {
-    draft: gutted.model.Draft
+    report: gutted.model.Prepared
     asked: gutted.model.Asked
-    spent: u64
-    is_exhausted: bool
+    cost: u64
     is_called: bool
-    stands_on_older_words: bool
 }
 
 @derive(Copy, Eq, Show)
@@ -75,9 +79,9 @@ pub enum Outcome {
 priv const MOST_JOBS_PER_ROUND: u64 = 8192
 priv const JOBS_PER_SHARE: u64 = 16
 
-/// A unit runs again for everything that turns up in its way, which can be dozens of times. One that
-/// runs this often is chasing its own tail.
-priv const MOST_RUNS_PER_UNIT: u32 = 256
+/// A unit runs again whenever there is more to read, and a large one can do that hundreds of times. One
+/// that takes back its words this often is chasing its own tail.
+priv const MOST_TURNS_PER_UNIT: u32 = 32
 priv const MOST_STEPS_PER_UNIT: u64 = 4_000_000
 
 /// What a run and a fact cost, in steps. Both take memory, also when a unit asks for nothing.
@@ -94,7 +98,7 @@ pub fn Engine.new<R: Roster>() -> Engine<R> {
     let callers: Vec<gutted.model.Callers> = [gutted.model.Callers.new() for _ in passes]
     Engine {
         passes: move passes, reads: move reads, callers: move callers, in_doubt: std.BTreeSet.new(), in_doubt_later: std.BTreeSet.new()
-        waiting: std.BTreeSet.new(), runs_since_news: std.BTreeMap.new(), cost_since_news: 0, finished: 0
+        waiting: std.BTreeSet.new(), turns_since_news: std.BTreeMap.new(), cost_since_news: 0, finished: 0
     }
 }
 
@@ -105,9 +109,10 @@ pub fn Engine.authors<R: Roster>(engine: Engine<R>) -> Vec<(str, gutted.model.St
 
 /// Takes in what a loader, a person or a debugger changed.
 pub fn Engine.notice<R: Roster>(mut engine: Engine<R>, changes: Vec<gutted.model.Change>) {
-    engine.runs_since_news.clear()
+    engine.turns_since_news.clear()
     engine.cost_since_news = 0
-    spread(mut engine, [(0u32, change) for change in changes], [Origin.News])
+    let news = [(0u32, change) for change in changes]
+    for i in 0..(news.len() + CHANGES_PER_SHARE - 1) / CHANGES_PER_SHARE { hear(mut engine, echo_of(engine.passes, engine.reads, news, [Origin.News], i * CHANGES_PER_SHARE)) }
 }
 
 /// Where changes come from.
@@ -121,48 +126,77 @@ priv enum Origin {
     Restless
 }
 
-/// Queues the units that have to look at a change. Each change has the number of its origin.
-priv fn spread<R: Roster>(mut engine: Engine<R>, changes: Vec<(u32, gutted.model.Change)>, origins: Vec<Origin>) {
-    for index in 0..engine.passes.len() {
+/// What some changes mean for the analyses.
+priv struct Echo {
+    doubts: Vec<Job>
+    doubts_for_later: Vec<Job>
+    works: Vec<Job>
+    /// Units that are there because of a slot, with their passes.
+    calls: Vec<(u32, gutted.model.Unit, gutted.model.Slot)>
+}
+
+priv const CHANGES_PER_SHARE: u64 = 1024
+
+/// Finds the units that have to look at some changes. Each change has the number of its origin.
+priv fn echo_of(
+    passes: Vec<Pass>, reads: Vec<gutted.model.Reads>, changes: Vec<(u32, gutted.model.Change)>, origins: Vec<Origin>, start: u64,
+) -> Echo {
+    let echo = Echo { doubts: [], doubts_for_later: [], works: [], calls: [] }
+    for index in 0..passes.len() {
         let pass = index.to_u32()
-        let phase = engine.passes[index].phase
-        for row in changes {
-            let (number, change) = row
+        let phase = passes[index].phase
+        for i in start..std.num.min(start + CHANGES_PER_SHARE, changes.len()) {
+            let (number, change) = changes[i]
             let origin = origins[number]
             let own_unit: Option<gutted.model.Unit> = match origin {
                 .News => .None,
                 .Growth(job) | .Doubt(job) => if job.pass == pass { .Some(job.unit) } else { .None },
                 .Restless => continue,
             }
-            let units = readers_of(engine.reads[index], change, own_unit)
-            let meaning = meaning_of(change.effect, origin)
-            for i in 0..units.len() {
-                let job = Job { phase, pass, unit: units[i] }
-                let _ = match meaning {
-                    .More => engine.waiting.insert(job),
-                    .TakenBack => engine.in_doubt_later.insert(job),
-                    .Lost => engine.in_doubt.insert(job),
+            for unit in readers_of(reads[index], change, own_unit) {
+                let job = Job { phase, pass, unit }
+                match origin {
+                    .Growth(_) => if change.takes_back() { echo.doubts_for_later.push(job) } else { echo.works.push(job) }
+                    _ => if change.effect is .Added { echo.works.push(job) } else { echo.doubts.push(job) }
                 }
             }
-            for unit in called_units(engine.passes[index], change.slot) {
-                if !(unit is .Function(_)) { engine.callers[index].add(unit, change.slot) }
-                if own_unit != .Some(unit) { let _ = engine.waiting.insert(Job { phase, pass, unit }) }
+            for unit in called_units(passes[index], change.slot) {
+                if !(unit is .Function(_)) { echo.calls.push((pass, unit, change.slot)) }
+                if own_unit != .Some(unit) { echo.works.push(Job { phase, pass, unit }) }
             }
         }
     }
+    // Neighbouring changes often reach the same unit.
+    once_each(mut echo.doubts)
+    once_each(mut echo.doubts_for_later)
+    once_each(mut echo.works)
+    echo
 }
 
-/// What a change means for the words that rest on the old answer.
-@derive(Copy)
-priv enum Meaning { More, TakenBack, Lost }
+priv fn once_each(mut jobs: Vec<Job>) {
+    jobs.sort()
+    jobs.dedup()
+}
 
-priv fn meaning_of(effect: gutted.model.Effect, origin: Origin) -> Meaning {
-    match origin {
-        .News => if effect is .Added { .More } else { .Lost },
-        // While there is only more to read, a unit that replaces its word says more than before.
-        .Growth(_) => if effect is .Removed | .Thinned { .TakenBack } else { .More },
-        .Doubt(_) | .Restless => .Lost,
-    }
+priv fn hear<R: Roster>(mut engine: Engine<R>, echo: Echo) {
+    for job in echo.doubts { let _ = engine.in_doubt.insert(job) }
+    for job in echo.doubts_for_later { let _ = engine.in_doubt_later.insert(job) }
+    for job in echo.works { let _ = engine.waiting.insert(job) }
+    for (pass, unit, slot) in echo.calls { engine.callers[pass].add(unit, slot) }
+}
+
+/// Queues the units that have to look at what a round changed.
+priv fn spread<R: Roster>(mut engine: Engine<R>, changes: Vec<(u32, gutted.model.Change)>, origins: Vec<Origin>) needs { std.tasks.Tasks } {
+    for echo in echoes_of<R>(engine.reads, changes, origins) { hear(mut engine, echo) }
+}
+
+priv fn echoes_of<R: Roster>(
+    reads: Vec<gutted.model.Reads>, changes: Vec<(u32, gutted.model.Change)>, origins: Vec<Origin>,
+) -> Vec<Echo> needs { std.tasks.Tasks } {
+    // Starting threads takes longer than a few changes.
+    if changes.len() <= CHANGES_PER_SHARE { return [echo_of(Roster.passes<R>(), reads, changes, origins, 0)] }
+    let starts = [i * CHANGES_PER_SHARE for i in 0..(changes.len() + CHANGES_PER_SHARE - 1) / CHANGES_PER_SHARE]
+    std.tasks.par_map_dynamic(starts, 1, { start => echo_of(Roster.passes<R>(), reads, changes, origins, start) })
 }
 
 /// `own_unit` is the unit that made the change, when it belongs to this pass. It does not read its own
@@ -194,13 +228,13 @@ pub fn Engine.run<R: Roster>(
     while !(engine.in_doubt.is_empty() && engine.in_doubt_later.is_empty() && engine.waiting.is_empty()) {
         if Monitor.cancelled() { return .Cancelled }
         if has_outgrown(engine, program) { return .GaveUp }
-        let round = next_round(mut engine, program, layers)
+        let round = next_round(mut engine)
         if round.jobs.is_empty() { continue }
         Monitor.progress(Progress { phase: round.jobs[0].phase, finished: engine.finished, waiting: engine.in_doubt.len() + engine.in_doubt_later.len() + engine.waiting.len() })
         let results = run_round<R>(program, knowledge, layers, engine.reads, engine.callers, round)
-        note_reads(mut engine, round, results)
+        note_reads(mut engine, round, mut results)
         engine.finished += round.jobs.len()
-        commit(mut engine, mut program, layers, round, move results)
+        commit(mut engine, mut program, round, move results)
     }
     .Finished
 }
@@ -209,22 +243,27 @@ priv fn has_outgrown<R: Roster>(engine: Engine<R>, program: gutted.model.Program
     engine.cost_since_news > FREE_COST && (engine.cost_since_news - FREE_COST) / COST_PER_BYTE > program.file.len()
 }
 
-/// Settles every loss before anything new runs. Silent units would otherwise speak again because of
-/// words that are about to go, and units that rest on each other would take turns.
-priv fn next_round<R: Roster>(mut engine: Engine<R>, program: gutted.model.Program, layers: Vec<gutted.model.LayerId>) -> Round {
-    if !engine.in_doubt.is_empty() { return only_speaking(mut engine, program, layers, take_jobs(mut engine.in_doubt)) }
+/// Settles every loss before anything new runs, so that nothing new rests on words that are about to go.
+priv fn next_round<R: Roster>(mut engine: Engine<R>) -> Round {
+    if !engine.in_doubt.is_empty() { return doubt_round(mut engine, take_jobs(mut engine.in_doubt)) }
     let doubt = engine.in_doubt_later.first_cloned()
     let next = engine.waiting.first_cloned()
-    let is_doubt = if doubt is .Some(job) { if next is .Some(other) { job.phase <= other.phase } else { true } } else { false }
-    if is_doubt { return only_speaking(mut engine, program, layers, take_jobs(mut engine.in_doubt_later)) }
-    Round { jobs: take_jobs(mut engine.waiting), is_doubt }
+    let is_doubt = if doubt is .Some(job) { if next is .Some(other) { job.phase < other.phase } else { true } } else { false }
+    if is_doubt { return doubt_round(mut engine, take_jobs(mut engine.in_doubt_later)) }
+    let jobs = take_jobs(mut engine.waiting)
+    Round { restless: restless_ones(engine, jobs), jobs: move jobs, is_doubt }
 }
 
-/// A round of doubt. Silent units have no words to doubt, so they only wait.
-priv fn only_speaking<R: Roster>(mut engine: Engine<R>, program: gutted.model.Program, layers: Vec<gutted.model.LayerId>, all: Vec<Job>) -> Round {
-    let jobs: Vec<Job> = []
-    for job in all { if program.has_words(layers[job.pass], job.unit) { jobs.push(job) } else { let _ = engine.waiting.insert(job) } }
-    Round { jobs: move jobs, is_doubt: true }
+/// A unit in doubt only confirms what it said. Whatever else there is to say comes with its next run.
+priv fn doubt_round<R: Roster>(mut engine: Engine<R>, move jobs: Vec<Job>) -> Round {
+    for job in jobs { let _ = engine.waiting.insert(job) }
+    Round { restless: restless_ones(engine, jobs), jobs: move jobs, is_doubt: true }
+}
+
+priv fn restless_ones<R: Roster>(engine: Engine<R>, jobs: Vec<Job>) -> std.BTreeSet<Job> {
+    let out: std.BTreeSet<Job> = std.BTreeSet.new()
+    for job in jobs { if (engine.turns_since_news.get_cloned(job) ?? 0) >= MOST_TURNS_PER_UNIT { let _ = out.insert(job) } }
+    out
 }
 
 /// Takes jobs of the lowest phase that has any.
@@ -240,12 +279,12 @@ priv fn take_jobs(mut queue: std.BTreeSet<Job>) -> Vec<Job> {
 /// This has to come before the first draft of the round is written, or a unit would miss what the
 /// others in its round changed.
 priv fn note_reads<R: Roster>(
-    mut engine: Engine<R>, round: Round, results: Vec<Result>,
-) {
+    mut engine: Engine<R>, round: Round, mut results: Vec<Result>,
+) needs { std.tasks.Tasks } {
     for pass in 0..engine.passes.len() {
         let numbers = [i for i in 0..round.jobs.len() if round.jobs[i].pass.to_u64() == pass]
         if numbers.is_empty() { continue }
-        engine.reads[pass].write_all([round.jobs[i].unit for i in numbers], [results[i].asked.clone() for i in numbers])
+        engine.reads[pass].write_all([round.jobs[i].unit for i in numbers], [std.mem.replace(mut results[i].asked, gutted.model.Asked.nothing()) for i in numbers])
     }
 }
 
@@ -282,61 +321,75 @@ priv fn run_share<R: Roster>(
     let scratch = new_scratch()
     for i in start..std.num.min(start + JOBS_PER_SHARE, round.jobs.len()) {
         let job = round.jobs[i]
-        let work = Work {
-            unit: job.unit
-            lens: gutted.model.Lens.for_unit(program, layers[job.pass], job.unit, MOST_STEPS_PER_UNIT, round.is_doubt)
-            draft: gutted.model.Draft.new()
-            knowledge
-            scratch: for_next_unit(move scratch)
+        let ages: Vec<Option<gutted.model.Ages>> = if round.is_doubt { [.Some(range) for range in program.ages_of(layers[job.pass], job.unit)] } else { [.None] }
+        let looks: Vec<(gutted.model.Ages, gutted.model.Draft)> = []
+        let drafts: Vec<gutted.model.Draft> = []
+        let areas: Vec<gutted.model.Area> = []
+        let (spent, is_exhausted, is_called) = (0u64, false, false)
+        for range in ages {
+            let lens = if range is .Some(known) {
+                gutted.model.Lens.for_look(program, layers[job.pass], job.unit, MOST_STEPS_PER_UNIT, known)
+            } else {
+                gutted.model.Lens.for_unit(program, layers[job.pass], job.unit, MOST_STEPS_PER_UNIT)
+            }
+            let work = Work { unit: job.unit, lens: move lens, draft: gutted.model.Draft.new(), knowledge, scratch: for_next_unit(move scratch) }
+            if work.lens.is_called(callers[job.pass]) {
+                is_called = true
+                let run = passes[job.pass].run
+                run(mut work)
+            }
+            let Work { lens: used, draft, scratch: back, .. } = move work
+            scratch = move back
+            spent += used.spent()
+            is_exhausted = is_exhausted || used.is_exhausted()
+            areas.append_move(used.asked())
+            if range is .Some(known) { looks.push((known, move draft)) } else { drafts.push(move draft) }
         }
-        let is_called = work.lens.is_called(callers[job.pass])
-        if is_called {
-            let run = passes[job.pass].run
-            run(mut work)
-        }
-        let Work { lens, draft, scratch: used, .. } = move work
-        scratch = move used
         // Words that stay can rest on answers from an earlier run.
         let keeps = !round.is_doubt && program.has_words(layers[job.pass], job.unit)
-        results.push(Result {
-            draft: move draft, asked: reads[job.pass].prepare(job.unit, lens.asked(), keeps), spent: lens.spent(), is_exhausted: lens.is_exhausted(), is_called
-            stands_on_older_words: lens.stands_on_older_words()
-        })
+        let cost = COST_OF_RUN + spent
+        let words: gutted.model.Saying = if drafts.try_pop() is .Some(draft) {
+            cost += COST_OF_FACT * draft.len()
+            if is_exhausted { draft.say(problem_at(job.unit, .GaveUp, passes[job.pass].name)) }
+            if round.restless.contains(job) { draft.say(problem_at(job.unit, .Unstable, passes[job.pass].name)) }
+            .Anew(move draft)
+        } else {
+            .Confirmed(move looks)
+        }
+        let report = program.prepare(gutted.model.Report { layer: layers[job.pass], unit: job.unit, words: move words })
+        results.push(Result { report: move report, asked: reads[job.pass].prepare(job.unit, areas, keeps), cost, is_called })
     }
     results
 }
 
 /// Writes what the round found, and queues who has to hear of it.
 priv fn commit<R: Roster>(
-    mut engine: Engine<R>, mut program: gutted.model.Program, layers: Vec<gutted.model.LayerId>, round: Round, move results: Vec<Result>,
-) {
-    let reports: Vec<gutted.model.Report> = Vec.with_capacity(round.jobs.len())
+    mut engine: Engine<R>, mut program: gutted.model.Program, round: Round, move results: Vec<Result>,
+) needs { std.tasks.Tasks } {
+    let reports: Vec<gutted.model.Prepared> = Vec.with_capacity(round.jobs.len())
     let origins: Vec<Origin> = Vec.with_capacity(round.jobs.len())
     for result in move results {
         let job = round.jobs[reports.len()]
-        let runs = (engine.runs_since_news.get_cloned(job) ?? 0) + 1
-        engine.runs_since_news.insert(job, runs)
-        // The last allowed run counts, and nobody hears about it any more.
-        let is_restless = runs >= MOST_RUNS_PER_UNIT
-        origins.push(if is_restless { .Restless } else if round.is_doubt { .Doubt(job) } else { .Growth(job) })
-        reports.push(gutted.model.Report { layer: layers[job.pass], unit: job.unit, draft: settled(mut engine, job, round.is_doubt, is_restless, move result) })
+        let Result { report, cost, is_called, .. } = move result
+        engine.cost_since_news += cost
+        if !is_called && !round.is_doubt { engine.callers[job.pass].forget(job.unit) }
+        origins.push(if round.restless.contains(job) { .Restless } else if round.is_doubt { .Doubt(job) } else { .Growth(job) })
+        reports.push(move report)
     }
-    spread(mut engine, program.absorb_all(move reports), origins)
+    let changes = program.absorb_prepared(move reports)
+    if !round.is_doubt { count_turns(mut engine, round, changes) }
+    spread(mut engine, changes, origins)
 }
 
-/// What the unit says in the end, with its problems, or nothing when it falls silent.
-priv fn settled<R: Roster>(mut engine: Engine<R>, job: Job, is_doubt: bool, is_restless: bool, move result: Result) -> gutted.model.Draft {
-    let draft = move result.draft
-    engine.cost_since_news += COST_OF_RUN + result.spent + COST_OF_FACT * draft.len()
-    if is_doubt && !is_restless && !result.stands_on_older_words {
-        draft = gutted.model.Draft.new()
-        let _ = engine.waiting.insert(job)
+/// The changes of one unit come from several tables, and count as one turn.
+priv fn count_turns<R: Roster>(mut engine: Engine<R>, round: Round, changes: Vec<(u32, gutted.model.Change)>) {
+    let turned: Vec<bool> = Vec.filled(round.jobs.len(), false)
+    for row in changes { if row.1.takes_back() { turned[row.0] = true } }
+    for i in 0..turned.len() {
+        if !turned[i] { continue }
+        let turns = (engine.turns_since_news.get_cloned(round.jobs[i]) ?? 0) + 1
+        engine.turns_since_news.insert(round.jobs[i], turns)
     }
-    if !result.is_called { engine.callers[job.pass].forget(job.unit) }
-    let name = engine.passes[job.pass].name.clone()
-    if result.is_exhausted { draft.say(problem_at(job.unit, .GaveUp, name)) }
-    if is_restless { draft.say(problem_at(job.unit, .Unstable, name)) }
-    draft
 }
 
 priv fn problem_at(unit: gutted.model.Unit, cause: gutted.model.Cause, pass: str) -> gutted.model.Fact {
