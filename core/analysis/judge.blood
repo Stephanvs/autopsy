@@ -12,6 +12,7 @@ priv struct Candidate {
     verdict: Verdict
     /// It saves registers of its caller or makes room on the stack.
     has_prologue: bool
+    matches_pattern: bool = false
     /// It calls a function that others know, or ends in one.
     knows_others: bool
     /// Where it reads numbers that lie between its own instructions or right behind them.
@@ -33,14 +34,12 @@ priv struct Neighbour {
 /// The places among the targets of `walk` where another function can begin: a function that ends in a jump
 /// to the next one looks as if it went on there.
 priv fn last_jumps_of(walk: Reached) -> std.BTreeSet<gutted.model.Address> {
-    let jumps: std.BTreeSet<gutted.model.Address> = std.BTreeSet.new()
     let out: std.BTreeSet<gutted.model.Address> = std.BTreeSet.new()
-    for (from, to) in walk.jumps {
-        let _ = jumps.insert(from)
+    for (_, to) in walk.jumps {
         if to != walk.entry { let _ = out.insert(to) }
     }
     for node in walk.instructions {
-        if jumps.contains(node.at) { continue }
+        if node.jumps { continue }
         for i in node.first_successor..node.first_successor + node.successor_count { let _ = out.remove(walk.successors[i]) }
     }
     out
@@ -74,7 +73,15 @@ priv fn judge(mut work: Work, entry: gutted.model.Address, context: gutted.proce
     let seen: u64 = 0
     let is_going = true
     while is_going && work.lens.spent() - start < STEPS_TO_JUDGE && !work.lens.is_exhausted() {
-        walk_on(mut work, mut out.walk, STEPS_AT_ONCE) { mut work, move at => decode_here(mut work, at) }
+        walk_on(mut work, mut out.walk, STEPS_AT_ONCE) { mut work, move at =>
+            let extent = if work.scratch.executable is .Some(near) && near.contains(at) { near } else {
+                let found = executable_bytes(mut work.lens, at)?
+                work.scratch.executable = .Some(found)
+                found
+            }
+            let step = decode_here(mut work, at)?
+            if step.size > 0 && step.size - 1 <= extent.last().since(at)? { .Some(move step) } else { .None }
+        }
         // A case of a `switch` soon leads to the large function around it, which nobody has to walk through again.
         out.verdict = verdict_on_targets(mut work.lens, work.scratch.starts, mut out, seen, neighbour)
         seen = out.walk.entered.len()
@@ -91,15 +98,29 @@ priv fn judge(mut work: Work, entry: gutted.model.Address, context: gutted.proce
         }
     }
     out.end = end_of_piece(mut out.walk)
-    if has_nonsense(out.walk) || out.walk.instructions.is_empty() || !out.walk.has_way_back { out.verdict = .Unsound }
-    if out.verdict is .Sound && !out.walk.waiting.is_empty() { out.verdict = .PartOfAnother }
+    if has_nonsense(out.walk) || out.walk.instructions.is_empty() {
+        out.verdict = .Unsound
+    } else if out.verdict is .Sound && !out.walk.waiting.is_empty() {
+        // Retry at the next gap. Restarting at each alignment would visit the same long run thousands of times.
+        out.verdict = .PartOfAnother
+    } else if !out.walk.has_way_back { out.verdict = .Unsound }
     if out.verdict is .Sound && runs_into_another(mut work.lens, work.scratch.starts, mut out, neighbour) { out.verdict = .PartOfAnother }
     if out.verdict is .Sound && !is_quick && !work.knowledge.prologues.is_empty() {
         let first = look_at(mut work.scratch.window, mut work.lens, entry, 64)
-        out.has_prologue = matches_prologue(work.knowledge.prologues, work.scratch.window.bytes.view_of()[first..work.scratch.window.count])
+        let bytes = work.scratch.window.bytes.view_of()[first..work.scratch.window.count]
+        out.matches_pattern = matches_prologue(work.knowledge.prologues, bytes) || hot_patch(work.knowledge, bytes)
+        out.has_prologue = out.matches_pattern
     }
     if out.verdict is .Sound && !is_quick && !runs_soundly(work.knowledge, mut work.lens, mut work.scratch, mut out) { out.verdict = .PartOfAnother }
     out
+}
+
+/// A walk into virtual zero fill or a non-executable region cannot establish an entry.
+priv fn executable_bytes(mut lens: gutted.model.Lens, at: gutted.model.Address) -> Option<gutted.model.Extent> {
+    let mapped = lens.region_at(at)?
+    if !mapped.value.access.execute { return .None }
+    let bytes = gutted.model.Extent.new(mapped.extent.start, std.num.min(mapped.value.size, mapped.value.file_size))?
+    if bytes.contains(at) { .Some(bytes) } else { .None }
 }
 
 /// How many steps a walk takes before somebody looks where it went.
@@ -112,7 +133,7 @@ priv fn end_of_piece(mut walk: Reached) -> gutted.model.Address {
     let at = walk.entry
     while number_at(mut walk.places, at) is .Some(number) {
         let next = at.plus(walk.instructions[number].size.to_u64()) ?? return at
-        if walk.instructions[number].successor_count == 1 && walk.successors[walk.instructions[number].first_successor] == next && walk.jumps.contains((at, next)) { return next }
+        if walk.instructions[number].jumps && walk.instructions[number].successor_count == 1 && walk.successors[walk.instructions[number].first_successor] == next { return next }
         at = next
     }
     at
@@ -224,6 +245,7 @@ priv fn use_of_registers(
     let found: RegisterUse = .None
     for op in code.ops {
         let inputs = code.inputs(op)
+        if op.opcode is .Copy && inputs.len() == 1 && op.output == .Some(inputs[0]) { continue }
         for i in 0..inputs.len() {
             let index = overlapping(preserved, inputs[i]) ?? continue
             if is_set[index] || is_same_for_every_value(op.opcode, inputs) { continue }

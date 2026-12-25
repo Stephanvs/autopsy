@@ -26,7 +26,7 @@ priv struct Search {
 
 /// How far ahead of its piece a unit begins. Code that is read from a wrong place falls into step after a
 /// function or two. The start may not depend on what others found, because that can rest on this analysis.
-priv const HEAD_START: u64 = 0x2000
+priv const HEAD_START: u64 = 0x800
 
 priv fn leftovers_run(mut work: Work) {
     let .Place(piece) = work.unit else { return }
@@ -34,7 +34,6 @@ priv fn leftovers_run(mut work: Work) {
     let mapped = work.lens.region_at(piece) ?? return
     if !mapped.value.access.execute || mapped.value.name.starts_with(".plt") || mapped.value.name == ".iplt" || mapped.value.name == ".MIPS.stubs" { return }
     let extent = gutted.model.Extent.new(piece, piece_size(piece, mapped)) ?? return
-    if mapped.value.file_size < mapped.value.size && mapped.value.size - mapped.value.file_size > 4096 { return }
     search_region(mut work, piece, extent.last(), mapped.extent.start)
 }
 
@@ -108,7 +107,12 @@ priv fn pass_candidate(mut work: Work, mut search: Search) -> Option<gutted.mode
     }
     search.is_lost = candidate.verdict is .Unsound
     search.is_padded = false
-    search.at = if !search.is_lost && candidate.end > at { candidate.end } else { next_start(work.knowledge, at)? }
+    search.at = if !search.is_lost && candidate.end > at {
+        candidate.end
+    } else if (candidate.end.since(at) ?? 0) > 256 {
+        // A bad instruction after a long straight run would otherwise be retried from every alignment.
+        next_start(work.knowledge, at.space.at(candidate.end.offset() - 64))?
+    } else { next_start(work.knowledge, at)? }
     match candidate.verdict {
         .Sound => {
             let is_open = candidate.walk.problems.any({ problem => problem.1.cause is .Unsupported })
@@ -144,7 +148,7 @@ priv fn is_convincing(knowledge: Knowledge, search: Search, candidate: Candidate
     let is_placed = search.is_padded && at.offset() % USUAL_ALIGNMENT == 0
     // A chain of short unaligned blocks ending in jumps is often a switch dispatch.
     if knowledge.processor is .Some(processor) && processor.id.starts_with("x86:") && at.offset() % USUAL_ALIGNMENT != 0
-        && !candidate.has_prologue && !(search.is_padded && at.offset() % 4 == 0) { return false }
+        && !candidate.matches_pattern && !(search.is_padded && at.offset() % 4 == 0) { return false }
     // After bytes that made no sense, the next ones can make sense by chance.
     if search.is_lost { return is_placed && (candidate.has_prologue || candidate.knows_others) }
     if candidate.walk.instructions.len() == 1 && !candidate.knows_others && !is_placed { return false }
@@ -167,12 +171,19 @@ priv fn next_start(knowledge: Knowledge, at: gutted.model.Address) -> Option<gut
 /// Bytes that fill holes between functions, by the start of the language. Zeros do so everywhere.
 priv const FILLERS: [(str, u8); 1] = [("x86:", 0xCC)]
 
+/// MOV EDI,EDI reserves two bytes at a Windows function entry for a short jump.
+priv fn hot_patch(knowledge: Knowledge, bytes: [u8]) -> bool {
+    if bytes.len() < 2 || bytes[0] != 0x8b || bytes[1] != 0xff { return false }
+    if knowledge.processor is .Some(processor) { processor.id.starts_with("x86:LE:32:") } else { false }
+}
+
 /// The size of one piece of padding at `at`: a filler, or an instruction that does nothing.
 priv fn size_of_filler(mut work: Work, at: gutted.model.Address, context: gutted.processors.Context) -> Option<u64> {
     let unit = unit_of_code(work.knowledge)
     let filler = filler_byte(work.knowledge)
-    let from = look_at(mut work.scratch.window, mut work.lens, at, unit)
+    let from = look_at(mut work.scratch.window, mut work.lens, at, std.num.max(unit, 2))
     if unit > work.scratch.window.count - from { return .None }
+    if hot_patch(work.knowledge, work.scratch.window.bytes.view_of()[from..work.scratch.window.count]) { return .None }
     let bytes = work.scratch.window.bytes.view_of()[from..from + unit]
     if bytes.all({ byte => byte == 0 }) || filler == .Some(bytes[0]) { return .Some(unit) }
     let step = work.decode(at, context)?
