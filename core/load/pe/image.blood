@@ -1,0 +1,173 @@
+namespace gutted.load.pe
+
+/// A program as the system builds it in memory. Everything in it has an address relative to `base`,
+/// which the format calls RVA.
+priv struct Image {
+    fields: gutted.load.Fields
+    machine: Machine
+    /// 4 or 8.
+    pointer: u64
+    base: u64
+    /// Where the bytes behind the DOS header begin in the file.
+    header: u64
+    sections: Vec<Section>
+    directories: Vec<Directory>
+    /// Sorted, and without overlaps.
+    pieces: Vec<Piece>
+    /// Sorted ranges of a hybrid program with code that `machine` does not run.
+    foreign: Vec<Directory> = []
+}
+
+@derive(Copy)
+priv struct Directory { at: u64, size: u64 }
+
+/// Bytes of memory that come from one place in the file. Those behind `file_size` are zero.
+@derive(Copy)
+priv struct Piece { at: u64, size: u64, file_offset: u64, file_size: u64, is_code: bool }
+
+priv struct Section {
+    name: str
+    at: u64
+    size: u64
+    file_offset: u64
+    file_size: u64
+    flags: u64
+}
+
+priv const SECTION_IS_CODE: u64 = 0x20
+priv const SECTION_EXECUTES: u64 = 0x2000_0000
+priv const SECTION_READS: u64 = 0x4000_0000
+priv const SECTION_WRITES: u64 = 0x8000_0000
+
+priv fn holds_code(section: Section) -> bool { section.flags & (SECTION_IS_CODE | SECTION_EXECUTES) != 0 }
+
+/// The system can only make a page readable when it is writable.
+priv fn access_of(section: Section) -> gutted.model.Access {
+    let writes = section.flags & SECTION_WRITES != 0
+    .{ read: writes || section.flags & SECTION_READS != 0, write: writes, execute: section.flags & SECTION_EXECUTES != 0 }
+}
+
+/// The place of a table, or `None` when the program has none.
+priv fn directory_of(image: Image, entry: u64) -> Option<Directory> {
+    if entry >= image.directories.len() || image.directories[entry].at == 0 { return .None }
+    .Some(image.directories[entry])
+}
+
+priv const EXPORTS: u64 = 0
+priv const IMPORTS: u64 = 1
+priv const RESOURCES: u64 = 2
+priv const EXCEPTIONS: u64 = 3
+priv const CERTIFICATES: u64 = 4
+priv const RELOCATIONS: u64 = 5
+priv const DEBUG: u64 = 6
+priv const TLS: u64 = 9
+priv const LOAD_CONFIG: u64 = 10
+priv const BOUND_IMPORTS: u64 = 11
+priv const DELAYED_IMPORTS: u64 = 13
+priv const CLR: u64 = 14
+
+/// Where an address of the image is in memory. A pointer of 32 bits wraps around, and programs for
+/// Windows CE count on that.
+priv fn address_of(image: Image, at: u64) -> gutted.model.Address {
+    let sum = image.base.wrapping_add(at)
+    gutted.model.Address.new(if image.pointer == 4 { sum & 0xFFFF_FFFF } else { sum })
+}
+
+/// The address in the image for a pointer in memory, or `None` when it points in front of the image.
+priv fn relative_to(image: Image, pointer: u64) -> Option<u64> {
+    if pointer < image.base { .None } else { .Some(pointer - image.base) }
+}
+
+/// The place that a pointer in memory leads to. A pointer to Thumb code is odd.
+priv fn pointed_at(image: Image, pointer: u64) -> gutted.model.Address {
+    let is_thumb = has_thumb(image.machine) && pointer & 1 != 0 && relative_to(image, pointer) is .Some(at) && is_code_at(image, at)
+    gutted.model.Address.new(if is_thumb { pointer - 1 } else { pointer })
+}
+
+priv fn piece_at(image: Image, at: u64) -> Option<Piece> {
+    let low: u64 = 0
+    let high = image.pieces.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        if image.pieces[middle].at <= at { low = middle + 1 } else { high = middle }
+    }
+    if low == 0 || at - image.pieces[low - 1].at >= image.pieces[low - 1].size { return .None }
+    .Some(image.pieces[low - 1])
+}
+
+priv fn is_code_at(image: Image, at: u64) -> bool { if piece_at(image, at) is .Some(piece) { piece.is_code } else { false } }
+
+/// The place in the file of a byte in memory, or `None` for a byte that is not from there.
+priv fn file_offset_of(image: Image, at: u64) -> Option<u64> {
+    let piece = piece_at(image, at)?
+    if at - piece.at >= piece.file_size { return .None }
+    .Some(piece.file_offset + (at - piece.at))
+}
+
+/// Where a problem with the table at `at` is in the file.
+priv fn trouble_at(image: Image, at: u64) -> u64 { file_offset_of(image, at) ?? image.header }
+
+/// The number of `size` bytes at `at`, as it is in memory before the system changes anything.
+priv fn number_at(image: Image, at: u64, size: u64) -> Option<u64> {
+    let piece = piece_at(image, at)?
+    let skipped = at - piece.at
+    if skipped + size <= piece.file_size { return image.fields.number(piece.file_offset + skipped, size) }
+    if skipped >= piece.file_size && size <= piece.size - skipped { return .Some(0) }
+    let value: u64 = 0
+    for i in 0..size {
+        let part = piece_at(image, at + i)?
+        let within = at + i - part.at
+        if within < part.file_size { value |= image.fields.number(part.file_offset + within, 1)? << 8 * i }
+    }
+    .Some(value)
+}
+
+priv const SYMBOL_SIZE: u64 = 18
+
+priv const LONGEST_NAME: u64 = 4096
+
+/// The text at `at` up to a zero byte.
+priv fn text_at(image: Image, at: u64) -> Option<str> {
+    let piece = piece_at(image, at)?
+    let skipped = at - piece.at
+    if skipped >= piece.file_size { return .Some("") }
+    image.fields.text(piece.file_offset + skipped, std.num.min(LONGEST_NAME, piece.file_size - skipped))
+}
+
+/// How many entries of a table can be there: what the table claims, but no more than the file has
+/// bytes for from there on.
+priv fn fitting(image: Image, at: u64, entry_size: u64, claimed: u64) -> u64 {
+    let piece = piece_at(image, at) ?? return 0
+    if at - piece.at >= piece.file_size { return 0 }
+    std.num.min(claimed, (piece.file_size - (at - piece.at)) / entry_size)
+}
+
+/// As `fitting`, and says so when some are missing.
+priv fn entries_at(image: Image, mut found: Found, at: u64, entry_size: u64, claimed: u64, subject: str) -> u64 {
+    let there = fitting(image, at, entry_size, claimed)
+    if there < claimed { found.loaded.problem(.OutOfRange, "$subject, $there of $claimed are there", trouble_at(image, at)) }
+    there
+}
+
+/// A structure in memory whose fields have names.
+priv struct Record { at: u64, measured: Measured }
+
+priv fn record_at(at: u64, layout: Layout, pointer: u64) -> Record { Record { at, measured: measure(layout, pointer) } }
+
+/// The number in a field, or 0 when the structure is too short to have it.
+priv fn field_of(image: Image, record: Record, name: str) -> u64 {
+    let .Some(field) = measured_field(record.measured, name) else { return 0 }
+    number_at(image, record.at + field.offset, field.size) ?? 0
+}
+
+/// Says that a function begins at `at`, and answers whether there can be code. Code for the other processor
+/// of a hybrid program is no function of this one.
+priv fn say_function(image: Image, mut found: Found, at: u64) -> bool {
+    let start = if has_thumb(image.machine) { at & ~1u64 } else { at }
+    if !is_code_at(image, start) { return false }
+    if !is_foreign_code(image, start) { found.functions.push(FunctionStart { at: address_of(image, start).offset(), is_thumb: is_thumb(image.machine, at) }) }
+    true
+}
+
+/// The place of a function without the bit that stands for Thumb.
+priv fn code_address(image: Image, at: u64) -> gutted.model.Address { address_of(image, if has_thumb(image.machine) { at & ~1u64 } else { at }) }
