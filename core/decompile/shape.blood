@@ -168,11 +168,14 @@ priv fn skip_stored_conditions(mut b: gutted.ir.Builder) {
     let order = b.f.order()
     let place = Vec.filled(b.f.blocks.len(), gutted.ir.NOT_THERE)
     for at in 0..order.len() { place[order[at].index] = at.to_u32() }
+    let uses = count_uses(b.f)
     for block in order {
         let .Branch { condition, yes, no } = b.f.blocks[block.index].end else { continue }
         if yes == no || b.f.blocks[block.index].phis.len() != 1 || !b.f.blocks[block.index].effects.is_empty() { continue }
         let phi = b.f.blocks[block.index].phis[0]
-        if b.f.op(condition) is .Phi && condition != phi || !is_only_for(b.f, phi, condition) { continue }
+        // Only the end of this block may need the phi.
+        let is_direct = condition == phi || condition.index < uses.len() && uses[condition.index] == 1 && b.f.args(condition).find_index({ a => a == phi }).is_some()
+        if uses[phi.index] != 1 || !is_direct { continue }
         let before = b.f.blocks[block.index].before.clone()
         let fits = true
         for from in before { if place[from.index] >= place[block.index] { fits = false } }
@@ -205,17 +208,17 @@ priv fn skip_stored_conditions(mut b: gutted.ir.Builder) {
     }
 }
 
-/// Whether only `condition` needs the phi, and nothing but the end of one block needs the condition.
-priv fn is_only_for(f: gutted.ir.Function, phi: gutted.ir.ValueId, condition: gutted.ir.ValueId) -> bool {
+/// How many operands, phis and ends read each value.
+priv fn count_uses(f: gutted.ir.Function) -> Vec<u32> {
     let order = f.order()
     let (values, _) = f.live_values(order)
-    let ends: u64 = 0
-    for id in values { if id != condition { for arg in f.args(id) { if arg == phi || arg == condition { return false } } } }
+    let uses: Vec<u32> = Vec.filled(f.values.len(), 0)
+    for id in values { for arg in f.args(id) { uses[f.settled(arg).index] += 1 } }
     for block in order {
-        for other in f.blocks[block.index].phis { for arg in f.args(other) { if arg == phi || arg == condition { return false } } }
-        if f.blocks[block.index].end.reads() == .Some(condition) { ends += 1 }
+        for phi in f.blocks[block.index].phis { for arg in f.args(phi) { uses[f.settled(arg).index] += 1 } }
+        if f.blocks[block.index].end.reads() is .Some(id) { uses[f.settled(id).index] += 1 }
     }
-    ends == 1 && (condition == phi || f.args(condition).find_index({ a => a == phi }).is_some())
+    uses
 }
 
 /// Where a block leads that does nothing and only follows `from`.
@@ -297,9 +300,13 @@ priv fn homes(f: gutted.ir.Function) -> Vec<u32> {
     home
 }
 
-/// Turns `if (test) do { } while (test)` back into a loop that tests first. `f` changes when the answer is `true`.
+/// Turns `if (test) do { } while (test)` back into loops that test first, and answers whether there was one. A
+/// loop next to one that has just changed has to wait for the next call.
 priv fn unrotate(mut b: gutted.ir.Builder) -> bool {
+    let home = homes(b.f)
+    let touched: Set<gutted.ir.BlockId> = Set.new()
     for l in simple_loops(b.f) {
+        if touched.contains(l.head) || touched.contains(l.latch) || touched.contains(l.entry) { continue }
         let .Branch { condition: again, yes, no } = b.f.blocks[l.latch.index].end else { continue }
         let exit = if yes == l.head { no } else { yes }
         if exit == l.head || l.latch == l.entry { continue }
@@ -310,6 +317,7 @@ priv fn unrotate(mut b: gutted.ir.Builder) -> bool {
             below = guard
             guard = b.f.blocks[guard.index].before[0]
         }
+        if touched.contains(guard) || touched.contains(exit) { continue }
         let .Branch { condition: first, yes: first_yes, no: first_no } = b.f.blocks[guard.index].end else { continue }
         if !(first_yes == below && first_no == exit) && !(first_no == below && first_yes == exit) { continue }
         let phis = b.f.blocks[l.head.index].phis.clone()
@@ -318,11 +326,7 @@ priv fn unrotate(mut b: gutted.ir.Builder) -> bool {
         let start = if first_yes == below { first } else { b.opposite(first, gutted.ir.NOWHERE) }
         let ends = [b.f.arg(phi, l.back_edge) for phi in phis]
         let starts = [b.f.arg(phi, l.in_edge) for phi in phis]
-        let order = b.f.order()
-        let place = Vec.filled(b.f.blocks.len(), gutted.ir.NOT_THERE)
-        for at in 0..order.len() { place[order[at].index] = at.to_u32() }
-        let members = loop_members(b.f, place, b.f.dominators(order), l.head)
-        let home = homes(b.f)
+        let members = loop_members_before(b.f, l)
         let .Some(check) = substitute(mut b, stay, ends, phis, members, home, 0) else { continue }
         let .Some(at_start) = substitute(mut b, check, phis, starts, [], [], 0) else { continue }
         if at_start != start { continue }
@@ -350,9 +354,23 @@ priv fn unrotate(mut b: gutted.ir.Builder) -> bool {
         }
         b.f.blocks[exit.index].before[from_latch] = top
         b.f.drop_edge(guard, exit)
-        return true
+        for block in [l.head, l.latch, guard, below, exit, top] { let _ = touched.insert(block) }
     }
-    false
+    touched.len() > 0
+}
+
+/// The blocks of a loop, found from its end backwards.
+priv fn loop_members_before(f: gutted.ir.Function, l: SimpleLoop) -> Vec<u32> {
+    let members: Vec<u32> = [l.head.index]
+    let seen: Set<u32> = Set.new()
+    let _ = seen.insert(l.head.index)
+    let open: Vec<u32> = [l.latch.index]
+    while open.try_pop() is .Some(at) {
+        if !seen.insert(at) { continue }
+        members.push(at)
+        for before in f.blocks[at].before { open.push(before.index) }
+    }
+    members
 }
 
 /// `id` with every value of `old` replaced by the one of `new`, or `None` when something else in it changes in

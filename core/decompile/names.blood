@@ -31,16 +31,49 @@ priv fn make_tree(mut lens: gutted.model.Lens, convention: Convention, shows_tex
 /// Numbers the variables without a name of their own in the order in which a reader meets them.
 priv fn number_names(mut tree: Tree) {
     let order: Vec<u32> = []
-    let seen = Vec.filled(tree.variables.len(), false)
-    for id in tree.body.clone() {
-        for v in names_in_order(tree, id) {
-            if seen[v] { continue }
-            seen[v] = true
-            order.push(v)
+    // The first statement is on top.
+    let open = tree.body.clone()
+    open.reverse()
+    while open.try_pop() is .Some(id) {
+        let inner: Vec<StatementId> = []
+        match tree.statements[id.index] {
+            .Assign { to, value } => {
+                variables_of(tree, value, mut order)
+                variables_of(tree, to, mut order)
+            },
+            .Declare { variable, value } => {
+                if value is .Some(first) { variables_of(tree, first, mut order) }
+                order.push(variable.index)
+            },
+            .Do(value) | .Return(.Some(value)) => variables_of(tree, value, mut order),
+            .If { condition, yes, no } => {
+                variables_of(tree, condition, mut order)
+                inner.append_copy(yes)
+                inner.append_copy(no)
+            },
+            .While { condition, body } => {
+                if condition is .Some(check) { variables_of(tree, check, mut order) }
+                inner.append_copy(body)
+            },
+            .DoWhile { body, .. } => inner.append_copy(body),
+            .For { first, body, .. } => {
+                inner.push(first)
+                inner.append_copy(body)
+            },
+            .Switch { on, cases } => {
+                variables_of(tree, on, mut order)
+                for case in cases { inner.append_copy(case.body) }
+            },
+            _ => {},
         }
+        inner.reverse()
+        open.append_copy(inner)
     }
+    let seen = Vec.filled(tree.variables.len(), false)
     let (counters, others, waiting) = (0u64, 0u64, 0u64)
     for v in order {
+        if seen[v] { continue }
+        seen[v] = true
         let name = tree.variables[v].name.clone()
         if name.starts_with("v") {
             others += 1
@@ -53,37 +86,6 @@ priv fn number_names(mut tree: Tree) {
             if waiting > 1 { tree.variables[v].name = "next$waiting" }
         }
     }
-}
-
-/// The variables in a statement, outer statements first.
-priv fn names_in_order(tree: Tree, id: StatementId) -> Vec<u32> {
-    let found: Vec<u32> = []
-    let add = Vec.filled(tree.variables.len(), false)
-    let inner: Vec<StatementId> = []
-    match tree.statements[id.index] {
-        .If { condition, yes, no } => {
-            mark_expression(tree, condition, mut add)
-            inner.append_copy(yes)
-            inner.append_copy(no)
-        },
-        .While { condition, body } => {
-            if condition is .Some(check) { mark_expression(tree, check, mut add) }
-            inner.append_copy(body)
-        },
-        .Switch { on, cases } => {
-            mark_expression(tree, on, mut add)
-            for case in cases { inner.append_copy(case.body) }
-        },
-        .DoWhile { body, .. } => inner.append_copy(body),
-        .For { first, body, .. } => {
-            mark_statement(tree, first, mut add)
-            inner.append_copy(body)
-        },
-        _ => mark_statement(tree, id, mut add),
-    }
-    for v in 0..add.len() { if add[v] { found.push(v.to_u32()) } }
-    for one in inner { found.append_copy(names_in_order(tree, one)) }
-    found
 }
 
 /// Values that are a phi and a constant, and that could not share the variable of the phi.
@@ -287,49 +289,126 @@ priv fn result_type(mut e: Expresser, known: Option<gutted.model.Prototype>) -> 
 /// after that in the same list, or in front of the first statement that uses it.
 priv fn declare_variables(mut tree: Tree) {
     let body = std.mem.take(mut tree.body)
-    let open = Vec.filled(tree.variables.len(), true)
-    for parameter in tree.parameters { open[parameter.index] = false }
+    let d = Declarer { uses: Map.new() }
+    for id in body { d.collect(tree, id) }
+    let open: Set<u32> = Set.new()
+    for id in body { for v in d.uses.lookup(id.index) ?? [] { let _ = open.insert(v) } }
+    for parameter in tree.parameters { let _ = open.remove(parameter.index) }
     let jumps: Set<u32> = Set.new()
     tree.find_jumps_in(body, mut jumps)
     if jumps.len() > 0 {
         // A jump could pass a declaration and its value, so all of them go to the top.
         let all: Vec<StatementId> = []
-        let used = Vec.filled(open.len(), false)
-        for id in body { mark_statement(tree, id, mut used) }
-        for v in 0..open.len() { if open[v] && used[v] { all.push(tree.state(.Declare { variable: VariableId { index: v.to_u32() }, value: .None })) } }
+        for v in 0..tree.variables.len().to_u32() { if open.contains(v) { all.push(tree.state(.Declare { variable: VariableId { index: v }, value: .None })) } }
         all.append_copy(body)
         tree.body = move all
         return
     }
-    tree.body = declare_in(mut tree, move body, open)
+    tree.body = d.declare_in(mut tree, body, open)
+}
+
+/// The variables that each statement uses, with those inside of it.
+priv struct Declarer { uses: Map<u32, Vec<u32>> }
+
+priv fn Declarer.collect(mut d: Declarer, tree: Tree, id: StatementId) {
+    let found: Vec<u32> = []
+    let inner: Vec<StatementId> = []
+    let own: Vec<ExpressionId> = []
+    match tree.statements[id.index] {
+        .Assign { to, value } => {
+            own.push(to)
+            own.push(value)
+        },
+        .Do(value) | .Return(.Some(value)) => own.push(value),
+        .If { condition, yes, no } => {
+            own.push(condition)
+            inner.append_copy(yes)
+            inner.append_copy(no)
+        },
+        .While { condition, body } => {
+            if condition is .Some(check) { own.push(check) }
+            inner.append_copy(body)
+        },
+        .DoWhile { body, condition } => {
+            own.push(condition)
+            inner.append_copy(body)
+        },
+        .For { first, condition, step, body } => {
+            own.push(condition)
+            inner.push(first)
+            inner.push(step)
+            inner.append_copy(body)
+        },
+        .Switch { on, cases } => {
+            own.push(on)
+            for case in cases { inner.append_copy(case.body) }
+        },
+        _ => {},
+    }
+    for expression in own { variables_of(tree, expression, mut found) }
+    for one in inner {
+        d.collect(tree, one)
+        found.append_copy(d.uses.lookup(one.index) ?? [])
+    }
+    found.sort()
+    found.dedup()
+    d.uses.insert(id.index, move found)
+}
+
+priv fn variables_of(tree: Tree, id: ExpressionId, mut found: Vec<u32>) {
+    let open: Vec<ExpressionId> = [id]
+    while open.try_pop() is .Some(at) {
+        match tree.expressions[at.index].form {
+            .Variable(variable) => found.push(variable.index),
+            .Binary { left, right, .. } | .Index { base: left, index: right } => {
+                open.push(right)
+                open.push(left)
+            },
+            .Not(inner) | .Negate(inner) | .Invert(inner) | .Cast(inner) | .Follow(inner) | .AddressOf(inner) => open.push(inner),
+            .Field { base, .. } => open.push(base),
+            .Choice { condition, yes, no } => for part in [no, yes, condition] { open.push(part) },
+            .Call { arguments, .. } => for argument in arguments { open.push(argument) },
+            .CallPointer { pointer, arguments } => {
+                for argument in arguments { open.push(argument) }
+                open.push(pointer)
+            },
+            .Number(_) | .Text { .. } => {},
+        }
+    }
+}
+
+priv fn Declarer.is_used(d: Declarer, id: StatementId, variable: VariableId) -> bool {
+    if d.uses.get_view(id.index) is .Some(used) { (try used.binary_search(variable.index)).is_ok() } else { false }
 }
 
 /// Declares the variables that are only used inside of this list, where `open` says which ones need it.
-priv fn declare_in(mut tree: Tree, move list: Vec<StatementId>, open: Vec<bool>) -> Vec<StatementId> {
-    let users: Vec<(u32, u64)> = Vec.filled(open.len(), (0, 0))
+priv fn Declarer.declare_in(d: Declarer, mut tree: Tree, list: [StatementId], open: Set<u32>) -> Vec<StatementId> {
+    // How many statements use each variable, and the first one.
+    let users: Map<u32, (u32, u64)> = Map.new()
     for at in 0..list.len() {
-        let used = Vec.filled(open.len(), false)
-        mark_statement(tree, list[at], mut used)
-        for v in 0..open.len() { if used[v] { users[v] = (users[v].0 + 1, if users[v].0 == 0 { at } else { users[v].1 }) } }
+        for v in d.uses.lookup(list[at].index) ?? [] {
+            if !open.contains(v) { continue }
+            let old = users.lookup(v) ?? (0u32, at)
+            users.insert(v, (old.0 + 1, old.1))
+        }
     }
     let out: Vec<StatementId> = []
     for at in 0..list.len() {
         let id = list[at]
-        let inner = Vec.filled(open.len(), false)
-        for v in 0..open.len() {
-            if !open[v] || users[v].0 == 0 || users[v].1 != at { continue }
-            let variable = VariableId { index: v.to_u32() }
-            if users[v].0 == 1 && can_declare_inside(tree, id, variable) {
-                inner[v] = true
-                continue
-            }
-            if given_value(tree, id, variable) is .Some(value) {
+        let inner: Set<u32> = Set.new()
+        for v in d.uses.lookup(id.index) ?? [] {
+            let .Some(user) = users.lookup(v) else { continue }
+            if user.1 != at { continue }
+            let variable = VariableId { index: v }
+            if user.0 == 1 && d.can_declare_inside(tree, id, variable) {
+                let _ = inner.insert(v)
+            } else if given_value(tree, id, variable) is .Some(value) {
                 tree.statements[id.index] = .Declare { variable, value: .Some(value) }
-                continue
+            } else {
+                out.push(tree.state(.Declare { variable, value: .None }))
             }
-            out.push(tree.state(.Declare { variable, value: .None }))
         }
-        declare_below(mut tree, id, inner)
+        if inner.len() > 0 { d.declare_below(mut tree, id, inner) }
         out.push(id)
     }
     out
@@ -339,130 +418,64 @@ priv fn declare_in(mut tree: Tree, move list: Vec<StatementId>, open: Vec<bool>)
 priv fn given_value(tree: Tree, id: StatementId, variable: VariableId) -> Option<ExpressionId> {
     let .Assign { to, value } = tree.statements[id.index] else { return .None }
     if !(tree.expressions[to.index].form is .Variable(other) && other == variable) { return .None }
-    let used = Vec.filled(tree.variables.len(), false)
-    mark_expression(tree, value, mut used)
-    if used[variable.index] || tree.variables[variable.index].count.is_some() { .None } else { .Some(value) }
+    if tree.mentions(value, variable) || tree.variables[variable.index].count.is_some() { .None } else { .Some(value) }
 }
 
 /// Whether everything that uses the variable is in one list inside of the statement, or in a `for`.
-priv fn can_declare_inside(tree: Tree, id: StatementId, variable: VariableId) -> bool {
+priv fn Declarer.can_declare_inside(d: Declarer, tree: Tree, id: StatementId, variable: VariableId) -> bool {
     match tree.statements[id.index] {
-        .If { condition, yes, no } => !expression_uses(tree, condition, variable) && list_uses(tree, yes, variable) != list_uses(tree, no, variable),
-        .While { condition, body } => !(condition is .Some(check) && expression_uses(tree, check, variable)) && starts_anew(tree, body, variable),
-        .DoWhile { condition, body } => !expression_uses(tree, condition, variable) && starts_anew(tree, body, variable),
+        .If { condition, yes, no } => !tree.mentions(condition, variable) && d.is_in_list(yes, variable) != d.is_in_list(no, variable),
+        .While { condition, body } => !(condition is .Some(check) && tree.mentions(check, variable)) && d.starts_anew(tree, body, variable),
+        .DoWhile { condition, body } => !tree.mentions(condition, variable) && d.starts_anew(tree, body, variable),
         .For { first, condition, step, body } => given_value(tree, first, variable).is_some() || {
-            !list_uses(tree, [first, step], variable) && !expression_uses(tree, condition, variable) && starts_anew(tree, body, variable)
+            !d.is_used(first, variable) && !d.is_used(step, variable) && !tree.mentions(condition, variable) && d.starts_anew(tree, body, variable)
         },
         _ => false,
     }
 }
 
-/// Whether every round of a loop gives the variable a new value before it reads it.
-priv fn starts_anew(tree: Tree, body: [StatementId], variable: VariableId) -> bool {
-    let users: Vec<StatementId> = [id for id in body if list_uses(tree, [id], variable)]
-    if users.is_empty() { return false }
-    given_value(tree, users[0], variable).is_some() || (users.len() == 1 && can_declare_inside(tree, users[0], variable))
+priv fn Declarer.is_in_list(d: Declarer, list: [StatementId], variable: VariableId) -> bool {
+    for id in list { if d.is_used(id, variable) { return true } } else { false }
 }
 
-priv fn declare_below(mut tree: Tree, id: StatementId, inner: Vec<bool>) {
+/// Whether every round of a loop gives the variable a new value before it reads it.
+priv fn Declarer.starts_anew(d: Declarer, tree: Tree, body: [StatementId], variable: VariableId) -> bool {
+    let first: Option<StatementId> = .None
+    let count: u64 = 0
+    for id in body {
+        if !d.is_used(id, variable) { continue }
+        if first.is_none() { first = .Some(id) }
+        count += 1
+    }
+    let .Some(id) = first else { return false }
+    given_value(tree, id, variable).is_some() || (count == 1 && d.can_declare_inside(tree, id, variable))
+}
+
+priv fn Declarer.declare_below(d: Declarer, mut tree: Tree, id: StatementId, inner: Set<u32>) {
     let statement = tree.statements[id.index].clone()
     match statement {
         .If { condition, yes, no } => {
-            let (first, second) = (yes.clone(), no.clone())
-            let a = declare_in(mut tree, move first, inner)
-            let b = declare_in(mut tree, move second, inner)
+            let a = d.declare_in(mut tree, yes, inner)
+            let b = d.declare_in(mut tree, no, inner)
             tree.statements[id.index] = .If { condition, yes: move a, no: move b }
         },
         .While { condition, body } => {
-            let inside = body.clone()
-            let list = declare_in(mut tree, move inside, inner)
+            let list = d.declare_in(mut tree, body, inner)
             tree.statements[id.index] = .While { condition, body: move list }
         },
         .DoWhile { condition, body } => {
-            let inside = body.clone()
-            let list = declare_in(mut tree, move inside, inner)
+            let list = d.declare_in(mut tree, body, inner)
             tree.statements[id.index] = .DoWhile { condition, body: move list }
         },
         .For { first, condition, step, body } => {
             let rest = inner.clone()
-            if tree.statements[first.index] is .Assign { to, value } && tree.expressions[to.index].form is .Variable(variable) && inner[variable.index] {
+            if tree.statements[first.index] is .Assign { to, value } && tree.expressions[to.index].form is .Variable(variable) && inner.contains(variable.index) {
                 tree.statements[first.index] = .Declare { variable, value: .Some(value) }
-                rest[variable.index] = false
+                let _ = rest.remove(variable.index)
             }
-            let inside = body.clone()
-            let list = declare_in(mut tree, move inside, rest)
+            let list = d.declare_in(mut tree, body, rest)
             tree.statements[id.index] = .For { first, condition, step, body: move list }
         },
         _ => {},
-    }
-}
-
-priv fn expression_uses(tree: Tree, id: ExpressionId, variable: VariableId) -> bool {
-    let used = Vec.filled(tree.variables.len(), false)
-    mark_expression(tree, id, mut used)
-    used[variable.index]
-}
-
-priv fn list_uses(tree: Tree, list: [StatementId], variable: VariableId) -> bool {
-    let used = Vec.filled(tree.variables.len(), false)
-    for id in list { mark_statement(tree, id, mut used) }
-    used[variable.index]
-}
-
-priv fn mark_statement(tree: Tree, id: StatementId, mut used: Vec<bool>) {
-    match tree.statements[id.index] {
-        .Assign { to, value } => {
-            mark_expression(tree, to, mut used)
-            mark_expression(tree, value, mut used)
-        },
-        .Do(value) => mark_expression(tree, value, mut used),
-        .If { condition, yes, no } => {
-            mark_expression(tree, condition, mut used)
-            for one in yes { mark_statement(tree, one, mut used) }
-            for one in no { mark_statement(tree, one, mut used) }
-        },
-        .While { condition, body } => {
-            if condition is .Some(check) { mark_expression(tree, check, mut used) }
-            for one in body { mark_statement(tree, one, mut used) }
-        },
-        .DoWhile { body, condition } => {
-            mark_expression(tree, condition, mut used)
-            for one in body { mark_statement(tree, one, mut used) }
-        },
-        .For { first, condition, step, body } => {
-            mark_statement(tree, first, mut used)
-            mark_expression(tree, condition, mut used)
-            mark_statement(tree, step, mut used)
-            for one in body { mark_statement(tree, one, mut used) }
-        },
-        .Return(value) => if value is .Some(result) { mark_expression(tree, result, mut used) },
-        .Declare { variable, value } => {
-            used[variable.index] = true
-            if value is .Some(first) { mark_expression(tree, first, mut used) }
-        },
-        .Switch { on, cases } => {
-            mark_expression(tree, on, mut used)
-            for case in cases { for one in case.body { mark_statement(tree, one, mut used) } }
-        },
-        .Break | .Continue | .GoTo(_) | .Label(_) => {},
-    }
-}
-
-priv fn mark_expression(tree: Tree, id: ExpressionId, mut used: Vec<bool>) {
-    match tree.expressions[id.index].form {
-        .Variable(variable) => used[variable.index] = true,
-        .Binary { left, right, .. } | .Index { base: left, index: right } => {
-            mark_expression(tree, left, mut used)
-            mark_expression(tree, right, mut used)
-        },
-        .Not(inner) | .Negate(inner) | .Invert(inner) | .Cast(inner) | .Follow(inner) | .AddressOf(inner) => mark_expression(tree, inner, mut used),
-        .Field { base, .. } => mark_expression(tree, base, mut used),
-        .Choice { condition, yes, no } => for part in [condition, yes, no] { mark_expression(tree, part, mut used) },
-        .Call { arguments, .. } => for argument in arguments { mark_expression(tree, argument, mut used) },
-        .CallPointer { pointer, arguments } => {
-            mark_expression(tree, pointer, mut used)
-            for argument in arguments { mark_expression(tree, argument, mut used) }
-        },
-        .Number(_) | .Text { .. } => {},
     }
 }
