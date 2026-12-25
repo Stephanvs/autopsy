@@ -10,6 +10,7 @@ Gutted reads these files when it opens a program. They say how to decode the ins
 | [`files.tsv`](files.tsv) | The hash of every file that comes from Ghidra or is made from its sources |
 | [`languages.tsv`](languages.tsv) | The id of every language, and the file that describes it |
 | [`machines.tsv`](machines.tsv) | The language for each machine number that a file can have |
+| [`gutted.opinion`](gutted.opinion) | Our lines for `machines.tsv`, in the format of Ghidra's `.opinion` files |
 | [`functions.tsv`](functions.tsv) | Functions of well-known libraries: whether they return, and which of their arguments are functions |
 
 ## Where the definitions come from
@@ -30,7 +31,7 @@ A folder with a `.slaspec` file is a processor that Ghidra does not have, such a
 | `*.opinion` | The languages for the machine numbers in executable files |
 | `patterns/*.xml` | Bytes that functions often start with |
 
-`languages.tsv` and `machines.tsv` are made from the `.ldefs` and `.opinion` files, so that opening a program does not have to read all of them. A test checks that they fit.
+`languages.tsv` and `machines.tsv` are made from the `.ldefs` and `.opinion` files, so that opening a program does not have to read all of them. The last column of `machines.tsv` says whether Ghidra or Gutted has the line. Ghidra's come first, and the tool stops when one of ours adds nothing any more. A test checks that they fit.
 
 ## Add a function
 
@@ -38,7 +39,7 @@ A folder with a `.slaspec` file is a processor that Ghidra does not have, such a
 
 ## Update the library
 
-One command makes everything here except this file, `functions.tsv`, the corrections, and the sources of our own processors:
+One command makes everything here except this file, `functions.tsv`, `gutted.opinion`, the corrections, and the sources of our own processors:
 
 ```sh
 blood run gutted.tools.library.main -- <Ghidra's Processors folder>
