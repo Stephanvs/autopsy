@@ -55,7 +55,13 @@ priv fn read_common(sections: Sections, is_unwind: bool, at: u64, address_size: 
     if shared.is_some() { return .None }
     let out = FrameCommon { address_size }
     let version = c.u8()
-    let augmentation = c.text().to_vec()
+    let names = c.until(std.num.min(end, c.at + 17))
+    let augmentation = names.text()
+    if names.broken {
+        work.problem(.Unreadable, "frame augmentation at $at")
+        return .None
+    }
+    c.at = names.at
     if version >= 4 {
         out.address_size = c.u8().to_u64()
         c.skip(1)
@@ -98,7 +104,7 @@ priv fn read_pointer(sections: Sections, mut c: Cursor, is_unwind: bool, common:
 
 /// How far the register of the frame base is from the stack at the start of the function. This
 /// changes while the function saves registers, so the distance that most of its code has counts.
-pub fn Dwarf.stack_rule(d: Dwarf, start: u64, end: u64, base: FrameBase) -> Option<StackRule> {
+pub fn Dwarf.stack_rule(d: Dwarf, start: u64, end: u64, base: FrameBase, mut work: Work) -> Option<StackRule> {
     if base.lives.len() != 1 { return .None }
     let wanted = match base.lives[0].location { .Register(name) => name.clone(), .Near { register, .. } | .Sum { register, .. } => register.clone(), _ => return .None }
     let index = std.slice.partition_point(d.frames) { entry => entry.start <= start }
@@ -107,7 +113,6 @@ pub fn Dwarf.stack_rule(d: Dwarf, start: u64, end: u64, base: FrameBase) -> Opti
     let c = d.sections.cursor(0, frame_part(found.is_unwind), found.at)
     let machine = d.sections.files[0].machine
     let (stop, common_at) = open_frame(mut c, found.is_unwind)?
-    let work = Work.new(4096)
     let common = read_common(d.sections, found.is_unwind, common_at?, if d.is_wide { 8 } else { 4 }, mut work)?
     let _ = read_pointer(d.sections, mut c, found.is_unwind, common)
     c.skip(pointer_size(common.encoding, common.address_size))
@@ -119,6 +124,7 @@ pub fn Dwarf.stack_rule(d: Dwarf, start: u64, end: u64, base: FrameBase) -> Opti
     let run = FrameRun { machine, wanted: move wanted, at: start }
     run.follow(Cursor { data: common.program, at: 0, big: c.big }, common, mut work)
     run.follow(Cursor { data: c.data[..stop], at: c.at, big: c.big }, common, mut work)
+    if work.has_given_up { return .None }
     run.move_to(std.num.max(end, run.at))
     let best: u64 = 0
     let distance: i64 = 0
@@ -136,6 +142,8 @@ pub struct FrameRun {
     machine: Machine
     wanted: str
     at: u64
+    checked_register: u64 = std.u64.MAX
+    matches: bool = false
     register: u64 = std.u64.MAX
     offset: i64 = 0
     saved: Vec<(u64, i64)> = []
@@ -148,7 +156,12 @@ priv const MOST_DISTANCES: u64 = 64
 pub fn FrameRun.move_to(mut run: FrameRun, at: u64) {
     let bytes = at.saturating_sub(run.at)
     run.at = at
-    if bytes == 0 || run.register == std.u64.MAX || dwarf_register(run.machine, run.register) != run.wanted { return }
+    if bytes == 0 || run.register == std.u64.MAX { return }
+    if run.checked_register != run.register {
+        run.checked_register = run.register
+        run.matches = dwarf_register(run.machine, run.register) == run.wanted
+    }
+    if !run.matches { return }
     for pair in mut run.seen {
         if pair.0 == run.offset {
             pair.1 = pair.1.saturating_add(bytes)
@@ -160,7 +173,7 @@ pub fn FrameRun.move_to(mut run: FrameRun, at: u64) {
 
 pub fn FrameRun.follow(mut run: FrameRun, code: Cursor, common: FrameCommon, mut work: Work) {
     let c = code
-    while c.at < c.data.len() && !c.broken && work.spend(4) {
+    while c.at < c.data.len() && !c.broken && work.spend(4 + run.seen.len()) {
         let op = c.u8()
         let step = common.code_step
         match op {
