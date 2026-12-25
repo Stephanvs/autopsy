@@ -1,0 +1,238 @@
+namespace gutted.sleigh
+
+// A decision tree finds the constructor for an instruction. Each node looks at a few bits, and goes on to
+// the node for their value. The last node goes through the patterns that are left, special cases first.
+
+@derive(Copy)
+priv struct Node {
+    /// How many patterns get to this node.
+    count: u32
+    on_context: bool
+    /// The bits that the node looks at. A node without any holds patterns.
+    start: u32
+    bits: u32
+    /// The first child, which the others follow, or the first of the `count` patterns in `Tree.leaves`.
+    first: u32
+}
+
+@derive(Copy)
+priv struct Candidate { pattern: Match, constructor: u32 }
+
+priv struct Tree {
+    nodes: Vec<Node>
+    candidates: Vec<Candidate>
+    /// Indexes into `candidates`.
+    leaves: Vec<u32>
+}
+
+/// Patterns in all trees and all of their nodes (17902 of them in one definition of Ghidra). Patterns
+/// that leave bits open can get to many nodes.
+priv const MOST_LEAVES: u64 = 0x8_0000
+
+/// Patterns that no bits tell apart (16).
+priv const MOST_IN_NODE: u64 = 1024
+
+priv const WIDEST_CHOICE: u32 = 8
+
+priv fn build_tree(mut c: Compiler, mut tree: Tree, table: u32) fails { Stopped } {
+    let all: Vec<u32> = []
+    for constructor in c.tables[table].constructors {
+        for pattern in c.constructors[constructor].pattern.matches {
+            all.push(tree.candidates.len().to_u32())
+            tree.candidates.push(Candidate { pattern, constructor })
+        }
+    }
+    if tree.candidates.len() > MOST_LEAVES {
+        error_at(mut c, EVERYWHERE, "the definition has more than $MOST_LEAVES patterns")
+        fail Stopped {}
+    }
+    c.tables[table].root = tree.nodes.len().to_u32()
+    tree.nodes.push(Node { count: 0, on_context: false, start: 0, bits: 0, first: 0 })
+    split(mut c, mut tree, c.tables[table].root, move all, 1)?
+}
+
+priv fn split(mut c: Compiler, mut tree: Tree, node: u32, move patterns: Vec<u32>, depth: u32) fails { Stopped } {
+    let count = patterns.len().to_u32()
+    let choice: Option<Choice> = if count <= 1 { .None } else { best_choice(mut c, tree, patterns)? }
+    let .Some(choice) = choice else {
+        if count > 1 { sort_patterns(mut c, tree, mut patterns)? }
+        tree.nodes[node] = Node { count, on_context: false, start: 0, bits: 0, first: tree.leaves.len().to_u32() }
+        tree.leaves.append_copy(patterns)
+        return
+    }
+    let place = c.constructors[tree.candidates[patterns[0]].constructor].place
+    if depth == DEEPEST_DECISION || tree.leaves.len() + tree.nodes.len() > MOST_LEAVES {
+        error_at(mut c, place, "the patterns of this table are too complex to tell apart")
+        fail Stopped {}
+    }
+    let first = tree.nodes.len().to_u32()
+    tree.nodes[node] = Node { count, on_context: choice.on_context, start: choice.start, bits: choice.bits, first }
+    let children: Vec<Vec<u32>> = []
+    for _ in 0..1u64 << choice.bits {
+        children.push([])
+        tree.nodes.push(Node { count: 0, on_context: false, start: 0, bits: 0, first: 0 })
+    }
+    let all = low_bits(choice.bits).to_u32()
+    for candidate in patterns {
+        let bits = bits_seen(tree.candidates[candidate].pattern, choice.on_context)
+        let mask = bits_at(bits.mask, bits.at, choice.start, choice.bits)
+        let value = bits_at(bits.value, bits.at, choice.start, choice.bits)
+        for number in 0..=all { if number & mask == value { children[number].push(candidate) } }
+        spend(mut c, all.to_u64())?
+    }
+    let at = first
+    for child in move children {
+        split(mut c, mut tree, at, move child, depth + 1)?
+        at += 1
+    }
+}
+
+priv fn bits_seen(m: Match, on_context: bool) -> Bits { if on_context { m.context } else { m.bytes } }
+
+@derive(Copy)
+priv struct Choice { on_context: bool, start: u32, bits: u32 }
+
+/// How well some bits tell the patterns apart: how many patterns ask for all of them, and the entropy of
+/// their values, or -1 if they do not help at all.
+@derive(Copy)
+priv struct Quality { fixed: u32, score: f64 }
+
+priv fn quality_of(tree: Tree, patterns: Vec<u32>, choice: Choice, mut counts: Vec<u32>) -> Quality {
+    let all = low_bits(choice.bits).to_u32()
+    for at in 0..=all { counts[at] = 0 }
+    let fixed: u32 = 0
+    for candidate in patterns {
+        let bits = bits_seen(tree.candidates[candidate].pattern, choice.on_context)
+        if bits_at(bits.mask, bits.at, choice.start, choice.bits) != all { continue }
+        fixed += 1
+        counts[bits_at(bits.value, bits.at, choice.start, choice.bits)] += 1
+    }
+    if fixed == 0 { return Quality { fixed, score: -1.0 } }
+    let score: f64 = 0.0
+    for at in 0..=all {
+        if counts[at] == 0 { continue }
+        if counts[at] >= patterns.len() { return Quality { fixed, score: -1.0 } }
+        let share = counts[at].to_f64() / fixed.to_f64()
+        score -= share * share.ln()
+    }
+    Quality { fixed, score: score / LN_2 }
+}
+
+priv const LN_2: f64 = 0.6931471805599453
+
+/// Finds the bits that tell the patterns apart best, or `None` when no bits do. The order in which it
+/// tries them decides between equal ones, and it is the same as in Ghidra. So the trees are the same, too.
+priv fn best_choice(mut c: Compiler, tree: Tree, patterns: Vec<u32>) -> Option<Choice> fails { Stopped } {
+    let counts: Vec<u32> = Vec.filled(1u64 << WIDEST_CHOICE, 0)
+    let ends: [u32; 2] = [0, 0]
+    for candidate in patterns {
+        let pattern = tree.candidates[candidate].pattern
+        ends[0] = std.num.max(ends[0], 8 * end_of(pattern.context))
+        ends[1] = std.num.max(ends[1], 8 * end_of(pattern.bytes))
+    }
+    spend(mut c, 16 * patterns.len() * (ends[0] + ends[1] + 1).to_u64())?
+    let best: Option<Choice> = .None
+    let score: f64 = 0.0
+    let most_fixed: u32 = 1
+    for on_context in [true, false] {
+        for start in 0..(if on_context { ends[0] } else { ends[1] }) {
+            let choice = Choice { on_context, start, bits: 1 }
+            let quality = quality_of(tree, patterns, choice, mut counts)
+            if quality.fixed < most_fixed { continue }
+            if (quality.fixed > most_fixed && quality.score > 0.0) || quality.score > score {
+                score = quality.score
+                most_fixed = quality.fixed
+                best = .Some(choice)
+            }
+        }
+    }
+    for on_context in [true, false] {
+        let end = if on_context { ends[0] } else { ends[1] }
+        for bits in 2..=WIDEST_CHOICE {
+            for start in 0..(if end >= bits { end - bits + 1 } else { 0 }) {
+                let choice = Choice { on_context, start, bits }
+                let quality = quality_of(tree, patterns, choice, mut counts)
+                if quality.fixed < most_fixed || quality.score <= score { continue }
+                score = quality.score
+                best = .Some(choice)
+            }
+        }
+    }
+    best
+}
+
+/// Puts special cases before the general ones, and reports patterns that nothing tells apart.
+priv fn sort_patterns(mut c: Compiler, tree: Tree, mut patterns: Vec<u32>) fails { Stopped } {
+    let count = patterns.len()
+    if count > MOST_IN_NODE {
+        error_at(mut c, c.constructors[tree.candidates[patterns[0]].constructor].place, "more than $MOST_IN_NODE patterns match the same bits as this one")
+        fail Stopped {}
+    }
+    spend(mut c, 16 * count * count)?
+    for i in 0..count {
+        for j in 0..i {
+            let a = tree.candidates[patterns[i]]
+            let b = tree.candidates[patterns[j]]
+            if is_same_match(a.pattern, b.pattern) { report_same(mut c, a, b) }
+        }
+    }
+    let conflicts: Vec<(u32, u32)> = []
+    let sorted: Vec<u32> = []
+    for candidate in patterns {
+        let own = tree.candidates[candidate]
+        let at: u64 = 0
+        while at < sorted.len() {
+            let other = tree.candidates[sorted[at]]
+            if is_special_case(own.pattern, other.pattern) { break }
+            if !is_special_case(other.pattern, own.pattern) && own.constructor != other.constructor {
+                conflicts.push((candidate, sorted[at]))
+            }
+            at += 1
+        }
+        sorted.insert(at, candidate) catch { NotFound => {} }
+    }
+    for conflict in conflicts {
+        spend(mut c, 16)?
+        let a = tree.candidates[conflict.0]
+        let b = tree.candidates[conflict.1]
+        if c.constructors[a.constructor].is_reported || c.constructors[b.constructor].is_reported { continue }
+        let is_resolved = false
+        for candidate in sorted {
+            if candidate == conflict.0 || candidate == conflict.1 { break }
+            spend(mut c, 8)?
+            if is_overlap(tree.candidates[candidate].pattern, a.pattern, b.pattern) {
+                is_resolved = true
+                break
+            }
+        }
+        if !is_resolved { report_conflict(mut c, a, b) }
+    }
+    patterns = move sorted
+}
+
+priv fn describe_constructor(c: Compiler, constructor: u32) -> str {
+    let own: view Constructor = c.constructors[constructor]
+    "the constructor of \"${table_name(c, own.table)}\" at ${describe_place(c.report, own.place)}"
+}
+
+/// Only the first report about a constructor helps. The others mostly have the same cause.
+priv fn note_reported(mut c: Compiler, a: Candidate, b: Candidate) -> bool {
+    let is_new = !c.constructors[a.constructor].is_reported && !c.constructors[b.constructor].is_reported
+    c.constructors[a.constructor].is_reported = true
+    c.constructors[b.constructor].is_reported = true
+    is_new
+}
+
+priv fn report_same(mut c: Compiler, a: Candidate, b: Candidate) {
+    if !note_reported(mut c, a, b) { return }
+    let other = if a.constructor == b.constructor { "another of its alternatives" } else { describe_constructor(c, b.constructor) }
+    let text = "this constructor has the same pattern as $other: ${describe_match(a.pattern)}"
+    error_at(mut c, c.constructors[a.constructor].place, move text)
+}
+
+priv fn report_conflict(mut c: Compiler, a: Candidate, b: Candidate) {
+    let severity: Severity = if c.options.allow_conflicts { .Warning } else { .Error }
+    if !note_reported(mut c, a, b) { return }
+    let text = "some instructions match both this constructor (${describe_match(a.pattern)}) and ${describe_constructor(c, b.constructor)} (${describe_match(b.pattern)}), and neither is a special case of the other"
+    note(mut c.report, severity, c.constructors[a.constructor].place, move text)
+}

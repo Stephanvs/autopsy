@@ -1,0 +1,204 @@
+/// Compiles processor definitions, and compares the results with those of Ghidra's own compiler.
+///
+/// `sleigh compile` writes a `.sla` file next to the definition or to another place. `sleigh compare`
+/// compiles every definition below Ghidra's `Processors` folder and compares it with the `.sla` file that
+/// Ghidra ships. Both hold the same records when nothing differs, down to the last byte. With `--out`, it
+/// also writes what it compiled to a folder that `tools/oracle.blood` can read in place of Ghidra's.
+namespace gutted.tools.sleigh
+
+/// A definition below Ghidra's `Processors` folder.
+pub struct Specification { pub family: str, pub path: str, pub name: str }
+
+/// How a definition compares with what Ghidra made of it.
+pub enum Verdict {
+    Same
+    /// The records are equal up to this byte.
+    Different { at: u64 }
+    /// There is no file of Ghidra to compare with.
+    Alone
+    Refused
+}
+
+/// The records in a `.sla` file, or `None` when it is damaged.
+pub fn records_of(file: [u8]) -> Option<Vec<u8>> {
+    if file.len() < 4 { return .None }
+    let options = std.compress.deflate.Options { max_out: 0x400_0000, size_hint: file.len() * 10 }
+    .Some(std.compress.deflate.inflate_zlib(file[4..], options) catch { _error => return .None })
+}
+
+/// Where two streams of records differ, or `None` when they are the same.
+pub fn first_difference(a: [u8], b: [u8]) -> Option<u64> {
+    let common = std.num.min(a.len(), b.len())
+    for at in 0..common { if a[at] != b[at] { return .Some(at) } }
+    if a.len() == b.len() { .None } else { .Some(common) }
+}
+
+pub fn find_specifications(definitions: str) -> Vec<Specification> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let found: Vec<Specification> = []
+    for family in std.sys.Fs.list(definitions)? {
+        let folder = std.path.join(definitions, std.path.join(family.name, "data/languages"))
+        if !std.sys.Fs.exists(folder)? { continue }
+        for entry in std.sys.Fs.list(folder)? {
+            if !entry.name.ends_with(EXTENSION) { continue }
+            found.push(Specification {
+                family: family.name.clone(), path: std.path.join(folder, entry.name)
+                name: entry.name[0..entry.name.len() - EXTENSION.len()].clone()
+            })
+        }
+    }
+    found
+}
+
+priv const EXTENSION: str = ".slaspec"
+
+/// Compiles a definition with the files that it includes.
+pub fn compile_file(path: str, options: gutted.sleigh.Options) -> gutted.sleigh.Compiled needs { std.sys.Fs } fails { std.sys.IoError } {
+    gutted.sleigh.compile<std.sys.IoError>(path, options) { name => if std.sys.Fs.exists(name)? { .Some(std.sys.Fs.read(name)?) } else { .None } }?
+}
+
+/// Ghidra reports patterns that overlap only for families that ask for it with `-l` in a file.
+priv fn allows_conflicts(definitions: str, family: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(definitions, std.path.join(family, "data/sleighArgs.txt"))
+    if !std.sys.Fs.exists(path)? { return true }
+    let text = std.bytes.to_str(std.sys.Fs.read(path)?) ?? ""
+    !text.lines().any({ line => line.trim() == "-l" })
+}
+
+/// Compile processor definitions
+@derive(cli.Command)
+@cli.Command(name: "sleigh")
+pub enum Command {
+    /// Compile one definition
+    Compile {
+        @cli.Command(help: "A macro for the preprocessor, as in NAME=VALUE")
+        define: Vec<str>
+        @cli.Command(help: "Only warn when two constructors match the same bits")
+        allow_conflicts: bool
+        @cli.Command(help: "Accept registers whose names differ only in upper and lower case")
+        allow_similar_names: bool
+        @cli.Command(help: "Report temporaries that are declared without \"local\"")
+        require_local: bool
+        @cli.Command(help: "List what is not needed: operations, temporaries, constructors without an effect, and fields")
+        verbose: bool
+        @cli.Command(positional: true, help: "The .slaspec file")
+        definition: str
+        @cli.Command(positional: true, help: "The .sla file to write")
+        output: str
+    }
+    /// Compile all definitions of Ghidra and compare the results with Ghidra's
+    Compare {
+        @cli.Command(help: "Only definitions whose name contains this text")
+        only: Option<str>
+        @cli.Command(help: "Write what was compiled to this folder, laid out like Ghidra's")
+        out: Option<str>
+        @cli.Command(default: "5", help: "How many messages to show for each definition")
+        show: u64
+        @cli.Command(default: "1", help: "Split the definitions into this many parts")
+        parts: u64
+        @cli.Command(default: "0", help: "The number of the part to compare, from 0 on")
+        part: u64
+        @cli.Command(positional: true, help: "Ghidra's Processors folder")
+        definitions: str
+    }
+}
+
+priv fn show_messages(messages: Vec<gutted.sleigh.Message>, most: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let shown: u64 = 0
+    for severity in [gutted.sleigh.Severity.Error, gutted.sleigh.Severity.Warning] {
+        for message in messages {
+            if message.severity != severity || shown == most { continue }
+            shown += 1
+            std.sys.Stdio.write_out("  ${message.describe()}\n")?
+        }
+    }
+}
+
+priv fn run_compile(options: gutted.sleigh.Options, definition: str, output: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let start = std.perf.now_ns()
+    let compiled = compile_file(definition, options)?
+    for message in compiled.messages { std.sys.Stdio.eprintln(message.describe()) }
+    let time = (std.perf.now_ns() - start) / 1_000_000
+    let .Some(file) = compiled.definition else {
+        std.sys.Stdio.eprintln("${compiled.errors} errors and ${compiled.warnings} warnings, nothing written")
+        return 1
+    }
+    let size = file.len()
+    std.sys.Fs.write(output, file)?
+    std.sys.Stdio.eprintln("wrote $size bytes in $time ms with ${compiled.warnings} warnings")
+    0
+}
+
+priv fn run_compare(only: Option<str>, out: Option<str>, show: u64, parts: u64, part: u64, definitions: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let same: u64 = 0
+    let compared: u64 = 0
+    let start = std.perf.now_ns()
+    let specifications = find_specifications(definitions)?
+    for number in 0..specifications.len() {
+        let own = specifications[number]
+        if number % std.num.max(parts, 1) != part { continue }
+        if only is .Some(text) && !own.name.contains(text) { continue }
+        let before = std.perf.now_ns()
+        let options = gutted.sleigh.Options { allow_conflicts: allows_conflicts(definitions, own.family)?, ..gutted.sleigh.Options.new() }
+        let compiled = compile_file(own.path, options)?
+        let time = (std.perf.now_ns() - before) / 1_000_000
+        compared += 1
+        let reference = "${own.path[0..own.path.len() - EXTENSION.len()]}.sla"
+        let verdict: Verdict = if compiled.definition is .Some(file) {
+            if out is .Some(folder) {
+                let place = std.path.join(folder, std.path.join(own.family, "data/languages"))
+                std.sys.Fs.make_dir_all(place)?
+                std.sys.Fs.write(std.path.join(place, "${own.name}.sla"), file)?
+            }
+            if std.sys.Fs.exists(reference)? {
+                let ours = records_of(file) ?? []
+                let theirs = records_of(std.sys.Fs.read(reference)?) ?? []
+                if first_difference(ours, theirs) is .Some(at) { .Different { at } } else { .Same }
+            } else {
+                .Alone
+            }
+        } else {
+            .Refused
+        }
+        let text = match verdict {
+            .Same => "same",
+            .Different { at } => "differs at byte $at",
+            .Alone => "nothing to compare with",
+            .Refused => "refused with ${compiled.errors} errors",
+        }
+        if verdict is .Same { same += 1 }
+        std.sys.Stdio.write_out("${own.name}: $text, $time ms\n")?
+        if !(verdict is .Same) { show_messages(compiled.messages, show)? }
+    }
+    std.sys.Stdio.write_out("$same of $compared definitions have the same records, ${(std.perf.now_ns() - start) / 1_000_000} ms\n")?
+    if same == compared { 0 } else { 1 }
+}
+
+priv fn run(command: Command) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    match command {
+        .Compile { define, allow_conflicts, allow_similar_names, require_local, verbose, definition, output } => {
+            let macros: Vec<(str, str)> = []
+            for text in define {
+                let at = text.find("=") ?? text.len()
+                macros.push((text[0..at].clone(), text[std.num.min(at + 1, text.len())..].clone()))
+            }
+            run_compile(gutted.sleigh.Options {
+                macros: move macros, allow_conflicts, allow_similar_names, require_local
+                list_needless_operations: verbose, list_dead_temporaries: verbose, list_empty_effects: verbose
+                list_collisions: verbose, list_unused_fields: verbose
+            }, definition, output)?
+        },
+        .Compare { only, out, show, parts, part, definitions } => run_compare(only, out, show, parts, part, definitions)?,
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    try {
+        run(cli.parse<Command>(std.os.args())?)?
+    } catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("sleigh: $path: $kind")
+            1
+        },
+        usage => cli.report(usage),
+    }
+}

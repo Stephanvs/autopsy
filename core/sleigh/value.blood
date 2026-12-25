@@ -1,0 +1,531 @@
+namespace gutted.sleigh
+
+// Expressions of an effect. Each operation writes to a temporary of its own.
+
+/// Operations that look like functions, with the number of their operands.
+priv const BUILT_IN: [(str, gutted.pcode.Opcode, u64); 16] = [
+    ("zext", .IntZeroExtend, 1), ("sext", .IntSignExtend, 1)
+    ("carry", .IntCarry, 2), ("scarry", .IntSignedCarry, 2), ("sborrow", .IntSignedBorrow, 2)
+    ("abs", .FloatAbs, 1), ("nan", .FloatIsNan, 1), ("sqrt", .FloatSqrt, 1)
+    ("ceil", .FloatCeil, 1), ("floor", .FloatFloor, 1), ("round", .FloatRound, 1)
+    ("int2float", .FloatFromInt, 1), ("float2float", .FloatFromFloat, 1), ("trunc", .FloatTruncate, 1)
+    ("popcount", .PopCount, 1), ("lzcount", .LeadingZeroCount, 1)
+]
+
+priv fn built_in(name: str) -> Option<(gutted.pcode.Opcode, u64)> {
+    for entry in BUILT_IN { if entry.0 == name { return .Some((entry.1, entry.2)) } }
+    .None
+}
+
+/// An operator between two operands. `swapped` ones give their operands to the operation in reverse.
+@derive(Copy)
+priv struct Operator { level: u32, opcode: gutted.pcode.Opcode, swapped: bool }
+
+priv fn operator_of(kind: Kind) -> Option<Operator> {
+    let found: (u32, gutted.pcode.Opcode, bool) = match kind {
+        .OrElse => (1, .BoolOr, false),
+        .AndAlso => (2, .BoolAnd, false),
+        .EitherOr => (2, .BoolXor, false),
+        .Pipe => (3, .IntOr, false),
+        .Caret => (4, .IntXor, false),
+        .Ampersand => (5, .IntAnd, false),
+        .Equal => (6, .IntEqual, false),
+        .NotEqual => (6, .IntNotEqual, false),
+        .FloatEqual => (6, .FloatEqual, false),
+        .FloatNotEqual => (6, .FloatNotEqual, false),
+        .Less => (7, .IntLess, false),
+        .GreaterEqual => (7, .IntLessEqual, true),
+        .LessEqual => (7, .IntLessEqual, false),
+        .Greater => (7, .IntLess, true),
+        .SignedLess => (7, .IntSignedLess, false),
+        .SignedGreaterEqual => (7, .IntSignedLessEqual, true),
+        .SignedLessEqual => (7, .IntSignedLessEqual, false),
+        .SignedGreater => (7, .IntSignedLess, true),
+        .FloatLess => (7, .FloatLess, false),
+        .FloatGreaterEqual => (7, .FloatLessEqual, true),
+        .FloatLessEqual => (7, .FloatLessEqual, false),
+        .FloatGreater => (7, .FloatLess, true),
+        .ShiftLeft => (8, .IntLeft, false),
+        .ShiftRight => (8, .IntRight, false),
+        .SignedShiftRight => (8, .IntSignedRight, false),
+        .Plus => (9, .IntAdd, false),
+        .Minus => (9, .IntSub, false),
+        .FloatPlus => (9, .FloatAdd, false),
+        .FloatMinus => (9, .FloatSub, false),
+        .Star => (10, .IntMult, false),
+        .Slash => (10, .IntDiv, false),
+        .Percent => (10, .IntRem, false),
+        .SignedDivide => (10, .IntSignedDiv, false),
+        .SignedRemainder => (10, .IntSignedRem, false),
+        .FloatStar => (10, .FloatMult, false),
+        .FloatSlash => (10, .FloatDiv, false),
+        _ => return .None,
+    }
+    .Some(Operator { level: found.0, opcode: found.1, swapped: found.2 })
+}
+
+priv fn temporary(mut c: Compiler, size: Part) -> Varnode {
+    Varnode { space: .Space(UNIQUE_SPACE), offset: .Real(new_temporary(mut c)), size, is_nameless: true }
+}
+
+priv fn operation(opcode: gutted.pcode.Opcode, output: Option<Varnode>, move inputs: Vec<Varnode>, place: Place) -> Step {
+    Step { action: .Operation(opcode), output, inputs: move inputs, place }
+}
+
+/// Applies an operation to the results of `values`.
+priv fn apply(mut c: Compiler, opcode: gutted.pcode.Opcode, move values: Vec<Value>, place: Place) -> Value {
+    let steps: Vec<Step> = []
+    let inputs: Vec<Varnode> = []
+    for value in move values {
+        inputs.push(value.out)
+        let Value { steps: own, .. } = move value
+        steps.append_move(move own)
+    }
+    let out = temporary(mut c, ZERO)
+    steps.push(operation(opcode, .Some(out), move inputs, place))
+    Value { steps: move steps, out }
+}
+
+/// Applies an operation to `value` and a number.
+priv fn apply_constant(mut c: Compiler, opcode: gutted.pcode.Opcode, mut value: Value, number: u64, size: u64, place: Place) {
+    let out = temporary(mut c, ZERO)
+    value.steps.push(operation(opcode, .Some(out), [value.out, constant(number, size)], place))
+    value.out = out
+}
+
+/// Makes `target` the place where a value goes.
+priv fn store_in(mut value: Value, target: Varnode, place: Place) {
+    let last = value.steps.len()
+    if value.out.is_nameless && last > 0 {
+        value.steps[last - 1].output = .Some(target)
+    } else {
+        value.steps.push(operation(.Copy, .Some(target), [value.out], place))
+    }
+    value.out = target
+}
+
+/// The storage that a symbol stands for, or `None` for symbols that have none.
+priv fn storage_of(c: Compiler, symbol: u32) -> Option<Varnode> {
+    if symbol == NONE { return .None }
+    let numbers = Part.Space(CONSTANT_SPACE)
+    match c.symbols[symbol].meaning {
+        .Varnode { space, offset, size } => .Some(Varnode {
+            space: .Space(space), offset: .Real(offset), size: .Real(size.to_u64()), is_nameless: false
+        }),
+        .Start => .Some(Varnode { space: numbers, offset: .Start, size: ZERO, is_nameless: false }),
+        .Next => .Some(Varnode { space: numbers, offset: .Next, size: ZERO, is_nameless: false }),
+        .Next2 => .Some(Varnode { space: numbers, offset: .Next2, size: ZERO, is_nameless: false }),
+        .Epsilon => .Some(constant(0, 0)),
+        .Operand(operand) => .Some(operand_storage(c, operand)),
+        _ => .None,
+    }
+}
+
+priv fn operand_storage(c: Compiler, operand: u32) -> Varnode {
+    let handle = Varnode {
+        space: .Handle { operand, field: .Space, plus: 0 }
+        offset: .Handle { operand, field: .Offset, plus: 0 }
+        size: .Handle { operand, field: .Size, plus: 0 }
+        is_nameless: false
+    }
+    match c.operands[operand].definition {
+        .Missing => handle,
+        // Numbers have the size that their use asks for.
+        .Formula(_) => Varnode { size: ZERO, ..handle },
+        .Symbol(symbol) => match c.symbols[symbol].meaning {
+            .Numbers { .. } | .Labels { .. } => Varnode { size: ZERO, ..handle },
+            .Varnode { .. } | .Start | .Next | .Next2 | .Epsilon => storage_of(c, symbol) ?? handle,
+            _ => handle,
+        },
+    }
+}
+
+priv const STORAGE: str = "a varnode, an operand or a temporary"
+
+/// The storage of a name that an effect uses.
+priv fn storage_named(mut c: Compiler, name: Name) -> Varnode fails { Broken } {
+    let symbol = find(mut c, name.text)
+    if storage_of(c, symbol) is .Some(found) { return found }
+    if symbol != NONE && can_be_operand(c.symbols[symbol].meaning) {
+        error_at(mut c, name.place, "\"${name.text}\" has to be an operand of the constructor before its effect can use it, add it to the pattern")
+    } else {
+        wrong_symbol(mut c, name.place, name.text, symbol, STORAGE)
+    }
+    fail Broken {}
+}
+
+priv fn read_value(mut c: Compiler) -> Value fails { Broken } { read_binary(mut c, 1)? }
+
+priv fn read_binary(mut c: Compiler, level: u32) -> Value fails { Broken } {
+    let left = read_unary(mut c)?
+    while operator_of(c.token.kind) is .Some(operator) {
+        if operator.level < level { break }
+        let place = place_of(c, c.token)
+        advance(mut c)
+        let right = read_binary(mut c, operator.level + 1)?
+        let values: Vec<Value> = if operator.swapped { [move right, move left] } else { [move left, move right] }
+        left = apply(mut c, operator.opcode, move values, place)
+        check_length(mut c, left.steps.len(), place)?
+    }
+    left
+}
+
+priv fn check_length(mut c: Compiler, steps: u64, place: Place) fails { Broken } {
+    if steps > MOST_STEPS {
+        error_at(mut c, place, "the effect has more than $MOST_STEPS operations")
+        fail Broken {}
+    }
+}
+
+priv fn read_unary(mut c: Compiler) -> Value fails { Broken } {
+    enter(mut c)?
+    let place = place_of(c, c.token)
+    let opcode: Option<gutted.pcode.Opcode> = match c.token.kind {
+        .Not => .Some(.BoolNot),
+        .Tilde => .Some(.IntNot),
+        .Minus => .Some(.IntNegate),
+        .FloatMinus => .Some(.FloatNegate),
+        _ => .None,
+    }
+    let value = if opcode is .Some(found) {
+        advance(mut c)
+        let inner = read_operand(mut c)?
+        apply(mut c, found, [move inner], place)
+    } else if c.token.kind is .Star {
+        let star = read_star(mut c)?
+        let pointer = read_operand(mut c)?
+        load(mut c, star, move pointer, place)
+    } else {
+        read_operand(mut c)?
+    }
+    leave(mut c)
+    value
+}
+
+/// The space and the size of `*[space]:size`. The size is 0 when it is left open.
+@derive(Copy)
+priv struct Star { space: u32, size: u32 }
+
+priv fn read_star(mut c: Compiler) -> Star fails { Broken } {
+    let place = place_of(c, c.token)
+    expect(mut c, .Star, "\"*\"")?
+    let space = c.default_space
+    if takes_kind(mut c, .LeftBracket) {
+        let name = read_name(mut c, "the name of a space")?
+        expect(mut c, .RightBracket, "\"]\"")?
+        space = space_named(mut c, name)?
+    } else if space == NONE {
+        error_at(mut c, place, "no space is the default yet, so \"*\" needs the name of a space in brackets")
+        fail Broken {}
+    }
+    let size = if takes_kind(mut c, .Colon) { read_size(mut c)? } else { 0 }
+    Star { space, size }
+}
+
+priv fn space_named(mut c: Compiler, name: Name) -> u32 fails { Broken } {
+    let symbol = find(mut c, name.text)
+    if symbol != NONE && c.symbols[symbol].meaning is .Space(space) { return space }
+    wrong_symbol(mut c, name.place, name.text, symbol, "an address space")
+    fail Broken {}
+}
+
+/// Varnodes in an effect are far smaller than this, and sizes in bits still fit in 32 bits.
+priv const LARGEST_VARNODE: u32 = 0xFF_FFFF
+
+priv fn read_size(mut c: Compiler) -> u32 fails { Broken } {
+    let place = place_of(c, c.token)
+    let size = read_small(mut c, "a number of bytes")?
+    if size > LARGEST_VARNODE {
+        error_at(mut c, place, "nothing can have $size bytes")
+        return 1
+    }
+    size
+}
+
+/// The number that `LOAD` and `STORE` name a space by.
+priv fn space_constant(space: u32) -> Varnode {
+    Varnode { space: .Space(CONSTANT_SPACE), offset: .Space(space), size: .Real(8), is_nameless: false }
+}
+
+priv fn load(mut c: Compiler, star: Star, move pointer: Value, place: Place) -> Value {
+    let out = temporary(mut c, .Real(star.size.to_u64()))
+    pointer.steps.push(operation(.Load, .Some(out), [space_constant(star.space), pointer.out], place))
+    pointer.out = out
+    pointer
+}
+
+priv fn read_operand(mut c: Compiler) -> Value fails { Broken } {
+    let token = c.token
+    let place = place_of(c, token)
+    if takes_kind(mut c, .LeftParen) {
+        let inner = read_value(mut c)?
+        expect(mut c, .RightParen, "\")\" or an operator")?
+        return inner
+    }
+    if is_number(token.kind) {
+        let number = read_number(mut c, "a number")?
+        if !takes_kind(mut c, .Colon) { return value_of(constant(number, 0)) }
+        return value_of(constant(number, read_constant_size(mut c)?))
+    }
+    if token.kind is .Ampersand { return value_of(read_storage(mut c)?) }
+    let name = read_name(mut c, "an expression")?
+    if c.token.kind is .LeftParen {
+        let arguments = read_arguments(mut c)?
+        return call_value(mut c, name, move arguments, place)?
+    }
+    if takes_kind(mut c, .Colon) {
+        let size = read_size(mut c)?
+        let found = storage_named(mut c, name)?
+        return bits_of_storage(mut c, name, found, 0, size * 8, place)?
+    }
+    if takes_kind(mut c, .LeftBracket) {
+        let range = read_range(mut c)?
+        let found = storage_named(mut c, name)?
+        return bits_of_storage(mut c, name, found, range.0, range.1, place)?
+    }
+    let symbol = find(mut c, name.text)
+    if symbol != NONE && c.symbols[symbol].meaning is .BitRange { register, first, count } {
+        let found = storage_of(c, register) ?? constant(0, 0)
+        return bits_of_storage(mut c, name, found, first, count, place)?
+    }
+    value_of(storage_named(mut c, name)?)
+}
+
+priv fn read_constant_size(mut c: Compiler) -> u64 fails { Broken } {
+    let place = place_of(c, c.token)
+    let size = read_size(mut c)?
+    if size > 8 { error_at(mut c, place, "a number can have at most 8 bytes") }
+    size.to_u64()
+}
+
+/// The rest of `[first,count]`.
+priv fn read_range(mut c: Compiler) -> (u32, u32) fails { Broken } {
+    let place = place_of(c, c.token)
+    let first = read_small(mut c, "the first bit")?
+    expect(mut c, .Comma, "\",\"")?
+    let count = read_small(mut c, "a number of bits")?
+    expect(mut c, .RightBracket, "\"]\"")?
+    if first > 8 * LARGEST_VARNODE || count > 8 * LARGEST_VARNODE {
+        error_at(mut c, place, "no varnode has that many bits")
+        fail Broken {}
+    }
+    (first, count)
+}
+
+/// A name, a number with a size, or the address of one of these.
+priv fn read_storage(mut c: Compiler) -> Varnode fails { Broken } {
+    if is_number(c.token.kind) {
+        let number = read_number(mut c, "a number")?
+        expect(mut c, .Colon, "\":\" and the size of the number")?
+        return constant(number, read_constant_size(mut c)?)
+    }
+    if takes_kind(mut c, .Ampersand) {
+        let size = if takes_kind(mut c, .Colon) { read_size(mut c)? } else { 0 }
+        enter(mut c)?
+        let of = read_storage(mut c)?
+        leave(mut c)
+        return address_of(c, of, size.to_u64())
+    }
+    let name = read_name(mut c, "$STORAGE, or a number with a size")?
+    storage_named(mut c, name)?
+}
+
+/// The address of `v` as a number. Without a size, it gets the size of the addresses of its space.
+priv fn address_of(c: Compiler, v: Varnode, size: u64) -> Varnode {
+    let .Space(space) = v.space else { return Varnode { offset: v.offset, ..constant(0, size) } }
+    let entry = c.spaces[space]
+    let own_size = if size == 0 { entry.size.to_u64() } else { size }
+    let offset: Part = match v.offset {
+        // Addresses count words. Ghidra takes word sizes for powers of two and rounds others down.
+        .Real(offset) => .Real((offset.to_i64() >> (63 - entry.word_size.to_u64().leading_zeros()).to_i64()).to_u64()),
+        other => other,
+    }
+    Varnode { offset, ..constant(0, own_size) }
+}
+
+/// `count` bits from bit `first`, if they start and end at a byte so that they have storage of their own.
+priv fn part_of(mut c: Compiler, v: Varnode, first: u32, count: u32, place: Place) -> Option<Varnode> fails { Broken } {
+    let skipped = (first / 8).to_u64()
+    let bytes = (count / 8).to_u64()
+    if v.size is .Real(whole) {
+        if whole == 0 { return .None }
+        if skipped + bytes > whole {
+            error_at(mut c, place, "the bits end after byte ${skipped + bytes}, but the varnode has only $whole bytes")
+            fail Broken {}
+        }
+    }
+    if first % 8 != 0 || count % 8 != 0 { return .None }
+    let offset: Part = match v.offset {
+        .Handle { operand, .. } => .Handle { operand, field: .OffsetPlus, plus: skipped },
+        .Real(offset) => {
+            let .Real(whole) = v.size else {
+                error_at(mut c, place, "the size of the varnode is not known here, so its bits have no place")
+                fail Broken {}
+            }
+            .Real(offset.wrapping_add(if c.big_endian { whole - skipped - bytes } else { skipped }))
+        },
+        _ => return .None,
+    }
+    .Some(Varnode { space: v.space, offset, size: .Real(bytes), is_nameless: false })
+}
+
+priv fn low_bits(count: u32) -> u64 { if count >= 64 { std.u64.MAX } else { (1u64 << count) - 1 } }
+
+/// `count` bits of a varnode from bit `first`, as a value.
+priv fn bits_of_storage(mut c: Compiler, name: Name, v: Varnode, first: u32, count: u32, place: Place) -> Value fails { Broken } {
+    if count == 0 {
+        error_at(mut c, place, "a range of bits cannot be empty")
+        fail Broken {}
+    }
+    let size = ((count + 7) / 8).to_u64()
+    let needs_mask = count % 8 != 0
+    if first == 0 && !needs_mask && v.space is .Handle { .. } && lacks_size(v) { return value_of(Varnode { size: .Real(size), ..v }) }
+    if part_of(mut c, v, first, count, place)? is .Some(part) { return value_of(part) }
+    let needs_cut = true
+    if v.size is .Real(whole) && whole > 0 {
+        needs_cut = size < whole
+        let end = first.to_u64() + count.to_u64()
+        if end > whole * 8 {
+            error_at(mut c, place, "the bits end after bit ${end - 1}, but \"${name.text}\" has only ${whole * 8} bits")
+            fail Broken {}
+        }
+        if end == whole * 8 { needs_mask = false }
+    }
+    if needs_mask && size > 8 {
+        error_at(mut c, place, "bits that do not end at a byte can be at most 64")
+        fail Broken {}
+    }
+    let shift = first
+    let skipped: u32 = 0
+    if needs_cut && first % 8 == 0 {
+        skipped = first / 8
+        shift = 0
+    }
+    if shift == 0 && !needs_cut && !needs_mask {
+        error_at(mut c, place, "these are all bits of \"${name.text}\", use it without a range")
+        fail Broken {}
+    }
+    let value = value_of(v)
+    if shift != 0 { apply_constant(mut c, .IntRight, mut value, shift.to_u64(), 4, place) }
+    if needs_cut { apply_constant(mut c, .SubPiece, mut value, skipped.to_u64(), 4, place) }
+    if needs_mask { apply_constant(mut c, .IntAnd, mut value, low_bits(count), size, place) }
+    let _ = set_size(mut value.out, .Real(size), mut value.steps)
+    value
+}
+
+/// The steps that put a value into `count` bits of a varnode from bit `first`.
+priv fn assign_bits(mut c: Compiler, v: Varnode, first: u32, count: u32, move value: Value, place: Place) -> Vec<Step> fails { Broken } {
+    if count == 0 {
+        error_at(mut c, place, "a range of bits cannot be empty")
+        fail Broken {}
+    }
+    let size = ((count + 7) / 8).to_u64()
+    let needs_extension = true
+    if v.size is .Real(whole) {
+        if whole > 0 { needs_extension = whole > size }
+        let end = first.to_u64() + count.to_u64()
+        if end > whole * 8 {
+            error_at(mut c, place, if whole == 0 { "the size of the varnode is not known here, so its bits have no place" } else { "the bits end after bit ${end - 1}, but the varnode has only ${whole * 8} bits" })
+            fail Broken {}
+        }
+        if first == 0 && count.to_u64() == whole * 8 {
+            error_at(mut c, place, "these are all bits of the varnode, assign to it without a range")
+            fail Broken {}
+        }
+    }
+    if !set_size(mut value.out, .Real(size), mut value.steps) { error_at(mut c, place, SIZES_DISAGREE.clone()) }
+    if part_of(mut c, v, first, count, place)? is .Some(part) {
+        value.steps.push(operation(.Copy, .Some(part), [value.out], place))
+        let Value { steps, .. } = move value
+        return steps
+    }
+    if first + count > 64 {
+        error_at(mut c, place, "bits that do not start and end at a byte have to be among the first 64")
+        fail Broken {}
+    }
+    let kept = value_of(v)
+    apply_constant(mut c, .IntAnd, mut kept, ~(low_bits(count) << first), 0, place)
+    if needs_extension { value = apply(mut c, .IntZeroExtend, [move value], place) }
+    if first != 0 { apply_constant(mut c, .IntLeft, mut value, first.to_u64(), 4, place) }
+    let inputs: Vec<Varnode> = [kept.out, value.out]
+    let Value { steps, .. } = move kept
+    let Value { steps: own, .. } = move value
+    steps.append_move(move own)
+    steps.push(operation(.IntOr, .Some(v), move inputs, place))
+    steps
+}
+
+/// The operands in parentheses.
+priv fn read_arguments(mut c: Compiler) -> Vec<Value> fails { Broken } {
+    let arguments: Vec<Value> = []
+    expect(mut c, .LeftParen, "\"(\"")?
+    if takes_kind(mut c, .RightParen) { return arguments }
+    loop {
+        arguments.push(read_value(mut c)?)
+        if arguments.len() > MOST_PARTS {
+            let place = place_of(c, c.token)
+            error_at(mut c, place, "an operation can have at most $MOST_PARTS operands")
+            fail Broken {}
+        }
+        if takes_kind(mut c, .RightParen) { break }
+        expect(mut c, .Comma, "\",\", \")\" or an operator")?
+    }
+    arguments
+}
+
+priv fn check_count(mut c: Compiler, name: Name, found: u64, wanted: u64) fails { Broken } {
+    if found == wanted { return }
+    error_at(mut c, name.place, "\"${name.text}\" needs $wanted operands but got $found")
+    fail Broken {}
+}
+
+/// The result of `name(arguments)`.
+priv fn call_value(mut c: Compiler, name: Name, move arguments: Vec<Value>, place: Place) -> Value fails { Broken } {
+    if built_in(name.text) is .Some(found) {
+        check_count(mut c, name, arguments.len(), found.1)?
+        return apply(mut c, found.0, move arguments, place)
+    }
+    if name.text is "cpool" | "newobject" {
+        let fewest: u64 = if name.text == "cpool" { 2 } else { 1 }
+        if arguments.len() < fewest { check_count(mut c, name, arguments.len(), fewest)? }
+        return apply(mut c, if name.text == "cpool" { .ConstantPool } else { .New }, move arguments, place)
+    }
+    let symbol = find(mut c, name.text)
+    if name.text == "delayslot" || (symbol != NONE && c.symbols[symbol].meaning is .Macro(_)) {
+        error_at(mut c, name.place, "\"${name.text}\" has no result, so it can only be a statement of its own")
+        fail Broken {}
+    }
+    if symbol != NONE && c.symbols[symbol].meaning is .UserOperation(index) {
+        let steps = call_user_operation(index, move arguments, place)
+        let out = temporary(mut c, ZERO)
+        let last = steps.len() - 1
+        steps[last].output = .Some(out)
+        return Value { steps: move steps, out }
+    }
+    let .Some(found) = storage_of(c, symbol) else {
+        wrong_symbol(mut c, name.place, name.text, symbol, "a pcodeop, a macro or a varnode")
+        fail Broken {}
+    }
+    check_count(mut c, name, arguments.len(), 1)?
+    let values: Vec<Value> = [value_of(found)]
+    values.append_move(move arguments)
+    apply(mut c, .SubPiece, move values, place)
+}
+
+priv fn call_user_operation(index: u32, move arguments: Vec<Value>, place: Place) -> Vec<Step> {
+    let inputs: Vec<Varnode> = [constant(index.to_u64(), 4)]
+    let steps = gather(move arguments, mut inputs)
+    steps.push(operation(.CallOther, .None, move inputs, place))
+    steps
+}
+
+/// The steps of all values. Their results go to `inputs`.
+priv fn gather(move values: Vec<Value>, mut inputs: Vec<Varnode>) -> Vec<Step> {
+    let steps: Vec<Step> = []
+    for value in move values {
+        inputs.push(value.out)
+        let Value { steps: own, .. } = move value
+        steps.append_move(move own)
+    }
+    steps
+}
