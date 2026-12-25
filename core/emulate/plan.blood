@@ -6,6 +6,8 @@ priv enum Kind {
     Left, Right, SignedRight, Multiply, Divide, SignedDivide, Remainder, SignedRemainder
     Equal, NotEqual, Less, LessEqual, SignedLess, SignedLessEqual
     BoolNot, PopCount, LeadingZeros, Piece, SubPiece
+    /// For 16 bytes.
+    CopyWide, XorWide, AndWide, OrWide
     Wide
     /// For `FloatTruncate`, `c` can be `UNSIGNED`.
     Float
@@ -25,6 +27,8 @@ priv enum Kind {
     /// To the byte address in `a`.
     Jump
     JumpIf
+    /// Only in blocks. Ends the block when `b` is 0.
+    JumpUnless
     /// To the word address in `a`.
     JumpTo
     Call
@@ -98,6 +102,8 @@ priv struct Translator {
     correction: Option<Correction>
     /// Empty when no operation needs it.
     instruction: str
+    /// The address of the instruction that follows. The caller's code has none.
+    next: Option<u64>
 }
 
 /// The largest operand in Ghidra's definitions. Larger ones are refused.
@@ -109,7 +115,7 @@ priv const SMALL_CONSTANTS: u64 = 256
 priv fn new_translator() -> Translator {
     Translator {
         steps: [], arguments: [], vector_operations: [], touched: [], temporaries: [], scratch: 0, sets_program_counter: false
-        written: Vec.filled(SCRATCH_SIZE.to_u64(), 0), starts: [], skips: [], is_target: [], correction: .None, instruction: ""
+        written: Vec.filled(SCRATCH_SIZE.to_u64(), 0), starts: [], skips: [], is_target: [], correction: .None, instruction: "", next: .None
     }
 }
 
@@ -143,7 +149,7 @@ priv fn constant_place(mut s: State, value: u64, size: u32) -> u32 {
 /// Returns the index of the first step.
 priv fn translate(
     mut t: Translator, mut s: State, p: gutted.processors.Processor, code: gutted.pcode.Code, program_counter: Option<gutted.pcode.Varnode>,
-    correction: Option<Correction>, instruction: str,
+    correction: Option<Correction>, instruction: str, next: Option<u64>,
 ) -> u32 {
     let first = t.steps.len().to_u32()
     let count = code.ops.len()
@@ -153,12 +159,13 @@ priv fn translate(
     t.sets_program_counter = false
     t.correction = correction
     t.instruction = instruction.clone()
+    t.next = next
     for _ in 0..=count { t.is_target.push(false) }
     if count > std.u16.MAX || p.spaces().len() > MOST_SPACES || !t.place_temporaries(p, code) {
         t.steps.push(blank_step(.Refuse, 0))
         return first
     }
-    for at in 0..count { if inner_target(code, at) is .Some(target) && target <= count { t.is_target[target] = true } }
+    for at in 0..count { if t.jump_inside(p, code, at) is .Some(target) && target <= count { t.is_target[target] = true } }
     t.steps.push(blank_step(.Clear, 0))
     if program_counter is .Some(register) { t.set_program_counter(mut s, p, code, register) }
     let stretch = ALWAYS
@@ -189,6 +196,14 @@ priv fn inner_target(code: gutted.pcode.Code, at: u64) -> Option<u64> {
     if to.space != gutted.pcode.CONSTANT || to.size == 0 { return .None }
     let target = at.to_i64().wrapping_add(signed(to.offset, std.num.min(to.size, 8)))
     if target < 0 { .Some(std.u64.MAX) } else { .Some(target.to_u64()) }
+}
+
+/// Like `inner_target`. A jump to the next instruction ends this one, which is how many processors skip one.
+priv fn Translator.jump_inside(t: Translator, p: gutted.processors.Processor, code: gutted.pcode.Code, at: u64) -> Option<u64> {
+    let op = code.ops[at]
+    let inputs = code.inputs(op)
+    let leads_on = op.opcode is .BranchIf && !inputs.is_empty() && inputs[0].space == p.code_space() && t.next == .Some(inputs[0].offset)
+    if leads_on { .Some(code.ops.len()) } else { inner_target(code, at) }
 }
 
 /// `false` means that the scratch memory is too small, or that a temporary goes on after the end of its space.
@@ -388,6 +403,7 @@ priv fn Translator.try_operation(mut t: Translator, mut s: State, p: gutted.proc
     let largest = std.num.max(std.num.max(step.a_size, step.b_size), output.size.to_u16())
     if largest > 8 && step.a_size != step.b_size && needs_equal_sizes(op.opcode) { return false }
     step.kind = if is_float { .Float } else if largest <= 8 { narrow_kind(op.opcode) } else { .Wide }
+    if step.kind is .Wide { step = shorter_step(s, step, output.size) }
     t.finish_with_output(mut s, p, step, output)
 }
 
@@ -516,7 +532,7 @@ priv fn Translator.translate_jump(mut t: Translator, mut s: State, p: gutted.pro
         step.b = condition
         step.b_size = inputs[1].size.to_u16()
     }
-    if inner_target(code, at) is .Some(target) {
+    if t.jump_inside(p, code, at) is .Some(target) {
         if target > code.ops.len() { return false }
         step.kind = if is_conditional { .SkipIf } else { .Skip }
         step.out = target.to_u32()
@@ -599,6 +615,33 @@ priv fn is_float_operation(opcode: gutted.pcode.Opcode) -> bool {
     opcode is .FloatEqual | .FloatNotEqual | .FloatLess | .FloatLessEqual | .FloatIsNan | .FloatAdd | .FloatDiv | .FloatMult
         | .FloatSub | .FloatNegate | .FloatAbs | .FloatSqrt | .FloatFromInt | .FloatFromFloat | .FloatTruncate | .FloatCeil
         | .FloatFloor | .FloatRound
+}
+
+/// The same step with a kind of its own if it has one.
+priv fn shorter_step(s: State, step: Step, out_size: u32) -> Step {
+    if step.a_size == 16 && out_size == 16 && (step.b_size == 16 || step.b_size == 0) {
+        let kind: Kind = match step.opcode {
+            .Copy | .Cast => .CopyWide,
+            .IntXor => .XorWide,
+            .IntAnd => .AndWide,
+            .IntOr => .OrWide,
+            _ => .Wide,
+        }
+        return Step { kind, ..step }
+    }
+    // A part of a number at a constant place is a copy.
+    let is_part = step.opcode is .SubPiece && step.b >= s.map.size + SCRATCH_SIZE && step.b_size <= 8 && out_size <= 8
+    if !is_part { return step }
+    let first = load_number(s.file, step.b.to_u64(), step.b_size.to_u32())
+    if first + out_size.to_u64() > step.a_size.to_u64() { return step }
+    Step { kind: .Copy, a: step.a + first.to_u32(), a_size: out_size.to_u16(), b_size: 0, ..step }
+}
+
+/// For the kinds from `Copy` to `SubPiece`, which `compute` has.
+priv fn is_narrow(kind: Kind) -> bool {
+    kind is .Copy | .SignExtend | .Add | .Subtract | .Carry | .SignedCarry | .SignedBorrow | .Negate | .Not | .Xor | .And | .Or | .Left | .Right
+        | .SignedRight | .Multiply | .Divide | .SignedDivide | .Remainder | .SignedRemainder | .Equal | .NotEqual | .Less | .LessEqual | .SignedLess
+        | .SignedLessEqual | .BoolNot | .PopCount | .LeadingZeros | .Piece | .SubPiece
 }
 
 priv fn narrow_kind(opcode: gutted.pcode.Opcode) -> Kind {

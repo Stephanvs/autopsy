@@ -223,11 +223,13 @@ pub fn Emulator.set_watches(mut e: Emulator, move watches: Vec<Watch>) { e.watch
 
 pub fn Emulator.set_model(mut e: Emulator, operation: u32, model: Model) {
     if operation < e.models.len() { e.models[operation] = model }
+    e.cache.is_stale = true
 }
 
 /// Does nothing when the processor has no operation with this name.
 pub fn Emulator.set_model_named(mut e: Emulator, p: gutted.processors.Processor, name: str, model: Model) {
     for at in 0..e.models.len() { if p.user_operation(at) is .Some(other) && other == name { e.models[at] = model } }
+    e.cache.is_stale = true
 }
 
 /// An input of the user operation that stopped the run, with its lowest byte first.
@@ -314,7 +316,7 @@ pub fn Emulator.run_code(mut e: Emulator, p: gutted.processors.Processor, code: 
     e.drop_step()
     e.make_room()
     let first_touched = e.cache.t.touched.len().to_u32()
-    let first = translate(mut e.cache.t, mut e.state, p, code, e.program_counter, .None, "")
+    let first = translate(mut e.cache.t, mut e.state, p, code, e.program_counter, .None, "", .None)
     let end = e.cache.t.steps.len().to_u32()
     let change = e.cache.changes.len()
     let byte = e.cache.bytes.len()
@@ -324,7 +326,7 @@ pub fn Emulator.run_code(mut e: Emulator, p: gutted.processors.Processor, code: 
         next_plan: NOWHERE, jump_target: 0, jump_context: 0, jump_plan: NOWHERE
         approved_at: 0, first_page: NOWHERE, last_page: NOWHERE, first_version: 0, last_version: 0
         first_touched, end_touched: e.cache.t.touched.len().to_u32(), first_change: change, end_change: change, scratch: e.cache.t.scratch
-        sets_program_counter: e.cache.t.sets_program_counter, can_repeat: false
+        sets_program_counter: e.cache.t.sets_program_counter, can_repeat: false, heat: 0, block: NOWHERE, jumped_last: false
     })
     e.budget = limit
     let outcome = run_checked(mut e, p, first, end, false)
@@ -478,17 +480,16 @@ priv fn Emulator.run_plans(mut e: Emulator, p: gutted.processors.Processor) -> S
         if link.from != NOWHERE && e.cache.version == version { connect_plans(mut e.cache, link, plan) }
         loop {
             e.budget -= 1
-            e.plan = plan
-            let first = e.cache.plans[plan].first
-            let end = e.cache.plans[plan].end
-            let is_approved = e.cache.plans[plan].approved_at == e.state.register_version
-            let outcome = if is_approved { run_unchecked(mut e, p, first, end) } else { run_checked(mut e, p, first, end, false) }
+            let block = e.cache.plans[plan].block
+            let is_block = block != NOWHERE && can_run_block(mut e, block)
+            let outcome = if is_block { run_block(mut e, p, block) } else { e.run_plan(p, plan) }
+            plan = e.plan
             if outcome is .Stopped {
-                outcome = fill_and_continue(mut e, p, end, false)
+                outcome = fill_and_continue(mut e, p, e.cache.plans[plan].end, false)
                 if outcome is .Stopped { return e.stop }
             }
-            if !is_approved { e.approve(plan) }
             let jumped = outcome is .Jumped
+            if !is_block { e.note_run(plan, jumped) }
             let next = e.linked_plan(plan, jumped)
             if next != NOWHERE && is_plan_valid(e.cache, e.state.memory, next) {
                 e.finished_instructions += 1
@@ -504,6 +505,28 @@ priv fn Emulator.run_plans(mut e: Emulator, p: gutted.processors.Processor) -> S
             break
         }
     }
+}
+
+/// Runs one instruction from its start.
+@inline
+priv fn Emulator.run_plan(mut e: Emulator, p: gutted.processors.Processor, plan: u32) -> Outcome {
+    e.plan = plan
+    let first = e.cache.plans[plan].first
+    let end = e.cache.plans[plan].end
+    if e.cache.plans[plan].approved_at == e.state.register_version { run_unchecked(mut e, p, first, end) } else { run_checked(mut e, p, first, end, false) }
+}
+
+/// Learns from an instruction that has run outside a block.
+@inline
+priv fn Emulator.note_run(mut e: Emulator, plan: u32, jumped: bool) {
+    if e.cache.plans[plan].approved_at != e.state.register_version { approve(mut e, plan) }
+    e.cache.plans[plan].jumped_last = jumped
+    if e.cache.plans[plan].heat > e.cache.needed_heat { return }
+    e.cache.plans[plan].heat += 1
+    if e.cache.plans[plan].heat != e.cache.needed_heat || !e.watches.is_empty() || is_code_full(e.cache, e.state) { return }
+    let old = e.cache.plans[plan].block
+    if old != NOWHERE && is_block_valid(e.cache.blocks, e.state.memory, e.cache.blocks.blocks[old]) { return }
+    if build_block(mut e.cache, mut e.state, e.models, e.replaced_calls, plan) is .Some(block) { e.cache.plans[plan].block = block }
 }
 
 /// What followed `plan` the last time that it ended this way, or `NOWHERE`.
@@ -536,7 +559,8 @@ priv fn Emulator.finish_steps(mut e: Emulator, p: gutted.processors.Processor, o
     .None
 }
 
-priv fn Emulator.approve(mut e: Emulator, plan: u32) {
+/// Allows `run_unchecked` for the plan if all its registers have a value.
+priv fn approve(mut e: Emulator, plan: u32) {
     let first = e.cache.plans[plan].first_touched
     let end = e.cache.plans[plan].end_touched
     for at in first..end {

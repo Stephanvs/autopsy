@@ -2,9 +2,9 @@ namespace gutted.emulate
 
 @derive(Copy)
 priv enum Outcome {
-    /// After one step, `Emulator.next_step` has the one that follows.
+    /// After one step, `Emulator.next_step` has the one that follows. In a block, it can be a jump that left early.
     Ended
-    /// To `Emulator.target`.
+    /// To `Emulator.target`, from `Emulator.next_step`.
     Jumped
     /// At `Emulator.step`, for the reason in `Emulator.stop`.
     Stopped
@@ -45,7 +45,7 @@ priv fn try_division(mut e: Emulator, step: Step, kind: Kind) -> bool {
 }
 
 priv fn has_output(kind: Kind) -> bool {
-    !(kind is .Store | .StoreRegister | .Skip | .SkipIf | .Jump | .JumpIf | .JumpTo | .Call | .CallTo | .Clear | .Replaced | .Refuse)
+    !(kind is .Store | .StoreRegister | .Skip | .SkipIf | .Jump | .JumpIf | .JumpUnless | .JumpTo | .Call | .CallTo | .Clear | .Replaced | .Refuse)
 }
 
 priv fn register_at(s: State, position: u32, size: u32) -> gutted.pcode.Varnode {
@@ -126,6 +126,16 @@ priv fn run_steps(mut e: Emulator, p: gutted.processors.Processor, first: u32, e
             .LeadingZeros => compute_one(mut e, step, .LeadingZeros),
             .Piece => compute_two(mut e, step, .Piece),
             .SubPiece => compute_two(mut e, step, .SubPiece),
+            .CopyWide => store_exact(mut e.state.file, step.out, 16, load_exact(e.state.file, step.a, 16)),
+            .XorWide | .AndWide | .OrWide => {
+                let a = load_exact(e.state.file, step.a, 16)
+                let b = load_exact(e.state.file, step.b, 16)
+                store_exact(mut e.state.file, step.out, 16, match step.kind {
+                    .XorWide => Exact { high: a.high ^ b.high, low: a.low ^ b.low },
+                    .AndWide => Exact { high: a.high & b.high, low: a.low & b.low },
+                    _ => Exact { high: a.high | b.high, low: a.low | b.low },
+                })
+            },
             .Load => {
                 let address = wrap_offset(e.state.memory, step.c, first_input(e, step).wrapping_mul(step.b.to_u64()))
                 if !e.watches.is_empty() && stops_at_watch(mut e, at, accessed(step, address), .Read) {
@@ -136,6 +146,11 @@ priv fn run_steps(mut e: Emulator, p: gutted.processors.Processor, first: u32, e
                         fault => return stop_at(mut e, at, stop_for(fault, step, address)),
                     }
                     put(mut e, step, value)
+                } else if step.out_size == 16 && !e.state.map.big_endian {
+                    let low = load_memory(mut e.state.memory, step.c, address, 8) catch { fault => return stop_at(mut e, at, stop_for(fault, step, address)) }
+                    let next = wrap_offset(e.state.memory, step.c, address.wrapping_add(8))
+                    let high = load_memory(mut e.state.memory, step.c, next, 8) catch { fault => return stop_at(mut e, at, stop_for(fault, step, address)) }
+                    store_exact(mut e.state.file, step.out, 16, Exact { high, low })
                 } else {
                     load_long(mut e.state, step, address) catch { fault => return stop_at(mut e, at, stop_for(fault, step, address)) }
                 }
@@ -150,7 +165,7 @@ priv fn run_steps(mut e: Emulator, p: gutted.processors.Processor, first: u32, e
                     store_memory(mut e.state.memory, step.c, address, step.out_size.to_u32(), value) catch {
                         fault => return stop_at(mut e, at, stop_for(fault, step, address)),
                     }
-                } else {
+                } else if !(step.out_size == 16 && store_both(mut e.state.memory, step.c, address, load_exact(e.state.file, step.out, 16))) {
                     store_long(mut e.state, step, address) catch { fault => return stop_at(mut e, at, stop_for(fault, step, address)) }
                 }
             },
@@ -168,14 +183,21 @@ priv fn run_steps(mut e: Emulator, p: gutted.processors.Processor, first: u32, e
             },
             .Jump => {
                 e.target = first_input(e, step)
+                e.next_step = at
                 return .Jumped
             },
             .JumpIf => if second_input(e, step) != 0 {
                 e.target = first_input(e, step)
+                e.next_step = at
                 return .Jumped
+            },
+            .JumpUnless => if second_input(e, step) == 0 {
+                e.next_step = at
+                return .Ended
             },
             .JumpTo => {
                 e.target = code_address(e, first_input(e, step))
+                e.next_step = at
                 return .Jumped
             },
             .Call | .CallTo => {
@@ -184,6 +206,7 @@ priv fn run_steps(mut e: Emulator, p: gutted.processors.Processor, first: u32, e
                     return stop_at(mut e, at, .ReplacedCall { address: target, return_to: e.cache.plans[e.plan].next })
                 }
                 e.target = target
+                e.next_step = at
                 return .Jumped
             },
             .Clear => for i in step.out..step.out + step.b { e.state.file[i] = 0 },
@@ -215,6 +238,8 @@ priv fn stop_for(fault: Fault, step: Step, address: u64) -> Stop {
     match fault {
         .Unset => .Unset(accessed(step, address)),
         .Full => .MemoryFull,
+        // `run_block` goes on without the block.
+        .Code => .Limit,
     }
 }
 
