@@ -1,43 +1,67 @@
 namespace gutted.demangle
 
-/// The parts that the text visits. Parts without text, such as empty packs, count as well.
-priv const MOST_STEPS: u32 = 0x10_0000
+/// A text about a node. One that would be too long is cut, and ends in ` ...`.
+pub struct Described { pub text: str, pub is_complete: bool }
 
-/// The text of a tree while it is written.
+/// The text of a part of a tree while it is written.
 priv struct Writer {
     out: std.bytes.Bytes
-    steps: u32 = 0
-    /// No text comes behind the limit.
-    full: bool = false
+    /// How many bytes can still come. A visit of a node takes some as well.
+    room: u64
+    is_complete: bool = true
     /// Whether this is inside template arguments, where a `>` can need brackets of its own.
     in_arguments: bool = false
     /// The brackets that are open since the innermost template arguments started.
     brackets: u32 = 0
-    /// The lifetimes that the `for<...>` around the current part of a Rust type declare.
-    lifetimes: u32 = 0
+}
+
+/// The end of a text that was cut.
+priv const CUT: str = " ..."
+
+/// A writer for a text about the whole name.
+priv fn root_writer(t: Tree) -> Writer {
+    let most = (most_text(t.length) - CUT.len()) / byte_width(t)
+    Writer { out: std.bytes.Bytes.with_capacity(2 * t.text.len()), room: if is_light(t) { u64.MAX } else { most } }
+}
+
+/// A writer for a text about one node.
+priv fn part_writer(t: Tree) -> Writer {
+    Writer { out: std.bytes.Bytes.with_capacity(48), room: if is_light(t) { u64.MAX } else { (t.most_for_part - CUT.len()) / byte_width(t) } }
+}
+
+priv fn finish_text(move w: Writer) -> Described {
+    if !w.is_complete { w.out.push_str(CUT) }
+    Described { text: w.out.into_str_lossy(), is_complete: w.is_complete }
 }
 
 /// The text of a part of the tree, as in a declaration.
-pub fn Tree.describe(t: Tree, id: NodeId) -> str {
-    let w = Writer { out: std.bytes.Bytes.with_capacity(2 * t.text.len()) }
+pub fn Tree.describe(t: Tree, id: NodeId) -> Described {
+    if id == t.root { return t.declaration() }
+    let w = part_writer(t)
     write(t, mut w, id)
     finish_text(move w)
 }
 
-priv fn finish_text(move w: Writer) -> str {
-    if w.full { w.out.push_str(" ...") }
-    w.out.into_str_lossy()
+/// Takes room for `count` bytes. Without enough of it, the text ends here.
+@inline
+priv fn take_room(mut w: Writer, count: u64) -> bool {
+    if count > w.room {
+        w.room = 0
+        w.is_complete = false
+        return false
+    }
+    w.room -= count
+    true
 }
 
 @inline
-priv fn put(mut w: Writer, text: [u8]) {
-    if w.full { return }
-    if w.out.len() + text.len() > MOST_TEXT {
-        w.full = true
-        return
-    }
-    w.out.push_bytes(text)
-}
+priv fn put(mut w: Writer, text: [u8]) { if take_room(mut w, text.len()) { w.out.push_bytes(text) } }
+
+priv fn put_byte(mut w: Writer, byte: u8) { if take_room(mut w, 1) { w.out.push_byte(byte) } }
+
+priv fn put_number(mut w: Writer, value: u64) { if take_room(mut w, length_of_number(value)) { w.out.push_u64(value) } }
+
+priv fn put_hex(mut w: Writer, value: u64, case: std.enc.Case) { if take_room(mut w, 8) { w.out.push_hex(value, 1, case) } }
 
 @inline
 priv fn last(w: Writer) -> u8 { if w.out.is_empty() { 0 } else { w.out.byte(w.out.len() - 1) } }
@@ -45,10 +69,6 @@ priv fn last(w: Writer) -> u8 { if w.out.is_empty() { 0 } else { w.out.byte(w.ou
 priv fn space(mut w: Writer) {
     let c = last(w)
     if c != 0 && c != ' ' && c != '(' { put(mut w, b" ") }
-}
-
-priv fn put_number(mut w: Writer, value: u64) {
-    if w.full || w.out.len() + 20 > MOST_TEXT { w.full = true } else { w.out.push_u64(value) }
 }
 
 priv fn open(mut w: Writer) {
@@ -61,11 +81,46 @@ priv fn close(mut w: Writer) {
     put(mut w, b")")
 }
 
-priv fn write(t: Tree, mut w: Writer, id: NodeId) {
-    left(t, mut w, id)
+/// Writes the part of a type that goes in front of the name it declares, or the whole of anything
+/// that is not split by a name.
+priv fn left(t: Tree, mut w: Writer, node: Node) {
+    if !take_room(mut w, VISIT) { return }
+    match node {
+        .Name(text) => put(mut w, t.bytes(text)),
+        .Builtin(builtin) => put(mut w, builtin.label()),
+        .Nested { .. } | .Template { .. } | .Qualified { .. } | .Pointer { .. } | .MemberPointer { .. } | .Array { .. } | .Function(_) |
+        .Tagged { .. } | .SizedEnum { .. } | .Vendor { .. } | .Complex(_) | .Imaginary(_) | .Vector { .. } | .PixelVector(_) | .FloatOf { .. } |
+        .BitInt { .. } | .Decltype(_) | .Computed { .. } | .Placeholder { .. } | .Protocol { .. } | .Expansion(_) | .Pack(_) | .PackElement { .. } |
+        .ArgumentList(_) | .ObjectParameter(_) | .TakenAs { .. } | .Delegate(_) | .ObjectWords { .. } => write_type(t, mut w, node),
+        .Standard { .. } | .Global(_) | .Local { .. } | .Constructor(_) | .Destructor(_) | .OperatorName(_) | .LiteralOperator(_) | .Conversion(_) |
+        .Helper(_) | .AbiTag { .. } | .InModule { .. } | .Module { .. } | .Friend { .. } | .Bindings(_) | .Lambda { .. } | .Unnamed(_) |
+        .ForInterface(_) | .InsideOf(_) | .ScopeNumber(_) | .TypeParameter { .. } | .ValueParameter { .. } | .TemplateParameter { .. } |
+        .PackParameter(_) => write_name(t, mut w, node),
+        .Binary { .. } | .Prefix { .. } | .Postfix { .. } | .Subscript { .. } | .MemberAccess { .. } | .Conditional { .. } | .Call { .. } |
+        .Convert { .. } | .Cast { .. } | .Enclosed { .. } | .CountOf(_) | .New { .. } | .Delete { .. } | .Fold { .. } | .Throw(_) | .Braces { .. } |
+        .Designated { .. } | .DesignatedRange { .. } | .Subobject { .. } | .Parameter(_) | .This | .LambdaValue(_) | .StringOf(_) | .Integer { .. } |
+        .FloatBits { .. } | .Boolean(_) | .NullPointer | .AddressOf(_) | .TypedValue { .. } | .Parts(_) | .Requires { .. } | .ValueCondition { .. } |
+        .TypeCondition(_) | .NestedCondition(_) => write_expression(t, mut w, node),
+        .Crate(_) | .TypeName(_) | .Instance { .. } | .Implementation { .. } | .Numbered { .. } | .Borrow { .. } | .RawPointer { .. } | .Slice { .. } |
+        .Tuple(_) | .FunctionPointer { .. } | .Dynamic { .. } | .Associated { .. } | .Lifetime(_) | .Patterned { .. } | .Between { .. } | .AnyOf(_) |
+        .Character(_) | .Characters(_) | .Structure { .. } | .Field { .. } => write_rust(t, mut w, node),
+        .Declaration { .. } | .Constrained { .. } | .EnabledIf { .. } | .Attribute { .. } | .MovedBy { .. } | .About { .. } | .ConstructionTable { .. } |
+        .Record { .. } | .Adjusted { .. } | .VirtualCall { .. } | .TypeDescriptor { .. } | .BaseClassDescriptor(_) | .GuardBit { .. } | .ExternC(_) |
+        .Suffixed { .. } | .AttachedTo { .. } | .Hashed(_) | .StringConstant { .. } | .Decorated { .. } | .Imported(_) | .Method { .. } => {
+            write_declaration(t, mut w, node, .None)
+        },
+        // `settle` leaves none of these in a tree.
+        .Later(_) | .Resolved(_) | .Chosen(_) => {},
+    }
+}
+
+priv fn write(t: Tree, mut w: Writer, id: NodeId) { write_node(t, mut w, t.at(id)) }
+
+priv fn write_node(t: Tree, mut w: Writer, node: Node) {
+    left(t, mut w, node)
     // Microsoft names the calling convention of a function type that stands alone.
-    if t.scheme is .Microsoft && t.at(id) is .Function(_) { let _ = write_convention(t, mut w, id) }
-    right(t, mut w, id)
+    if t.scheme is .Microsoft { let _ = write_convention(t, mut w, node) }
+    right(t, mut w, node)
 }
 
 /// Writes the members with commas between them. A member without text, such as an empty pack, gets
@@ -78,7 +133,7 @@ priv fn write_list(t: Tree, mut w: Writer, list: List) {
         let after = w.out.len()
         // The comma operator would look like the end of a member.
         write_operand(t, mut w, member, COMMA, false)
-        if w.full { return }
+        if !w.is_complete { return }
         if w.out.len() == after { w.out.truncate(before) } else { first = false }
     }
 }
@@ -110,6 +165,7 @@ priv fn write_qualifiers(t: Tree, mut w: Writer, q: Qualifiers) {
 }
 
 priv fn write_pointer_qualifiers(t: Tree, mut w: Writer, q: Qualifiers) {
+    if q == UNQUALIFIED { return }
     write_qualifiers(t, mut w, Qualifiers { constant: false, volatile: false, ..q })
     write_qualifiers(t, mut w, Qualifiers { constant: q.constant, volatile: q.volatile })
 }
