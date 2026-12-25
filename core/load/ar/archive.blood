@@ -1,0 +1,155 @@
+/// Archives of object files, in the forms of GNU, BSD, Microsoft and AIX. Each member loads like a file
+/// of its own.
+namespace gutted.load.ar
+
+@derive(Eq, Show)
+pub struct Member {
+    pub name: str
+    /// Where its bytes are in the archive.
+    pub offset: u64
+    pub size: u64
+}
+
+pub struct Archive {
+    /// In the order of the archive, without its indexes of symbols and names.
+    pub members: Vec<Member>
+    /// The members are files of their own, and the archive only has their paths and sizes.
+    pub is_thin: bool = false
+    /// Where the archive stops making sense, if it does.
+    pub damage: Option<u64> = .None
+}
+
+priv const MAGIC: [u8; 8] = b"!<arch>\n"
+priv const THIN_MAGIC: [u8; 8] = b"!<thin>\n"
+priv const AIX_MAGIC: [u8; 8] = b"<bigaf>\n"
+
+pub fn is_archive(file: [u8]) -> bool { file.starts_with(MAGIC) || file.starts_with(THIN_MAGIC) || file.starts_with(AIX_MAGIC) }
+
+/// The size of what stands before the bytes of a member.
+priv const HEADER: u64 = 60
+priv const LONGEST_NAME: u64 = 4096
+
+pub fn read(file: [u8]) -> Archive {
+    if file.starts_with(AIX_MAGIC) { return read_aix(file) }
+    let archive = Archive { members: [], is_thin: file.starts_with(THIN_MAGIC) }
+    let long_names: [u8] = file[0..0]
+    // Many members can share one long name.
+    let name_bytes = 4 * file.len()
+    let at = MAGIC.len()
+    while at < file.len() {
+        if file.len() - at < HEADER || file[at + 58] != '`' || file[at + 59] != '\n' {
+            archive.damage = .Some(at)
+            break
+        }
+        let claimed = decimal(file[at + 48..at + 58])
+        let short = trimmed(file[at..at + 16])
+        let is_index = short.eq(b"/") || short.eq(b"/SYM64/") || short.eq(b"//") || short.starts_with(b"/<")
+        let is_inside = !archive.is_thin || is_index
+        let start = at + HEADER
+        let size = if is_inside { std.num.min(claimed, file.len() - start) } else { 0 }
+        if is_inside && size < claimed { archive.damage = .Some(at) }
+        // Members begin at even places.
+        at = start + size + (size & 1)
+        if short.eq(b"//") { long_names = file[start..start + size] }
+        if is_index { continue }
+        let (name, skipped) = name_of(file, short, long_names, start, size)
+        if name.starts_with("__.SYMDEF") { continue }
+        if name.len() > name_bytes {
+            archive.damage = .Some(start - HEADER)
+            break
+        }
+        name_bytes -= name.len()
+        archive.members.push(Member { name: move name, offset: start + skipped, size: if archive.is_thin { claimed } else { size - skipped } })
+    }
+    archive
+}
+
+/// The name of a member, and how many bytes of it stand before its content. BSD writes a long name
+/// there, and GNU puts all of them into a member of their own, where each one ends with a line.
+priv fn name_of(file: [u8], short: [u8], long_names: [u8], start: u64, size: u64) -> (str, u64) {
+    if short.starts_with(b"#1/") {
+        let length = std.num.min(decimal(short[3..]), size)
+        let shown = std.num.min(length, LONGEST_NAME)
+        return (std.text.from_utf8_lossy(up_to(file[start..start + shown], 0)), length)
+    }
+    if short.len() > 1 && short[0] == '/' && short[1] >= '0' && short[1] <= '9' {
+        let from = std.num.min(decimal(short[1..]), long_names.len())
+        let line = up_to(up_to(long_names[from..std.num.min(long_names.len(), from + LONGEST_NAME)], '\n'), 0)
+        return (std.text.from_utf8_lossy(without_slash(line)), 0)
+    }
+    (std.text.from_utf8_lossy(without_slash(short)), 0)
+}
+
+/// GNU ends a name with a slash, so that it can end with a space.
+priv fn without_slash(name: [u8]) -> [u8] { if name.len() > 1 && name[name.len() - 1] == '/' { name[..name.len() - 1] } else { name } }
+
+priv fn up_to(text: [u8], end: u8) -> [u8] { text[..text.find_byte(0, text.len(), end)] }
+
+priv fn trimmed(field: [u8]) -> [u8] {
+    let end = field.len()
+    while end > 0 && (field[end - 1] == ' ' || field[end - 1] == 0) { end -= 1 }
+    field[..end]
+}
+
+/// A number up to the first byte that is no digit.
+priv fn decimal(field: [u8]) -> u64 {
+    let value: u64 = 0
+    for digit in field {
+        if digit < '0' || digit > '9' { break }
+        value = value.saturating_mul(10).saturating_add((digit - '0').to_u64())
+    }
+    value
+}
+
+priv const AIX_FILE_HEADER: u64 = 128
+priv const AIX_HEADER: u64 = 112
+
+/// AIX links the members to a list. The header of the file has the place of the first one, and each
+/// member has the place of the next one.
+priv fn read_aix(file: [u8]) -> Archive {
+    let archive = Archive { members: [] }
+    if file.len() < AIX_FILE_HEADER {
+        archive.damage = .Some(0)
+        return archive
+    }
+    let (symbols, wide_symbols) = (decimal(file[28..48]), decimal(file[48..68]))
+    let at = decimal(file[68..88])
+    let last = decimal(file[88..108])
+    let name_bytes = 4 * file.len()
+    // A list that goes back would not end.
+    for _ in 0..file.len() / AIX_HEADER {
+        if at == 0 { return archive }
+        if at > file.len() || file.len() - at < AIX_HEADER { break }
+        let size = decimal(file[at..at + 20])
+        let next = decimal(file[at + 20..at + 40])
+        let name_size = decimal(file[at + 108..at + 112])
+        // The name ends at an even place, and two bytes behind it end the header.
+        let start = at + AIX_HEADER + name_size + (name_size & 1) + 2
+        if start > file.len() || name_size > name_bytes { break }
+        name_bytes -= name_size
+        let is_index = at == symbols || at == wide_symbols || name_size == 0
+        if size > file.len() - start { archive.damage = .Some(at) }
+        if !is_index {
+            let name = std.text.from_utf8_lossy(file[at + AIX_HEADER..at + AIX_HEADER + name_size])
+            archive.members.push(Member { name: move name, offset: start, size: std.num.min(size, file.len() - start) })
+        }
+        if at == last { return archive }
+        at = next
+    }
+    archive.damage = .Some(std.num.min(at, file.len()))
+    archive
+}
+
+/// The member with this name. An archive can have several, so `printf.o#2` is the second one.
+pub fn Archive.find(archive: Archive, name: str) -> Option<view Member> {
+    for i in 0..archive.members.len() { if archive.members[i].name == name { return archive.members.get_view(i) } }
+    let parts = name.split("#")
+    if parts.len() != 2 { return .None }
+    let left = decimal(parts[1])
+    for i in 0..archive.members.len() {
+        if archive.members[i].name != parts[0] { continue }
+        if left == 1 { return archive.members.get_view(i) }
+        left = left.saturating_sub(1)
+    }
+    .None
+}

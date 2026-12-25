@@ -1,0 +1,252 @@
+namespace gutted.load.elf
+
+/// Where the loader puts what a linker would place. It is empty for a file that a linker made.
+priv struct Layout {
+    /// The sections with their new addresses.
+    sections: Vec<Section> = []
+    /// Where each section begins in the data of a thread.
+    thread_offsets: Vec<u64> = []
+    thread_size: u64 = 0
+    thread_alignment: u64 = 1
+    /// Symbols without a section that get a place here, sorted by number.
+    given: Vec<(u64, u64)> = []
+    /// The numbers of sections that do not fit into a symbol.
+    far_numbers: Option<FileRange> = .None
+    /// The global offset table.
+    table: u64 = 0
+    /// What the register for small data holds.
+    global: u64 = 0
+    /// The symbol of MIPS that stands for the distance to `global`.
+    table_distance: Option<u64> = .None
+    /// The names that a kernel module offers to others, sorted. Any other object offers all that it can.
+    offered: Option<Vec<str>> = .None
+}
+
+/// The first section goes here, so that no address looks like a small number or a missing pointer.
+priv const FIRST_ADDRESS: u64 = 0x10_0000
+
+/// More than any processor needs for one section.
+priv const LARGEST_ALIGNMENT: u64 = 1 << 21
+
+priv const COMMON: u64 = RESERVED | 0xFFF2
+priv const MIPS_COMMON: u64 = RESERVED | 0xFF00
+priv const MIPS_SMALL_COMMON: u64 = RESERVED | 0xFF03
+priv const X86_64_LARGE_COMMON: u64 = RESERVED | 0xFF02
+
+priv fn is_object(with: Linking) -> bool { with.header.kind == OBJECT_FILE }
+
+/// An object file has no addresses. Its sections follow each other in the order of the file.
+priv fn load_object(header: Header, move sections: Vec<Section>, mut loaded: gutted.load.Loaded) {
+    let symbols: Option<SymbolTable> = .None
+    let far_numbers: Option<FileRange> = .None
+    for i in 0..sections.len() {
+        if sections[i].kind == SYMBOLS && symbols.is_none() { symbols = symbols_of_section(header, sections, i, mut loaded) }
+        if sections[i].kind == SECTION_NUMBERS { far_numbers = section_range(header, sections[i]) }
+    }
+    let table = symbols ?? SymbolTable { entries: FileRange { start: 0, size: 0 }, strings: FileRange { start: 0, size: 0 } }
+    let layout = place_sections(header, move sections, mut loaded)
+    layout.far_numbers = far_numbers
+    place_symbols(header, table, mut layout, mut loaded)
+    layout.offered = offered_names(header, table, layout.sections)
+    say_details(header, layout.sections, false, mut loaded)
+    say_notes(header, [], layout.sections, mut loaded)
+    let image = image_of(layout.sections, loaded)
+    let with = Linking {
+        header, image, symbols: table, layout
+        thread_pointer: thread_pointer_distance(header, layout.thread_size, layout.thread_alignment)
+    }
+    let names = Names { left: 4 * header.fields.len() }
+    say_object_symbols(with, mut names, mut loaded)
+    say_names(move names.places, mut loaded)
+    let links = no_links(header)
+    for i in 0..layout.sections.len() {
+        let section = layout.sections[i]
+        if section.kind != RELOCATIONS && section.kind != RELOCATIONS_WITH_ADDENDS { continue }
+        if section.info >= layout.sections.len() || layout.sections[section.info].flags & IN_MEMORY == 0 { continue }
+        let target = layout.sections[section.info]
+        let entries = section_range(header, section) ?? FileRange { start: 0, size: 0 }
+        if entries.size < section.size { loaded.problem(.OutOfRange, "relocations in section $i", header.sections.start + i * header.sections.stride) }
+        links.partners = []
+        // A variable of a thread without a first value has no memory here.
+        if target.kind != NO_BYTES { walk(with, mut links, entries, section.kind == RELOCATIONS_WITH_ADDENDS, target.at, mut loaded) }
+    }
+    let used = links.slots.used * header.word
+    if used > 0 { loaded.map(gutted.model.Address.new(layout.table), .{ name: "global offset table", size: used, access: .{ read: true }, file_offset: 0, file_size: 0 }) }
+}
+
+priv fn aligned(at: u64, alignment: u64) -> u64 {
+    if alignment < 2 || alignment > LARGEST_ALIGNMENT || alignment & (alignment - 1) != 0 { at } else { rounded_up(at, alignment) }
+}
+
+/// The highest address that a section may reach, so that the ones behind it have room.
+priv fn highest_address(header: Header) -> u64 { if header.is_wide { 1 << 62 } else { 0xFFF0_0000 } }
+
+priv fn place_sections(header: Header, move sections: Vec<Section>, mut loaded: gutted.load.Loaded) -> Layout {
+    let next = FIRST_ADDRESS
+    let name_bytes = header.fields.len()
+    let layout = Layout { thread_offsets: Vec.filled(sections.len(), 0) }
+    for i in 0..sections.len() {
+        let section = sections[i]
+        if section.flags & IN_MEMORY == 0 { continue }
+        let header_at = header.sections.start + i * header.sections.stride
+        if section.flags & PER_THREAD != 0 {
+            layout.thread_offsets[i] = aligned(layout.thread_size, section.alignment)
+            layout.thread_size = std.num.min(layout.thread_offsets[i].saturating_add(section.size), highest_address(header))
+            if section.alignment <= LARGEST_ALIGNMENT { layout.thread_alignment = std.num.max(layout.thread_alignment, section.alignment) }
+        }
+        let start = aligned(next, section.alignment)
+        if section.size > highest_address(header) - std.num.min(start, highest_address(header)) {
+            loaded.problem(.OutOfRange, "size of section $i", header_at)
+            sections[i].flags &= ~IN_MEMORY
+            continue
+        }
+        sections[i].at = start
+        let access = gutted.model.Access { read: true, write: section.flags & WRITABLE != 0, execute: section.flags & INSTRUCTIONS != 0 }
+        let range = section_range(header, section) ?? FileRange { start: 0, size: 0 }
+        if section.kind != NO_BYTES && range.size < section.size { loaded.problem(.OutOfRange, "bytes of section $i", header_at) }
+        let name = section_name(header, sections, section, mut name_bytes) ?? "section $i"
+        if section.flags & PER_THREAD != 0 {
+            loaded.map(thread_space().at(layout.thread_offsets[i]), .{ name: name.clone(), size: section.size, access, file_offset: range.start, file_size: range.size })
+            if section.kind == NO_BYTES { continue }
+        }
+        loaded.map(gutted.model.Address.new(start), .{ name: move name, size: section.size, access, file_offset: range.start, file_size: range.size })
+        next = start + section.size
+    }
+    if layout.thread_size > 0 { loaded.draft.say(.Space(.{ name: THREAD_SPACE })) }
+    layout.table = next
+    layout.sections = move sections
+    layout
+}
+
+/// Gives a place to variables that only have a size, and to the names that a linker defines.
+priv fn place_symbols(header: Header, table: SymbolTable, mut layout: Layout, mut loaded: gutted.load.Loaded) {
+    let start = aligned(layout.table, 16)
+    let next = start
+    let makers: Vec<(u64, bool)> = []
+    for n in 1..table.entries.size / symbol_size(header.is_wide) {
+        let symbol = symbol_in(header, table, n) ?? break
+        let is_common = symbol.section == COMMON
+            || header.machine == MACHINE_MIPS && (symbol.section == MIPS_COMMON || symbol.section == MIPS_SMALL_COMMON)
+            || header.machine == MACHINE_X86_64 && symbol.section == X86_64_LARGE_COMMON
+        if is_common {
+            // The value is the alignment.
+            let at = aligned(next, symbol.value)
+            if symbol.size > highest_address(header) - std.num.min(at, highest_address(header)) {
+                loaded.problem(.OutOfRange, "size of symbol $n", table.entries.start + n * symbol_size(header.is_wide))
+                continue
+            }
+            layout.given.push((n, at))
+            next = at + symbol.size
+        } else if symbol.section == UNDEFINED {
+            if symbol_is(header, table, symbol, b"_GLOBAL_OFFSET_TABLE_") { makers.push((n, false)) }
+            if symbol_is(header, table, symbol, b"__gnu_local_gp") || symbol_is(header, table, symbol, b".TOC.") { makers.push((n, true)) }
+            if header.machine == MACHINE_MIPS && symbol_is(header, table, symbol, b"_gp_disp") { layout.table_distance = .Some(n) }
+        }
+    }
+    if next > start { loaded.map(gutted.model.Address.new(start), .{ name: "common", size: next - start, access: .{ read: true, write: true }, file_offset: 0, file_size: 0 }) }
+    layout.table = aligned(next, 16)
+    // The register points behind the start, because it reaches as far back as ahead.
+    layout.global = layout.table + (if header.machine == MACHINE_MIPS { 0x7FF0 } else { 0x8000 })
+    if header.machine == MACHINE_HEXAGON {
+        for section in layout.sections {
+            if section.flags & IN_MEMORY == 0 || !starts_with(header, layout.sections, section, b".sdata") { continue }
+            layout.global = section.at
+            break
+        }
+    }
+    for (n, is_global) in makers { layout.given.push((n, if is_global { layout.global } else { layout.table })) }
+    layout.given.sort_by { a, b => a.0.cmp(b.0) }
+}
+
+priv fn symbol_is(header: Header, table: SymbolTable, symbol: Symbol, name: [u8]) -> bool {
+    if name.len() >= table.strings.size || symbol.name > table.strings.size - name.len() - 1 { return false }
+    let at = table.strings.start + symbol.name
+    for i in 0..name.len() { if header.fields.number(at + i, 1) != .Some(name[i].to_u64()) { return false } }
+    header.fields.number(at + name.len(), 1) == .Some(0)
+}
+
+/// A symbol with its value as an address, as a linker would write it.
+priv fn symbol_at(with: Linking, n: u64) -> Option<Symbol> {
+    let symbol = symbol_in(with.header, with.symbols, n)?
+    if with.layout.sections.is_empty() { return .Some(symbol) }
+    let index = if symbol.section == NUMBER_ELSEWHERE { far_number(with, n) } else { symbol.section }
+    if index > UNDEFINED && index < with.layout.sections.len() {
+        let section = with.layout.sections[index]
+        let is_per_thread = section.flags & PER_THREAD != 0 && symbol.kind != SECTION_START
+        if is_per_thread || symbol.kind == THREAD_VARIABLE {
+            let offset = with.layout.thread_offsets[index]
+            return .Some(Symbol { kind: THREAD_VARIABLE, value: symbol.value.wrapping_add(offset), ..symbol })
+        }
+        // Only debuggers look at a section that is not in memory, so the value is an offset and no address.
+        if section.flags & IN_MEMORY == 0 { return .Some(Symbol { section: RESERVED, ..symbol }) }
+        return .Some(Symbol { value: in_space(with.header, symbol.value.wrapping_add(section.at)), ..symbol })
+    }
+    let (low, high): (u64, u64) = (0, with.layout.given.len())
+    while low < high {
+        let middle = low + (high - low) / 2
+        if with.layout.given[middle].0 < n { low = middle + 1 } else { high = middle }
+    }
+    if low < with.layout.given.len() && with.layout.given[low].0 == n {
+        symbol.value = with.layout.given[low].1
+        symbol.section = GIVEN
+    }
+    .Some(symbol)
+}
+
+/// The number of a section that does not fit into the symbol.
+priv fn far_number(with: Linking, n: u64) -> u64 {
+    let numbers = with.layout.far_numbers ?? return UNDEFINED
+    if 4 * n + 4 > numbers.size { return UNDEFINED }
+    with.header.fields.number(numbers.start + 4 * n, 4) ?? UNDEFINED
+}
+
+/// Stands for the section of a symbol that the loader placed itself.
+priv const GIVEN: u64 = RESERVED - 1
+
+priv const OFFER: str = "__ksymtab_"
+
+/// The kernel links a module to a symbol of another one only when that one has an entry for it.
+priv fn offered_names(header: Header, table: SymbolTable, sections: [Section]) -> Option<Vec<str>> {
+    let is_module = false
+    for section in sections { is_module = is_module || has_name(header, sections, section, b".gnu.linkonce.this_module") }
+    if !is_module { return .None }
+    let names: Vec<str> = []
+    // Entries can share one long name.
+    let left = header.fields.len()
+    for n in 1..table.entries.size / symbol_size(header.is_wide) {
+        let symbol = symbol_in(header, table, n) ?? break
+        if !starts_at(header.fields, table.strings.start.saturating_add(symbol.name), std.bytes.of_str(OFFER)) { continue }
+        let text = text_in(header, table.strings, symbol.name) ?? continue
+        if text.len() > left { break }
+        left -= text.len()
+        if text.len() > OFFER.len() { names.push(text[OFFER.len()..].clone()) }
+    }
+    names.sort()
+    .Some(move names)
+}
+
+priv fn is_offered(layout: Layout, name: str) -> bool {
+    if layout.offered is .Some(names) { (try names.binary_search(name)).is_ok() } else { true }
+}
+
+priv fn say_object_symbols(with: Linking, mut names: Names, mut loaded: gutted.load.Loaded) {
+    let (header, table) = (with.header, with.symbols)
+    for n in 1..table.entries.size / symbol_size(header.is_wide) {
+        let at = table.entries.start + n * symbol_size(header.is_wide)
+        if is_full(names, at, mut loaded) { return }
+        let symbol = symbol_at(with, n) ?? return
+        let text = text_in(header, table.strings, symbol.name) ?? ""
+        if text.is_empty() && symbol.name != 0 { loaded.problem(.OutOfRange, "name of symbol $n", at) }
+        if symbol.section != UNDEFINED {
+            if marks_code(header, with.image, symbol, text, mut loaded) { continue }
+            let role: gutted.model.Role = if is_visible(symbol) && is_offered(with.layout, text) { .Export } else if is_function(symbol) { .Function } else { .Label }
+            say_defined(header, with.image, symbol, move text, role, mut names, mut loaded)
+            continue
+        }
+        if text.is_empty() || with.layout.table_distance == .Some(n) { continue }
+        let place = gutted.model.Space.external().at(n)
+        loaded.draft.say(.Import { at: place, import: .{ version: weakness(symbol) } })
+        if is_function(symbol) { loaded.draft.say(.Function(place)) }
+        add_name(mut names, place, rank_of(symbol), move text, .Import)
+    }
+}

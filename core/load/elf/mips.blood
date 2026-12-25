@@ -1,0 +1,123 @@
+namespace gutted.load.elf
+
+/// Applies entry `i`, which can have up to three kinds. Each one goes on with the result of the kind
+/// before it, and only the last one writes. Answers whether there is room for more.
+priv fn walk_mips(with: Linking, mut links: Links, table: FileRange, i: u64, has_addends: bool, base: u64, mut loaded: gutted.load.Loaded) -> bool {
+    let entry = entry_in(with.header, table, i, has_addends, base) ?? return false
+    let relocation = entry.relocation
+    let kinds: Vec<u64> = [entry.kind & 0xFF]
+    if with.header.is_wide { for shift in [8u64, 16] { if entry.kind >> shift & 0xFF != 0 { kinds.push(entry.kind >> shift & 0xFF) } } }
+    let rules: Vec<Rule> = []
+    for kind in kinds {
+        let .Some(rule) = rule_of(with.header, kind) else {
+            loaded.problem(.Unsupported, "relocation of type $kind", relocation.from)
+            return true
+        }
+        // A hint for the linker computes nothing, wherever it stands among the kinds.
+        if rule.operand != .Nothing { rules.push(move rule) }
+    }
+    if rules.is_empty() { return true }
+    // Without a symbol, the place moves with the file.
+    if kinds[0] == MIPS_RELATIVE && relocation.symbol == 0 { rules[0].operand = .Base }
+    let (plain, _) = mips_kind(kinds[0])
+    let has_partner = !has_addends && (plain == MIPS_HIGH_KIND || plain == MIPS_SLOT_KIND && is_local(with, relocation.symbol))
+    if has_partner {
+        let old = stored(with, links, rules[0], relocation.at)
+        relocation.addend = .Some(((old & 0xFFFF) << 16).wrapping_add(low_addend(with, links, table, i, base)))
+    }
+    if plain == MIPS_SLOT_KIND && is_object(with) && is_local(with, relocation.symbol) { rules[0].operand = .PageSlotOf }
+    if with.layout.table_distance == .Some(relocation.symbol) && (plain == MIPS_HIGH_KIND || plain == MIPS_LOW_KIND) {
+        // The compiler counts from the first of the two instructions.
+        let behind: u64 = if plain == MIPS_LOW_KIND { 4 } else { 0 }
+        let distance = with.layout.global.wrapping_sub(relocation.at).wrapping_add(behind)
+        relocation = Relocation { symbol: 0, addend: .Some(distance.wrapping_add(relocation.addend ?? 0)), ..relocation }
+    }
+    if rules.len() == 1 { return apply(with, mut links, relocation, rules[0], mut loaded) }
+    let outcome = Outcome { value: relocation.addend ?? stored(with, links, rules[rules.len() - 1], relocation.at) }
+    for k in 0..rules.len() - 1 {
+        let part = if k == 0 { relocation } else { Relocation { symbol: 0, ..relocation } }
+        let next = evaluate(with, mut links, part, rules[k], outcome.value, mut loaded)
+        outcome = Outcome { to: if next.to.is_some() { next.to } else { outcome.to }, ..next }
+    }
+    apply_result(with, mut links, relocation, rules[rules.len() - 1], outcome, mut loaded)
+}
+
+priv fn apply_result(with: Linking, mut links: Links, relocation: Relocation, rule: Rule, before: Outcome, mut loaded: gutted.load.Loaded) -> bool {
+    if links.left == 0 {
+        loaded.problem(.TooMany, "relocations", relocation.from)
+        return false
+    }
+    links.left -= 1
+    if !holds(with.image, relocation.at, rule.size) {
+        loaded.problem(.OutOfRange, "place of a relocation", relocation.from)
+        return true
+    }
+    if relocation.symbol > links.highest_symbol && relocation.symbol < with.symbols.entries.size / symbol_size(with.header.is_wide) {
+        links.highest_symbol = relocation.symbol
+    }
+    let last = evaluate(with, mut links, Relocation { symbol: 0, ..relocation }, rule, before.value, mut loaded)
+    write(with, mut links, relocation, rule, stored(with, links, rule, relocation.at), Outcome { value: last.value, ..before }, mut loaded)
+    true
+}
+
+priv const MIPS_RELATIVE: u64 = 3
+
+priv const MIPS_REGISTERS: u64 = 0x7000_0000
+
+/// What the register `gp` holds while the program runs. Code reaches its global offset table through it.
+priv fn say_global_pointer(header: Header, segments: [Segment], dynamic: Option<Dynamic>, mut loaded: gutted.load.Loaded) {
+    if header.machine != MACHINE_MIPS { return }
+    let value: u64 = 0
+    for segment in segments { if segment.kind == MIPS_REGISTERS { value = header.fields.number(segment.offset.saturating_add(20), 4) ?? 0 } }
+    if value == 0 && dynamic is .Some(table) && entry_of(table, LINKAGE_TABLE) is .Some(at) { value = in_space(header, at.wrapping_add(0x7FF0)) }
+    if value != 0 { say_property("global pointer", "${gutted.model.Address.new(value)}", mut loaded) }
+}
+
+priv fn is_local(with: Linking, n: u64) -> bool { if symbol_in(with.header, with.symbols, n) is .Some(symbol) { symbol.binding == LOCAL } else { false } }
+
+/// A compiler writes the low part soon after the high part.
+priv const FARTHEST_PARTNER: u64 = 64
+
+/// The low half of an addend, which is in the next instruction for the same symbol.
+priv fn low_addend(with: Linking, links: Links, table: FileRange, i: u64, base: u64) -> u64 {
+    let count = table.size / (2 * with.header.word)
+    let symbol = (entry_in(with.header, table, i, false, base) ?? return 0).relocation.symbol
+    for k in i + 1..std.num.min(count, i + FARTHEST_PARTNER) {
+        let entry = entry_in(with.header, table, k, false, base) ?? break
+        let (plain, _) = mips_kind(entry.kind & 0xFF)
+        if plain != MIPS_LOW_KIND || entry.relocation.symbol != symbol { continue }
+        let rule = rule_of(with.header, entry.kind & 0xFF) ?? break
+        return (stored(with, links, rule, entry.relocation.at) & 0xFFFF).to_u16().to_i16().to_i64().to_u64()
+    }
+    0
+}
+
+/// The global offset table of MIPS needs no relocations. It has a part for addresses in this file, and
+/// then a slot for each of the last dynamic symbols.
+priv fn fill_mips_slots(with: Linking, mut links: Links, dynamic: Dynamic, mut loaded: gutted.load.Loaded) {
+    let (header, word) = (with.header, with.header.word)
+    let table = entry_of(dynamic, LINKAGE_TABLE) ?? return
+    let local_count = entry_of(dynamic, MIPS_LOCAL_SLOTS) ?? return
+    let first_symbol = entry_of(dynamic, MIPS_FIRST_SYMBOL_WITH_SLOT) ?? return
+    let symbol_count = entry_of(dynamic, MIPS_SYMBOL_COUNT) ?? return
+    let slots = if range_at(with.image, table) is .Some(range) { range.size / word } else { 0 }
+    let claimed = local_count.saturating_add(symbol_count.saturating_sub(first_symbol))
+    let from = if stretch_at(with.image, table) is .Some(stretch) { stretch.offset + (table - stretch.start) } else { 0 }
+    if slots < claimed { loaded.problem(.OutOfRange, "global offset table, $slots of $claimed slots are there", from) }
+    let highest_bit = 1u64 << (8 * word - 1)
+    for i in 0..std.num.min(slots, claimed) {
+        let at = table + i * word
+        let value = number_at(with.image, header.fields, at, word)
+        if i >= local_count {
+            let relocation = Relocation { at, symbol: first_symbol + (i - local_count), addend: .Some(0), from: from + i * word }
+            if !apply(with, mut links, relocation, data(.Slot, word), mut loaded) { return }
+            continue
+        }
+        // The dynamic linker keeps the first slot for itself, and the second one too when its highest bit is set.
+        let is_reserved = i == 0 || i == 1 && value & highest_bit != 0
+        // A slot for a page of 64 KB is half of an address, so it points to nothing.
+        if is_reserved || value & 0xFFFF == 0 || stretch_at(with.image, value).is_none() { continue }
+        let relocation = Relocation { at, symbol: 0, addend: .Some(value), from: from + i * word }
+        if !apply(with, mut links, relocation, data(.Base, word), mut loaded) { return }
+    }
+}
