@@ -48,6 +48,9 @@ priv fn packing_of(format: u64) -> Option<Packing> {
         11 => Packing { stride: 1, ..CACHED },
         12 => Packing { counts_from_header: true, ordinal: Bits { first: 0, count: 24 }, ..SIGNED },
         13 => Packing { stride: 8, next: Bits { first: 52, count: 11 }, signed_bit: 63, target: Bits { first: 0, count: 34 }, high: Bits { first: 34, count: 8 }, counts_from_header: true },
+        CHAIN_SEGMENTED => Packing { stride: 4, next: Bits { first: 51, count: 12 }, target: Bits { first: 0, count: 28 } },
+        15 => Packing { stride: 8, next: Bits { first: 51, count: 11 }, signed_bit: 63, target: Bits { first: 0, count: 43 }, high: Bits { first: 43, count: 8 } },
+        16 => Packing { stride: 4, next: Bits { first: 40, count: 16 }, target: Bits { first: 0, count: 40 }, high: Bits { first: 56, count: 8 }, counts_from_header: true },
         _ => return .None,
     })
 }
@@ -55,21 +58,38 @@ priv fn packing_of(format: u64) -> Option<Packing> {
 priv fn part_of(value: u64, bits: Bits) -> u64 { if bits.count == 0 { 0 } else { value >> bits.first & ((1 << bits.count) - 1) } }
 
 /// Follows one chain from its first pointer. Answers whether there is room for more.
-priv fn walk_chain(known: Known, format: u64, start: u64, symbols: Vec<Target>, mut work: Work, mut loaded: gutted.load.Loaded) -> bool {
+priv fn walk_chain(known: Known, format: u64, start: u64, symbols: Vec<Target>, mut work: Work, mut loaded: gutted.load.Loaded, max_pointer: u64 = std.u64.MAX, last: u64 = std.u64.MAX) -> bool {
     let packing = packing_of(format) ?? return true
+    if packing.size != known.header.word {
+        loaded.problem(.Contradiction, "width of chained pointers", known.header.start)
+        return false
+    }
     let at = start
     while true {
+        // Invalid ordinals and missing targets do work even when no fixup is written.
+        if work.chain_steps >= known.header.fields.len() / packing.size {
+            loaded.problem(.TooMany, "chained pointers", known.header.start)
+            return false
+        }
+        work.chain_steps += 1
+        if at > last || packing.size - 1 > last - at || !known.image.holds(at, packing.size) {
+            loaded.problem(.OutOfRange, "chained pointer at ${gutted.model.Address.new(at)}", known.header.start)
+            return true
+        }
         let value = known.image.number_at(known.header.fields, at, packing.size)
-        if !fill(known, format, packing, at, value, symbols, mut work, mut loaded) { return false }
+        if !fill(known, format, packing, at, value, max_pointer, symbols, mut work, mut loaded) { return false }
         let next = part_of(value, packing.next)
-        // The distance only grows, so a chain always ends.
-        if next == 0 || !known.image.holds(at, packing.size) { return true }
-        at = at.wrapping_add(next * packing.stride)
+        if next == 0 { return true }
+        if next * packing.stride > last - at {
+            loaded.problem(.OutOfRange, "next chained pointer", known.header.start)
+            return true
+        }
+        at += next * packing.stride
     }
     true
 }
 
-priv fn fill(known: Known, format: u64, packing: Packing, at: u64, value: u64, symbols: Vec<Target>, mut work: Work, mut loaded: gutted.load.Loaded) -> bool {
+priv fn fill(known: Known, format: u64, packing: Packing, at: u64, value: u64, max_pointer: u64, symbols: Vec<Target>, mut work: Work, mut loaded: gutted.load.Loaded) -> bool {
     let is_signed = packing.signed_bit < 64 && value >> packing.signed_bit & 1 != 0
     if packing.symbol_bit < 64 && value >> packing.symbol_bit & 1 != 0 {
         let ordinal = part_of(value, packing.ordinal)
@@ -85,7 +105,17 @@ priv fn fill(known: Known, format: u64, packing: Packing, at: u64, value: u64, s
     }
     // The address in a signed pointer always has 32 bits, and counts from the header.
     let target = if is_signed && packing.target.count != 34 { part_of(value, Bits { first: 0, count: std.num.min(packing.target.count, 32) }) } else { part_of(value, packing.target) }
-    if packing.counts_from_header || is_signed { target = known.base.wrapping_add(target) }
+    if format == CHAIN_SEGMENTED {
+        let index = value >> 28 & 15
+        if index >= known.segments.len() || target >= known.segments[index].size {
+            loaded.problem(.OutOfRange, "target in segment $index", known.header.start)
+            return true
+        }
+        target = known.segments[index].at.wrapping_add(target)
+    } else if format == 3 && target > max_pointer {
+        // A 32-bit chain can pass through an integer that was biased to look like a pointer.
+        return point(known, mut work, at, target.wrapping_sub((0x400_0000 + max_pointer) / 2), .None, mut loaded)
+    } else if packing.counts_from_header || is_signed { target = known.base.wrapping_add(target) }
     let high = if is_signed { 0 } else { part_of(value, packing.high) }
     // The bits in the highest byte are no part of the address.
     if high != 0 { return point(known, mut work, at, target | high << 56, .Some(gutted.model.Address.new(target)), mut loaded) }
@@ -103,6 +133,7 @@ priv fn symbols_of_chains(known: Known, range: gutted.load.FileRange, mut work: 
         return out
     }
     let stride: u64 = match format { 1 => 4, 2 => 8, 3 => 16, _ => 0 }
+    if count == 0 { return out }
     if stride == 0 || table > range.size || count > (range.size - table) / stride {
         loaded.problem(.OutOfRange, "$count symbols for pointers", range.start)
         return out
@@ -125,7 +156,9 @@ priv fn symbols_of_chains(known: Known, range: gutted.load.FileRange, mut work: 
         let start = range.start.saturating_add(names).saturating_add(name_at)
         let end = range.start + range.size
         let name = if start < end { fields.text(start, std.num.min(LONGEST_NAME, end - start)) ?? "" } else { "" }
-        if name.is_empty() || work.names.is_full(at, mut loaded) {
+        if work.names.is_full(at, mut loaded) { break }
+        if name.is_empty() {
+            loaded.problem(.OutOfRange, "chained import name", at)
             out.push(Target { to: .None, addend: 0 })
             continue
         }
@@ -140,40 +173,75 @@ priv const HAS_MORE: u64 = 0x8000
 /// Walks the chains of every page. `range` has the table of the starts and the symbols.
 priv fn fill_chains(known: Known, range: gutted.load.FileRange, mut work: Work, mut loaded: gutted.load.Loaded) {
     let fields = known.header.fields
-    if range.size < 28 { return }
+    if range.size < 28 || fields.number(range.start, 4) != .Some(0) {
+        loaded.problem(if range.size < 28 { .Truncated } else { .Unsupported }, "chained fixups header", range.start)
+        return
+    }
     let symbols = symbols_of_chains(known, range, mut work, mut loaded)
-    let starts = range.start.saturating_add(fields.number(range.start + 4, 4) ?? 0)
+    let starts = range.start + (fields.number(range.start + 4, 4) ?? 0)
     let end = range.start + range.size
     let count = fields.number(starts, 4) ?? 0
-    for i in 0..std.num.min(count, known.segments.len()) {
+    if starts < range.start + 28 || starts + 4 + 4 * count > end || count > known.segments.len() {
+        loaded.problem(.OutOfRange, "chained segment starts", range.start)
+        return
+    }
+    let rows_left = range.size / 2
+    for i in 0..count {
         let distance = fields.number(starts + 4 + 4 * i, 4) ?? break
         if distance == 0 { continue }
-        let from = starts.saturating_add(distance)
-        if from.saturating_add(22) > end {
+        let from = starts + distance
+        let size = fields.number(from, 4) ?? 0
+        if size < 22 || from + size > end {
             loaded.problem(.OutOfRange, "starts of the pointers in ${known.segments[i].name}", starts)
             continue
         }
         let (page_size, format) = (fields.number(from + 4, 2) ?? 0, fields.number(from + 6, 2) ?? 0)
         let first = fields.number(from + 8, 8) ?? 0
+        let maximum = fields.number(from + 16, 4) ?? 0
         let pages = fields.number(from + 20, 2) ?? 0
         if packing_of(format).is_none() {
             loaded.problem(.Unsupported, "pointers of the format $format", from)
             continue
         }
+        let rows = (size - 22) / 2
+        if pages > rows || page_size == 0 || first > std.u64.MAX - known.base {
+            loaded.problem(.OutOfRange, "chained page starts", from)
+            continue
+        }
+        if rows > rows_left {
+            loaded.problem(.TooMany, "chained page starts", from)
+            return
+        }
+        rows_left -= rows
         for page in 0..pages {
             let row = from + 22 + 2 * page
-            let start = if row < end { fields.number(row, 2) ?? break } else { break }
+            let start = fields.number(row, 2) ?? break
             if start == NO_POINTER { continue }
-            let page_at = known.base.wrapping_add(first).wrapping_add(page * page_size)
-            if start & HAS_MORE == 0 {
-                if !walk_chain(known, format, page_at.wrapping_add(start), symbols, mut work, mut loaded) { return }
-                continue
+            let base = known.base + first
+            if (page + 1) * page_size - 1 > std.u64.MAX - base {
+                loaded.problem(.OutOfRange, "chained page address", row)
+                break
             }
-            // Pages of 32-bit programs can need several chains, whose starts are behind those of the pages.
-            for more in start & ~HAS_MORE..NO_POINTER {
-                let next = fields.number(from + 22 + 2 * more, 2) ?? break
-                if from + 22 + 2 * more >= end || !walk_chain(known, format, page_at.wrapping_add(next & ~HAS_MORE), symbols, mut work, mut loaded) { return }
-                if next & HAS_MORE != 0 { break }
+            let page_at = base + page * page_size
+            let last = page_at + (page_size - 1)
+            let next = start
+            let more = start & ~HAS_MORE
+            while true {
+                if start & HAS_MORE != 0 {
+                    if more < pages || more >= rows {
+                        loaded.problem(.OutOfRange, "multiple chain starts", row)
+                        break
+                    }
+                    next = fields.number(from + 22 + 2 * more, 2) ?? break
+                    more += 1
+                }
+                let offset = next & ~HAS_MORE
+                if offset >= page_size {
+                    loaded.problem(.OutOfRange, "chain start in a page", row)
+                    break
+                }
+                if !walk_chain(known, format, page_at + offset, symbols, mut work, mut loaded, maximum, last) { return }
+                if start & HAS_MORE == 0 || next & HAS_MORE != 0 { break }
             }
         }
     }
@@ -190,7 +258,9 @@ priv fn fill_firmware_chains(known: Known, mut work: Work, mut loaded: gutted.lo
             loaded.problem(.Unsupported, "pointers of the format $format", range.start)
             return
         }
-        for i in 0..std.num.min(count, std.num.min(range.size, section.size).saturating_sub(8) / 4) {
+        let there = std.num.min(count, std.num.min(range.size, section.size).saturating_sub(8) / 4)
+        if count > there { loaded.problem(.Truncated, "firmware chain starts", range.start) }
+        for i in 0..there {
             let start = known.base.wrapping_add(fields.number(range.start + 8 + 4 * i, 4) ?? return)
             if !walk_chain(known, format, start, [], mut work, mut loaded) { return }
         }

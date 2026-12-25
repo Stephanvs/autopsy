@@ -13,7 +13,7 @@ priv struct Segment {
 }
 
 /// The number of a section counts from 1 over all segments, and symbols use it.
-priv struct Section { segment: str, name: str, at: u64, size: u64, offset: u64, relocations: gutted.load.FileRange, flags: u64, first_symbol: u64, stub_size: u64, from: u64 }
+priv struct Section { segment: str, name: str, at: u64, size: u64, offset: u64, alignment_power: u64, relocations: gutted.load.FileRange, flags: u64, first_symbol: u64, stub_size: u64, from: u64 }
 
 /// The system takes away the right to write here when all pointers are in place.
 priv const READ_ONLY_AFTER_START: u64 = 0x10
@@ -29,7 +29,9 @@ priv const INITIALIZERS: u64 = 0x9
 priv const FINALIZERS: u64 = 0xA
 priv const MANY_ZEROS: u64 = 0xC
 priv const LATE_POINTERS: u64 = 0x10
+priv const THREAD_DATA: u64 = 0x11
 priv const THREAD_ZEROS: u64 = 0x12
+priv const THREAD_DESCRIPTORS: u64 = 0x13
 priv const THREAD_POINTERS: u64 = 0x14
 priv const THREAD_INITIALIZERS: u64 = 0x15
 priv const INITIALIZER_OFFSETS: u64 = 0x16
@@ -42,7 +44,7 @@ priv fn kind_of(section: Section) -> u64 { section.flags & 0xFF }
 priv fn has_bytes(section: Section) -> bool { !(kind_of(section) == ZEROS || kind_of(section) == MANY_ZEROS || kind_of(section) == THREAD_ZEROS) }
 
 /// More than the size of the file allows is damage.
-priv fn read_segments(header: Header, commands: [Command], mut sections: Vec<Section>) -> Vec<Segment> {
+priv fn read_segments(header: Header, commands: [Command], mut sections: Vec<Section>, mut loaded: gutted.load.Loaded) -> Vec<Segment> {
     let out: Vec<Segment> = []
     let fields = header.fields
     for command in commands {
@@ -66,7 +68,9 @@ priv fn read_segments(header: Header, commands: [Command], mut sections: Vec<Sec
         })
         let stride: u64 = if is_wide { 80 } else { 68 }
         let first = behind + 16
-        for i in 0..std.num.min(count, (command.at + command.size).saturating_sub(first) / stride) {
+        let there = std.num.min(count, (command.at + command.size - first) / stride)
+        if there < count { loaded.problem(.Truncated, "sections of segment", command.at) }
+        for i in 0..there {
             let at = first + i * stride
             let rest = at + 32 + 2 * size
             sections.push(Section {
@@ -75,6 +79,7 @@ priv fn read_segments(header: Header, commands: [Command], mut sections: Vec<Sec
                 at: fields.number(at + 32, size) ?? 0
                 size: fields.number(at + 32 + size, size) ?? 0
                 offset: fields.number(rest, 4) ?? 0
+                alignment_power: fields.number(rest + 4, 4) ?? 0
                 relocations: gutted.load.FileRange { start: fields.number(rest + 8, 4) ?? 0, size: 8 * (fields.number(rest + 12, 4) ?? 0) }
                 flags: fields.number(rest + 16, 4) ?? 0
                 first_symbol: fields.number(rest + 20, 4) ?? 0
@@ -93,6 +98,7 @@ priv fn map_memory(header: Header, segments: [Segment], sections: Vec<Section>, 
         for section in sections { map_section(header, section, mut loaded) }
         return
     }
+    let zeros_left = header.fields.len()
     let named: gutted.model.Track<gutted.model.Address, u64> = gutted.model.Track.new()
     for i in 0..sections.len() { if sections[i].size > 0 { let _ = named.put(gutted.model.Address.new(sections[i].at), i) } }
     for segment in segments {
@@ -100,12 +106,12 @@ priv fn map_memory(header: Header, segments: [Segment], sections: Vec<Section>, 
         let is_guard = segment.file_size == 0 && !segment.access.read && !segment.access.write && !segment.access.execute
         // The companion of a program for debuggers has the addresses of the program without its bytes.
         let is_elsewhere = header.kind == DEBUG_COMPANION && segment.file_size == 0
-        if segment.size > 0 && !is_guard && !is_elsewhere { map_segment(header, segment, sections, mut named, mut loaded) }
+        if segment.size > 0 && !is_guard && !is_elsewhere { map_segment(header, segment, sections, mut named, mut zeros_left, mut loaded) }
         if segment.flags & PROTECTED != 0 { loaded.problem(.Unsupported, "${segment.name}, whose code Apple encrypted, so its bytes are no instructions", segment.from) }
     }
 }
 
-priv fn map_segment(header: Header, segment: Segment, sections: Vec<Section>, mut named: gutted.model.Track<gutted.model.Address, u64>, mut loaded: gutted.load.Loaded) {
+priv fn map_segment(header: Header, segment: Segment, sections: Vec<Section>, mut named: gutted.model.Track<gutted.model.Address, u64>, mut zeros_left: u64, mut loaded: gutted.load.Loaded) {
     let there = std.num.min(segment.file_size, header.fields.len().saturating_sub(segment.offset))
     if there < segment.file_size { loaded.problem(.OutOfRange, "bytes of ${segment.name}", segment.from) }
     if segment.file_size > segment.size { loaded.problem(.Contradiction, "${segment.name} has more bytes in the file than in memory", segment.from) }
@@ -120,10 +126,23 @@ priv fn map_segment(header: Header, segment: Segment, sections: Vec<Section>, mu
         let section = sections.get_view(named.remove_at(cursor) ?? break) ?? break
         let skipped = section.at - segment.at
         let is_inside = section.size - 1 <= last - section.at
-        let is_there = if has_bytes(section) { section.offset.wrapping_sub(segment.offset) == skipped } else { skipped >= whole.file_size || segment.file_size == 0 }
+        let is_there = !has_bytes(section) || section.offset >= segment.offset && section.offset - segment.offset == skipped
         if !is_inside || !is_there {
             loaded.problem(.Contradiction, "${section.segment},${section.name} is not where ${segment.name} puts it", section.from)
             continue
+        }
+        // A linker may pad the segment in the file through a zero-fill section.
+        if !has_bytes(section) && skipped < whole.file_size {
+            let count = std.num.min(section.size, whole.file_size - skipped)
+            let offset = whole.file_offset + skipped
+            if count > zeros_left {
+                loaded.problem(.TooMany, "file bytes in zero-fill sections", offset)
+            } else {
+                zeros_left -= count
+                if header.fields.bytes(offset, count).any({ byte => byte != 0 }) {
+                    loaded.problem(.Contradiction, "nonzero bytes in ${section.segment},${section.name}", offset)
+                }
+            }
         }
         let section_last = section.at + (section.size - 1)
         if section_last < from { continue }

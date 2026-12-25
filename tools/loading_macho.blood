@@ -9,14 +9,14 @@ pub fn reference() -> gutted.tools.loading.Reference {
         runs: [
             [
                 "--macho", "--private-headers", "--syms", "--exports-trie", "--function-starts=addrs", "--indirect-symbols", "--rebase", "--bind", "--weak-bind", "--lazy-bind"
-                "--dyld-info", "--reloc",
+                "--dyld-info", "--reloc", "--unwind-info",
             ],
         ]
         read
     }
 }
 
-priv struct Segment { name: str = "", at: u64 = 0, size: u64 = 0, offset: u64 = 0, file_size: u64 = 0, rights: str = "", has_zeros: bool = false, has_starters: bool = false, is_code: bool = false }
+priv struct Segment { name: str = "", section: str = "", at: u64 = 0, size: u64 = 0, offset: u64 = 0, file_size: u64 = 0, rights: str = "", has_zeros: bool = false, has_starters: bool = false, is_code: bool = false }
 
 priv struct File {
     bytes: [u8]
@@ -24,6 +24,7 @@ priv struct File {
     word: u64
     is_arm: bool
     is_object: bool
+    relocations_at: Option<u64> = .None
     segments: Vec<Segment> = []
     sections: Vec<Segment> = []
     libraries: Vec<str> = []
@@ -42,10 +43,11 @@ priv struct File {
 }
 
 @derive(Copy, Eq)
-priv enum Part { Headers, Symbols, Exports, Starts, Stubs, OtherPointers, Rebases, Binds, WeakBinds, LazyBinds, Chains, Relocations, Unknown }
+priv enum Part { Headers, Symbols, Exports, Starts, Stubs, OtherPointers, Rebases, Binds, WeakBinds, LazyBinds, Chains, Relocations, Unwind, Unknown }
 
 priv fn part_of(line: str) -> Option<Part> {
     match line {
+        "Contents of __unwind_info section:" => return .Some(.Unwind),
         "Mach header" => return .Some(.Headers),
         "SYMBOL TABLE:" => return .Some(.Symbols),
         "Exports trie:" => return .Some(.Exports),
@@ -65,7 +67,7 @@ priv fn number(text: str) -> u64 { gutted.model.parse_offset(if text.starts_with
 
 priv fn decimal(text: str) -> u64 {
     let out: u64 = 0
-    for i in 0..text.len() { if text.byte(i) >= '0' && text.byte(i) <= '9' { out = 10 * out + (text.byte(i) - '0').to_u64() } }
+    for i in 0..text.len() { if text.byte(i) >= '0' && text.byte(i) <= '9' { out = out.saturating_mul(10).saturating_add((text.byte(i) - '0').to_u64()) } }
     out
 }
 
@@ -98,7 +100,7 @@ priv fn read(bytes: [u8], printed: Vec<str>, mut account: gutted.tools.loading.A
     }
     let lines = printed[0].lines()
     read_headers(lines, mut file, mut account)
-    if file.is_object { account.unknown = [.Export, .Function, .Relocation] }
+    if file.is_object { account.sites_only = true }
     let part: Part = .Unknown
     let has_starts = false
     // Pointers can lead to symbols whose table comes later.
@@ -107,6 +109,7 @@ priv fn read(bytes: [u8], printed: Vec<str>, mut account: gutted.tools.loading.A
         let next = part_of(line)
         if next.is_some() {
             part = next ?? part
+            if part == .Relocations { file.relocations_at = relocation_base(file, line) }
             continue
         }
         // The function starts have no title.
@@ -118,8 +121,11 @@ priv fn read(bytes: [u8], printed: Vec<str>, mut account: gutted.tools.loading.A
         if is_pointer == i >= lines.len() { read_line(line, part, mut has_starts, mut file, mut account) }
     }
     let has_programs = printed[0].contains("LC_DYLD_INFO") || printed[0].contains("LC_DYLD_CHAINED_FIXUPS")
-    if !has_programs { account.unknown.push(.Relocation) }
-    if !has_starts { account.unknown.push(.Function) }
+    if !has_programs && !file.is_object { account.unknown.push(.Relocation) }
+    if !has_starts {
+        account.partial_functions = true
+        if file.is_object { account.unknown.push(.Function) } else { read_unwind(file, lines, mut account) }
+    }
     file.pointers.sort_by { a, b => a.0.cmp(b.0) }
     for i in 0..file.pointers.len() {
         if i + 1 < file.pointers.len() && file.pointers[i + 1].0 == file.pointers[i].0 { continue }
@@ -134,6 +140,14 @@ priv fn read(bytes: [u8], printed: Vec<str>, mut account: gutted.tools.loading.A
 /// Reads a line of a table.
 priv fn read_line(line: str, part: Part, mut has_starts: bool, mut file: File, mut account: gutted.tools.loading.Account) {
     match part {
+        .OtherPointers => if file.is_object && line.starts_with("0x") {
+            account.say(.Relocation, "${place(number(words(line)[0]))} of ${file.word}")
+        },
+        .Relocations => if file.is_object && file.relocations_at is .Some(base) && line.len() > 15 && line.byte(0) == '0' && line.byte(8) == ' ' {
+            let at = base.saturating_add(number(line[..8]))
+            let size: u64 = if line.contains(" quad ") || line.contains("?( 3)") { 8 } else if line.contains(" word ") { 2 } else if line.contains(" byte ") { 1 } else { 4 }
+            account.say(.Relocation, "${place(at)} of $size")
+        },
         .Symbols => read_symbol(line, mut file, mut account),
         .Exports => read_export(line, mut file, mut account),
         .Starts => {
@@ -143,7 +157,12 @@ priv fn read_line(line: str, part: Part, mut has_starts: bool, mut file: File, m
                 account.say(.Function, place(if file.is_arm { at & ~1u64 } else { at }))
             }
         }
-        .Stubs => if line.starts_with("0x") { account.say(.Function, place(number(words(line)[0]))) },
+        .Stubs => if line.starts_with("0x") {
+            let at = place(number(words(line)[0]))
+            account.say(.Function, at.clone())
+            let name = behind(line, 2)
+            if !name.is_empty() { account.say(.Symbol, "$at $name") }
+        },
         .Rebases | .Binds | .WeakBinds | .LazyBinds | .Chains => read_pointer(line, part, mut file),
         _ => (),
     }
@@ -199,6 +218,7 @@ priv fn read_headers(lines: Vec<str>, mut file: File, mut account: gutted.tools.
         }
         match word {
             "cmd" => command = value.clone(),
+            "sectname" => current.section = value.clone(),
             "segname" => current.name = value.clone(),
             "vmaddr" | "addr" => current.at = number(value),
             "vmsize" => current.size = number(value),
@@ -317,7 +337,7 @@ priv fn read_symbol(line: str, mut file: File, mut account: gutted.tools.loading
     if name.is_empty() || marks.contains("d") { return }
     if section == "*UND*" || section == "*ABS*" && !file.segments.any({ segment => segment.at == at && at != 0 && segment.offset == 0 && segment.file_size > 0 }) || section == "*COM*" { return }
     if marks.contains("g") || marks.contains("w") { file.defined.insert(name.clone(), at) }
-    if marks.contains("g") && !is_hidden { account.say(.Export, "${place(at)} $name") }
+    if (marks.contains("g") || file.is_object && marks.contains("w")) && !is_hidden { account.say(.Export, "${place(at)} $name") }
     account.say(.Symbol, "${place(at)} $name")
 }
 
@@ -362,8 +382,9 @@ priv fn read_pointer(line: str, part: Part, mut file: File) {
             let name = behind(line, 5)
             if !file.defined.contains_str(name) { file.pointers.push((at, " to $name")) }
         }
-        .LazyBinds => lead_to_symbol(at, behind(line, 3), mut file),
+        .LazyBinds => lead_to_symbol(at, behind(line, 3), mut file, true),
         .Chains => {
+            if parts.len() < 6 { return }
             if parts[4] == "rebase" { file.pointers.push((at, " to ${place(number(parts[5]) & 0xFF_FFFF_FFFF_FFFF)}")) } else { lead_to_symbol(at, behind(line, 6), mut file) }
         }
         _ => (),
@@ -380,7 +401,7 @@ priv fn path_of(file: File, library: str) -> str {
 }
 
 /// `text` is a library and a name, as in `libSystem _printf (weak import)`.
-priv fn lead_to_symbol(at: u64, text: str, mut file: File) {
+priv fn lead_to_symbol(at: u64, text: str, mut file: File, lazy: bool = false) {
     let name = text.replace(" (weak import)", "").replace(" (weak_import)", "")
     let is_weak = name.len() < text.len()
     let library = ""
@@ -391,7 +412,31 @@ priv fn lead_to_symbol(at: u64, text: str, mut file: File) {
     if library.is_empty() { library = name[..count].clone() }
     name = name[count..].trim().clone()
     let is_own = (library == "this-image" || library == "weak") && file.defined.contains_str(name)
-    if !is_own { file.named.insert(name.clone(), "${if is_weak { "weak" } else { "-" }} ${path_of(file, library)}") }
+    // The lazy table omits the weak-import flag that the bind table prints.
+    if !is_own && !(lazy && file.named.contains_str(name)) { file.named.insert(name.clone(), "${if is_weak { "weak" } else { "-" }} ${path_of(file, library)}") }
     let to = if is_own { place(file.defined.get(name) ?? 0) } else { name }
     file.pointers.push((at, " to $to"))
+}
+
+priv fn relocation_base(file: File, line: str) -> Option<u64> {
+    for section in file.sections {
+        if section.name == "__DWARF" || section.name == "__LD" || section.name == "__LLVM" { continue }
+        if line.contains("(${section.name},${section.section})") { return .Some(section.at) }
+    }
+    .None
+}
+
+priv fn read_unwind(file: File, lines: Vec<str>, mut account: gutted.tools.loading.Account) {
+    let base: u64 = 0
+    for segment in file.segments { if segment.offset == 0 && segment.file_size > 0 { base = segment.at } }
+    let in_pages = false
+    for line in lines {
+        if line.trim() == "Second level indices:" { in_pages = true }
+        if !in_pages || !line.contains(", encoding") { continue }
+        let marker = "function offset="
+        let from = (line.find(marker) ?? continue) + marker.len()
+        let end = line.find_from(",", from) ?? continue
+        let at = base.saturating_add(number(line[from..end]))
+        if is_code(file, at) { account.say(.Function, place(if file.is_arm { at & ~1u64 } else { at })) }
+    }
 }

@@ -5,6 +5,10 @@ pub struct Account {
     pub lines: Vec<(Topic, str)> = []
     /// What this side knows nothing about. The comparison leaves it out.
     pub unknown: Vec<Topic> = []
+    /// An object file can give the places to relocate without knowing the final targets.
+    pub sites_only: bool = false
+    /// Unwind tables name only the functions that need an entry.
+    pub partial_functions: bool = false
 }
 
 @derive(Copy, Eq, Ord)
@@ -67,10 +71,11 @@ pub fn Account.say_memory(mut account: Account, move runs: Vec<Run>) {
 }
 
 /// What a loader says, in the words of the account.
-pub fn account_of(loaded: gutted.load.Loaded, properties: Vec<str>) -> Account {
+pub fn account_of(loaded: gutted.load.Loaded, properties: Vec<str>, sites_only: bool = false) -> Account {
     let account = Account {}
     let external: Map<u64, str> = Map.new()
     let runs: Vec<Run> = []
+    let synthetic: Option<gutted.model.Extent> = .None
     // A name that leads to another library.
     let passed_on: Map<u64, bool> = Map.new()
     for fact in loaded.draft.facts() { if fact is .Link { link, .. } && link.to.space == gutted.model.Space.external() { passed_on.insert(link.from.offset(), true) } }
@@ -78,7 +83,8 @@ pub fn account_of(loaded: gutted.load.Loaded, properties: Vec<str>) -> Account {
         match fact {
             .Name { at, name } if passed_on.contains(at.offset()) && at.space == gutted.model.Space.main() => account.say(.Export, "${name.text} of another library"),
             // The loader made these for what a linker would place.
-            .Region { mapped, .. } if mapped.name == "common" || mapped.name == "global offset table" => (),
+            .Region { at, mapped } if mapped.name == "global offset table" => synthetic = gutted.model.Extent.new(at, mapped.size),
+            .Region { mapped, .. } if mapped.name == "common" => (),
             .Region { at, mapped } if at.space == gutted.model.Space.main() => {
                 runs.push(Run { at: at.offset(), size: mapped.size, file_offset: mapped.file_offset, file_size: mapped.file_size, can_execute: mapped.access.execute })
             }
@@ -107,6 +113,10 @@ pub fn account_of(loaded: gutted.load.Loaded, properties: Vec<str>) -> Account {
     for (at, fixup) in loaded.draft.fixups() {
         count += 1
         if (last.get(at.offset()) ?? 0) != count - 1 { continue }
+        if sites_only {
+            if !(synthetic is .Some(extent) && extent.contains(at)) { account.say(.Relocation, "$at of ${fixup.size()}") }
+            continue
+        }
         let text = "$at of ${fixup.size()}"
         if fixup.to() is .Some(to) {
             if to.space == gutted.model.Space.external() {
@@ -140,6 +150,7 @@ pub struct Outcome { pub scores: Vec<Score>, pub differences: Vec<str>, pub load
 pub fn compare(move actual: Account, move expected: Account, limit: u64) -> Outcome {
     let outcome = Outcome { scores: Vec.filled(TOPICS.len(), Score {}), differences: [] }
     let unknown = expected.unknown.clone()
+    let partial_functions = expected.partial_functions
     let ours = sorted(move actual)
     let theirs = sorted(move expected)
     ours.retain { line => !unknown.contains(line.0) }
@@ -149,6 +160,10 @@ pub fn compare(move actual: Account, move expected: Account, limit: u64) -> Outc
         let order: Ordering = if i == ours.len() { .Greater } else if k == theirs.len() { .Less } else { order_of(ours[i], theirs[k]) }
         let line = if order is .Greater { theirs[k].1.clone() } else { ours[i].1.clone() }
         let topic = if order is .Greater { theirs[k].0 } else { ours[i].0 }
+        if partial_functions && topic == .Function && order is .Less {
+            i += 1
+            continue
+        }
         let index = index_of(topic)
         match order {
             .Equal => outcome.scores[index].same += 1,
@@ -210,7 +225,7 @@ priv fn examine(path: str, readobj: str, limit: u64) -> Option<Outcome> needs { 
         let expected = Account {}
         let read = reference.read
         read(file, printed, mut expected)
-        let outcome = compare(account_of(loaded, reference.properties), move expected, limit)
+        let outcome = compare(account_of(loaded, reference.properties, expected.sites_only), move expected, limit)
         outcome.load_ns = took
         outcome.size = file.len()
         return .Some(move outcome)
@@ -235,20 +250,20 @@ priv struct Args {
     readobj: str
     @cli.Command(default: "5", help: "How many differences to print for each file")
     limit: u64
+    @cli.Command(default: "3", help: "How many reference tools to run at once")
+    width: u64
     @cli.Command(default: "40", help: "How many files with differences to print")
     files: u64
     @cli.Command(help: "Print what the loader says about one file instead of comparing a folder")
     show: bool
 }
 
-/// Each worker runs one more process.
-priv const WORKERS: u64 = 3
-
 /// Every region, name, function, fixup and problem, one on each line, or every member of an archive.
 pub fn describe(file: [u8]) -> str {
     let out = ""
-    if gutted.load.ar.is_archive(file) {
-        for member in gutted.load.ar.read(file).members { out.push("member ${member.offset} ${member.size} ${member.name}\n") }
+    if gutted.load.contents_of(file) is .Some(contents) {
+        for member in contents.members { out.push("member ${member.offset} ${member.size} ${member.name}\n") }
+        if contents.damage is .Some(at) { out.push("damaged member table at $at\n") }
         return out
     }
     let loader = gutted.load.find_loader(gutted.load.Format.identify(file) ?? return "no known format\n") ?? return "no loader\n"
@@ -283,7 +298,7 @@ priv fn run(args: Args) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio
     }
     let paths: Vec<str> = []
     collect(args.folder, mut paths)?
-    let outcomes = std.tasks.for_n_bounded(paths.len(), WORKERS, { i => examine(paths[i], args.readobj, args.limit) })
+    let outcomes = std.tasks.for_n_bounded(paths.len(), std.num.clamp(args.width, 1, 16), { i => examine(paths[i], args.readobj, args.limit) })
     let totals: Vec<Score> = Vec.filled(TOPICS.len(), Score {})
     let (files, equal, load_ns, size): (u64, u64, u64, u64) = (0, 0, 0, 0)
     for i in 0..paths.len() {
