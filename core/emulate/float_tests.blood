@@ -1,20 +1,8 @@
 namespace gutted.emulate
 
-priv fn pair_of(bits: u64) -> U128 { U128 { high: 0, low: bits } }
-
 priv fn software(opcode: gutted.pcode.Opcode, format: FloatFormat, left: U128, right: U128) -> U128 {
-    let a = decode_float(format, left)
-    let b = decode_float(format, right)
-    encode_float(format, match opcode {
-        .FloatAdd => add_floats(a, b),
-        .FloatSub => subtract_floats(a, b),
-        .FloatMult => multiply_floats(a, b),
-        .FloatDiv => divide_floats(a, b),
-        .FloatCeil => round_to_whole(a, .Up),
-        .FloatFloor => round_to_whole(a, .Down),
-        .FloatRound => round_float(a),
-        _ => root_float(a),
-    })
+    let size = size_of_format(format)
+    compute_in_software(opcode, left, right, size, if opcode is .FloatTruncate { 8 } else { size }, USUAL) ?? U128 { high: std.u64.MAX, low: 0 }
 }
 
 priv fn sample_bits(index: u64, format: FloatFormat) -> u64 {
@@ -26,9 +14,10 @@ priv fn sample_bits(index: u64, format: FloatFormat) -> u64 {
     let sign = (random >> 8 & 1) << (width - 1)
     let nearly_largest = sign | ((1u64 << layout.exponent_bits) - 2) << layout.fraction_bits | random >> 16 & 0xF
     let near_one = ((1u64 << (layout.exponent_bits - 1)) + (random >> 8 & 63) - 32) << layout.fraction_bits | random >> 16 & 0xFF
+    let infinite_or_nan = sign | ((1u64 << layout.exponent_bits) - 1) << layout.fraction_bits | (random >> 16 & 1) << (layout.fraction_bits - 1)
     let bits = match random % 8 {
         0 => short_fraction,
-        1 => tiny_denormal,
+        1 => if random >> 60 == 0 { sign } else if random >> 60 < 3 { infinite_or_nan } else { tiny_denormal },
         2 => nearly_largest,
         3 => near_one,
         _ => random >> 3,
@@ -44,8 +33,9 @@ priv fn mixed(index: u64) -> u64 {
     x ^ x >> 31
 }
 
-priv const OPERATIONS: [gutted.pcode.Opcode; 8] = [
-    .FloatAdd, .FloatSub, .FloatMult, .FloatDiv, .FloatSqrt, .FloatCeil, .FloatFloor, .FloatRound,
+priv const OPERATIONS: [gutted.pcode.Opcode; 16] = [
+    .FloatAdd, .FloatSub, .FloatMult, .FloatDiv, .FloatSqrt, .FloatCeil, .FloatFloor, .FloatRound, .FloatNegate, .FloatAbs, .FloatEqual, .FloatNotEqual
+    .FloatLess, .FloatLessEqual, .FloatIsNan, .FloatTruncate,
 ]
 
 priv fn first_difference(format: FloatFormat, count: u64) -> str {
@@ -53,9 +43,11 @@ priv fn first_difference(format: FloatFormat, count: u64) -> str {
         let left = sample_bits(2 * index, format)
         let right = sample_bits(2 * index + 1, format)
         for opcode in OPERATIONS {
+            // The host has a limit here that p-code does not have.
+            if opcode is .FloatTruncate && !(compare_floats(absolute_float(decode_float(format, low_u128(left))), decode_float(.Double, low_u128(0x43D0_0000_0000_0000))) == .Some(.Less)) { continue }
             let expected = if format is .Double { run_double(opcode, left, right) } else { run_single(opcode, left, right) }
-            let actual = software(opcode, format, pair_of(left), pair_of(right))
-            if actual != pair_of(expected) { return "${opcode.name()} $left $right gives ${actual.low}, not $expected" }
+            let actual = software(opcode, format, low_u128(left), low_u128(right))
+            if actual != low_u128(expected) { return "${opcode.name()} $left $right gives ${actual.low}, not $expected" }
         }
     }
     ""
@@ -115,11 +107,11 @@ test "a half rounds up to a whole number" {
 
 test "numbers with 16 bits round to the nearest one" {
     // 1.0 plus half a step is a tie, and goes to the even neighbor.
-    assert software(.FloatAdd, .Half, pair_of(0x3C00), pair_of(0x1000)) == pair_of(0x3C00)
-    assert software(.FloatAdd, .Half, pair_of(0x3C01), pair_of(0x1000)) == pair_of(0x3C02)
-    assert software(.FloatMult, .Half, pair_of(0x7BFF), pair_of(0x4000)) == pair_of(0x7C00)
-    assert software(.FloatDiv, .Half, pair_of(0x0001), pair_of(0x4000)) == pair_of(0)
-    assert software(.FloatSqrt, .Half, pair_of(0x4000), pair_of(0)) == pair_of(0x3DA8)
+    assert software(.FloatAdd, .Half, low_u128(0x3C00), low_u128(0x1000)) == low_u128(0x3C00)
+    assert software(.FloatAdd, .Half, low_u128(0x3C01), low_u128(0x1000)) == low_u128(0x3C02)
+    assert software(.FloatMult, .Half, low_u128(0x7BFF), low_u128(0x4000)) == low_u128(0x7C00)
+    assert software(.FloatDiv, .Half, low_u128(0x0001), low_u128(0x4000)) == low_u128(0)
+    assert software(.FloatSqrt, .Half, low_u128(0x4000), low_u128(0)) == low_u128(0x3DA8)
 }
 
 test "numbers with 80 bits keep their leading one" {
@@ -149,4 +141,12 @@ test "zeros are equal and a NaN is equal to nothing" {
     let minus = U128 { high: 0x8000_0000_0000_0000, low: 0 }
     assert compare_floats(decode_float(.Quad, ZERO), decode_float(.Quad, minus)) == .Some(.Equal)
     assert compare_floats(decode_float(.Quad, minus), decode_float(.Quad, U128 { high: 0x7FFF_8000_0000_0000, low: 0 })) == .None
+}
+
+test "the second half of a number that becomes whole is above the first" {
+    // 2^64 + 2^3, and its negative.
+    let value = U128 { high: 0x403F_0000_0000_0000, low: 1 << 51 }
+    assert compute_in_software(.FloatTruncate, value, ZERO, 16, 16, USUAL) == .Some(U128 { high: 1, low: 8 })
+    let negative = U128 { high: TOP_BIT | value.high, low: value.low }
+    assert compute_in_software(.FloatTruncate, negative, ZERO, 16, 16, USUAL) == .Some(U128 { high: std.u64.MAX - 1, low: 0u64.wrapping_sub(8) })
 }
