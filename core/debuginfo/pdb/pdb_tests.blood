@@ -1,0 +1,154 @@
+namespace gutted.debuginfo
+
+test "numbers in records take as many bytes as they need" {
+    let c = Cursor { data: b"\xFF\x7F\0\x80\xFF\x01\x80\xFE\xFF\x02\x80\xFE\xFF\x03\x80\xFF\xFF\xFF\xFF\x04\x80\xFF\xFF\xFF\xFF\x0a\x80\x01\0\0\0\0\0\0\x80\x99\x80", at: 0 }
+    assert c.codeview_number() == 0x7FFF && c.codeview_number().to_i64() == -1 && c.codeview_number().to_i64() == -2 && c.codeview_number() == 0xFFFE
+    assert c.codeview_number().to_i64() == -1 && c.codeview_number() == 0xFFFF_FFFF && c.codeview_number() == 0x8000_0000_0000_0001 && !c.broken
+    assert c.codeview_number() == 0 && c.broken
+}
+
+test "the notes of inlined calls pack numbers" {
+    let c = Cursor { data: b"\x7F\x80\x80\xBF\xFF\xC0\0\x40\0\xDF\xFF\xFF\xFF", at: 0 }
+    assert c.packed_number() == 0x7F && c.packed_number() == 0x80 && c.packed_number() == 0x3FFF && c.packed_number() == 0x4000 && c.packed_number() == 0x1FFF_FFFF
+    assert signed_note(0) == 0 && signed_note(2) == 1 && signed_note(3) == -1 && signed_note(9) == -4
+}
+
+test "notes become rows of code and lines" {
+    let lines = ModuleLines { files: [SourceFile { path: "a" }, SourceFile { path: "b" }], file_places: [0, 24], inlinees: [(0x1001, 24, 10), (0x1005, 0, 50)] }
+    let work = Work.new(0)
+    // line +1; offset 0x21 and length 13; offset 20; line -2 and offset 3; length 5; offset 9; file 0; offset 1; length 2
+    let rows = lines.rows_of_site(0x1001, 0x1000, b"\x06\x02\x0c\x0d\x21\x03\x14\x0b\x53\x04\x05\x03\x09\x05\0\x03\x01\x04\x02\0\0", mut work)
+    assert [(r.start, r.end, r.file, r.line) for r in rows] == [
+        (0x1021, 0x102E, 1, 11), (0x1035, 0x1038, 1, 11), (0x1038, 0x103D, 1, 9), (0x1046, 0x1047, 1, 9), (0x1047, 0x1049, 0, 9),
+    ]
+    // Nobody says where this function is in the source.
+    assert [(r.file, r.line) for r in lines.rows_of_site(0x1002, 0, b"\x03\x01\x04\x02", mut work)] == [(NOTHING, 0)]
+    // A last row without a length has no code.
+    assert [(r.start, r.end) for r in lines.rows_of_site(0x1005, 0, b"\x03\x01", mut work)] == [(1, 1)]
+}
+
+
+test "names have the numbers of the linker" {
+    // The linker of Microsoft has 0x3FFFF lists, and wrote these numbers for these names.
+    for (name, number) in [("point", 0xE806u32), ("organ", 0x357FE), ("specimen", 0x1BF61)] { assert name_number(name) % 0x3FFFF == number }
+}
+
+/// An old PDB with pages of 1 KB: the magic, the size of a page, and a directory with two streams.
+priv fn old_container() -> Vec<u8> {
+    let w = Writer {}
+    put_all(mut w, MAGIC_2)
+    put_all(mut w, b"JG\0\0")
+    put(mut w, 4, 1024)
+    put(mut w, 4, 0)
+    let list = Writer {}
+    put(mut list, 4, 2)
+    for size in [3u64, 1500] {
+        put(mut list, 4, size)
+        put(mut list, 4, 0)
+    }
+    for page in [2u64, 4, 3] { put(mut list, 2, page) }
+    put(mut w, 4, list.out.len())
+    put(mut w, 4, 0)
+    put(mut w, 2, 1)
+    while w.out.len() < 1024 { w.out.push(0) }
+    put_all(mut w, list.out)
+    while w.out.len() < 5 * 1024 { w.out.push((w.out.len() / 1024).to_u8()) }
+    w.out
+}
+
+test "the container of PDB 2.0 has pages in any order" {
+    let file = old_container()
+    let .Some(container) = open_container(file) else { fail NotFound {} }
+    assert container.streams.len() == 2 && container.size(0) == 3 && container.size(1) == 1500 && !container.is_cut && container.size(9) == 0
+    let first = container.stream(0)
+    assert first.bytes().eq(b"\x02\x02\x02") && first.copied.is_empty()
+    // The second stream is on page 4 and then on page 3, so it has to be copied.
+    let second = container.stream(1)
+    assert second.bytes().len() == 1500 && second.bytes()[1023] == 4 && second.bytes()[1024] == 3 && !second.copied.is_empty()
+    assert container.read(1, 1020, 8).bytes().eq(b"\x04\x04\x04\x04\x03\x03\x03\x03") && container.read(1, 1499, 8).bytes().len() == 1 && container.read(1, 1500, 1).bytes().is_empty()
+    assert container.u16_at(container.streams[1], 1023) == 0x0304 && container.u16_at(container.streams[1], 1499) == 0
+}
+
+test "files that are no PDB are refused" {
+    assert open_container(b"").is_none() && open_container(b"Microsoft C/C++ MSF 7.00").is_none() && open_pdb(b"\x7FELF", 0).is_none()
+    let file = old_container()
+    // A page size that is no power of two.
+    file[44] = 1
+    assert open_container(file).is_none()
+    // A page that does not exist cuts its stream.
+    let gap = old_container()
+    gap[1024 + 20 + 2] = 99
+    let .Some(cut) = open_container(gap) else { fail NotFound {} }
+    assert cut.is_cut && cut.size(0) == 3 && cut.size(1) == 0
+}
+
+test "an object file has the same functions and types as the PDB of its program" {
+    let types = start_types()
+    // 0x1000: int (char *, ...). 0x1001: that function as an id.
+    put_record(mut types, 0x1201, numbers([(4, 2), (4, 0x670), (4, 0)]))
+    put_record(mut types, 0x1008, numbers([(4, 0x74), (1, 0), (1, 0), (2, 2), (4, 0x1000)]))
+    let id = numbers([(4, 0), (4, 0x1001)])
+    for byte in b"say\0" { id.push(byte) }
+    put_record(mut types, 0x1601, id)
+    let symbols = Writer {}
+    let compiler = numbers([(4, 0x01), (2, 0xD0), (8, 0), (8, 0)])
+    for byte in b"cc 9\0" { compiler.push(byte) }
+    put_record(mut symbols, S_COMPILER, compiler)
+    let function = numbers([(4, 0), (4, 0), (4, 0), (4, 0x20), (4, 0), (4, 0), (4, 0x1002), (4, 0x10), (2, 2), (1, 8)])
+    for byte in b"say\0" { function.push(byte) }
+    put_record(mut symbols, S_GLOBAL_FUNCTION_ID, function)
+    // A frame of 0x28 bytes with RSP as its base.
+    put_record(mut symbols, S_FRAME, numbers([(4, 0x28), (4, 0), (4, 0), (4, 0), (4, 0), (2, 0), (4, 0x1_4000)]))
+    let text = numbers([(4, 0x30), (4, 0x670), (2, 335)])
+    for byte in b"text\0" { text.push(byte) }
+    put_record(mut symbols, S_REGISTER_RELATIVE, text)
+    let count = numbers([(4, 0x74), (2, 0)])
+    for byte in b"n\0" { count.push(byte) }
+    put_record(mut symbols, S_LOCAL, count)
+    // In ECX for 0x20 bytes, except for four bytes at 8; and 8 bytes above the frame for the rest.
+    put_record(mut symbols, 0x1141, numbers([(2, 18), (2, 0), (4, 0x10), (2, 2), (2, 0x20), (2, 8), (2, 4)]))
+    put_record(mut symbols, 0x1142, numbers([(4, 8), (4, 0x18), (2, 2), (2, 4)]))
+    put_record(mut symbols, S_FUNCTION_END, [])
+    let section = Writer {}
+    put(mut section, 4, 4)
+    put(mut section, 4, 0xF1)
+    put(mut section, 4, symbols.out.len())
+    put_all(mut section, symbols.out)
+    let file = pack_object(CodeViewObject { machine: .X86_64, symbols: [section.out], types: types.out, sections: [(0x1000, 0x100), (0x2000, 0x100)] })
+    let .Some(info) = open_pdb(file, 0) else { fail NotFound {} }
+    let session = info.new_session()
+    assert info.problems().is_empty() && info.unit_count() == 1
+    let unit = info.unit(mut session, UnitId { index: 0 })
+    assert unit.compiler == "cc 9" && unit.language == .Cpp && info.unit_at(gutted.model.Address.new(0x2010)) == .Some(UnitId { index: 0 })
+    let contents = info.contents(mut session, UnitId { index: 0 })
+    let say = contents.functions[0].clone()
+    assert say.name == "say" && say.entry == gutted.model.Address.new(0x2010) && say.extents[0].last() == gutted.model.Address.new(0x202F) && !say.returns && say.is_variadic && say.is_exported
+    assert [(v.name.clone(), v.role) for v in say.variables] == [("text", .Parameter), ("n", .Local)]
+    assert say.on_stack(say.variables[0].lives[0].location) == .Some(8)
+    let places = ["${show_place(life.location)} ${some(life.during)?.start}-${some(life.during)?.last()}" for life in say.variables[1].lives]
+    assert places == ["ECX 0x2010-0x2017", "ECX 0x201c-0x202f", "[RSP 8] 0x2018-0x201b"]
+    let of = info.new_types()
+    assert info.prototype(mut of, say) == .{ result: int_type(), parameters: [.{ name: "text", of: .Pointer(.Character(1)) }], variadic: true }
+}
+
+test "parts of a variable in several registers are one place" {
+    let gone: Location = .Gone
+    let lives: Vec<Life> = [
+        Life { during: extent_of(0, 8), location: .Split([Piece { bits: 0, location: .Register("RAX") }]) }
+        Life { during: extent_of(0, 8), location: .Split([Piece { bits: 64, location: gone.clone() }, Piece { bits: 0, location: .Register("RDX") }]) }
+        // The same part again is another answer, and so is other code.
+        Life { during: extent_of(0, 8), location: .Split([Piece { bits: 64, location: gone.clone() }, Piece { bits: 0, location: .Register("RCX") }]) }
+        Life { during: extent_of(8, 9), location: .Split([Piece { bits: 96, location: gone.clone() }, Piece { bits: 0, location: .Register("RBX") }]) },
+    ]
+    join_pieces(mut lives)
+    assert [show_place(life.location) for life in lives] == ["RAX:64 RDX:0", "gone:64 RCX:0", "gone:96 RBX:0"]
+}
+
+test "moved code has its new address" {
+    let file = pack_types(start_types().out)
+    let .Some(info) = open_pdb(file, 0x40_0000) else { fail NotFound {} }
+    let .Pdb(opened) = info.source else { fail NotFound {} }
+    let p = Pdb { sections: [(0x1000, 0x1000)], moves: [(0x1000, 0x5000), (0x1100, 0), (0x1200, 0x1000)], ..opened }
+    assert p.address(1, 0x10) == .Some(0x40_5010) && p.address(1, 0x110).is_none() && p.address(1, 0x210) == .Some(0x40_1010)
+    assert p.address(0, 0).is_none() && p.address(2, 0).is_none()
+}
