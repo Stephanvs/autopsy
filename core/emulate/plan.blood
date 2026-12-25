@@ -7,7 +7,13 @@ priv enum Kind {
     Equal, NotEqual, Less, LessEqual, SignedLess, SignedLessEqual
     BoolNot, PopCount, LeadingZeros, Piece, SubPiece
     Wide
+    /// For `FloatTruncate`, `c` can be `UNSIGNED`.
     Float
+    /// The first two of three places in `arguments` are the factors and the last one is added. `c` has bits like
+    /// `NEGATES_PRODUCT`.
+    Fused
+    /// Rounds the first of two places in `arguments` by the mode in the second, `c` bits above its lowest.
+    Round
     /// Reads space `c` at the address in `a`, which counts units of `b` bytes.
     Load
     /// Writes `out` to space `c` at such an address.
@@ -29,6 +35,10 @@ priv enum Kind {
     Clear
     Refuse
 }
+
+priv const UNSIGNED: u32 = 1
+priv const NEGATES_PRODUCT: u32 = 1
+priv const NEGATES_ADDEND: u32 = 2
 
 /// `a`, `b` and `out` are positions in `State.file`, unless the kind says otherwise. With 32 bytes, the
 /// interpreter copies a step with a single load.
@@ -70,6 +80,7 @@ priv struct Translator {
     /// Steps whose `out` names an operation until `translate` ends, and then a step.
     skips: Vec<u32>
     is_target: Vec<bool>
+    correction: Option<Correction>
 }
 
 /// The largest operand in Ghidra's definitions. Larger ones are refused.
@@ -81,7 +92,7 @@ priv const SMALL_CONSTANTS: u64 = 256
 priv fn new_translator() -> Translator {
     Translator {
         steps: [], arguments: [], touched: [], temporaries: [], scratch: 0, sets_program_counter: false
-        written: Vec.filled(SCRATCH_SIZE.to_u64(), 0), starts: [], skips: [], is_target: []
+        written: Vec.filled(SCRATCH_SIZE.to_u64(), 0), starts: [], skips: [], is_target: [], correction: .None
     }
 }
 
@@ -115,6 +126,7 @@ priv fn constant_place(mut s: State, value: u64, size: u32) -> u32 {
 /// Returns the index of the first step.
 priv fn translate(
     mut t: Translator, mut s: State, p: gutted.processors.Processor, code: gutted.pcode.Code, program_counter: Option<gutted.pcode.Varnode>,
+    correction: Option<Correction>,
 ) -> u32 {
     let first = t.steps.len().to_u32()
     let count = code.ops.len()
@@ -122,6 +134,7 @@ priv fn translate(
     t.skips.clear()
     t.is_target.clear()
     t.sets_program_counter = false
+    t.correction = correction
     for _ in 0..=count { t.is_target.push(false) }
     if count > std.u16.MAX || p.spaces().len() > MOST_SPACES || !t.place_temporaries(p, code) {
         t.steps.push(blank_step(.Refuse, 0))
@@ -328,9 +341,15 @@ priv fn Translator.try_operation(mut t: Translator, mut s: State, p: gutted.proc
         _ => {},
     }
     let .Some(output) = op.output else { return false }
+    match (t.correction, op.opcode) {
+        (.Some(.Fused), .FloatAdd | .FloatSub) => if t.try_fused(mut s, p, code, at, output) is .Some(done) { return done },
+        (.Some(.RoundsBy(register)), .FloatRound | .FloatTruncate) => return t.round_by(mut s, p, code, at, output, register),
+        _ => {},
+    }
     let is_float = is_float_operation(op.opcode)
     let count = input_count(op.opcode)
     if count == 0 || inputs.len() != count || output.size == 0 || output.size > MOST_OPERAND { return false }
+    let first_touched = t.touched.len()
     let step = blank_step(.Wide, at)
     step.opcode = op.opcode
     step.a_size = inputs[0].size.to_u16()
@@ -341,10 +360,70 @@ priv fn Translator.try_operation(mut t: Translator, mut s: State, p: gutted.proc
         step.b = b
         step.b_size = inputs[1].size.to_u16()
     }
+    if count == 2 && inputs[0] == inputs[1] && ignores_equal_inputs(op.opcode) {
+        // So the register needs no value.
+        t.touched.truncate(first_touched)
+        step.a = constant_place(mut s, 0, inputs[0].size)
+        step.b = step.a
+    }
+    if op.opcode is .FloatTruncate && t.correction == .Some(.ConvertsUnsigned) { step.c = UNSIGNED }
     let largest = std.num.max(std.num.max(step.a_size, step.b_size), output.size.to_u16())
     if largest > 8 && step.a_size != step.b_size && needs_equal_sizes(op.opcode) { return false }
     step.kind = if is_float { .Float } else if largest <= 8 { narrow_kind(op.opcode) } else { .Wide }
     t.finish_with_output(mut s, p, step, output)
+}
+
+/// Puts operands that are not next to each other into `arguments`, from `step.a` on.
+priv fn Translator.set_arguments(mut t: Translator, mut s: State, p: gutted.processors.Processor, mut step: Step, operands: [gutted.pcode.Varnode]) -> bool {
+    let places: Vec<Place> = []
+    for operand in operands {
+        let .Some(position) = t.input_place(mut s, p, operand, step.operation.to_u64()) else { return false }
+        places.push(Place { position, size: operand.size })
+    }
+    step.a = t.arguments.len().to_u32()
+    step.b = places.len().to_u32()
+    for place in places { t.arguments.push(place) }
+    true
+}
+
+/// `None` when no operand is a product.
+priv fn Translator.try_fused(
+    mut t: Translator, mut s: State, p: gutted.processors.Processor, code: gutted.pcode.Code, at: u64, output: gutted.pcode.Varnode,
+) -> Option<bool> {
+    let op = code.ops[at]
+    let inputs = code.inputs(op)
+    if inputs.len() != 2 { return .None }
+    for index in 0u64..2 {
+        let .Some(product) = product_in(code, at, inputs[index]) else { continue }
+        let factors = code.inputs(code.ops[product.at])
+        let has_factors = factors.len() == 2 && !factors.any({ factor => is_written(code, product.at, at, factor) || factor.size != output.size })
+        let is_straight = !(for target in product.at + 1..=at { if t.is_target[target] { break true } } else { false })
+        if !has_factors || !is_straight || inputs[1 - index].size != output.size { return .Some(false) }
+        let step = blank_step(.Fused, at)
+        step.opcode = op.opcode
+        step.a_size = output.size.to_u16()
+        // The second operand of a subtraction changes its sign.
+        let is_subtraction = op.opcode is .FloatSub
+        step.c = (if product.is_negated != (is_subtraction && index == 1) { NEGATES_PRODUCT } else { 0 })
+            | if is_subtraction && index == 0 { NEGATES_ADDEND } else { 0 }
+        if !t.set_arguments(mut s, p, mut step, [factors[0], factors[1], inputs[1 - index]]) { return .Some(false) }
+        return .Some(t.finish_with_output(mut s, p, step, output))
+    }
+    .None
+}
+
+priv fn Translator.round_by(
+    mut t: Translator, mut s: State, p: gutted.processors.Processor, code: gutted.pcode.Code, at: u64, output: gutted.pcode.Varnode, register: ControlRegister,
+) -> bool {
+    let op = code.ops[at]
+    let inputs = code.inputs(op)
+    let .Some(control) = control_register(p, register) else { return false }
+    if inputs.len() != 1 || output.size == 0 || output.size > MOST_OPERAND || (op.opcode is .FloatRound && output.size != inputs[0].size) { return false }
+    let step = blank_step(.Round, at)
+    step.opcode = op.opcode
+    step.a_size = inputs[0].size.to_u16()
+    step.c = mode_shift(register)
+    t.set_arguments(mut s, p, mut step, [inputs[0], control]) && t.finish_with_output(mut s, p, step, output)
 }
 
 priv fn Translator.finish_with_output(mut t: Translator, mut s: State, p: gutted.processors.Processor, start: Step, output: gutted.pcode.Varnode) -> bool {
@@ -451,17 +530,10 @@ priv fn Translator.translate_user_operation(mut t: Translator, mut s: State, p: 
     let op = code.ops[at]
     let inputs = code.inputs(op)
     if inputs.is_empty() || inputs[0].space != gutted.pcode.CONSTANT { return false }
-    let places: Vec<Place> = []
-    for index in 1..inputs.len() {
-        let .Some(position) = t.input_place(mut s, p, inputs[index], at) else { return false }
-        places.push(Place { position, size: inputs[index].size })
-    }
     let step = blank_step(.UserOperation, at)
     step.opcode = .CallOther
-    step.a = t.arguments.len().to_u32()
-    step.b = places.len().to_u32()
     step.c = inputs[0].offset.to_u32()
-    for place in places { t.arguments.push(place) }
+    if !t.set_arguments(mut s, p, mut step, inputs[1..]) { return false }
     let .Some(output) = op.output else {
         t.steps.push(step)
         return true
@@ -482,6 +554,11 @@ priv fn input_count(opcode: gutted.pcode.Opcode) -> u64 {
         | .Piece | .SubPiece | .PointerSub => 2,
         _ => 0,
     }
+}
+
+/// Whether the result is the same for all numbers that are equal to each other.
+priv fn ignores_equal_inputs(opcode: gutted.pcode.Opcode) -> bool {
+    opcode is .IntXor | .IntSub | .IntEqual | .IntNotEqual | .IntLess | .IntLessEqual | .IntSignedLess | .IntSignedLessEqual | .IntSignedBorrow
 }
 
 priv fn needs_equal_sizes(opcode: gutted.pcode.Opcode) -> bool {

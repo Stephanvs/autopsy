@@ -1,0 +1,119 @@
+namespace gutted.emulate
+
+/// What an instruction does that its p-code cannot say.
+@derive(Copy, Eq, Show)
+priv enum Correction {
+    /// A product and the sum with it round once, together.
+    Fused
+    /// Rounds the way that a register says, which has the mode in two bits.
+    RoundsBy(ControlRegister)
+    /// Converts to a number without a sign.
+    ConvertsUnsigned
+}
+
+@derive(Copy, Eq, Show)
+priv enum ControlRegister { X87, Mxcsr }
+
+/// A name that ends with `*` stands for all that start like it.
+priv struct CorrectedInstructions { processor: str, names: str, correction: Correction }
+
+priv const CORRECTIONS: [CorrectedInstructions; 9] = [
+    CorrectedInstructions { processor: "x86:", names: "FIST FISTP FRNDINT", correction: .RoundsBy(.X87) },
+    CorrectedInstructions {
+        processor: "x86:", names: "CVTSD2SI CVTSS2SI CVTPS2DQ CVTPD2DQ CVTPD2PI VCVTSD2SI VCVTSS2SI", correction: .RoundsBy(.Mxcsr)
+    },
+    CorrectedInstructions { processor: "x86:", names: "VFMADD* VFMSUB* VFNMADD* VFNMSUB*", correction: .Fused },
+    CorrectedInstructions { processor: "AARCH64:", names: "fmadd fmsub fnmadd fnmsub fmla fmls", correction: .Fused },
+    CorrectedInstructions { processor: "AARCH64:", names: "fcvtzu fcvtau fcvtmu fcvtnu fcvtpu", correction: .ConvertsUnsigned },
+    CorrectedInstructions { processor: "ARM:", names: "vfma* vfms* vfnma* vfnms*", correction: .Fused },
+    CorrectedInstructions { processor: "RISCV:", names: "fmadd.* fmsub.* fnmadd.* fnmsub.*", correction: .Fused },
+    CorrectedInstructions { processor: "RISCV:", names: "fcvt.wu.* fcvt.lu.*", correction: .ConvertsUnsigned },
+    // The forms for single numbers round to a double first, also in one step.
+    CorrectedInstructions { processor: "PowerPC:", names: "fmadd fmadd. fmsub fmsub. fnmadd fnmadd. fnmsub fnmsub.", correction: .Fused },
+]
+
+priv struct NamedCorrection { name: str, correction: Correction }
+
+priv fn corrections_for(processor: str) -> Vec<NamedCorrection> {
+    let found: Vec<NamedCorrection> = []
+    for entry in CORRECTIONS {
+        if !processor.starts_with(entry.processor) { continue }
+        for name in entry.names.split(" ") { found.push(NamedCorrection { name: name.clone(), correction: entry.correction }) }
+    }
+    found
+}
+
+priv fn matches(name: str, mnemonic: str) -> bool {
+    if name.ends_with("*") { mnemonic.starts_with(name[0..name.len() - 1]) } else { name == mnemonic }
+}
+
+/// Only instructions with one of these operations have a correction.
+priv fn can_need_correction(code: gutted.pcode.Code) -> bool {
+    code.ops.any({ op => op.opcode is .FloatMult | .FloatRound | .FloatTruncate })
+}
+
+priv fn control_register(p: gutted.processors.Processor, register: ControlRegister) -> Option<gutted.pcode.Varnode> {
+    find_register(p, match register {
+        .X87 => "FPUControlWord",
+        .Mxcsr => "MXCSR",
+    })
+}
+
+priv fn mode_shift(register: ControlRegister) -> u32 {
+    match register {
+        .X87 => 10,
+        .Mxcsr => 13,
+    }
+}
+
+priv fn rounding_of(mode: u64) -> Rounding {
+    match mode & 3 {
+        1 => .Down,
+        2 => .Up,
+        3 => .TowardZero,
+        _ => .NearestEven,
+    }
+}
+
+/// A product that an operation gets from an earlier one, perhaps with the other sign.
+@derive(Copy)
+priv struct Product { at: u64, is_negated: bool }
+
+/// The product that `v` holds before operation `at`.
+priv fn product_in(code: gutted.pcode.Code, at: u64, v: gutted.pcode.Varnode) -> Option<Product> {
+    let wanted = v
+    let is_negated = false
+    let now = at
+    while now > 0 {
+        now -= 1
+        let op = code.ops[now]
+        let .Some(output) = op.output else { continue }
+        if !overlaps(output, wanted) { continue }
+        if output != wanted { return .None }
+        match op.opcode {
+            .FloatMult => return .Some(Product { at: now, is_negated }),
+            .FloatNegate => {
+                is_negated = !is_negated
+                wanted = code.inputs(op)[0]
+            },
+            .Copy => wanted = code.inputs(op)[0],
+            _ => return .None,
+        }
+    }
+    .None
+}
+
+/// Whether the operations from `first` to before `end` write a part of `v`.
+priv fn is_written(code: gutted.pcode.Code, first: u64, end: u64, v: gutted.pcode.Varnode) -> bool {
+    for at in first..end { if code.ops[at].output is .Some(output) && overlaps(output, v) { return true } } else { false }
+}
+
+/// From the manuals of the processors. For the others, the nearest number and 0 for a NaN.
+priv fn limits_for(processor: str) -> Limits {
+    if processor.starts_with("x86:") { return Limits { above: .Lowest, below: .Lowest, nan: .Lowest } }
+    if processor.starts_with("RISCV:") { return Limits { above: .Highest, below: .Lowest, nan: .Highest } }
+    // With FCSR.NAN2008 = 0.
+    if processor.starts_with("MIPS:") { return Limits { above: .Highest, below: .Highest, nan: .Highest } }
+    if processor.starts_with("PowerPC:") || processor.starts_with("SuperH") { return Limits { above: .Highest, below: .Lowest, nan: .Lowest } }
+    Limits { above: .Highest, below: .Lowest, nan: .Zero }
+}

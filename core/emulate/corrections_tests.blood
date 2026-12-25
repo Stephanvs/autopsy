@@ -1,0 +1,191 @@
+namespace gutted.emulate
+
+/// The bits that `register` has after one instruction on numbers in the registers of `inputs`.
+priv fn after_one(
+    p: gutted.processors.Processor, hex: str, inputs: [(str, u64)], register: str,
+) -> Option<u64> fails { MemoryFull, NotFound, std.Malformed } {
+    let e = start(p, hex, "", Options {})?
+    for input in inputs { e.state.set(named(p, input.0)?, input.1)? }
+    let stop = e.run(p, 1)
+    if stop == .Limit { number(e, p, register) } else { .None }
+}
+
+test "x87 rounds the way that its control word says" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        // The number, and what the modes nearest, down, up and toward zero give.
+        for sample in [
+            (2.7f64, [3i64, 2, 3, 2]), (2.5, [2, 2, 3, 2]), (3.5, [4, 3, 4, 3]), (-2.5, [-2, -3, -2, -2]), (-3.5, [-4, -4, -3, -3])
+            (0.5, [0, 0, 1, 0]), (-0.75, [-1, -1, 0, 0]), (0.25, [0, 0, 1, 0]), (4.0, [4, 4, 4, 4]), (3.0e9, [0x8000_0000, 0x8000_0000, 0x8000_0000, 0x8000_0000]),
+        ] {
+            for mode in 0u64..4 {
+                // fldcw [rsi]; fld qword [rdi]; frndint; fstp qword [rdx]; fld qword [rdi]; fistp dword [rdx + 8]
+                let e = start(p, "d92edd07d9fcdd1add07db5a08", "", Options {})?
+                for register in [("RSI", 0x5000u64), ("RDI", 0x5010), ("RDX", 0x5020)] { e.state.set(named(p, register.0)?, register.1)? }
+                e.state.set(memory_at(p, 0x5000, 2), 0x37F | mode << 10)?
+                e.state.set(memory_at(p, 0x5010, 8), sample.0.to_bits())?
+                e.finish_at(CODE + 13)
+                let stop = loop {
+                    match e.run(p, 10) {
+                        .Unset { place } => e.state.set(place, 0)?,
+                        stop => break stop,
+                    }
+                }
+                assert stop == .Finished
+                let whole = e.state.get(memory_at(p, 0x5028, 4)) ?? 1
+                assert "${sample.0} in mode $mode: ${whole.to_u32()}" == "${sample.0} in mode $mode: ${sample.1[mode].to_u32()}"
+                let real = std.f64.from_bits(e.state.get(memory_at(p, 0x5020, 8)) ?? 1)
+                assert real == if sample.0 == 3.0e9 { 3.0e9 } else { sample.1[mode].to_f64() }
+            }
+        }
+    }
+}
+
+test "SSE rounds the way that MXCSR says" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        for sample in [(0u64, 2u64, 0xFFFF_FFFEu64), (1, 2, 0xFFFF_FFFD), (2, 3, 0xFFFF_FFFE), (3, 2, 0xFFFF_FFFE)] {
+            let mxcsr = 0x1F80 | sample.0 << 13
+            // cvtsd2si eax, xmm0
+            assert after_one(p, "f20f2dc0", [("XMM0_Qa", 2.5f64.to_bits()), ("MXCSR", mxcsr)], "EAX")? == .Some(sample.1)
+            assert after_one(p, "f20f2dc0", [("XMM0_Qa", (-2.5f64).to_bits()), ("MXCSR", mxcsr)], "EAX")? == .Some(sample.2)
+            // cvtpd2dq xmm0, xmm1
+            let inputs = [("XMM1_Qa", 2.5f64.to_bits()), ("XMM1_Qb", (-2.5f64).to_bits()), ("MXCSR", mxcsr)]
+            assert after_one(p, "f20fe6c1", inputs, "XMM0_Qa")? == .Some(sample.1 | sample.2 << 32)
+        }
+    }
+}
+
+priv const NAN: u64 = 0x7FF8_0000_0000_0000
+
+test "numbers that do not fit give what each processor gives" {
+    provide { std.sys.Host } {
+        let x86 = load_x86()?
+        let arm64 = load_processor("AARCH64", "AARCH64.ldefs", "AARCH64:LE:64:v8A")?
+        let riscv = load_processor("RISCV", "riscv.ldefs", "RISCV:LE:64:default")?
+        let mips = load_processor("MIPS", "mips.ldefs", "MIPS:BE:32:default")?
+        let lowest: u64 = 0x8000_0000_0000_0000
+        let highest: u64 = 0x7FFF_FFFF_FFFF_FFFF
+        let far = 1.5e19f64.to_bits()
+        let far_below = (-1.5e19f64).to_bits()
+        let edge = (-9223372036854775808.0f64).to_bits()
+        // cvttsd2si rax, xmm0 and cvttsd2si eax, xmm0
+        for sample in [(far, lowest), (far_below, lowest), (NAN, lowest), (edge, lowest), ((-3.7f64).to_bits(), 0u64.wrapping_sub(3))] {
+            assert after_one(x86, "f2480f2cc0", [("XMM0_Qa", sample.0)], "RAX")? == .Some(sample.1)
+        }
+        for sample in [(3.0e9f64, 0x8000_0000u64), (-3.0e9, 0x8000_0000), (2147483647.5, 0x7FFF_FFFF), (-2147483648.5, 0x8000_0000)] {
+            assert after_one(x86, "f20f2cc0", [("XMM0_Qa", sample.0.to_bits())], "EAX")? == .Some(sample.1)
+        }
+        // fcvtzs x0, d0 and fcvtzs w0, d0
+        for sample in [(far, highest), (far_below, lowest), (NAN, 0), (edge, lowest)] {
+            assert after_one(arm64, "0000789e", [("d0", sample.0)], "x0")? == .Some(sample.1)
+        }
+        for sample in [(3.0e9f64, 0x7FFF_FFFFu64), (-3.0e9, 0x8000_0000)] {
+            assert after_one(arm64, "0000781e", [("d0", sample.0.to_bits())], "w0")? == .Some(sample.1)
+        }
+        // fcvtzu x0, d0
+        for sample in [(1.5e19f64.to_bits(), 15_000_000_000_000_000_000u64), (2.0e19f64.to_bits(), std.u64.MAX), ((-1.5f64).to_bits(), 0), (NAN, 0)] {
+            assert after_one(arm64, "0000799e", [("d0", sample.0)], "x0")? == .Some(sample.1)
+        }
+        // fcvt.l.d a0, fa0, rtz and fcvt.lu.d a0, fa0, rtz
+        for sample in [(far, highest, 15_000_000_000_000_000_000u64), (far_below, lowest, 0), (NAN, highest, std.u64.MAX)] {
+            assert after_one(riscv, "531525c2", [("fa0", sample.0)], "a0")? == .Some(sample.1)
+            assert after_one(riscv, "531535c2", [("fa0", sample.0)], "a0")? == .Some(sample.2)
+        }
+        // trunc.w.s f0, f2
+        for value in [3.0e9f32, -3.0e9, std.f32.NAN] {
+            assert after_one(mips, "4600100d", [("f2", value.to_bits().to_u64())], "f0")? == .Some(0x7FFF_FFFF)
+        }
+    }
+}
+
+test "without corrections, numbers that do not fit give what Ghidra gives" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        // cvttsd2si rax, xmm0
+        let e = start(p, "f2480f2cc0", "", Options { corrects: false })?
+        e.state.set(named(p, "XMM0_Qa")?, 1.5e19f64.to_bits())?
+        assert e.run(p, 1) == .Limit
+        assert number(e, p, "RAX") == .Some(0x7FFF_FFFF_FFFF_FFFF)
+    }
+}
+
+// Their product is 1 + 2^-51 + 2^-104, which a double cannot hold.
+priv const FACTOR: u64 = 0x3FF0_0000_0000_0001
+priv const ROUNDED_PRODUCT: u64 = 0x3FF0_0000_0000_0002
+priv const MINUS_ROUNDED_PRODUCT: u64 = 0xBFF0_0000_0000_0002
+/// 2^-104 and its negative.
+priv const REST: u64 = 0x3970_0000_0000_0000
+priv const MINUS_REST: u64 = 0xB970_0000_0000_0000
+
+test "fused operations round once" {
+    provide { std.sys.Host } {
+        let arm64 = load_processor("AARCH64", "AARCH64.ldefs", "AARCH64:LE:64:v8A")?
+        for sample in [
+            ("0008411f", "fmadd d0, d0, d1, d2", MINUS_ROUNDED_PRODUCT, REST), ("0088411f", "fmsub d0, d0, d1, d2", ROUNDED_PRODUCT, MINUS_REST)
+            ("0008611f", "fnmadd d0, d0, d1, d2", MINUS_ROUNDED_PRODUCT, MINUS_REST), ("0088611f", "fnmsub d0, d0, d1, d2", ROUNDED_PRODUCT, REST),
+        ] {
+            let result = after_one(arm64, sample.0, [("d0", FACTOR), ("d1", FACTOR), ("d2", sample.2)], "d0")?
+            assert "${sample.1}: $result" == "${sample.1}: ${Option.Some(sample.3)}"
+        }
+        let x86 = load_x86()?
+        for sample in [
+            ("c4e2f199c2", "vfmadd132sd xmm0, xmm1, xmm2", MINUS_ROUNDED_PRODUCT, REST), ("c4e2f19bc2", "vfmsub132sd", ROUNDED_PRODUCT, REST)
+            ("c4e2f19dc2", "vfnmadd132sd", ROUNDED_PRODUCT, MINUS_REST), ("c4e2f19fc2", "vfnmsub132sd", MINUS_ROUNDED_PRODUCT, MINUS_REST),
+        ] {
+            let inputs = [("XMM0_Qa", FACTOR), ("XMM0_Qb", 0), ("XMM2_Qa", FACTOR), ("XMM1_Qa", sample.2)]
+            let result = after_one(x86, sample.0, inputs, "XMM0_Qa")?
+            assert "${sample.1}: $result" == "${sample.1}: ${Option.Some(sample.3)}"
+        }
+        let riscv = load_processor("RISCV", "riscv.ldefs", "RISCV:LE:64:default")?
+        for sample in [
+            ("43f5c56a", "fmadd.d fa0, fa1, fa2, fa3", MINUS_ROUNDED_PRODUCT, REST), ("47f5c56a", "fmsub.d", ROUNDED_PRODUCT, REST)
+            ("4bf5c56a", "fnmsub.d", ROUNDED_PRODUCT, MINUS_REST), ("4ff5c56a", "fnmadd.d", MINUS_ROUNDED_PRODUCT, MINUS_REST),
+        ] {
+            let result = after_one(riscv, sample.0, [("fa1", FACTOR), ("fa2", FACTOR), ("fa3", sample.2)], "fa0")?
+            assert "${sample.1}: $result" == "${sample.1}: ${Option.Some(sample.3)}"
+        }
+        let arm = load_processor("ARM", "ARM.ldefs", "ARM:LE:32:v8")?
+        // vfma.f64 d0, d1, d2
+        assert after_one(arm, "020ba1ee", [("d1", FACTOR), ("d2", FACTOR), ("d0", MINUS_ROUNDED_PRODUCT)], "d0")? == .Some(REST)
+    }
+}
+
+test "a fused operation on lanes rounds each once" {
+    provide { std.sys.Host } {
+        let p = load_processor("AARCH64", "AARCH64.ldefs", "AARCH64:LE:64:v8A")?
+        // fmla v0.2d, v1.2d, v2.2d, whose factors also hold 1 and 2
+        let e = start(p, "20cc624e", "", Options {})?
+        for register in [("q0", MINUS_ROUNDED_PRODUCT, 3.0f64.to_bits()), ("q1", FACTOR, 1.0f64.to_bits()), ("q2", FACTOR, 2.0f64.to_bits())] {
+            let bytes = std.bytes.Bytes.new()
+            bytes.push_u64_le(register.1)
+            bytes.push_u64_le(register.2)
+            e.state.write(named(p, register.0)?, bytes.view_of())?
+        }
+        assert e.run(p, 1) == .Limit
+        let expected = std.bytes.Bytes.new()
+        expected.push_u64_le(REST)
+        expected.push_u64_le(5.0f64.to_bits())
+        assert e.state.read(named(p, "q0")?) == .Some(expected.view_of().to_vec())
+    }
+}
+
+test "a product that ends in another way than a sum stays as it is" {
+    provide { std.sys.Host } {
+        let p = load_processor("AARCH64", "AARCH64.ldefs", "AARCH64:LE:64:v8A")?
+        // fmul d0, d0, d1
+        assert after_one(p, "0008611e", [("d0", FACTOR), ("d1", FACTOR)], "d0")? == .Some(ROUNDED_PRODUCT)
+    }
+}
+
+test "a register minus itself, and with exclusive or, is 0 without a value" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        // xor eax, eax; sub ecx, ecx; pxor xmm0, xmm0
+        for sample in [("31c0", "EAX"), ("29c9", "ECX"), ("660fefc0", "XMM0_Qa")] { assert after_one(p, sample.0, [], sample.1)? == .Some(0) }
+        // xor eax, ecx
+        assert after_one(p, "31c8", [("ECX", 1)], "EAX")? == .None
+        // sbb eax, eax still needs the carry.
+        assert after_one(p, "19c0", [], "EAX")? == .None
+    }
+}
