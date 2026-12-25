@@ -1,0 +1,145 @@
+/// Writes a C program that runs printed functions on the inputs that the machine code got.
+namespace gutted.tools.decompile_check
+
+/// The C program that runs the printed functions. It repeats `next_random`, `fill_buffers`, `World.call` and the
+/// two hashes.
+pub struct Harness { functions: str, cases: str, stubs: str, known: Set<u64>, count: u64 }
+
+pub fn Harness.new() -> Harness { Harness { functions: "", cases: "", stubs: "", known: Set.new(), count: 0 } }
+
+priv fn hex(value: u64) -> str { gutted.model.Address.new(value).offset_text() }
+
+priv const RUNTIME: str = r#"#include <stdint.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <string.h>
+#include <signal.h>
+#include <setjmp.h>
+#ifdef _WIN32
+#include <windows.h>
+static void map(uint64_t at, uint64_t size) { VirtualAlloc((void *)(at & ~0xffffull), size + (at & 0xffff), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE); }
+#else
+#include <sys/mman.h>
+static void map(uint64_t at, uint64_t size) { mmap((void *)(at & ~0xfffull), size + (at & 0xfff), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0); }
+#endif
+static int (*report)(const char *, ...) = printf;
+static uint64_t seed, call_count, call_hash;
+static uint64_t mix(uint64_t hash, uint64_t value) { return (hash ^ value) * 0x100000001B3ull; }
+static uint64_t called(uint64_t target, int count, const uint64_t *arguments) {
+    uint64_t answer = seed + target;
+    call_hash = mix(call_hash, target);
+    for (int i = 0; i < count; i++) {
+        answer = (answer ^ arguments[i]) * 0x100000001B3ull + 0x9E3779B9ull;
+        call_hash = mix(call_hash, arguments[i]);
+    }
+    return answer ^ answer >> 29 ^ call_count++;
+}
+static uint64_t next_random(uint64_t *state) {
+    *state += 0x9E3779B97F4A7C15ull;
+    uint64_t z = (*state ^ *state >> 30) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ z >> 27) * 0x94D049BB133111EBull;
+    return z ^ z >> 31;
+}
+#define BUFFERS 0x30000000ull
+static void fill(uint64_t state) {
+    for (uint64_t buffer = 0; buffer < 8; buffer++)
+        for (uint64_t at = 0; at < 64; at++) {
+            uint64_t number = next_random(&state);
+            uint32_t value = buffer % 2 == 0 ? (number % 16 == 0 ? number >> 8 : (number >> 8) % 14) : 0x2B2B2B2B + (number >> 8 & 0x3F3F3F3F);
+            *(uint32_t *)(BUFFERS + buffer * 0x1000 + 4 * at) = value;
+        }
+}
+static uint64_t memory_hash(void) {
+    uint64_t hash = 0xCBF29CE484222325ull;
+    for (uint64_t at = 0; at < 512; at++) hash = mix(hash, *(uint32_t *)(BUFFERS + at / 64 * 0x1000 + at % 64 * 4));
+    return hash;
+}
+#define mul_high_64(a, b) ((uint64_t)((unsigned __int128)(a) * (b) >> 64))
+#define signed_mul_high_64(a, b) ((uint64_t)((__int128)(int64_t)(a) * (int64_t)(b) >> 64))
+#define carry_32(a, b) ((uint32_t)((a) + (b)) < (uint32_t)(a))
+#define carry_64(a, b) ((uint64_t)((a) + (b)) < (uint64_t)(a))
+#define pop_count_8(a) __builtin_popcount((uint8_t)(a))
+#define pop_count_32(a) __builtin_popcount(a)
+#define pop_count_64(a) __builtin_popcountll(a)
+#define leading_zeros_32(a) ((a) ? __builtin_clz(a) : 32)
+#define leading_zeros_64(a) ((a) ? __builtin_clzll(a) : 64)
+static uint64_t unknown(void) { return 0; }
+static uint64_t frame_address(int64_t at) { return 0x50000000 + at; }
+static jmp_buf back;
+static void failed(int number) { signal(number, failed); longjmp(back, 1); }
+"#
+
+pub fn Harness.function(mut c: Harness, program: gutted.model.Program, address: u64, result: gutted.decompile.Decompiled, targets: [u64]) {
+    let own = result.tree.name
+    let names: Vec<str> = [own.clone()]
+    c.functions.push("#define $own run_${hex(address)}\n")
+    for target in targets {
+        if target == address { continue }
+        let name = "function_${hex(target)[2..]}"
+        if program.name_at(gutted.model.Address.new(target)) is .Some(known) { name = known.value.text.clone() }
+        c.functions.push("#define $name stub_${hex(target)}\n")
+        names.push(move name)
+        if !c.known.insert(target) { continue }
+        let parameters = ""
+        let values = ""
+        let count: u64 = 0
+        let is_open = false
+        if program.prototype_at(gutted.model.Address.new(target)) is .Some(known) {
+            is_open = known.value.variadic
+            for parameter in known.value.parameters {
+                parameters.push("${if count > 0 { ", " } else { "" }}uint64_t a$count")
+                values.push("a$count & ${hex(gutted.ir.mask_of(gutted.decompile.size_of(parameter.of)))}, ")
+                count += 1
+            }
+        }
+        if is_open { parameters.push(", ...") }
+        c.stubs.push("static uint64_t stub_${hex(target)}($parameters) { uint64_t arguments[] = {${values}0}; return called(${hex(target)}ull, $count, arguments); }\n")
+    }
+    c.functions.push(result.text.text.replace("record_", "record_${hex(address)}_"))
+    // Every argument arrives as a number.
+    c.functions.push("static uint64_t start_${hex(address)}(const uint64_t *a) { ")
+    let list: Vec<str> = []
+    for at in 0..result.tree.parameters.len() {
+        let of = result.tree.variables[result.tree.parameters[at].index].of
+        list.push(if of.is_pointer() { "(void *)a[$at]" } else { "a[$at]" })
+    }
+    let call = "$own(${std.text.join(list, ", ")})"
+    let size = result.tree.result.size()
+    c.functions.push(if size == 0 { "$call; return 0; }\n" } else { "return (uint64_t)$call & ${hex(gutted.ir.mask_of(size))}ull; }\n" })
+    c.cases.push("    current = \"${result.tree.name} ${hex(address)}\"; start = start_${hex(address)}; mask = ${hex(gutted.ir.mask_of(size))}ull${if size == 0 { " & 0" } else { "" }};\n")
+    for name in names { c.functions.push("#undef $name\n") }
+}
+
+pub fn Harness.case(mut c: Harness, address: u64, seed: u64, arguments: [u64], changes: [(u64, u64)], result: u64, calls: u64, memory: u64) {
+    c.count += 1
+    let list = std.text.join([hex(argument) for argument in arguments], "ull, ")
+    c.cases.push("    fill(seed = $seed);")
+    for change in changes { c.cases.push(" *(uint64_t *)${hex(change.0)} = ${hex(change.1)};") }
+    c.cases.push(" check((uint64_t[]){${list}ull}, ${hex(result)}ull, ${hex(calls)}ull, ${hex(memory)}ull);\n")
+}
+
+pub fn Harness.finish(c: Harness, image: [(u64, Vec<u8>)]) -> str {
+    let out = RUNTIME.clone()
+    out.push(c.stubs)
+    out.push(c.functions)
+    for at in 0..image.len() {
+        out.push("static const uint8_t image_$at[] = {")
+        for byte in image[at].1 { out.push("$byte,") }
+        out.push("};\n")
+    }
+    out.push("static const char *current; static uint64_t (*start)(const uint64_t *); static uint64_t mask, total, wrong;\n")
+    out.push("static void check(const uint64_t *a, uint64_t result, uint64_t calls, uint64_t memory) {\n    call_count = 0; call_hash = 0xCBF29CE484222325ull; total++;\n")
+    out.push("    if (setjmp(back)) { wrong++; report(\"%s seed %llu: crash\\n\", current, (unsigned long long)seed); return; }\n")
+    // A function can change the data of the program, and every case starts with what the file has.
+    for at in 0..image.len() { out.push("    memcpy((void *)${hex(image[at].0)}ull, image_$at, sizeof image_$at);\n") }
+    out.push("    uint64_t got = start(a);\n    if (got != (result & mask) || call_hash != calls || memory_hash() != memory) { wrong++; report(\"%s seed %llu: got %llx, expected %llx, calls %d, memory %d\\n\", current, (unsigned long long)seed, (unsigned long long)got, (unsigned long long)(result & mask), call_hash == calls, memory_hash() == memory); }\n}\n")
+    out.push("int main(void) {\n    signal(SIGSEGV, failed); signal(SIGFPE, failed); signal(SIGILL, failed);\n    map(BUFFERS, 0x8000);\n")
+    if !image.is_empty() {
+        let last = image[image.len() - 1]
+        out.push("    map(${hex(image[0].0)}ull, ${last.0 + last.1.len() - image[0].0});\n")
+    }
+    out.push(c.cases)
+    out.push("    report(\"%llu cases, %llu wrong\\n\", (unsigned long long)total, (unsigned long long)wrong);\n    return wrong != 0;\n}\n")
+    out
+}
