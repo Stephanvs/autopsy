@@ -87,11 +87,20 @@ priv fn compact_starts(known: Known, section: Section) -> Vec<u64> {
 
 /// Only for an image without a table of function starts, because the rows of these can begin inside of a function.
 priv fn say_unwound(known: Known, mut loaded: gutted.load.Loaded) {
+    let left = known.header.fields.len()
     for section in known.sections {
+        if section.name != "__unwind_info" && section.name != "__eh_frame" { continue }
+        let range = known.image.range_at(section.at) ?? continue
+        let size = std.num.min(section.size, range.size)
+        if size > left {
+            loaded.problem(.TooMany, "unwind tables", section.from)
+            return
+        }
+        left -= size
         let starts = match section.name {
             "__unwind_info" => compact_starts(known, section),
             "__eh_frame" => {
-                let table = gutted.load.FrameTable { at: .Some(section.at), size: .Some(section.size) }
+                let table = gutted.load.FrameTable { at: .Some(section.at), size: .Some(size) }
                 table.functions(known.header.fields, known.header.word, known.image)
             }
             _ => continue,
@@ -132,14 +141,14 @@ priv fn thread_state(header: Header, command: Command) -> Option<(Vec<(str, u64)
         if size > command.size - at { return .None }
         if registers_of(header.processor, kind) is .Some(registers) {
             let out: Vec<(str, u64)> = []
-            let next: u64 = 0
+            let next: Option<u64> = .None
             for i in 0..registers.names.len() {
                 if (i + 1) * registers.size > size { break }
                 let value = header.fields.number(command.at + at + i * registers.size, registers.size)?
-                if registers.names[i] == registers.next { next = value }
+                if registers.names[i] == registers.next { next = .Some(value) }
                 out.push((registers.names[i].clone(), value))
             }
-            return .Some((move out, next))
+            return .Some((move out, next?))
         }
         at += size
     }
@@ -151,10 +160,14 @@ priv fn say_entry(known: Known, mut work: Work, mut loaded: gutted.load.Loaded) 
     let header = known.header
     let (command, value) = if find_command(known.commands, MAIN) is .Some(command) {
         (command, known.base.wrapping_add(header.fields.number(command.at + 8, 8) ?? return))
-    } else if find_command(known.commands, FIRST_THREAD) is .Some(command) {
-        (command, (thread_state(header, command) ?? return).1)
     } else {
-        return
+        let thread = find_command(known.commands, FIRST_THREAD) ?? find_command(known.commands, THREAD) ?? return
+        let .Some((registers, pc)) = thread_state(header, thread) else {
+            loaded.problem(.Unsupported, "entry thread state", thread.at)
+            return
+        }
+        let thumb = header.processor == ARM && registers.any({ item => item.0 == "cpsr" && item.1 & 32 != 0 })
+        (thread, if thumb { pc | 1 } else { pc })
     }
     let at = gutted.model.Address.new(if header.processor == ARM { value & ~1u64 } else { value })
     if say_function(known, value, false, mut loaded).is_none() {
@@ -165,14 +178,32 @@ priv fn say_entry(known: Known, mut work: Work, mut loaded: gutted.load.Loaded) 
 }
 
 /// Memory whose words are the addresses of functions that run before or after the program.
-priv fn starters_of(header: Header, sections: [Section]) -> Vec<gutted.model.Extent> {
+priv fn starters_of(header: Header, sections: [Section], mut loaded: gutted.load.Loaded) -> Vec<gutted.model.Extent> {
     let out: Vec<gutted.model.Extent> = []
+    let left = header.fields.len()
     for section in sections {
         let kind = kind_of(section)
         if kind != INITIALIZERS && kind != FINALIZERS && kind != THREAD_INITIALIZERS { continue }
-        if gutted.model.Extent.new(gutted.model.Address.new(section.at), std.num.min(section.size, header.fields.len())) is .Some(extent) { out.push(extent) }
+        if section.size == 0 { continue }
+        if section.size > left {
+            loaded.problem(.TooMany, "initializer pointers", section.from)
+            break
+        }
+        left -= section.size
+        if gutted.model.Extent.new(gutted.model.Address.new(section.at), section.size) is .Some(extent) { out.push(extent) } else { loaded.problem(.OutOfRange, "initializer pointers", section.from) }
     }
-    out
+    out.sort_by { a, b => a.start.cmp(b.start) }
+    let last: Option<gutted.model.Address> = .None
+    let sorted: Vec<gutted.model.Extent> = []
+    for extent in out {
+        if last is .Some(end) && extent.start <= end {
+            loaded.problem(.Contradiction, "overlapping initializer pointers", header.start)
+            continue
+        }
+        sorted.push(extent)
+        last = .Some(extent.last())
+    }
+    sorted
 }
 
 /// Functions that the system calls before and after the program.
@@ -187,9 +218,15 @@ priv fn say_starters(known: Known, mut work: Work, mut loaded: gutted.load.Loade
             if value != 0 && known.image.is_code(value & ~1u64) { let _ = say_function(known, value, false, mut loaded) }
         }
     }
+    let left = fields.len()
     for section in known.sections {
         if kind_of(section) != INITIALIZER_OFFSETS { continue }
         let there = if known.image.range_at(section.at) is .Some(range) { std.num.min(range.size, section.size) } else { 0 }
+        if there > left {
+            loaded.problem(.TooMany, "initializer offsets", section.from)
+            break
+        }
+        left -= there
         for i in 0..there / 4 {
             let value = known.base.wrapping_add(known.image.number_at(fields, section.at + 4 * i, 4))
             if known.image.is_code(value & ~1u64) { let _ = say_function(known, value, false, mut loaded) }

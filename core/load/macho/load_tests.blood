@@ -1,0 +1,125 @@
+namespace gutted.load.macho
+
+priv fn loaded_file(file: [u8]) -> gutted.load.Loaded {
+    let loaded = gutted.load.Loaded.new()
+    load(file, mut loaded)
+    loaded
+}
+
+priv fn program_of(file: Vec<u8>) -> gutted.model.Program fails { NotFound } {
+    let program = gutted.model.Program.new(file.clone(), [("macho", .Loaded)])
+    let layer = program.layer_of("macho") ?? fail NotFound {}
+    let loaded = loaded_file(file)
+    let _ = program.absorb(layer, .Whole, move loaded.draft)
+    program
+}
+
+priv fn memory(program: gutted.model.Program, at: u64, size: u64) -> str {
+    let bytes: Vec<u8> = Vec.filled(size, 0)
+    let read = program.read(gutted.model.Address.new(at), mut bytes)
+    std.enc.hex_str(bytes[..read])
+}
+
+priv fn fixup(program: gutted.model.Program, at: u64) -> str {
+    let found = program.fixup_at(gutted.model.Address.new(at)) ?? return "missing"
+    "${found.value}"
+}
+
+priv fn problems(loaded: gutted.load.Loaded) -> Vec<str> {
+    let out: Vec<str> = []
+    for fact in loaded.draft.facts() {
+        if fact is .Problem { at, problem } { out.push("$at ${problem.cause.name()} ${problem.subject}") }
+    }
+    out
+}
+
+test "the entry and processor of each macOS sample agree with the file" {
+    let samples: Vec<(str, u64)> = [
+        ("aarch64/hello-O2", 0x15D8), ("aarch64/control_flow-O0", 0x1CBC), ("aarch64/control_flow-O2", 0x17B4), ("aarch64/crackme-O2", 0x16FC)
+        ("aarch64/data_types-O0", 0x1CB4), ("aarch64/data_types-O2", 0x1678), ("x86_64/control_flow-O2", 0x1700), ("x86_64/data_types-O2", 0x1670),
+    ]
+    for (name, entry) in samples {
+        let file = provide { std.sys.SystemFs } { std.sys.Fs.read("samples/bin/macos-$name")? }
+        let loaded = loaded_file(file)
+        let machine = loaded.machine ?? fail NotFound {}
+        assert machine.number == (if name.starts_with("aarch64") { ARM64 } else { X86_64 }) && machine.bits == 64 && !machine.big_endian
+        assert problems(loaded) == []
+        let program = program_of(file)?
+        let address = gutted.model.Address.new(0x1_0000_0000 + entry)
+        assert program.function_at(address).is_some()
+        assert program.find_names("entry")[0].at == address && program.find_names("_main")[0].at == address
+    }
+}
+
+test "an arm64 lazy binding supersedes its rebase and links the stub to the import" {
+    let file = provide { std.sys.SystemFs } { std.sys.Fs.read("samples/bin/macos-aarch64/hello-O2")? }
+    let program = program_of(file)?
+    let main = program.region_at(gutted.model.Address.new(0x1_0000_15D8)) ?? fail NotFound {}
+    assert main.value.name == "__TEXT,__text" && main.value.size == 44 && main.value.file_offset == 5592
+    assert main.value.access == gutted.model.Access { read: true, execute: true }
+    assert memory(program, 0x1_0000_15D8, 8) == "fd7bbfa9fd030091"
+    assert program.byte_at(gutted.model.Address.new(0)).is_none()
+    assert std.enc.hex_str(file[32768..32776]) == "2816000001000000"
+    assert memory(program, 0x1_0000_8000, 8) == "0000000000000000"
+    let slot = program.fixup_at(gutted.model.Address.new(0x1_0000_8000)) ?? fail NotFound {}
+    let to = slot.value.to() ?? fail NotFound {}
+    let stub = program.thunk_at(gutted.model.Address.new(0x1_0000_1604)) ?? fail NotFound {}
+    assert to.space == gutted.model.Space.external() && stub.value == to
+    assert (program.name_at(to) ?? fail NotFound {}).value.text == "_puts"
+    assert (program.import_at(to) ?? fail NotFound {}).value.library == "/usr/lib/libSystem.B.dylib"
+    assert (program.property("build id") ?? fail NotFound {}).value.value == "32C3857A-E370-3235-992D-158DAB8B2C2A"
+    assert (program.property("signature") ?? fail NotFound {}).value.value == "hello-O2, ad hoc, signed by the linker"
+    assert (program.property("minimum system version") ?? fail NotFound {}).value.value == "macOS 15.0"
+}
+
+test "mapped bytes, zero fill, permissions and holes follow the segment ranges" {
+    let file = provide { std.sys.SystemFs } { std.sys.Fs.read("samples/bin/macos-x86_64/data_types-O2")? }
+    let program = program_of(file)?
+    assert memory(program, 0x1_0000_1670, 8) == "554889e541574156"
+    let got = program.region_at(gutted.model.Address.new(0x1_0000_2000)) ?? fail NotFound {}
+    assert got.value.name == "__DATA_CONST,__got" && got.value.access == gutted.model.Access { read: true }
+    let common = program.region_at(gutted.model.Address.new(0x1_0000_3020)) ?? fail NotFound {}
+    assert common.value.name == "__DATA,__common" && common.value.file_size == 0 && common.value.access.write
+    assert memory(program, 0x1_0000_3020, 8) == "00000000"
+    assert memory(program, 0x1_0000_41D6, 8) == "0000000000000000"
+    assert program.byte_at(gutted.model.Address.new(0x1_0000_5000)).is_none()
+}
+
+/// Clang compiled testdata/pointers.c with -Oz -ffreestanding for macOS 12, macOS 10.13 (i386) and iOS 10 (armv7).
+test "object relocations update the bytes that a program reads" {
+    for name in ["arm64", "x86_64", "armv7", "i386"] {
+        let file = provide { std.sys.SystemFs } { std.sys.Fs.read("core/load/macho/testdata/$name.macho")? }
+        let program = program_of(file)?
+        assert problems(loaded_file(file)) == []
+        assert program.function_at(gutted.model.Address.new(0)).is_some()
+        assert program.find_names("_other")[0].at == gutted.model.Space.external().at(1)
+        if name == "arm64" || name == "x86_64" {
+            assert memory(program, 0x18, 8) == "1000000000000000"
+            assert fixup(program, 0x20) == "0800000000000000 to external:0x1"
+            if name == "arm64" {
+                assert fixup(program, 4) == "001140b9 to 0x10"
+                assert memory(program, 0x28, 8) == "4000000000000000"
+            } else {
+                assert fixup(program, 6) == "06000000 to 0x10"
+                assert memory(program, 0x28, 8) == "4800000000000000"
+            }
+        } else if name == "armv7" {
+            assert (program.mode_at(gutted.model.Address.new(0), "TMode") ?? fail NotFound {}).value.value == 1
+            assert fixup(program, 8) == "06000000 to 0xc"
+            assert fixup(program, 0x1C) == "01000000 to 0x0"
+            assert memory(program, 0x18, 4) == "28000000"
+        } else {
+            assert fixup(program, 0xB) == "0c000000 to 0x14"
+            assert fixup(program, 0x1C) == "08000000 to external:0x1"
+            assert memory(program, 0x20, 4) == "30000000"
+        }
+    }
+}
+
+test "short headers and impossible command sizes have precise file positions" {
+    assert problems(loaded_file(b"\xcf\xfa\xed\xfe")) == ["file:0x0 cut off header"]
+    let file: Vec<u8> = b"\xce\xfa\xed\xfe\x07\0\0\0\x03\0\0\0\x01\0\0\0\x01\0\0\0\x08\0\0\0\0\0\0\0\x01\0\0\0\x08\0\0\0"
+    assert problems(loaded_file(file)) == ["file:0x1c cut off load command 0"]
+    file[32] = 0
+    assert problems(loaded_file(file)) == ["file:0x1c out of range load command 0"]
+}
