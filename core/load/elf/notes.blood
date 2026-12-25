@@ -1,0 +1,180 @@
+namespace gutted.load.elf
+
+priv const NOTES: u64 = 4
+priv const NOTE_SECTION: u64 = 7
+
+/// One statement of a note, whose bytes are at `at`.
+priv struct Note { owner: str, kind: u64, at: u64, size: u64 }
+
+priv const LONGEST_OWNER: u64 = 32
+
+/// Reads the notes in one part of the file, until `visit` answers `false`.
+priv fn for_each_note(fields: gutted.load.Fields, range: FileRange, alignment: u64, visit: Note -> bool) {
+    let step: u64 = if alignment == 8 { 8 } else { 4 }
+    let end = range.start + range.size
+    let at = range.start
+    while at + 12 <= end {
+        let name_size = fields.number(at, 4) ?? return
+        let size = fields.number(at + 4, 4) ?? return
+        let content = at + rounded_up(12 + name_size, step)
+        if content > end || size > end - content { return }
+        let owner = fields.text(at + 12, std.num.min(name_size, LONGEST_OWNER)) ?? ""
+        if !visit(Note { owner: move owner, kind: fields.number(at + 8, 4) ?? 0, at: content, size }) { return }
+        at = content + rounded_up(size, step)
+    }
+}
+
+/// Files have a few of them.
+priv const MOST_NOTE_RANGES: u64 = 256
+
+/// Where notes are, from the program headers and from the sections that those leave out.
+priv fn note_ranges(header: Header, segments: [Segment], sections: [Section]) -> Vec<(FileRange, u64)> {
+    let out: Vec<(FileRange, u64)> = []
+    for segment in segments {
+        if segment.kind != NOTES || segment.offset > header.fields.len() || out.len() == MOST_NOTE_RANGES { continue }
+        out.push((FileRange { start: segment.offset, size: std.num.min(segment.file_size, header.fields.len() - segment.offset) }, segment.alignment))
+    }
+    for section in sections {
+        if section.kind != NOTE_SECTION || out.len() == MOST_NOTE_RANGES { continue }
+        let range = section_range(header, section) ?? continue
+        let is_known = out.any { known => range.start >= known.0.start && range.start < known.0.start + known.0.size }
+        if !is_known { out.push((range, section.alignment)) }
+    }
+    out
+}
+
+/// More notes than any linker writes. They can overlap in a damaged file.
+priv const MOST_NOTES: u64 = 4096
+
+priv fn say_notes(header: Header, segments: [Segment], sections: [Section], mut loaded: gutted.load.Loaded) {
+    let left = MOST_NOTES
+    for (range, alignment) in note_ranges(header, segments, sections) {
+        for_each_note(header.fields, range, alignment, { note =>
+            say_note(header, note, mut loaded)
+            left = left.saturating_sub(1)
+            left > 0
+        })
+        if left == 0 {
+            loaded.problem(.TooMany, "notes", range.start)
+            return
+        }
+    }
+}
+
+priv const SYSTEMS: [str; 6] = ["Linux", "Hurd", "Solaris", "FreeBSD", "NetBSD", "Syllable"]
+
+/// The word with the number `i` in the content of a note.
+priv fn word_of(fields: gutted.load.Fields, note: Note, i: u64) -> u64 { if 4 * i + 4 > note.size { 0 } else { fields.number(note.at + 4 * i, 4) ?? 0 } }
+
+priv fn say_note(header: Header, note: Note, mut loaded: gutted.load.Loaded) {
+    let fields = header.fields
+    let text = fields.text(note.at, std.num.min(note.size, LONGEST_NAME)) ?? ""
+    match (note.owner, note.kind) {
+        ("GNU", 1) => {
+            let system = word_of(fields, note, 0)
+            let name = if system < SYSTEMS.len() { SYSTEMS[system] } else { "system $system" }
+            say_property("minimum system version", "$name ${word_of(fields, note, 1)}.${word_of(fields, note, 2)}.${word_of(fields, note, 3)}", mut loaded)
+        }
+        ("GNU", 3) => {
+            let digits: Vec<u8> = [(fields.number(note.at + i, 1) ?? 0).to_u8() for i in 0..std.num.min(note.size, 64)]
+            say_property("build id", std.enc.hex_str(digits), mut loaded)
+        }
+        ("GNU", 4) => say_property("linker", text, mut loaded),
+        ("GNU", 5) => say_property("protections", protections_of(header, note), mut loaded),
+        ("Go", 4) => say_property("Go build id", text, mut loaded),
+        ("Android", 1) => say_property("minimum system version", "Android API ${word_of(fields, note, 0)}", mut loaded),
+        ("FreeBSD", 1) => say_property("minimum system version", "FreeBSD ${word_of(fields, note, 0)}", mut loaded),
+        ("FDO", 0xCAFE_1A7E) => say_property("package", text, mut loaded),
+        _ => (),
+    }
+}
+
+/// What the processor checks for the program, when all of its parts were built for that.
+priv fn protections_of(header: Header, note: Note) -> str {
+    let names: [str; 3] = match header.machine {
+        MACHINE_X86_64 | MACHINE_386 => ["indirect branch tracking", "shadow stack", ""],
+        MACHINE_AARCH64 => ["branch target identification", "pointer authentication", "guarded control stack"],
+        MACHINE_RISCV => ["landing pads", "shadow stack", ""],
+        _ => return "",
+    }
+    let wanted: u64 = if header.machine == MACHINE_X86_64 || header.machine == MACHINE_386 { 0xC000_0002 } else { 0xC000_0000 }
+    let found: Vec<str> = []
+    let at: u64 = 0
+    while at + 12 <= note.size {
+        let kind = header.fields.number(note.at + at, 4) ?? 0
+        let size = header.fields.number(note.at + at + 4, 4) ?? 0
+        let bits = header.fields.number(note.at + at + 8, 4) ?? 0
+        if kind == wanted { for i in 0..names.len() { if bits >> i & 1 != 0 && !names[i].is_empty() { found.push(names[i].clone()) } } }
+        at += 8 + rounded_up(size, header.word)
+    }
+    std.text.join(found, ", ")
+}
+
+/// What the file is, and what a compiler left in sections that only tools read.
+priv fn say_details(header: Header, sections: [Section], has_interpreter: bool, mut loaded: gutted.load.Loaded) {
+    let is_module = false
+    for section in sections {
+        if section.kind == NO_BYTES || section.size == 0 { continue }
+        let range = section_range(header, section) ?? continue
+        if has_name(header, sections, section, b".comment") {
+            say_compilers(header.fields, range, mut loaded)
+        } else if has_name(header, sections, section, b".gnu_debuglink") {
+            let name = header.fields.text(range.start, std.num.min(range.size, LONGEST_NAME)) ?? ""
+            let sum_at = range.start + rounded_up(name.len() + 1, 4)
+            if sum_at + 4 <= range.start + range.size { say_property("debug file", "$name, checksum ${gutted.model.Address.new(header.fields.number(sum_at, 4) ?? 0)}", mut loaded) }
+        } else if has_name(header, sections, section, b".modinfo") {
+            is_module = true
+            say_module(header.fields, range, mut loaded)
+        }
+    }
+    let kind = match header.kind {
+        1 => if is_module { "kernel module" } else { "object file" },
+        2 => "program",
+        3 => if has_interpreter { "program" } else { "shared library" },
+        4 => "core dump",
+        _ => "",
+    }
+    say_property("kind", kind, mut loaded)
+}
+
+/// More texts than a person wants to read, and a table that repeats itself.
+priv const MOST_TEXTS: u64 = 100_000
+priv const MOST_VALUES: u64 = 64
+
+/// Visits the texts in a part of the file, which end with a zero each.
+priv fn for_each_text(fields: gutted.load.Fields, range: FileRange, visit: str -> ()) {
+    let at = range.start
+    for _ in 0..MOST_TEXTS {
+        if at >= range.start + range.size { return }
+        let text = fields.text(at, std.num.min(LONGEST_NAME, range.start + range.size - at)) ?? return
+        at += text.len() + 1
+        if !text.is_empty() { visit(text) }
+    }
+}
+
+priv fn say_compilers(fields: gutted.load.Fields, range: FileRange, mut loaded: gutted.load.Loaded) {
+    let compilers: Vec<str> = []
+    let linkers: Vec<str> = []
+    for_each_text(fields, range, { text =>
+        let linker = text.strip_prefix("Linker: ") ?? ""
+        if linker.is_empty() { add_once(mut compilers, text) } else { add_once(mut linkers, linker) }
+    })
+    say_property("compiler", std.text.join(compilers, ", "), mut loaded)
+    say_property("linker", std.text.join(linkers, ", "), mut loaded)
+}
+
+priv fn add_once(mut texts: Vec<str>, text: str) { if texts.len() < MOST_VALUES && !texts.contains(text) { texts.push(text.clone()) } }
+
+/// A kernel module describes itself with texts such as `license=GPL`. Some words come many times.
+priv fn say_module(fields: gutted.load.Fields, range: FileRange, mut loaded: gutted.load.Loaded) {
+    let words: Vec<(str, Vec<str>)> = []
+    for_each_text(fields, range, { text =>
+        let end = text.find("=") ?? text.len()
+        let (word, value) = (text[..end].clone(), if end < text.len() { text[end + 1..].clone() } else { "" })
+        let index = words.len()
+        for i in 0..words.len() { if words[i].0 == word { index = i } }
+        if index == words.len() && index < MOST_VALUES { words.push((move word, [])) }
+        if index < words.len() { add_once(mut words[index].1, value) }
+    })
+    for (word, values) in words { say_property("module $word", std.text.join(values, ", "), mut loaded) }
+}
