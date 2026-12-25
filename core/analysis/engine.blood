@@ -50,13 +50,17 @@ priv struct Job {
 }
 
 /// Jobs that run at the same time and read the same program.
-priv struct Round { jobs: Vec<Job>, is_doubt: bool }
+priv struct Round {
+    jobs: Vec<Job>
+    is_doubt: bool
+    /// Units that took back their words too often. Nobody listens to them any more.
+    restless: std.BTreeSet<Job>
+}
 
 priv struct Result {
-    words: gutted.model.Saying
+    report: gutted.model.Prepared
     asked: gutted.model.Asked
-    spent: u64
-    is_exhausted: bool
+    cost: u64
     is_called: bool
 }
 
@@ -230,7 +234,7 @@ pub fn Engine.run<R: Roster>(
         let results = run_round<R>(program, knowledge, layers, engine.reads, engine.callers, round)
         note_reads(mut engine, round, mut results)
         engine.finished += round.jobs.len()
-        commit(mut engine, mut program, layers, round, move results)
+        commit(mut engine, mut program, round, move results)
     }
     .Finished
 }
@@ -246,13 +250,20 @@ priv fn next_round<R: Roster>(mut engine: Engine<R>) -> Round {
     let next = engine.waiting.first_cloned()
     let is_doubt = if doubt is .Some(job) { if next is .Some(other) { job.phase < other.phase } else { true } } else { false }
     if is_doubt { return doubt_round(mut engine, take_jobs(mut engine.in_doubt_later)) }
-    Round { jobs: take_jobs(mut engine.waiting), is_doubt }
+    let jobs = take_jobs(mut engine.waiting)
+    Round { restless: restless_ones(engine, jobs), jobs: move jobs, is_doubt }
 }
 
 /// A unit in doubt only confirms what it said. Whatever else there is to say comes with its next run.
 priv fn doubt_round<R: Roster>(mut engine: Engine<R>, move jobs: Vec<Job>) -> Round {
     for job in jobs { let _ = engine.waiting.insert(job) }
-    Round { jobs: move jobs, is_doubt: true }
+    Round { restless: restless_ones(engine, jobs), jobs: move jobs, is_doubt: true }
+}
+
+priv fn restless_ones<R: Roster>(engine: Engine<R>, jobs: Vec<Job>) -> std.BTreeSet<Job> {
+    let out: std.BTreeSet<Job> = std.BTreeSet.new()
+    for job in jobs { if (engine.turns_since_news.get_cloned(job) ?? 0) >= MOST_TURNS_PER_UNIT { let _ = out.insert(job) } }
+    out
 }
 
 /// Takes jobs of the lowest phase that has any.
@@ -336,27 +347,36 @@ priv fn run_share<R: Roster>(
         }
         // Words that stay can rest on answers from an earlier run.
         let keeps = !round.is_doubt && program.has_words(layers[job.pass], job.unit)
-        results.push(Result {
-            words: if drafts.try_pop() is .Some(draft) { .Anew(move draft) } else { .Confirmed(move looks) }
-            asked: reads[job.pass].prepare(job.unit, areas, keeps), spent, is_exhausted, is_called
-        })
+        let cost = COST_OF_RUN + spent
+        let words: gutted.model.Saying = if drafts.try_pop() is .Some(draft) {
+            cost += COST_OF_FACT * draft.len()
+            if is_exhausted { draft.say(problem_at(job.unit, .GaveUp, passes[job.pass].name)) }
+            if round.restless.contains(job) { draft.say(problem_at(job.unit, .Unstable, passes[job.pass].name)) }
+            .Anew(move draft)
+        } else {
+            .Confirmed(move looks)
+        }
+        let report = program.prepare(gutted.model.Report { layer: layers[job.pass], unit: job.unit, words: move words })
+        results.push(Result { report: move report, asked: reads[job.pass].prepare(job.unit, areas, keeps), cost, is_called })
     }
     results
 }
 
 /// Writes what the round found, and queues who has to hear of it.
 priv fn commit<R: Roster>(
-    mut engine: Engine<R>, mut program: gutted.model.Program, layers: Vec<gutted.model.LayerId>, round: Round, move results: Vec<Result>,
+    mut engine: Engine<R>, mut program: gutted.model.Program, round: Round, move results: Vec<Result>,
 ) needs { std.tasks.Tasks } {
-    let reports: Vec<gutted.model.Report> = Vec.with_capacity(round.jobs.len())
+    let reports: Vec<gutted.model.Prepared> = Vec.with_capacity(round.jobs.len())
     let origins: Vec<Origin> = Vec.with_capacity(round.jobs.len())
     for result in move results {
         let job = round.jobs[reports.len()]
-        let is_restless = (engine.turns_since_news.get_cloned(job) ?? 0) >= MOST_TURNS_PER_UNIT
-        origins.push(if is_restless { .Restless } else if round.is_doubt { .Doubt(job) } else { .Growth(job) })
-        reports.push(gutted.model.Report { layer: layers[job.pass], unit: job.unit, words: with_problems(mut engine, job, is_restless, move result) })
+        let Result { report, cost, is_called, .. } = move result
+        engine.cost_since_news += cost
+        if !is_called && !round.is_doubt { engine.callers[job.pass].forget(job.unit) }
+        origins.push(if round.restless.contains(job) { .Restless } else if round.is_doubt { .Doubt(job) } else { .Growth(job) })
+        reports.push(move report)
     }
-    let changes = program.absorb_all(move reports)
+    let changes = program.absorb_prepared(move reports)
     if !round.is_doubt { count_turns(mut engine, round, changes) }
     spread(mut engine, changes, origins)
 }
@@ -369,24 +389,6 @@ priv fn count_turns<R: Roster>(mut engine: Engine<R>, round: Round, changes: Vec
         if !turned[i] { continue }
         let turns = (engine.turns_since_news.get_cloned(round.jobs[i]) ?? 0) + 1
         engine.turns_since_news.insert(round.jobs[i], turns)
-    }
-}
-
-/// Adds what went wrong to the words of a unit.
-priv fn with_problems<R: Roster>(mut engine: Engine<R>, job: Job, is_restless: bool, move result: Result) -> gutted.model.Saying {
-    engine.cost_since_news += COST_OF_RUN + result.spent
-    let (is_exhausted, is_called) = (result.is_exhausted, result.is_called)
-    match move result.words {
-        .Confirmed(looks) => .Confirmed(move looks),
-        .Anew(draft) => {
-            engine.cost_since_news += COST_OF_FACT * draft.len()
-            if !is_called { engine.callers[job.pass].forget(job.unit) }
-            let name = engine.passes[job.pass].name.clone()
-            if is_exhausted { draft.say(problem_at(job.unit, .GaveUp, name)) }
-            // Nobody hears of these words any more.
-            if is_restless { draft.say(problem_at(job.unit, .Unstable, name)) }
-            .Anew(move draft)
-        }
     }
 }
 
