@@ -12,12 +12,16 @@ priv fn read_imports(image: Image, mut found: Found) {
         if name.is_none() { found.loaded.problem(.Truncated, "import descriptors", trouble_at(image, directory.at)) }
         if (name ?? 0) == 0 || slots == 0 { break }
         count += 1
-        let library = text_at(image, name ?? 0) ?? ""
+        let library = checked_text(image, mut found, name ?? 0, "library name")
         if library.is_empty() { found.loaded.problem(.OutOfRange, "name of imported library $count", trouble_at(image, at)) }
         if !pays(mut found, library.len(), "import descriptors", trouble_at(image, at)) { break }
+        if number_at(image, slots, image.pointer) == .Some(0) {
+            found.loaded.problem(.Contradiction, "Windows skips $library because its first import pointer is empty", trouble_at(image, slots))
+            continue
+        }
         // Old linkers of Borland left garbage in `OriginalFirstThunk`.
         let has_names = names != 0 && piece_at(image, names).is_some()
-        read_thunks(image, mut found, library, if has_names { names } else { slots }, slots, false)
+        read_thunks(image, mut found, library, if has_names { names } else { slots }, slots, false, number_at(image, at + 4, 4) == .Some(0), "imports")
         libraries.push(move library)
     }
     lay(mut found, address_of(image, directory.at), measured, count)
@@ -29,12 +33,12 @@ priv fn say_libraries(mut found: Found, property: str, move libraries: Vec<str>)
     say_property(mut found, property, std.text.join(libraries, ", "))
 }
 
-/// What an import costs of `Found.bytes_left`, besides its names.
-priv const IMPORT_SIZE: u64 = 40
-
 /// `names` says which symbols the program needs, and the pointers to them are at `slots`. With
 /// `holds_pointers`, as in old programs, the names have addresses and no RVAs.
-priv fn read_thunks(image: Image, mut found: Found, library: str, names: u64, slots: u64, holds_pointers: bool) {
+priv fn read_thunks(image: Image, mut found: Found, library: str, names: u64, slots: u64, holds_pointers: bool, unbound: bool, subject: str) {
+    let index = found.libraries.len()
+    found.libraries.push(library.clone())
+    let differs = false
     let by_ordinal = 1u64 << (image.pointer * 8 - 1)
     let count: u64 = 0
     while true {
@@ -45,27 +49,35 @@ priv fn read_thunks(image: Image, mut found: Found, library: str, names: u64, sl
         }
         if thunk == 0 { break }
         let slot_at = slots + count * image.pointer
-        count += 1
-        let external = External { library: library.clone(), name: "" }
+        let cost = if names == slots { image.pointer } else { 2 * image.pointer }
+        // A distinct import fact owns a copy of the library name. Short strings fit in the fact.
+        if !pays(mut found, cost + library.len().saturating_sub(23), subject, trouble_at(image, from)) { break }
+        let external = External { library: index }
         if thunk & by_ordinal != 0 {
             external.ordinal = .Some((thunk & 0xFFFF).to_u32())
         } else {
             let hint = if holds_pointers { relative_to(image, thunk) ?? 0 } else { thunk & 0x7FFF_FFFF }
-            external.name = text_at(image, hint + 2) ?? ""
-            if external.name.is_empty() {
-                found.loaded.problem(.OutOfRange, "name of import $count from $library", trouble_at(image, from))
-                external.name = "import_$count"
+            let name = checked_text(image, mut found, hint + 2, "import name")
+            if !pays(mut found, name.len(), subject, trouble_at(image, from)) { break }
+            if name.is_empty() {
+                found.loaded.problem(.OutOfRange, "name of import ${count + 1} from $library", trouble_at(image, from))
+                name = "import_${count + 1}"
             }
+            external.is_function = !is_data(name)
+            external.name = .Some(move name)
         }
-        if !pays(mut found, IMPORT_SIZE + library.len() + external.name.len(), "imports", trouble_at(image, from)) { break }
+        count += 1
         if number_at(image, slot_at, image.pointer) is .Some(bytes) {
+            if unbound && bytes != thunk && !differs {
+                found.loaded.problem(.Contradiction, "import pointers differ from the name table of $library", trouble_at(image, slot_at))
+                differs = true
+            }
             found.slots.push(Slot { at: address_of(image, slot_at), bytes, size: image.pointer, external: found.externals.len() })
             // Linkers use this name for the pointer.
-            say_name(mut found, address_of(image, slot_at), .Header, "__imp_${external_name(external)}", .Label)
+            say_name(mut found, address_of(image, slot_at), .Header, "__imp_${external_name(external, library)}", .Label)
         } else {
             found.loaded.problem(.OutOfRange, "pointer to import $count from $library", trouble_at(image, from))
         }
-        external.is_function = !is_data(external.name)
         found.externals.push(move external)
     }
     lay_pointers(image, mut found, slots, count)
@@ -89,11 +101,11 @@ priv fn read_delayed_imports(image: Image, mut found: Found) {
         let (name, slots, names) = (delay_field(image, at + 4, holds_pointers), delay_field(image, at + 12, holds_pointers), delay_field(image, at + 16, holds_pointers))
         if name == 0 || slots == 0 || names == 0 { break }
         count += 1
-        let library = text_at(image, name) ?? ""
+        let library = checked_text(image, mut found, name, "library name")
         if library.is_empty() { found.loaded.problem(.OutOfRange, "name of delayed library $count", trouble_at(image, at)) }
         if !pays(mut found, library.len(), "delayed imports", trouble_at(image, at)) { break }
         let from = found.slots.len()
-        read_thunks(image, mut found, library, names, slots, holds_pointers)
+        read_thunks(image, mut found, library, names, slots, holds_pointers, false, "delayed imports")
         for i in from..found.slots.len() { if relative_to(image, found.slots[i].bytes) is .Some(loads) { let _ = say_function(image, mut found, loads) } }
         libraries.push(move library)
     }
@@ -116,7 +128,7 @@ priv fn read_bound_imports(image: Image, mut found: Found) {
         let at = directory.at + count * measured.size
         let (stamp, name) = (number_at(image, at, 4) ?? 0, number_at(image, at + 4, 2) ?? 0)
         if stamp == 0 && name == 0 { break }
-        let library = text_at(image, directory.at + name) ?? ""
+        let library = checked_text(image, mut found, directory.at + name, "bound library")
         if library.is_empty() { found.loaded.problem(.OutOfRange, "name of bound library ${count + 1}", trouble_at(image, at)) }
         if !pays(mut found, library.len(), "bound imports", trouble_at(image, at)) { break }
         bound.push("$library ${hex(stamp, 8)}")
