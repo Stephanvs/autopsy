@@ -202,9 +202,9 @@ I rejected matching shapes until the graph is one node, as Ghidra does, because 
 
 `tools/decompile_check.blood` compares the result, the calls with their arguments, and the memory. A wrong argument changes every later answer, so it does not stay hidden.
 
-I wrote 105 functions for this that are not in the samples, and compiled them for both processors with `-O0` and `-O2`, and most of them also with `-O1` and `-Os`. In the last complete run the compiled C agreed with the machine code in all 16,021 cases.
+I wrote 109 functions for this that are not in the samples, and compiled them for both processors with `-O0` and `-O2`, and most of them also with `-O1` and `-Os`. In the last complete run the compiled C agreed with the machine code in all 13,119 cases.
 
-**Random functions** find more than written ones. A generator makes C functions with loops, switches, calls and all widths of integers. The batches found more than 15 mistakes that no written function had shown, such as a jump table with entries of its neighbor, and a call that moved behind a `&&`. The last run had 778 functions in 136 builds. 15,376 of 15,378 cases agreed. The other two give an `unsigned char` parameter a number that does not fit, so machine code and C both write outside of the buffers. The generator is not in the repository yet. It belongs in the nightly run.
+**Random functions** find more than written ones. A generator makes C functions with loops, switches, calls and all widths of integers. The batches found more than 15 mistakes that no written function had shown, such as a jump table with entries of its neighbor, and a call that moved behind a `&&`. The last run had 778 functions in 136 builds. 12,159 of 12,161 cases agreed. The other two give an `unsigned char` parameter a number that does not fit, so machine code and C both write outside of the buffers. The generator is not in the repository yet. It belongs in the nightly run.
 
 **What this does not see.** A function printed as `void` has no result to compare. One real mistake stayed hidden that way until a separate check compared the signatures with the source. Inputs that never reach a branch prove nothing about it, so the tool should report which blocks ran.
 
