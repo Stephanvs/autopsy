@@ -1,0 +1,549 @@
+/// Works out what a program says from what `llvm-pdbutil dump --types --ids --symbols --publics
+/// --section-headers -l` prints, without a look at the bytes.
+namespace gutted.tools.debuginfo
+
+/// A type or an id, with the lines that describe it.
+priv struct Record { kind: str, name: str, details: Vec<str> }
+
+priv struct PdbText {
+    types: Map<u64, Record>
+    ids: Map<u64, Record>
+    /// Where the definition is of a type that a record only names.
+    sections: Vec<u64>
+    /// All names at an address, in the order of the dump.
+    publics: Map<u64, Vec<str>>
+    /// The definitions of types by their name and by their unique name.
+    definitions: Map<str, u64>
+    machine: gutted.debuginfo.Machine
+}
+
+@derive(Copy, Eq)
+priv enum Chapter { Other, Types, Ids, Symbols, Publics, Sections, Lines }
+
+/// The chapters start with their name in the middle of a line, and a line of `=` below it.
+priv fn chapter_named(title: str) -> Chapter {
+    match title {
+        "Types (TPI Stream)" => .Types, "Types (IPI Stream)" => .Ids, "Symbols" => .Symbols, "Public Symbols" => .Publics, "Section Headers" => .Sections, "Lines" => .Lines, _ => .Other,
+    }
+}
+
+pub fn tell_pdbutil(text: str) -> Said {
+    let lines = text.split("\n")
+    let p = PdbText { types: Map.new(), ids: Map.new(), sections: [], publics: Map.new(), definitions: Map.new(), machine: .X86_64 }
+    let chapters: Vec<(Chapter, u64, u64)> = []
+    for i in 1..lines.len() {
+        if !lines[i].starts_with("==========") { continue }
+        if !chapters.is_empty() { chapters[chapters.len() - 1].2 = i - 1 }
+        chapters.push((chapter_named(lines[i - 1].trim()), i + 1, lines.len()))
+    }
+    // The chapters about functions come before the ones that say where sections are.
+    for (chapter, from, to) in chapters {
+        match chapter {
+            .Types => {
+                p.read_records(lines, from, to, true)
+                let found: Vec<(str, u64)> = []
+                p.types.for_each { number, record =>
+                    if is_composite(record.kind) && !record.field("options: ").starts_with("forward ref") {
+                        found.push((record.name.clone(), number))
+                        found.push((unique_name(record), number))
+                    }
+                }
+                p.types.for_each { _, record => if record.kind == "LF_POINTER" && record.field("kind = ").starts_with("ptr32") { p.machine = .X86 } }
+                for (name, number) in move found { p.definitions.insert(move name, number) }
+            }
+            .Ids => p.read_records(lines, from, to, false),
+            .Sections => for i in from..to {
+                if lines[i].contains("virtual address") { p.sections.push(hex_in(lower(lines[i].trim()))) }
+                if lines[i].contains("Original Section Headers") { break }
+            },
+            _ => (),
+        }
+    }
+    for (chapter, from, to) in chapters {
+        if chapter != .Publics { continue }
+        for i in from..to - 1 {
+            if lines[i].contains("S_PUB32") {
+                let at = p.address(after(lines[i + 1], "addr = "))
+                if at != 0 {
+                    let names = p.publics.remove(at) ?? []
+                    names.push(quoted(lines[i]))
+                    p.publics.insert(at, move names)
+                }
+            }
+        }
+    }
+    let functions: Vec<str> = []
+    let variables: Vec<str> = []
+    let inlined: Vec<str> = []
+    let types: Vec<str> = []
+    let rows: Vec<str> = []
+    for (chapter, from, to) in chapters {
+        if chapter == .Symbols { p.read_symbols(lines, from, to, mut functions, mut variables, mut inlined) }
+        if chapter == .Lines { p.read_line_rows(lines, from, to, mut rows) }
+    }
+    p.types.for_each { number, record => if is_composite(record.kind) && !p.has_definition(record) { types.push(p.type_line(record)) } }
+    Said { topics: [
+        Topic { name: "function", lines: move functions }, Topic { name: "variable", lines: move variables }, Topic { name: "inlined", lines: move inlined }
+        Topic { name: "type", lines: move types }, Topic { name: "written line", lines: move rows },
+    ] }
+}
+
+priv fn lower(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..text.len() { out.push_byte(if text.byte(i) >= 'A' && text.byte(i) <= 'Z' { text.byte(i) + 32 } else { text.byte(i) }) }
+    out.to_str() ?? ""
+}
+
+/// The text behind a mark, or an empty one.
+priv fn after(line: str, mark: str) -> str {
+    let at = line.find(mark) ?? return ""
+    std.text.from_utf8_lossy(line[at + mark.len()..])
+}
+
+/// The text between the first two backticks. Names can have backticks themselves, so the last one
+/// of the line ends it.
+priv fn quoted(line: str) -> str {
+    let from = (line.find("`") ?? return "") + 1
+    let to = line.len()
+    while to > from && line.byte(to - 1) != '`' { to -= 1 }
+    std.text.from_utf8_lossy(line[from..std.num.max(from, std.num.max(to, 1) - 1)])
+}
+
+/// A number such as `0x1016` or `-28`, up to the first other letter.
+priv fn number_at(text: str) -> u64 { number_in(lower(text)) }
+
+priv fn is_composite(kind: str) -> bool { kind is "LF_STRUCTURE" | "LF_CLASS" | "LF_UNION" | "LF_ENUM" | "LF_INTERFACE" }
+
+/// The address of `0001:25328`. The section is hexadecimal and the offset is decimal.
+pub fn PdbText.address(p: PdbText, text: str) -> u64 {
+    let colon = text.find(":") ?? return 0
+    let section = hex_in(lower(text[..colon]))
+    if section == 0 || section > p.sections.len() { 0 } else { p.sections[section - 1] + number_in(text[colon + 1..]) }
+}
+
+pub fn PdbText.read_records(mut p: PdbText, lines: [str], from: u64, to: u64, are_types: bool) {
+    let number: u64 = 0
+    let record = Record { kind: "", name: "", details: [] }
+    for i in from..to {
+        let bar = lines[i].find(" | LF_") ?? 99
+        if bar < 14 && lines[i].trim().starts_with("0x") {
+            let old = std.mem.replace(mut record, Record { kind: "", name: quoted(lines[i]), details: [] })
+            if !old.kind.is_empty() { if are_types { p.types.insert(number, move old) } else { p.ids.insert(number, move old) } }
+            number = number_at(lines[i].trim())
+            record.kind = std.text.from_utf8_lossy(lines[i][bar + 3..lines[i].find_from(" ", bar + 3) ?? lines[i].len()])
+        } else if !lines[i].trim().is_empty() { record.details.push(lines[i].trim()) }
+    }
+    if !record.kind.is_empty() { if are_types { p.types.insert(number, move record) } else { p.ids.insert(number, move record) } }
+}
+
+/// The value behind a mark in one of the details of a record.
+pub fn Record.field(record: Record, mark: str) -> str {
+    for detail in record.details { if detail.contains(mark) { return after(detail, mark) } }
+    ""
+}
+
+/// Whether another record has the members.
+pub fn PdbText.has_definition(p: PdbText, record: Record) -> bool { record.field("options: ").starts_with("forward ref") && p.definitions.contains(unique_name(record)) }
+
+priv fn unique_name(record: Record) -> str {
+    let unique = record.field("unique name: ")
+    if unique.is_empty() { record.name.clone() } else { unique }
+}
+
+/// `0x0075 (unsigned)` as a type.
+pub fn PdbText.spell(p: PdbText, text: str, depth: u32) -> str {
+    if depth > 8 { return "..." }
+    let number = number_at(text)
+    if number < 0x1000 {
+        let open = text.find("(") ?? return "void"
+        let close = text.find_from(")", open) ?? return "void"
+        let name = std.text.from_utf8_lossy(text[open + 1..close])
+        return if name == "<no type>" || name.starts_with("std::nullptr") { "void*" } else { name }
+    }
+    let .Some(record) = p.types.get_view(number) else { return "void" }
+    let inner = depth + 1
+    match record.kind {
+        "LF_POINTER" => {
+            let to = p.spell(record.field("referent = "), inner)
+            let mode = record.field("mode = ")
+            if mode.starts_with("ref") { "$to&" } else if mode.starts_with("rvalue ref") { "$to&&" } else if mode.starts_with("data mem") || mode.starts_with("mem") || mode.contains("member") && !mode.starts_with("pointer,") {
+                "$to ${p.spell(record.field("containing class = "), inner)}::*"
+            } else { "$to*" }
+        }
+        "LF_MODIFIER" => {
+            let words = record.field("modifiers = ")
+            "${p.spell(record.field("referent = "), inner)}${if words.contains("const") { " const" } else if words.contains("volatile") { " volatile" } else { "" }}"
+        }
+        "LF_ARRAY" => {
+            let element = record.field("element type: ")
+            let size = p.size_of(element, 0)
+            "${p.spell(element, inner)}[${if size == 0 { 0 } else { number_at(record.field("size: ")) / size }}]"
+        }
+        "LF_PROCEDURE" | "LF_MFUNCTION" => {
+            let list: Vec<str> = []
+            let this = record.field("this type = ")
+            if record.kind == "LF_MFUNCTION" && !this.starts_with("<no type>") && number_at(this) != 3 { list.push(p.spell(this, inner)) }
+            if p.types.get_view(number_at(record.field("param list = "))) is .Some(parameters) {
+                for detail in parameters.details { list.push(if number_at(detail) == 0 { "..." } else { p.spell(detail, inner) }) }
+            }
+            "${p.spell(record.field("return type = "), inner)}(${std.text.join(list, ", ")})"
+        }
+        "LF_BITFIELD" => p.spell(record.field("type = "), inner),
+        "LF_STRUCTURE" | "LF_CLASS" | "LF_UNION" | "LF_ENUM" | "LF_INTERFACE" => {
+            let name = p.name_of(record)
+            name
+        }
+        _ => "void",
+    }
+}
+
+/// The public name that has the name of the function in it. Without one, `*` stands for any.
+pub fn PdbText.public_name(p: PdbText, at: u64, name: str) -> str {
+    let .Some(names) = p.publics.get_view(at) else { return "" }
+    if names.contains(name) { return name.clone() }
+    let similar = [own.clone() for own in names.view_of() if own.contains(name)]
+    if similar.len() == 1 { similar[0].clone() } else if names.len() == 1 { names[0].clone() } else { "*" }
+}
+
+/// The last part of a name, as Gutted cuts it.
+pub fn PdbText.name_of(p: PdbText, record: Record) -> str {
+    let depth: u64 = 0
+    let start: u64 = 0
+    let name = record.name.clone()
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c == '<' || c == '(' || c == '`' || c == '[' || c == '{' { depth += 1 }
+        if (c == '>' && !(i > 0 && name.byte(i - 1) == '-') || c == ')' || c == '\'' || c == ']' || c == '}') && depth > 0 { depth -= 1 }
+        if c == ':' && depth == 0 && i > 0 && name.byte(i - 1) == ':' { start = i + 1 }
+    }
+    std.text.from_utf8_lossy(name[start..])
+}
+
+pub fn PdbText.definition(p: PdbText, number: u64) -> u64 {
+    let .Some(record) = p.types.get_view(number) else { return number }
+    if p.has_definition(record) { p.definitions.get_cloned(unique_name(record)) ?? number } else { number }
+}
+
+pub fn PdbText.size_of(p: PdbText, text: str, depth: u32) -> u64 {
+    let number = p.definition(number_at(text))
+    if number < 0x1000 {
+        if number >> 8 != 0 { return if number >> 8 == 6 { 8 } else { 4 } }
+        return match number {
+            0x10 | 0x20 | 0x30 | 0x68 | 0x69 | 0x70 | 0x7c => 1, 0x11 | 0x21 | 0x71 | 0x72 | 0x73 | 0x7a => 2, 0x12 | 0x22 | 0x40 | 0x74 | 0x75 | 0x7b | 0x08 => 4,
+            0x13 | 0x23 | 0x41 | 0x76 | 0x77 => 8, 0x14 | 0x24 | 0x78 | 0x79 | 0x43 => 16, 0x42 => 10, _ => 0,
+        }
+    }
+    let .Some(record) = p.types.get_view(number) else { return 0 }
+    if depth > 16 { return 0 }
+    match record.kind {
+        "LF_POINTER" => if record.field("kind = ").starts_with("ptr64") { 8 } else { 4 },
+        "LF_MODIFIER" => p.size_of(record.field("referent = "), depth + 1),
+        "LF_ARRAY" => number_at(record.field("size: ")),
+        "LF_ENUM" => p.size_of(record.field("underlying type: "), depth + 1),
+        "LF_STRUCTURE" | "LF_CLASS" | "LF_UNION" | "LF_INTERFACE" => number_at(record.field("sizeof ")),
+        _ => 0,
+    }
+}
+
+pub fn PdbText.type_line(p: PdbText, record: Record) -> str {
+    let list = record.field("field list: ")
+    let is_declaration = record.field("options: ").starts_with("forward ref")
+    if record.kind == "LF_ENUM" {
+        let under = record.field("underlying type: ")
+        let size = p.size_of(under, 0)
+        let is_signed = number_at(under) is 0x10 | 0x11 | 0x12 | 0x13 | 0x14 | 0x68 | 0x72 | 0x74 | 0x76 | 0x78
+        let out = "enum ${record.name} $size${if is_signed { " signed" } else { "" }}"
+        for detail in p.details_of(list) {
+            if !detail.starts_with("- LF_ENUMERATE [") { continue }
+            let words = std.text.from_utf8_lossy(detail[16..detail.len() - 1])
+            let mark = words.find(" = ") ?? continue
+            let value = number_at(words[mark + 3..])
+            if size > 0 && size < 8 { value &= (1u64 << size * 8) - 1 }
+            out.push(" ${words[..mark]}=$value")
+        }
+        return out
+    }
+    let word = match record.kind { "LF_STRUCTURE" => "struct", "LF_UNION" => "union", _ => "class" }
+    let out = "$word ${record.name} ${if is_declaration { "declared" } else { "${number_at(record.field("sizeof "))}" }}"
+    let details = p.details_of(list)
+    for i in 0..details.len() {
+        let detail = details[i].clone()
+        let next = if i + 1 < details.len() { details[i + 1].clone() } else { "" }
+        if detail.starts_with("- LF_MEMBER [") {
+            let of = after(detail, ", Type = ")
+            let bits = ""
+            if p.types.get_view(number_at(of)) is .Some(field) {
+                if field.kind == "LF_BITFIELD" { bits = ".${number_at(field.field("bit offset = "))}+${number_at(field.field("# bits = "))}" }
+            }
+            out.push(" ${number_at(after(detail, ", offset = "))}$bits ${quoted(std.text.from_utf8_lossy(detail[..detail.find(", Type = ") ?? 0]))}:${p.spell(of, 0)};")
+        } else if detail.starts_with("- LF_STMEMBER [") {
+            out.push(" 0(static) ${quoted(std.text.from_utf8_lossy(detail[..detail.find(", type = ") ?? 0]))}:${p.spell(after(detail, ", type = "), 0)};")
+        } else if detail == "- LF_BCLASS" {
+            let base = p.spell(after(next, "type = "), 0)
+            out.push(" ${number_at(after(next, "offset = "))}(base) $base:$base;")
+        } else if detail == "- LF_VBCLASS" || detail == "- LF_IVBCLASS" {
+            let base = p.spell(after(next, "base = "), 0)
+            out.push(" 0(virtual base) $base:$base;")
+        } else if detail.starts_with("- LF_VFUNCTAB type = ") { out.push(" 0 __vfptr:${p.spell(after(detail, "type = "), 0)};") }
+    }
+    out
+}
+
+/// The lines of a list of fields, and of the lists that it goes on in.
+pub fn PdbText.details_of(p: PdbText, list: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let number = number_at(list)
+    for _ in 0..1000u64 {
+        let .Some(record) = p.types.get_view(number) else { break }
+        number = 0
+        for detail in record.details {
+            if detail.starts_with("- LF_INDEX") || detail.starts_with("continuation = ") { number = std.num.max(number, number_at(after(detail, "= "))) } else { out.push(detail.clone()) }
+        }
+        if number == 0 { break }
+    }
+    out
+}
+
+/// A scope that is open: the function around it, and the inlined call when it is one.
+priv struct OpenText { entry: u64, call: str = "", rows: Vec<(u64, u64)> = [] }
+
+pub fn PdbText.read_symbols(p: PdbText, lines: [str], from: u64, to: u64, mut functions: Vec<str>, mut variables: Vec<str>, mut inlined: Vec<str>) {
+    let open: Vec<OpenText> = []
+    let variable = ""
+    let parameters: u64 = 0
+    let seen: u64 = 0
+    let frame = ("", "")
+    let precise: Vec<str> = []
+    let is_incomplete = false
+    for i in from..to {
+        let line = lines[i].clone()
+        let bar = line.find(" | S_") ?? 99
+        if bar < 12 {
+            let kind = std.text.from_utf8_lossy(line[bar + 3..line.find_from(" ", bar + 3) ?? line.len()])
+            if !kind.starts_with("S_DEFRANGE") {
+                if !variable.is_empty() {
+                    let whole = std.mem.take(mut variable)
+                    // Any place agrees then.
+                    if is_incomplete { whole = "${whole[..(whole.find(" @") ?? whole.len() - 2) + 2]} *" }
+                    variables.push(move whole)
+                }
+                is_incomplete = false
+            }
+            let detail = if i + 1 < to { lines[i + 1].trim() } else { "" }
+            let more = ""
+            for k in i + 2..to {
+                if (lines[k].find(" | S_") ?? 99) < 12 || lines[k].trim().is_empty() { break }
+                more.push(lines[k].trim())
+            }
+            match kind {
+                "S_GPROC32" | "S_LPROC32" | "S_GPROC32_ID" | "S_LPROC32_ID" => {
+                    let entry = p.address(after(detail, "addr = "))
+                    let size = number_at(after(detail, "code size = "))
+                    open.push(OpenText { entry })
+                    seen = 0
+                    precise.clear()
+                    // The record about the frame can be behind the variables that need it.
+                    frame = ("", "")
+                    for k in i + 1..to {
+                        if lines[k].contains("local fp reg = ") {
+                            let words = after(lines[k], "local fp reg = ")
+                            frame = (std.text.from_utf8_lossy(words[..words.find(",") ?? 0]), after(words, "param fp reg = ").trim())
+                            break
+                        }
+                        if lines[k].contains(" | S_GPROC32") || lines[k].contains(" | S_LPROC32") || lines[k].contains(" | S_PROC_ID_END") { break }
+                    }
+                    let of = std.text.from_utf8_lossy(after(more, "type = `")[..])
+                    let text = "${hex(entry)}${if size > 0 { " ${hex(entry)}-${hex(entry + size)}" } else { "" }} ${quoted(line)} ${p.public_name(entry, p.name_of(Record { kind: "", name: quoted(line), details: [] }))}"
+                    if after(more, "flags = ").contains("no return") || after(more, "flags = ").contains("noreturn") || after(more, "flags = ").contains("never return") { text.push(" noreturn") }
+                    let whole = p.spell(of, 0)
+                    if whole.ends_with("...)") { text.push(" variadic") }
+                    parameters = p.count_parameters(of)
+                    if entry != 0 { functions.push(move text) }
+                }
+                "S_BLOCK32" | "S_THUNK32" | "S_SEPCODE" | "S_WITH32" => open.push(OpenText { entry: if kind == "S_BLOCK32" && !open.is_empty() { open[open.len() - 1].entry } else { 0 } }),
+                "S_INLINESITE" | "S_INLINESITE2" => {
+                    let entry = if open.is_empty() { 0 } else { open[open.len() - 1].entry }
+                    let id = number_at(after(detail, "inlinee = "))
+                    let name = ""
+                    if p.ids.get_view(id) is .Some(record) {
+                        let whole = record.field("name = ")
+                        whole = std.text.from_utf8_lossy(whole[..whole.find(", type = ") ?? whole.len()])
+                        name = if record.kind == "LF_FUNC_ID" && number_at(record.field("parent scope = ")) == 0 { last_part(whole) } else { move whole }
+                    }
+                    let rows: Vec<(u64, u64)> = []
+                    for k in i + 2..to {
+                        if (lines[k].find(" | S_") ?? 99) < 12 { break }
+                        // `0405      code end 0x1E (+0x5)` and `0B2B      code 0xB (+0xB) line 2 (+2)`
+                        let step = lines[k].trim()
+                        if after(step, " code 0x").len() > 0 {
+                            let at = number_at("0x${after(step, " code 0x")}")
+                            if !rows.is_empty() && rows[rows.len() - 1].1 == std.u64.MAX { rows[rows.len() - 1].1 = at }
+                            rows.push((at, std.u64.MAX))
+                        }
+                        if after(step, "code end 0x").len() > 0 && !rows.is_empty() { rows[rows.len() - 1].1 = number_at("0x${after(step, "code end 0x")}") }
+                    }
+                    if entry != 0 { inlined.push("${hex(entry)} $name${joined_ranges(entry, rows)}") }
+                    open.push(OpenText { entry })
+                }
+                "S_END" | "S_PROC_ID_END" | "S_INLINESITE_END" => { let _ = try open.pop() }
+                "S_LOCAL" => if !open.is_empty() && open[open.len() - 1].entry != 0 {
+                    let flags = after(detail, "flags = ")
+                    precise.push("${quoted(line)}: ${p.spell(after(detail, "type="), 0)}")
+                    variable = "${hex(open[open.len() - 1].entry)} ${if flags.contains("param") { "parameter" } else { "local" }} ${quoted(line)}: ${p.spell(after(detail, "type="), 0)} @"
+                },
+                "S_REGREL32" | "S_BPREL32" | "S_REGISTER" => if !open.is_empty() && open[open.len() - 1].entry != 0 {
+                    if precise.contains("${quoted(line)}: ${p.spell(after(detail, "type = "), 0)}") { continue }
+                    let word = if open.len() == 1 && seen + precise.len() < parameters { "parameter" } else { "local" }
+                    seen += 1
+                    let register = if kind == "S_BPREL32" { "EBP" } else { after(detail, "register = ") }
+                    let end = register.find(",") ?? register.len()
+                    let name = plain_register(register[..end])
+                    let offset = after(detail, "offset = ")
+                    let place = if kind == "S_REGISTER" { move name } else { "[$name${signed(number_at(offset).to_u32().to_i32().to_i64())}]" }
+                    variables.push("${hex(open[open.len() - 1].entry)} $word ${quoted(line)}: ${p.spell(after(detail, "type = "), 0)} @ $place")
+                },
+                "S_LDATA32" | "S_GDATA32" | "S_LTHREAD32" | "S_GTHREAD32" => if !open.is_empty() && open[open.len() - 1].entry != 0 {
+                    seen += 1
+                    let at = p.address(after(detail, "addr = "))
+                    let place = if kind.contains("THREAD") { "[thread+${number_in(after(after(detail, "addr = "), ":"))}]" } else { "[${hex(at)}]" }
+                    if at != 0 || kind.contains("THREAD") { variables.push("${hex(open[open.len() - 1].entry)} local ${last_part(quoted(line))}: ${p.spell(after(detail, "type = "), 0)} @ $place") }
+                },
+                _ => if kind.starts_with("S_DEFRANGE") && !variable.is_empty() {
+                    let is_parameter = (variable.find(" parameter ") ?? 99) < 20
+                    if leaves_out_gaps(kind, line, "$detail $more") || detail.contains("register = unknown (") || detail.contains("register = noreg") { is_incomplete = true }
+                    if kind.starts_with("S_DEFRANGE_FRAMEPOINTER") && (lower(frame.0) == "noreg" || lower(frame.1) == "noreg") { is_incomplete = true }
+                    let place = p.place_text(kind, line, detail, more, if is_parameter { frame.1.clone() } else { frame.0.clone() })
+                    variable = with_part(variable, place)
+                },
+            }
+        }
+    }
+    if !variable.is_empty() { variables.push(move variable) }
+}
+
+priv fn last_part(name: str) -> str { PdbText { types: Map.new(), ids: Map.new(), sections: [], publics: Map.new(), definitions: Map.new(), machine: .X86 }.name_of(Record { kind: "", name: name.clone(), details: [] }) }
+
+/// How many parameters a function type has, with the object of a method.
+pub fn PdbText.count_parameters(p: PdbText, of: str) -> u64 {
+    let .Some(record) = p.types.get_view(number_at(of)) else { return 0 }
+    let count: u64 = 0
+    let this = record.field("this type = ")
+    if record.kind == "LF_MFUNCTION" && !this.starts_with("<no type>") && number_at(this) != 3 { count += 1 }
+    if p.types.get_view(number_at(record.field("param list = "))) is .Some(list) { for detail in list.details { if number_at(detail) != 0 { count += 1 } } }
+    count
+}
+
+/// Adds a place. Parts of a variable that are true for the same code belong together:
+/// ` eax:0[0x10-0x20]` and ` gone:32,edx:0[0x10-0x20]` are ` eax:32,edx:0[0x10-0x20]`.
+priv fn with_part(line: str, place: str) -> str {
+    let whole = "$line$place"
+    let mark = place.find(":0[") ?? return whole
+    let last = line.len()
+    while last > 0 && line.byte(last - 1) != ' ' { last -= 1 }
+    let before = line[last..]
+    let middle = before.find(":0[") ?? return whole
+    if before[middle..] != place[mark..] { return whole }
+    let start: u64 = 0
+    if place.starts_with(" gone:") { start = number_in(place[6..]) }
+    let known: u64 = 0
+    for part in std.text.from_utf8_lossy(before[..middle]).split(",") { if part.contains(":") { known += number_in(after(part, ":")) } }
+    if start <= known { return whole }
+    let own = if place.starts_with(" gone:") { after(std.text.from_utf8_lossy(place[..mark]), ",") } else { std.text.from_utf8_lossy(place[1..mark]) }
+    "${line[..last + middle]}:${start - known},$own${place[mark..]}"
+}
+
+/// `pdbutil` does not print every hole that a record has. The size of the record tells.
+priv fn leaves_out_gaps(kind: str, line: str, words: str) -> bool {
+    let fixed: u64 = match kind { "S_DEFRANGE_REGISTER" | "S_DEFRANGE_FRAMEPOINTER_REL" => 16, "S_DEFRANGE_REGISTER_REL" | "S_DEFRANGE_SUBFIELD_REGISTER" => 20, "S_DEFRANGE_REGISTER_REL_INDIR" => 24, _ => return false }
+    let printed: u64 = 0
+    for c in after(words, "gaps = [").split("(") { if c.contains(",") && c.contains(")") { printed += 1 } }
+    number_in(after(line, "[size = ")).saturating_sub(fixed) / 4 != printed
+}
+
+/// Ranges that touch are one.
+priv fn joined_ranges(entry: u64, rows: [(u64, u64)]) -> str {
+    let sorted: Vec<(u64, u64)> = [(row.0, if row.1 == std.u64.MAX { row.0 } else { row.1 }) for row in rows]
+    sorted.sort()
+    let out = ""
+    let i: u64 = 0
+    while i < sorted.len() {
+        let end = sorted[i].1
+        let next = i + 1
+        while next < sorted.len() && sorted[next].0 <= end {
+            end = std.num.max(end, sorted[next].1)
+            next += 1
+        }
+        if end > sorted[i].0 { out.push(" ${hex(entry + sorted[i].0)}-${hex(entry + end)}") }
+        i = next
+    }
+    out
+}
+
+/// One record about where a variable is. `gaps = [(5,104)]` lists what the range leaves out.
+pub fn PdbText.place_text(p: PdbText, kind: str, line: str, detail: str, more: str, base: str) -> str {
+    let register = after(detail, "register = ")
+    let name = plain_register(if register.is_empty() { base } else { register[..register.find(",") ?? register.len()] })
+    let is_part = kind == "S_DEFRANGE_SUBFIELD_REGISTER" || detail.contains("has spilled udt = true")
+    let offset = signed(number_at(after(if kind.ends_with("FULL_SCOPE") { line } else { detail }, "offset = ")).to_u32().to_i32().to_i64())
+    let place = if kind == "S_DEFRANGE_REGISTER" || kind == "S_DEFRANGE_SUBFIELD_REGISTER" { name.clone() } else { "[$name$offset]" }
+    if kind == "S_DEFRANGE_REGISTER_REL_INDIR" { place = "[*$place${signed(number_at(after(detail, "offset in udt = ")).to_u32().to_i32().to_i64())}]" }
+    // `pdbutil` has one table of registers, and the numbers of YMM0 to YMM7 on x86 are others on x86-64.
+    if p.machine == .X86 && name.starts_with("xmm") && number_in(name[3..]) >= 8 { place = "ymm${number_in(name[3..]) - 8}" }
+    if is_part {
+        let bits = number_at(after(detail, "offset in parent = ")) * 8
+        place = if bits == 0 { "$place:0" } else { "gone:$bits,$place:0" }
+    }
+    if kind.ends_with("FULL_SCOPE") { return " $place" }
+    let whole = "$detail $more"
+    let start: u64 = 0
+    let length: u64 = 0
+    if whole.contains("range = [") {
+        let range = after(whole, "range = [")
+        start = p.address(range)
+        length = number_at(after(range, ",+"))
+    } else {
+        start = p.address(after(whole, "range start = "))
+        length = number_at(after(whole, "length = "))
+    }
+    let out = ""
+    let from: u64 = 0
+    for gap in after(whole, "gaps = [").split("(") {
+        let comma = gap.find(",") ?? continue
+        if gap.trim().starts_with("]") || comma == 0 { continue }
+        let hole = number_in(gap[..comma])
+        if hole > from { out.push(" $place[${hex(start + from)}-${hex(start + hole)}]") }
+        from = std.num.max(from, hole + number_in(gap[comma + 1..]))
+    }
+    if length > from { out.push(" $place[${hex(start + from)}-${hex(start + length)}]") }
+    if start == 0 { "" } else { out }
+}
+
+/// The rows that the compiler wrote down as lines, without those of inlined functions.
+pub fn PdbText.read_line_rows(p: PdbText, lines: [str], from: u64, to: u64, mut rows: Vec<str>) {
+    let file = ""
+    // Some offsets of names are in the table, and still `pdbutil` does not find them.
+    let is_known = true
+    let base: u64 = 0
+    for i in from..to {
+        let line = lines[i].clone()
+        if line.starts_with("  00") && line.contains("line/addr entries = ") {
+            let colon = line.find(":") ?? continue
+            let section = hex_in(lower(line[2..colon]))
+            base = if section == 0 || section > p.sections.len() { 0 } else { p.sections[section - 1] }
+            continue
+        }
+        if line.starts_with("  ") {
+            if base == 0 || !is_known { continue }
+            let words = [word.clone() for word in line.split(" ") if !word.is_empty() && word != "!"]
+            for k in 0..words.len() / 2 {
+                let number = number_in(words[2 * k])
+                rows.push("${hex(base + hex_in(lower(words[2 * k + 1])))} ${base_name(file)}:${if number == 0xF0_0F00 || number == 0xFE_EFEE { 0 } else { number }}")
+            }
+        } else if !line.starts_with("Mod ") && !line.trim().is_empty() {
+            let end = line.len()
+            for mark in [" (MD5: ", " (SHA-1: ", " (SHA-256: ", " (no checksum)"] { end = std.num.min(end, line.find(mark) ?? end) }
+            file = std.text.from_utf8_lossy(line[..end]).trim()
+            is_known = !file.starts_with("(unknown file name")
+        }
+    }
+}

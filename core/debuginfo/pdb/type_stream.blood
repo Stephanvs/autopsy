@@ -1,0 +1,131 @@
+namespace gutted.debuginfo
+
+/// The records of types, or of functions and files that several units share. A record says how long
+/// it is, so finding one takes a walk from the last known place in front of it.
+pub struct RecordTable {
+    stream: u64
+    /// Where the records start in the stream, and where they end.
+    from: u64
+    to: u64
+    /// Numbers below this stand for simple types.
+    lowest: u32
+    count: u32
+    /// Known places: the number of a record and its distance from the start, both rising. The next
+    /// one is at most `LONGEST_WALK` records further.
+    marks: Vec<(u32, u32)>
+    /// The records with the same number for their name: the first one for each number, and for each
+    /// record the next one. `NOTHING` ends a list.
+    first_named: Vec<u32>
+    next_named: Vec<u32>
+}
+
+priv const LOWEST_TYPE: u32 = 0x1000
+/// A linker writes down a place for every 8 KB, and a record has at least four bytes.
+priv const LONGEST_WALK: u32 = 2048
+
+priv fn read_record_table(container: PageFile, stream: u64, mut work: Work) -> RecordTable {
+    let out = RecordTable { stream, from: 0, to: 0, lowest: LOWEST_TYPE, count: 0, marks: [], first_named: [], next_named: [] }
+    let head = container.read(stream, 0, 56)
+    let c = Cursor { data: head.bytes(), at: 4 }
+    let header_size = c.u32().to_u64()
+    out.lowest = c.u32()
+    let end = c.u32()
+    let bytes = c.u32().to_u64()
+    let hash_stream = c.u16().to_u64()
+    c.skip(2)
+    let hash_size = c.u32()
+    let buckets = c.u32().to_u64()
+    let hashes_at = c.u32().to_u64()
+    let hashes_size = c.u32().to_u64()
+    let marks_at = c.u32().to_u64()
+    let marks_size = c.u32().to_u64()
+    if c.broken || end < out.lowest { return out }
+    out.from = header_size
+    out.to = std.num.min(header_size.saturating_add(bytes), container.size(stream))
+    // A record has at least four bytes.
+    out.count = std.num.min((end - out.lowest).to_u64(), out.to.saturating_sub(out.from) / 4).to_u32()
+    if out.count == 0 { return out }
+    out.read_marks(container.read(hash_stream, marks_at, marks_size), mut work)
+    if out.marks.is_empty() { out.make_marks(container, mut work) }
+    if hash_size == 4 && buckets > 0 && buckets <= 1 << 20 && hashes_size >= out.count.to_u64() * 4 {
+        out.list_names(container.read(hash_stream, hashes_at, hashes_size), buckets, mut work)
+    }
+    out
+}
+
+/// Takes the places that the linker wrote down, about one for each 8 KB.
+pub fn RecordTable.read_marks(mut t: RecordTable, chunk: Chunk, mut work: Work) {
+    let c = Cursor { data: chunk.bytes(), at: 0 }
+    let bytes = t.to - t.from
+    while c.has(8) && work.spend(1) {
+        let number = c.u32()
+        let at = c.u32()
+        let index = number.saturating_sub(t.lowest)
+        let is_first = t.marks.is_empty() && index == 0 && at == 0
+        let last: (u32, u32) = if t.marks.is_empty() { (0, 0) } else { t.marks[t.marks.len() - 1] }
+        let rises = !t.marks.is_empty() && index > last.0 && index - last.0 <= LONGEST_WALK && at > last.1
+        if number < t.lowest || index >= t.count || at >= bytes || !is_first && !rises {
+            t.marks.clear()
+            return
+        }
+        t.marks.push((index, at))
+    }
+    if !t.marks.is_empty() && t.count - t.marks[t.marks.len() - 1].0 > LONGEST_WALK { t.marks.clear() }
+}
+
+pub fn RecordTable.make_marks(mut t: RecordTable, container: PageFile, mut work: Work) {
+    let stream = container.streams[t.stream]
+    let at = t.from
+    for i in 0..t.count {
+        if !work.spend(1) || at + 4 > t.to {
+            t.count = i
+            return
+        }
+        if i % 64 == 0 { t.marks.push((i, (at - t.from).to_u32())) }
+        at += 2 + container.u16_at(stream, at)
+    }
+}
+
+pub fn RecordTable.list_names(mut t: RecordTable, chunk: Chunk, buckets: u64, mut work: Work) {
+    if !work.spend(buckets / 4 + t.count.to_u64()) { return }
+    t.first_named = Vec.filled(buckets, NOTHING)
+    t.next_named = Vec.filled(t.count.to_u64(), NOTHING)
+    let c = Cursor { data: chunk.bytes(), at: 0 }
+    for i in 0..t.count {
+        let bucket = c.u32().to_u64()
+        if bucket >= buckets { continue }
+        t.next_named[i] = t.first_named[bucket]
+        t.first_named[bucket] = i
+    }
+}
+
+/// What finding a record costs, for the callers of `RecordTable.record` to count.
+priv const STEPS_FOR_A_RECORD: u64 = 128
+
+/// The record with this number, without its length. Its first two bytes say what it is. An empty one
+/// means that there is none.
+pub fn RecordTable.record(t: RecordTable, container: PageFile, number: u32) -> Chunk {
+    let nothing = Chunk { given: container.file[0..0] }
+    if number < t.lowest || number - t.lowest >= t.count { return nothing }
+    let index = number - t.lowest
+    let mark = std.slice.partition_point(t.marks) { mark => mark.0 <= index }
+    if mark == 0 { return nothing }
+    let stream = container.streams[t.stream]
+    let at = t.from + t.marks[mark - 1].1.to_u64()
+    for _ in 0..index - t.marks[mark - 1].0 { at += 2 + container.u16_at(stream, at) }
+    let size = container.u16_at(stream, at)
+    if at >= t.to || size < 2 { return nothing }
+    container.read(t.stream, at + 2, std.num.min(size, t.to - at))
+}
+
+/// The number that a PDB files a name under, before the remainder for the size of its table.
+priv fn name_number(name: [u8]) -> u32 {
+    let hash: u32 = 0
+    let c = Cursor { data: name, at: 0 }
+    while c.has(4) { hash ^= c.u32() }
+    if c.has(2) { hash ^= c.u16().to_u32() }
+    if c.has(1) { hash ^= c.u8().to_u32() }
+    hash |= 0x2020_2020
+    hash ^= hash >> 11
+    hash ^ hash >> 16
+}

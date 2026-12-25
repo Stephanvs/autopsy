@@ -1,0 +1,129 @@
+namespace gutted.debuginfo
+
+/// The container of a PDB: streams that are cut into pages, and the pages can be anywhere.
+pub struct PageFile {
+    file: [u8]
+    page_size: u64
+    streams: Vec<Stream>
+    /// The pages of all streams, one stream after another.
+    pages: Vec<u32>
+    is_cut: bool = false
+}
+
+@derive(Copy)
+priv struct Stream { size: u64, first: u64 }
+
+/// Bytes of a stream: the bytes of the file when they lie together there, and a copy otherwise.
+pub struct Chunk { given: [u8], copied: Vec<u8> = [] }
+
+pub fn Chunk.bytes(chunk: Chunk) -> [u8] { if chunk.copied.is_empty() { chunk.given } else { chunk.copied.view_of() } }
+
+priv const MAGIC_7: [u8; 32] = b"Microsoft C/C++ MSF 7.00\r\n\x1aDS\0\0\0"
+priv const MAGIC_2: [u8; 40] = b"Microsoft C/C++ program database 2.00\r\n\x1a"
+/// The size of a stream that was deleted.
+priv const NO_STREAM: u64 = 0xFFFF_FFFF
+
+/// Reads the list of streams. A page belongs to one stream, so all streams together never have more
+/// pages than the file.
+priv fn open_container(file: [u8]) -> Option<PageFile> {
+    let c = Cursor { data: file, at: 0 }
+    let is_old = file.starts_with(MAGIC_2)
+    if !is_old && !file.starts_with(MAGIC_7) { return .None }
+    let out = PageFile { file, page_size: 0, streams: [], pages: [] }
+    // The places of the pages with the directory, and its size.
+    let directory_size: u64 = 0
+    let map = Cursor { data: file, at: 0 }
+    if is_old {
+        c.at = 44
+        out.page_size = c.u32().to_u64()
+        c.skip(4)
+        directory_size = c.u32().to_u64()
+        c.skip(4)
+        map.at = c.at
+    } else {
+        c.at = 32
+        out.page_size = c.u32().to_u64()
+        c.skip(8)
+        directory_size = c.u32().to_u64()
+        c.skip(4)
+        map.at = c.u32().to_u64() * out.page_size
+    }
+    let size = out.page_size
+    if c.broken || size < 64 || size > 1 << 20 || size & (size - 1) != 0 || directory_size > file.len() { return .None }
+    let number_size: u64 = if is_old { 2 } else { 4 }
+    let directory = std.bytes.Bytes.new()
+    while directory.len() < directory_size {
+        let page = map.number(number_size) * size
+        let bytes = part_of(file, page, page + std.num.min(size, directory_size - directory.len()))
+        if map.broken || bytes.is_empty() { break }
+        directory.push_bytes(bytes)
+    }
+    out.is_cut = directory.len() < directory_size
+    let d = Cursor { data: directory.view_of(), at: 0 }
+    let count = d.number(number_size)
+    if is_old { d.skip(2) }
+    if count > directory.len() / 4 { return .None }
+    let sizes: Vec<u64> = []
+    for _ in 0..count {
+        let stream = d.u32().to_u64()
+        if is_old { d.skip(4) }
+        sizes.push(if stream == NO_STREAM { 0 } else { stream })
+    }
+    let most_pages = (file.len() + size - 1) / size
+    for stream in sizes {
+        let first = out.pages.len()
+        let pages = (stream + size - 1) / size
+        for _ in 0..pages {
+            let page = d.number(number_size)
+            if d.broken || page >= most_pages || out.pages.len() >= most_pages { break }
+            out.pages.push(page.to_u32())
+        }
+        // A stream with a page that does not exist ends there.
+        let kept = std.num.min(stream, (out.pages.len() - first) * size)
+        out.is_cut = out.is_cut || kept < stream
+        out.streams.push(Stream { size: kept, first })
+    }
+    .Some(out)
+}
+
+pub fn PageFile.size(c: PageFile, stream: u64) -> u64 { if stream < c.streams.len() { c.streams[stream].size } else { 0 } }
+
+/// The bytes of a stream from `from` on, at most `count`.
+pub fn PageFile.read(c: PageFile, stream: u64, from: u64, count: u64) -> Chunk {
+    let length = c.size(stream)
+    if from >= length || count == 0 { return Chunk { given: c.file[0..0] } }
+    let end = from + std.num.min(count, length - from)
+    let pages = c.pages.view_of()[c.streams[stream].first..]
+    let first = from / c.page_size
+    let last = (end - 1) / c.page_size
+    let start = pages[first].to_u64()
+    let is_together = true
+    for i in first + 1..last + 1 { if pages[i].to_u64() != start + (i - first) { is_together = false } }
+    let at = start * c.page_size + from % c.page_size
+    if is_together { return Chunk { given: part_of(c.file, at, at + (end - from)) } }
+    let copied = std.bytes.Bytes.with_capacity(end - from)
+    let place = from
+    while place < end {
+        let here = pages[place / c.page_size].to_u64() * c.page_size + place % c.page_size
+        let next = std.num.min(end, (place / c.page_size + 1) * c.page_size)
+        copied.push_bytes(part_of(c.file, here, here + (next - place)))
+        place = next
+    }
+    Chunk { given: c.file[0..0], copied: copied.into_vec() }
+}
+
+pub fn PageFile.stream(c: PageFile, stream: u64) -> Chunk { c.read(stream, 0, c.size(stream)) }
+
+/// A number of two bytes, which can lie on two pages.
+@inline
+pub fn PageFile.u16_at(c: PageFile, stream: Stream, at: u64) -> u64 {
+    if at >= stream.size || stream.size - at < 2 { return 0 }
+    let low = c.byte_at(stream, at)
+    low | c.byte_at(stream, at + 1) << 8
+}
+
+@inline
+pub fn PageFile.byte_at(c: PageFile, stream: Stream, at: u64) -> u64 {
+    let place = c.pages[stream.first + at / c.page_size].to_u64() * c.page_size + at % c.page_size
+    if place < c.file.len() { c.file[place].to_u64() } else { 0 }
+}
