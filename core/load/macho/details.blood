@@ -1,0 +1,216 @@
+/// What the file says about itself.
+namespace gutted.load.macho
+
+priv fn kind_name(header: Header) -> str {
+    match header.kind {
+        OBJECT_FILE => "object file",
+        PROGRAM => "program",
+        3 | 6 => "shared library",
+        CORE_DUMP => "core dump",
+        5 => "firmware",
+        7 => "dynamic linker",
+        8 => "bundle",
+        9 => "stub of a shared library",
+        DEBUG_COMPANION => "debug file",
+        11 => "kernel extension",
+        12 => "kernel collection",
+        _ => "",
+    }
+}
+
+priv const PLATFORMS: [str; 25] = [
+    "", "macOS", "iOS", "tvOS", "watchOS", "bridgeOS", "Mac Catalyst", "iOS Simulator", "tvOS Simulator", "watchOS Simulator", "DriverKit", "visionOS", "visionOS Simulator"
+    "firmware", "sepOS", "macOS exclave core", "macOS exclave kit", "iOS exclave core", "iOS exclave kit", "tvOS exclave core", "tvOS exclave kit", "watchOS exclave core"
+    "watchOS exclave kit", "visionOS exclave core", "visionOS exclave kit",
+]
+
+/// A version has 16 bits for the first number and 8 for each of the others.
+priv fn version_text(value: u64) -> str {
+    let last = value & 0xFF
+    if last == 0 { "${value >> 16}.${value >> 8 & 0xFF}" } else { "${value >> 16}.${value >> 8 & 0xFF}.$last" }
+}
+
+priv fn say_details(header: Header, commands: [Command], mut loaded: gutted.load.Loaded) {
+    loaded.property("kind", kind_name(header))
+    let protections: Vec<str> = []
+    if header.flags & 0x20_0000 != 0 { protections.push("address randomization") }
+    if header.flags & 0x100_0000 != 0 { protections.push("no execution of the heap") }
+    if header.processor == ARM64 && header.variant & 0xFF_FFFF == 2 { protections.push("pointer authentication") }
+    loaded.property("protections", std.text.join(protections, ", "))
+    let (needed, optional, passed_on, paths, options, clients): (Vec<str>, Vec<str>, Vec<str>, Vec<str>, Vec<str>, Vec<str>) = ([], [], [], [], [], [])
+    for command in commands {
+        match command.kind {
+            LIBRARY | WEAK_LIBRARY | PASSED_ON_LIBRARY | LATE_LIBRARY | UPWARD_LIBRARY => {
+                let name = text_in(header, command, 2)
+                if command.kind == WEAK_LIBRARY { optional.push(name.clone()) }
+                if command.kind == PASSED_ON_LIBRARY { passed_on.push(name.clone()) }
+                needed.push(move name)
+            }
+            OWN_NAME => {
+                loaded.property("library name", text_in(header, command, 2))
+                loaded.property("version", "${version_text(number_in(header, command, 4))}, compatible with ${version_text(number_in(header, command, 5))}")
+            }
+            SEARCH_PATH => paths.push(text_in(header, command, 2)),
+            LINKER => loaded.property("interpreter", text_in(header, command, 2)),
+            0x12 => loaded.property("umbrella framework", text_in(header, command, 2)),
+            0x14 => clients.push(text_in(header, command, 2)),
+            0x27 => loaded.property("environment", text_in(header, command, 2)),
+            0x39 => loaded.property("target", text_in(header, command, 2)),
+            LINKER_OPTION => options.push(linker_option(header, command)),
+            IDENTITY => loaded.property("build id", identity(header.fields.bytes(command.at + 8, 16))),
+            MINIMUM_MACOS | MINIMUM_IOS | MINIMUM_TVOS | MINIMUM_WATCHOS => {
+                let system = match command.kind {
+                    MINIMUM_MACOS => "macOS",
+                    MINIMUM_IOS => "iOS",
+                    MINIMUM_TVOS => "tvOS",
+                    _ => "watchOS",
+                }
+                say_versions(system, number_in(header, command, 2), number_in(header, command, 3), mut loaded)
+            }
+            BUILD => say_build(header, command, mut loaded),
+            SOURCE_VERSION => {
+                let packed = header.fields.number(command.at + 8, 8) ?? 0
+                let parts: Vec<u64> = [packed >> 40, packed >> 30 & 1023, packed >> 20 & 1023, packed >> 10 & 1023, packed & 1023]
+                while parts.len() > 2 && parts[parts.len() - 1] == 0 { parts.truncate(parts.len() - 1) }
+                if packed != 0 { loaded.property("source version", std.text.join(["$part" for part in parts], ".")) }
+            }
+            SIGNATURE => if table_in(header, command, 2, "signature", mut loaded) is .Some(range) { say_signature(header, range, mut loaded) },
+            // The system must know a command with this bit, so an unknown one can change the program.
+            _ => if command.kind > 0x39 && number_in(header, command, 0) & REQUIRED != 0 { loaded.problem(.Unsupported, "load command ${gutted.model.Address.new(command.kind)}", command.at) },
+        }
+    }
+    loaded.property("needed libraries", std.text.join(needed, ", "))
+    loaded.property("optional libraries", std.text.join(optional, ", "))
+    loaded.property("re-exported libraries", std.text.join(passed_on, ", "))
+    loaded.property("search path", std.text.join(paths, ", "))
+    loaded.property("allowed clients", std.text.join(clients, ", "))
+    loaded.property("linker options", std.text.join(options, ", "))
+}
+
+priv fn say_versions(system: str, minimum: u64, kit: u64, mut loaded: gutted.load.Loaded) {
+    loaded.property("minimum system version", "$system ${version_text(minimum)}")
+    if kit != 0 { loaded.property("sdk version", version_text(kit)) }
+}
+
+/// A file for the Mac and for iPad programs on it has two of these. The first one counts.
+priv fn say_build(header: Header, command: Command, mut loaded: gutted.load.Loaded) {
+    let platform = number_in(header, command, 2)
+    say_versions(if platform > 0 && platform < PLATFORMS.len() { PLATFORMS[platform] } else { "system $platform" }, number_in(header, command, 3), number_in(header, command, 4), mut loaded)
+    let compilers: Vec<str> = []
+    for i in 0..std.num.min(number_in(header, command, 5), command.size / 8) {
+        let (tool, version) = (number_in(header, command, 6 + 2 * i), version_text(number_in(header, command, 7 + 2 * i)))
+        match tool {
+            1 => compilers.push("clang $version"),
+            2 => compilers.push("swift $version"),
+            3 => loaded.property("linker", "ld $version"),
+            4 => loaded.property("linker", "lld $version"),
+            5 => compilers.push("zig $version"),
+            0 => (),
+            _ => compilers.push("tool $tool $version"),
+        }
+    }
+    loaded.property("compiler", std.text.join(compilers, ", "))
+}
+
+/// The form that Apple's tools print.
+priv fn identity(bytes: [u8]) -> str {
+    if bytes.len() < 16 { return "" }
+    let digits = std.enc.hex_str(bytes).upper()
+    "${digits[0..8]}-${digits[8..12]}-${digits[12..16]}-${digits[16..20]}-${digits[20..32]}"
+}
+
+priv fn linker_option(header: Header, command: Command) -> str {
+    let out: Vec<str> = []
+    let (at, end) = (command.at + 12, command.at + command.size)
+    for _ in 0..number_in(header, command, 2) {
+        if at >= end { break }
+        let text = header.fields.text(at, std.num.min(LONGEST_NAME, end - at)) ?? break
+        at += text.len() + 1
+        out.push(move text)
+    }
+    std.text.join(out, " ")
+}
+
+priv const PARTS_OF_SIGNATURE: u64 = 0xFADE_0CC0
+priv const DIRECTORY: u64 = 0xFADE_0C02
+priv const ENTITLEMENTS: u64 = 0xFADE_7171
+priv const CERTIFICATES: u64 = 0xFADE_0B01
+
+/// More parts than any tool writes.
+priv const MOST_PARTS: u64 = 64
+
+/// Says who signed the program, and what the system lets it do. The numbers are always big endian.
+priv fn say_signature(header: Header, range: gutted.load.FileRange, mut loaded: gutted.load.Loaded) {
+    let fields = gutted.load.Fields.new(header.fields.bytes(range.start, range.size), true)
+    if fields.number(0, 4) != .Some(PARTS_OF_SIGNATURE) { return }
+    let (is_described, is_certified) = (false, false)
+    for i in 0..std.num.min(fields.number(8, 4) ?? 0, MOST_PARTS) {
+        let at = fields.number(16 + 8 * i, 4) ?? return
+        let kind = fields.number(at, 4) ?? continue
+        let size = std.num.min(fields.number(at + 4, 4) ?? 0, fields.len().saturating_sub(at))
+        match kind {
+            // There is one directory for each kind of checksum, and they say the same.
+            DIRECTORY => if !is_described {
+                is_described = true
+                loaded.property("signature", described(fields, at, size))
+            },
+            ENTITLEMENTS => if size > 8 { loaded.property("entitlements", std.text.from_utf8_lossy(fields.bytes(at + 8, size - 8)).trim()) },
+            CERTIFICATES => is_certified = is_certified || size > 8,
+            _ => (),
+        }
+    }
+    if is_described && is_certified { loaded.property("signature certificates", "yes") }
+}
+
+priv const SIGNATURE_FLAGS: [(u64, str); 7] = [
+    (0x2, "ad hoc"), (0x100, "hard"), (0x200, "kill"), (0x800, "restricted"), (0x2000, "library validation"), (0x1_0000, "hardened runtime"), (0x2_0000, "signed by the linker"),
+]
+
+/// A text whose distance from the directory is in the field at `field`.
+priv fn text_of_directory(fields: gutted.load.Fields, at: u64, size: u64, field: u64) -> str {
+    let distance = fields.number(at + field, 4) ?? 0
+    if distance == 0 || distance >= size { "" } else { fields.text(at + distance, std.num.min(size - distance, LONGEST_NAME)) ?? "" }
+}
+
+priv fn described(fields: gutted.load.Fields, at: u64, size: u64) -> str {
+    let parts: Vec<str> = [text_of_directory(fields, at, size, 20)]
+    let version = fields.number(at + 8, 4) ?? 0
+    if version >= 0x2_0200 {
+        let team = text_of_directory(fields, at, size, 48)
+        if !team.is_empty() { parts.push("team $team") }
+    }
+    let flags = fields.number(at + 12, 4) ?? 0
+    for (flag, name) in SIGNATURE_FLAGS { if flags & flag != 0 { parts.push(name.clone()) } }
+    std.text.join(parts, ", ")
+}
+
+/// Texts in sections that tools and the system read.
+priv fn say_texts(known: Known, mut loaded: gutted.load.Loaded) {
+    for section in known.sections {
+        let name = match section.name {
+            "__info_plist" => "info plist",
+            "__launchd_plist" => "launchd plist",
+            _ => continue,
+        }
+        let range = known.image.range_at(section.at) ?? continue
+        loaded.property(name, std.text.from_utf8_lossy(known.header.fields.bytes(range.start, std.num.min(range.size, section.size))).replace("\0", "").trim())
+    }
+}
+
+/// The store encrypts the code of programs for phones. Answers whether some of the memory has no instructions
+/// because of that.
+priv fn say_encryption(known: Known, mut loaded: gutted.load.Loaded) -> bool {
+    let is_hidden = false
+    for command in known.commands {
+        if command.kind != ENCRYPTION && command.kind != WIDE_ENCRYPTION { continue }
+        let (offset, size, kind) = (number_in(known.header, command, 2), number_in(known.header, command, 3), number_in(known.header, command, 4))
+        if kind == 0 || size == 0 { continue }
+        is_hidden = true
+        let start = known.header.start.saturating_add(offset)
+        loaded.problem(.Unsupported, "encryption of $size bytes, which are no instructions until the system decrypts them", start)
+        let at = known.image.address_of(start) ?? continue
+        let there = if known.image.range_at(at) is .Some(range) { std.num.min(range.size, size) } else { continue }
+        loaded.draft.say(.Cover { at: gutted.model.Address.new(at), cover: .Nothing(there) })
+    }
+    is_hidden
+}

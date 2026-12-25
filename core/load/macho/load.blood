@@ -1,0 +1,108 @@
+namespace gutted.load.macho
+
+/// Loads a file with one image.
+pub fn load(file: [u8], mut loaded: gutted.load.Loaded) {
+    let externals = Externals {}
+    if read_header(file, 0) is .Some(header) { load_image(header, mut externals, mut loaded) } else { loaded.problem(.Truncated, "header", 0) }
+}
+
+/// Loads the image that has its header at `header.start`. Images that share a file can share `externals`, so
+/// that each symbol of another file has one place.
+priv fn load_image(header: Header, mut externals: Externals, mut loaded: gutted.load.Loaded) {
+    // The highest byte of the variant says what the program can do, and not what the processor is.
+    let machine = gutted.library.Machine { container: .MachO, number: header.processor, detail: (header.variant & 0xFF_FFFF).to_u32(), bits: (8 * header.word).to_u32(), big_endian: header.is_big }
+    loaded.machine = .Some(move machine)
+    let commands = read_commands(header, mut loaded)
+    let sections: Vec<Section> = []
+    let segments = read_segments(header, commands, mut sections)
+    say_details(header, commands, mut loaded)
+    if header.kind == CORE_DUMP {
+        load_core(header, commands, segments, mut loaded)
+        return
+    }
+    map_memory(header, segments, sections, mut loaded)
+    let base = base_of(header, segments)
+    let known = Known {
+        header, base, image: image_of(header, base, sections, loaded), libraries: libraries_of(header, commands)
+        commands: move commands, segments: move segments, sections: move sections
+    }
+    say_texts(known, mut loaded)
+    let is_hidden = say_encryption(known, mut loaded)
+    let work = Work {
+        externals: std.mem.replace(mut externals, Externals {}), names: gutted.load.Names.new(4 * header.fields.len())
+        pointers_left: header.fields.len(), starters: starters_of(header, known.sections)
+    }
+    // Symbols know more about a function than the tables of exceptions, so they speak later.
+    let starts = find_table(known, FUNCTION_STARTS, 2, "function starts", mut loaded)
+    let has_starts = if starts is .Some(range) { say_starts(known, range, mut loaded) } else { false }
+    if !has_starts && header.kind != OBJECT_FILE { say_unwound(known, mut loaded) }
+    if !is_hidden && find_table(known, DATA_IN_CODE, 2, "data between instructions", mut loaded) is .Some(range) {
+        say_data_in_code(known, range, mut loaded)
+    }
+    let symbols = find_symbols(header, known.commands, mut loaded)
+    if symbols is .Some(table) { note_defined(header, table, mut work) }
+    fill_pointers(known, symbols, has_starts, mut work, mut loaded)
+    if symbols is .Some(table) { say_symbols(known, table, has_starts, mut work, mut loaded) }
+    say_starters(known, mut work, mut loaded)
+    say_externals(mut work, mut loaded)
+    say_entry(known, mut work, mut loaded)
+    let Work { externals: found, names, .. } = move work
+    externals = move found
+    (move names).say(mut loaded)
+}
+
+priv fn libraries_of(header: Header, commands: [Command]) -> Vec<str> {
+    let out: Vec<str> = []
+    for command in commands {
+        match command.kind {
+            LIBRARY | WEAK_LIBRARY | PASSED_ON_LIBRARY | LATE_LIBRARY | UPWARD_LIBRARY => out.push(text_in(header, command, 2)),
+            _ => (),
+        }
+    }
+    out
+}
+
+/// The table that a command of this kind names.
+priv fn find_table(known: Known, kind: u64, i: u64, subject: str, mut loaded: gutted.load.Loaded) -> Option<gutted.load.FileRange> {
+    table_in(known.header, find_command(known.commands, kind)?, i, subject, mut loaded)
+}
+
+/// Which way an image uses depends on the oldest system that it supports. The exported names come first,
+/// because pointers can lead to them.
+priv fn fill_pointers(known: Known, symbols: Option<SymbolTable>, has_starts: bool, mut work: Work, mut loaded: gutted.load.Loaded) {
+    let programs = find_command(known.commands, POINTER_PROGRAMS).is_some()
+    let chains = find_table(known, POINTER_CHAINS, 2, "chains of pointers", mut loaded)
+    if find_table(known, EXPORTS, 2, "exported names", mut loaded) is .Some(range) { say_exports(known, range, has_starts, mut work, mut loaded) }
+    if programs {
+        if find_table(known, POINTER_PROGRAMS, 10, "exported names", mut loaded) is .Some(range) { say_exports(known, range, has_starts, mut work, mut loaded) }
+        if find_table(known, POINTER_PROGRAMS, 2, "program that moves pointers", mut loaded) is .Some(range) { run_rebases(known, range, mut work, mut loaded) }
+        for (i, binding) in [(4u64, Binding.Early), (6, .Weak), (8, .Lazy)] {
+            if find_table(known, POINTER_PROGRAMS, i, "program that fills pointers", mut loaded) is .Some(range) { run_bindings(known, range, binding, mut work, mut loaded) }
+        }
+    }
+    if chains is .Some(range) { fill_chains(known, range, mut work, mut loaded) } else if !programs { fill_firmware_chains(known, mut work, mut loaded) }
+    if symbols is .Some(found) { say_indirect(known, found, !programs && chains.is_none(), mut work, mut loaded) }
+}
+
+/// Loads the memory of a process that ended.
+priv fn load_core(header: Header, commands: [Command], segments: Vec<Segment>, mut loaded: gutted.load.Loaded) {
+    for i in 0..segments.len() {
+        let segment = segments.get_view(i) ?? break
+        let there = std.num.min(std.num.min(segment.file_size, segment.size), header.fields.len().saturating_sub(segment.offset))
+        if there < segment.size { loaded.problem(.Truncated, "memory from ${gutted.model.Address.new(segment.at.saturating_add(there))} on, which the dump leaves out", segment.from) }
+        let name = if segment.name.is_empty() { "segment $i" } else { segment.name.clone() }
+        loaded.map(gutted.model.Address.new(segment.at), .{ name: move name, size: there, access: segment.access, file_offset: segment.offset, file_size: there })
+    }
+    let image = gutted.load.Image.new(loaded, [])
+    let names = gutted.load.Names.new(header.fields.len())
+    let number: u64 = 0
+    for command in commands {
+        if command.kind != THREAD { continue }
+        if thread_state(header, command) is .Some((registers, next)) {
+            loaded.property("registers of thread $number", std.text.join(["${register.0}=${gutted.model.Address.new(register.1)}" for register in registers], ", "))
+            if image.stretch_at(next).is_some() { names.add(gutted.model.Address.new(next), 0, "thread_$number", .Label) }
+        }
+        number += 1
+    }
+    (move names).say(mut loaded)
+}

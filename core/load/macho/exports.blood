@@ -1,0 +1,80 @@
+/// The exported names are a tree. Each branch adds a few letters, so names that begin alike share them.
+namespace gutted.load.macho
+
+/// Flags of an exported name. The lowest two bits say what it is.
+priv const IS_NUMBER: u64 = 2
+priv const IS_WEAK: u64 = 4
+priv const PASSED_ON: u64 = 8
+
+/// A part of the tree that still waits, and the letters that lead to it.
+@derive(Copy)
+priv struct Branch { node: u64, shared: u64, letters_at: u64, letters: u64 }
+
+/// Says the exported names. `has_starts` says that another table has the functions.
+priv fn say_exports(known: Known, range: gutted.load.FileRange, has_starts: bool, mut work: Work, mut loaded: gutted.load.Loaded) {
+    let fields = known.header.fields
+    let is_seen: Vec<bool> = Vec.filled(range.size, false)
+    let waiting: Vec<Branch> = [Branch { node: 0, shared: 0, letters_at: range.start, letters: 0 }]
+    let name: Vec<u8> = []
+    // Parts of the tree can overlap in a damaged file, and share their letters.
+    let left = 4 * range.size
+    while !waiting.is_empty() {
+        let branch = waiting.pop() ?? return
+        if branch.node >= range.size || is_seen[branch.node] || branch.letters > left {
+            loaded.problem(.Contradiction, "tree of the exported names", range.start + std.num.min(branch.node, range.size))
+            continue
+        }
+        is_seen[branch.node] = true
+        left -= branch.letters
+        name.truncate(branch.shared)
+        for letter in fields.bytes(branch.letters_at, branch.letters) { name.push(letter) }
+        let cursor = gutted.load.Cursor.over(fields, gutted.load.FileRange { start: range.start + branch.node, size: range.size - branch.node })
+        let size = cursor.leb(false) ?? continue
+        let children = cursor.at.saturating_add(size)
+        if size > 0 {
+            if work.names.is_full(cursor.at, mut loaded) { return }
+            say_export(known, mut cursor, std.text.from_utf8_lossy(name), has_starts, mut work, mut loaded)
+        }
+        cursor.at = children
+        for _ in 0..cursor.take(1) ?? 0 {
+            let letters_at = cursor.at
+            while (cursor.take(1) ?? 0) != 0 {}
+            let letters = (cursor.at - letters_at).saturating_sub(1)
+            let node = cursor.leb(false) ?? break
+            waiting.push(Branch { node, shared: name.len(), letters_at, letters })
+        }
+    }
+}
+
+/// `cursor` is where the tree says what the name is.
+priv fn say_export(known: Known, mut cursor: gutted.load.Cursor, move name: str, has_starts: bool, mut work: Work, mut loaded: gutted.load.Loaded) {
+    let from = cursor.at
+    let flags = cursor.leb(false) ?? return
+    if flags & PASSED_ON != 0 {
+        let library = (cursor.leb(false) ?? return).to_i64()
+        let other = known.header.fields.text(cursor.at, LONGEST_NAME) ?? ""
+        let to = external(known, mut work, library, if other.is_empty() { name } else { other }, false)
+        // The tree is in memory, so the name has a place there, from which it leads to the other library.
+        let at = gutted.model.Address.new(known.image.address_of(from) ?? return)
+        loaded.draft.say(.Link { link: .{ from: at, to }, kind: .Pointer })
+        work.names.add(at, 0, move name, .Export)
+        return
+    }
+    let value = cursor.leb(false) ?? return
+    if flags & 3 == IS_NUMBER {
+        if is_header(known, value) { work.names.add(gutted.model.Address.new(value), 1, move name, .Export) }
+        return
+    }
+    let at = in_space(known.header, known.base.wrapping_add(value))
+    let _ = work.defined.put(digest(ANY_NAME, name), at)
+    if known.image.stretch_at(at).is_none() {
+        loaded.problem(.OutOfRange, "address of the export $name", from)
+        return
+    }
+    let place = gutted.model.Address.new(at)
+    if known.image.is_code(at) {
+        place = gutted.model.Address.new(if known.header.processor == ARM { at & ~1u64 } else { at })
+        if !has_starts { let _ = say_function(known, at, false, mut loaded) }
+    }
+    work.names.add(place, if flags & IS_WEAK != 0 { 1 } else { 0 }, move name, .Export)
+}
