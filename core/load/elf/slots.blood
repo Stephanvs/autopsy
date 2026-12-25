@@ -1,0 +1,84 @@
+namespace gutted.load.elf
+
+/// The slots of the global offset table that an object file asks for.
+priv struct Slots {
+    /// One more than the number of the slot of each symbol, for each `SlotUse`.
+    by_symbol: Vec<u32> = []
+    by_page: gutted.model.Track<u64, u64> = gutted.model.Track.new()
+    used: u64 = 0
+}
+
+@derive(Copy, Eq)
+priv enum SlotUse { Address, Thread, Module }
+
+priv const SLOT_USES: u64 = 3
+
+/// The address of the slot for a symbol, with the addend on top. The first use fills it.
+priv fn slot_of(with: Linking, mut links: Links, relocation: Relocation, use_: SlotUse, addend: u64, mut loaded: gutted.load.Loaded) -> Outcome {
+    let word = with.header.word
+    let count = with.symbols.entries.size / symbol_size(with.header.is_wide)
+    let index = SLOT_USES * relocation.symbol + match use_ { .Address => 0, .Thread => 1, .Module => 2 }
+    if relocation.symbol >= count && relocation.symbol != 0 { return Outcome { ..target_of(with, relocation, mut loaded) } }
+    if links.slots.by_symbol.is_empty() { links.slots.by_symbol = Vec.filled(SLOT_USES * std.num.max(count, 1), 0) }
+    let known = links.slots.by_symbol[index]
+    if known == 0 {
+        known = (links.slots.used + 1).to_u32()
+        links.slots.by_symbol[index] = known
+        let at = with.layout.table + links.slots.used * word
+        links.slots.used += if use_ == .Module { 2 } else { 1 }
+        let rule = data(.Symbol, word)
+        let (place, outcome) = match use_ {
+            .Address => (at, target_of(with, relocation, mut loaded)),
+            .Thread => (at, thread_place(with, relocation, 0, with.thread_pointer, false, mut loaded)),
+            .Module => (at + word, thread_place(with, relocation, 0, 0, false, mut loaded)),
+        }
+        if outcome.to is .Some(to) && to.space == gutted.model.Space.main() {
+            point_to(with, mut links, rule, place, outcome.value, to.offset(), mut loaded)
+        } else {
+            fix(with.header, rule, place, outcome.value, outcome.to, mut loaded)
+        }
+    }
+    let at = with.layout.table + (known - 1).to_u64() * word
+    Outcome { value: at.wrapping_add(addend), to: .Some(gutted.model.Address.new(at)) }
+}
+
+/// The address of a slot with the high part of an address, which the next instruction completes.
+priv fn page_slot_of(with: Linking, mut links: Links, relocation: Relocation, addend: u64, mut loaded: gutted.load.Loaded) -> Outcome {
+    let target = target_of(with, relocation, mut loaded)
+    let page = in_space(with.header, target.value.wrapping_add(addend).wrapping_add(0x8000) & ~0xFFFFu64)
+    let known: Option<u64> = if links.slots.by_page.find(page) is .Some(slot) { .Some(slot.to_owned()) } else { .None }
+    if known.is_none() {
+        let _ = links.slots.by_page.put(page, links.slots.used)
+        known = .Some(links.slots.used)
+        fix(with.header, data(.Symbol, with.header.word), with.layout.table + links.slots.used * with.header.word, page, .None, mut loaded)
+        links.slots.used += 1
+    }
+    let at = with.layout.table + (known ?? 0) * with.header.word
+    Outcome { value: at, to: .Some(gutted.model.Address.new(at)) }
+}
+
+/// Computes the high parts of a table first, because a low part can stand before its high part.
+priv fn find_partners(with: Linking, mut links: Links, table: FileRange, has_addends: bool, base: u64, mut loaded: gutted.load.Loaded) {
+    for i in 0..table.size / (if has_addends { 3 * with.header.word } else { 2 * with.header.word }) {
+        let entry = entry_in(with.header, table, i, has_addends, base) ?? break
+        if !is_high_part(entry.kind) { continue }
+        let rule = rule_of(with.header, entry.kind) ?? continue
+        links.partners.push((entry.relocation.at, evaluate(with, mut links, entry.relocation, rule, entry.relocation.addend ?? 0, mut loaded)))
+    }
+    links.partners.sort_by { a, b => a.0.cmp(b.0) }
+}
+
+priv fn is_high_part(kind: u64) -> bool { kind == 20 || kind == 21 || kind == 22 || kind == 23 || kind == 62 }
+
+/// The symbol names the instruction with the high part.
+priv fn partner_of(with: Linking, links: Links, relocation: Relocation, mut loaded: gutted.load.Loaded) -> Outcome {
+    let place = target_of(with, relocation, mut loaded).value
+    let (low, high): (u64, u64) = (0, links.partners.len())
+    while low < high {
+        let middle = low + (high - low) / 2
+        if links.partners[middle].0 < place { low = middle + 1 } else { high = middle }
+    }
+    if low < links.partners.len() && links.partners[low].0 == place { return links.partners[low].1 }
+    loaded.problem(.OutOfRange, "high part for a relocation", relocation.from)
+    Outcome { value: 0 }
+}
