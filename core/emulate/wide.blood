@@ -1,0 +1,375 @@
+namespace gutted.emulate
+
+/// Numbers of any size, as limbs of 64 bits with the lowest first. A `Wide` keeps its memory, so that
+/// computing with the same few of them allocates nothing.
+priv struct Wide { limbs: Vec<u64> }
+
+priv fn Wide.new() -> Wide { Wide { limbs: [] } }
+
+priv fn limbs_for(size: u32) -> u64 { (size.to_u64() + 7) / 8 }
+
+/// Makes the number `size` bytes long. The new bytes are 0, and bytes past the end are dropped.
+priv fn Wide.resize(mut a: Wide, size: u32) {
+    let count = limbs_for(size)
+    a.limbs.truncate(count)
+    a.limbs.reserve(count - a.limbs.len())
+    while a.limbs.len() < count { a.limbs.push(0) }
+    if size % 8 != 0 { a.limbs[count - 1] = a.limbs[count - 1] & ones(size % 8) }
+}
+
+priv fn Wide.set(mut a: Wide, value: u64, size: u32) {
+    a.limbs.clear()
+    a.limbs.push(value)
+    a.resize(size)
+}
+
+priv fn Wide.copy_from(mut a: Wide, b: Wide) {
+    a.limbs.clear()
+    a.limbs.append_copy(b.limbs)
+}
+
+priv fn Wide.is_zero(a: Wide) -> bool { for limb in a.limbs { if limb != 0 { return false } } else { true } }
+
+priv fn Wide.is_negative(a: Wide, size: u32) -> bool {
+    if size == 0 { return false }
+    let last = size - 1
+    a.limbs[last / 8] >> (8 * (last % 8) + 7) & 1 == 1
+}
+
+/// The number if it is below `limit`, or else `limit`.
+priv fn Wide.at_most(a: Wide, limit: u64) -> u64 {
+    for at in 1..a.limbs.len() { if a.limbs[at] != 0 { return limit } }
+    if a.limbs.is_empty() { 0 } else { std.num.min(a.limbs[0], limit) }
+}
+
+priv fn Wide.compare(a: Wide, b: Wide) -> Ordering {
+    let at = std.num.max(a.limbs.len(), b.limbs.len())
+    while at > 0 {
+        at -= 1
+        let left = if at < a.limbs.len() { a.limbs[at] } else { 0 }
+        let right = if at < b.limbs.len() { b.limbs[at] } else { 0 }
+        if left != right { return left.cmp(right) }
+    }
+    .Equal
+}
+
+priv fn Wide.compare_signed(a: Wide, b: Wide, size: u32) -> Ordering {
+    match (a.is_negative(size), b.is_negative(size)) {
+        (true, false) => .Less,
+        (false, true) => .Greater,
+        _ => a.compare(b),
+    }
+}
+
+/// `a + b + carry_in`, and the carry out of the highest limb.
+@overflow(wrap)
+priv fn Wide.add(mut a: Wide, b: Wide, carry_in: u64) -> u64 {
+    let carry = carry_in
+    for at in 0..a.limbs.len() {
+        let other = if at < b.limbs.len() { b.limbs[at] } else { 0 }
+        let partial = a.limbs[at] + other
+        let sum = partial + carry
+        carry = bit(partial < other) | bit(sum < partial)
+        a.limbs[at] = sum
+    }
+    carry
+}
+
+priv fn Wide.invert(mut a: Wide) { for limb in mut a.limbs { limb = ~limb } }
+
+priv fn Wide.negate(mut a: Wide, size: u32) {
+    a.invert()
+    let _ = a.add(Wide.new(), 1)
+    a.resize(size)
+}
+
+@overflow(wrap)
+priv fn Wide.subtract(mut a: Wide, b: Wide) {
+    let borrow: u64 = 0
+    for at in 0..a.limbs.len() {
+        let other = if at < b.limbs.len() { b.limbs[at] } else { 0 }
+        let partial = a.limbs[at] - other
+        let out = partial - borrow
+        borrow = bit(a.limbs[at] < other) | bit(partial < borrow)
+        a.limbs[at] = out
+    }
+}
+
+/// The lowest `size` bytes of a product.
+@overflow(wrap)
+priv fn Wide.set_product(mut out: Wide, a: Wide, b: Wide, size: u32) {
+    out.set(0, size)
+    let count = out.limbs.len()
+    for i in 0..std.num.min(a.limbs.len(), count) {
+        let carry: u64 = 0
+        for j in 0..count - i {
+            let other = if j < b.limbs.len() { b.limbs[j] } else { 0 }
+            let low = a.limbs[i] * other
+            let partial = out.limbs[i + j] + low
+            let sum = partial + carry
+            carry = a.limbs[i].mul_hi(other) + bit(partial < low) + bit(sum < partial)
+            out.limbs[i + j] = sum
+        }
+    }
+    out.resize(size)
+}
+
+priv fn Wide.shift_left(mut a: Wide, count: u64, size: u32) {
+    let whole = count / 64
+    let rest = count % 64
+    let at = a.limbs.len()
+    while at > 0 {
+        at -= 1
+        let high = if at >= whole { a.limbs[at - whole] << rest } else { 0 }
+        let low = if rest > 0 && at >= whole + 1 { a.limbs[at - whole - 1] >> (64 - rest) } else { 0 }
+        a.limbs[at] = high | low
+    }
+    a.resize(size)
+}
+
+priv fn Wide.shift_right(mut a: Wide, count: u64) {
+    let whole = count / 64
+    let rest = count % 64
+    let length = a.limbs.len()
+    for at in 0..length {
+        let low = if at + whole < length { a.limbs[at + whole] >> rest } else { 0 }
+        let high = if rest > 0 && at + whole + 1 < length { a.limbs[at + whole + 1] << (64 - rest) } else { 0 }
+        a.limbs[at] = low | high
+    }
+}
+
+/// Sets every bit from `first` to the end of the number.
+priv fn Wide.fill_from(mut a: Wide, first: u64, size: u32) {
+    for at in first / 64..a.limbs.len() {
+        a.limbs[at] = a.limbs[at] | if at == first / 64 { std.u64.MAX << (first % 64) } else { std.u64.MAX }
+    }
+    a.resize(size)
+}
+
+priv fn Wide.shift_right_signed(mut a: Wide, count: u64, size: u32) {
+    let negative = a.is_negative(size)
+    let bits = 8 * size.to_u64()
+    a.shift_right(count)
+    if negative { a.fill_from(bits - std.num.min(count, bits), size) }
+}
+
+/// Divides `a` by `b`, which must not be 0. `a` becomes the quotient and `rest` the remainder.
+priv fn Wide.divide(mut a: Wide, b: Wide, mut rest: Wide) {
+    let size = (8 * (a.limbs.len() + 1)).to_u32()
+    rest.set(0, size)
+    if a.at_most(std.u64.MAX) < std.u64.MAX && b.at_most(std.u64.MAX) < std.u64.MAX {
+        rest.limbs[0] = a.limbs[0] % b.limbs[0]
+        a.limbs[0] = a.limbs[0] / b.limbs[0]
+        return
+    }
+    for _ in 0..64 * a.limbs.len() {
+        shift_in(mut rest.limbs, a.limbs[a.limbs.len() - 1] >> 63)
+        let fits = !(rest.compare(b) is .Less)
+        if fits { rest.subtract(b) }
+        shift_in(mut a.limbs, bit(fits))
+    }
+}
+
+/// Shifts left by one bit and puts `lowest` in the free one.
+priv fn shift_in(mut limbs: Vec<u64>, lowest: u64) {
+    let low = lowest
+    for limb in mut limbs {
+        let next = limb >> 63
+        limb = limb << 1 | low
+        low = next
+    }
+}
+
+priv fn Wide.count_ones(a: Wide) -> u64 {
+    let count: u64 = 0
+    for limb in a.limbs { count += limb.popcount() }
+    count
+}
+
+priv fn Wide.leading_zeros(a: Wide, size: u32) -> u64 {
+    let at = a.limbs.len()
+    let unused = 64 * a.limbs.len() - 8 * size.to_u64()
+    while at > 0 {
+        at -= 1
+        if a.limbs[at] != 0 { return 64 * (a.limbs.len() - at - 1) + a.limbs[at].leading_zeros() - unused }
+    }
+    8 * size.to_u64()
+}
+
+/// Memory for operations on numbers that do not fit into 64 bits.
+priv struct WideUnit { a: Wide, b: Wide, out: Wide, rest: Wide }
+
+priv fn new_wide_unit() -> WideUnit { WideUnit { a: Wide.new(), b: Wide.new(), out: Wide.new(), rest: Wide.new() } }
+
+priv fn load_wide(mut into: Wide, file: Vec<u8>, at: u64, size: u32) {
+    into.limbs.clear()
+    for offset in 0..limbs_for(size) {
+        let from = (8 * offset).to_u32()
+        into.limbs.push(load_number(file, at + 8 * offset, std.num.min(size - from, 8)))
+    }
+}
+
+priv fn store_wide(from: Wide, mut file: Vec<u8>, at: u64, size: u32) {
+    for offset in 0..limbs_for(size) {
+        let done = (8 * offset).to_u32()
+        let limb = if offset < from.limbs.len() { from.limbs[offset] } else { 0 }
+        store_number(mut file, at + 8 * offset, std.num.min(size - done, 8), limb)
+    }
+}
+
+/// How an operation ended.
+@derive(Copy, Eq)
+priv enum Verdict { Done, ZeroDivisor, Unsupported }
+
+/// Does the operation of a step on whole numbers of any size.
+priv fn run_wide(mut u: WideUnit, mut file: Vec<u8>, step: Step) -> Verdict {
+    let size = step.a_size.to_u32()
+    let other_size = step.b_size.to_u32()
+    let out_size = step.out_size.to_u32()
+    load_wide(mut u.a, file, step.a.to_u64(), size)
+    load_wide(mut u.b, file, step.b.to_u64(), other_size)
+    let widest = std.num.max(std.num.max(size, other_size), out_size)
+    let bits = 8 * size.to_u64()
+    match step.opcode {
+        .Copy | .Cast | .IntZeroExtend => {},
+        .IntSignExtend => {
+            let negative = u.a.is_negative(size)
+            u.a.resize(widest)
+            if negative { u.a.fill_from(bits, widest) }
+        },
+        .IntAdd | .PointerSub => {
+            u.a.resize(widest)
+            let _ = u.a.add(u.b, 0)
+        },
+        .IntSub => {
+            u.a.resize(widest)
+            u.a.subtract(u.b)
+        },
+        .IntCarry => {
+            u.out.copy_from(u.a)
+            u.out.resize(size + 8)
+            let _ = u.out.add(u.b, 0)
+            u.out.shift_right(bits)
+            u.a.set(bit(!u.out.is_zero()), 8)
+        },
+        .IntSignedCarry | .IntSignedBorrow => {
+            let is_sum = step.opcode is .IntSignedCarry
+            u.out.copy_from(u.a)
+            if is_sum { let _ = u.out.add(u.b, 0) } else { u.out.subtract(u.b) }
+            let (before, second, after) = (u.a.is_negative(size), u.b.is_negative(size), u.out.is_negative(size))
+            u.a.set(bit((before == second) == is_sum && after != before), 8)
+        },
+        .IntNegate => {
+            u.a.resize(widest)
+            u.a.negate(widest)
+        },
+        .IntNot => {
+            u.a.resize(widest)
+            u.a.invert()
+        },
+        .IntXor | .BoolXor => for at in 0..std.num.min(u.a.limbs.len(), u.b.limbs.len()) { u.a.limbs[at] = u.a.limbs[at] ^ u.b.limbs[at] },
+        .IntOr | .BoolOr => for at in 0..std.num.min(u.a.limbs.len(), u.b.limbs.len()) { u.a.limbs[at] = u.a.limbs[at] | u.b.limbs[at] },
+        .IntAnd | .BoolAnd => for at in 0..u.a.limbs.len() { u.a.limbs[at] = u.a.limbs[at] & if at < u.b.limbs.len() { u.b.limbs[at] } else { 0 } },
+        .IntLeft => {
+            let count = u.b.at_most(bits)
+            if count == bits { u.a.set(0, widest) } else {
+                u.a.resize(widest)
+                u.a.shift_left(count, widest)
+            }
+        },
+        .IntRight => u.a.shift_right(u.b.at_most(bits)),
+        .IntSignedRight => u.a.shift_right_signed(u.b.at_most(bits), size),
+        .IntMult => {
+            u.out.set_product(u.a, u.b, widest)
+            u.a.copy_from(u.out)
+        },
+        .IntDiv | .IntRem | .IntSignedDiv | .IntSignedRem => {
+            if u.b.is_zero() { return .ZeroDivisor }
+            u.divide(step.opcode, size)
+        },
+        .IntEqual => u.a.set(bit(u.a.compare(u.b) is .Equal), 8),
+        .IntNotEqual => u.a.set(bit(!(u.a.compare(u.b) is .Equal)), 8),
+        .IntLess => u.a.set(bit(u.a.compare(u.b) is .Less), 8),
+        .IntLessEqual => u.a.set(bit(!(u.a.compare(u.b) is .Greater)), 8),
+        .IntSignedLess => u.a.set(bit(u.a.compare_signed(u.b, size) is .Less), 8),
+        .IntSignedLessEqual => u.a.set(bit(!(u.a.compare_signed(u.b, size) is .Greater)), 8),
+        .BoolNot => u.a.limbs[0] = u.a.limbs[0] ^ 1,
+        .PopCount => u.a.set(u.a.count_ones(), 8),
+        .LeadingZeroCount => u.a.set(u.a.leading_zeros(size), 8),
+        .Piece => {
+            u.a.resize(widest)
+            u.a.shift_left(8 * other_size.to_u64(), widest)
+            for at in 0..u.b.limbs.len() { u.a.limbs[at] = u.a.limbs[at] | u.b.limbs[at] }
+        },
+        .SubPiece => u.a.shift_right(8 * u.b.at_most(size.to_u64())),
+        _ => return .Unsupported,
+    }
+    store_wide(u.a, mut file, step.out.to_u64(), out_size)
+    .Done
+}
+
+/// Leaves the quotient or the remainder in `a`. A signed quotient rounds toward zero.
+priv fn WideUnit.divide(mut u: WideUnit, opcode: gutted.pcode.Opcode, size: u32) {
+    let is_signed = opcode is .IntSignedDiv | .IntSignedRem
+    let negative = is_signed && u.a.is_negative(size)
+    let other_negative = is_signed && u.b.is_negative(size)
+    if negative { u.a.negate(size) }
+    if other_negative { u.b.negate(size) }
+    u.a.divide(u.b, mut u.rest)
+    if opcode is .IntRem | .IntSignedRem {
+        u.a.copy_from(u.rest)
+        u.a.resize(size)
+    }
+    let flips = if opcode is .IntSignedDiv { negative != other_negative } else { negative }
+    if flips { u.a.negate(size) }
+}
+
+/// Computes the output of a user operation. The answer is `false` when the operands do not fit the model.
+priv fn run_model(mut u: WideUnit, mut file: Vec<u8>, model: Model, inputs: [Place], out: Place) -> bool {
+    if model is .Nothing { return true }
+    if out.size == 0 { return false }
+    if model is .Constant(value) {
+        u.a.set(value, out.size)
+        store_wide(u.a, mut file, out.position.to_u64(), out.size)
+        return true
+    }
+    if inputs.is_empty() { return false }
+    let first = inputs[0]
+    load_wide(mut u.a, file, first.position.to_u64(), first.size)
+    match model {
+        .Absolute if inputs.len() == 1 => if u.a.is_negative(first.size) { u.a.negate(first.size) },
+        .MultiplySigned | .MultiplyUnsigned if inputs.len() == 2 => {
+            load_wide(mut u.b, file, inputs[1].position.to_u64(), inputs[1].size)
+            if model is .MultiplySigned {
+                extend_sign(mut u.a, first.size, out.size)
+                extend_sign(mut u.b, inputs[1].size, out.size)
+            }
+            u.out.set_product(u.a, u.b, out.size)
+            u.a.copy_from(u.out)
+        },
+        .ShiftRight if inputs.len() == 2 => {
+            load_wide(mut u.b, file, inputs[1].position.to_u64(), inputs[1].size)
+            u.a.shift_right(u.b.at_most(8 * first.size.to_u64()))
+        },
+        .Piece if inputs.len() == 2 => {
+            load_wide(mut u.b, file, inputs[1].position.to_u64(), inputs[1].size)
+            let index = u.b.at_most(first.size.to_u64())
+            u.a.shift_right(8 * std.num.min(index * inputs[1].size.to_u64(), first.size.to_u64()))
+        },
+        .LookUpBytes if inputs.len() >= 3 => return look_up_bytes(mut file, inputs, out),
+        .PermuteBytes if inputs.len() == 3 => return permute_bytes(mut file, inputs, out),
+        .SignedToFloat if first.size == 4 && out.size == 4 => {
+            let value = signed(load_number(file, first.position.to_u64(), 4), 4)
+            u.a.set(value.to_f32().to_bits().to_u64(), 4)
+        },
+        _ => return false,
+    }
+    store_wide(u.a, mut file, out.position.to_u64(), out.size)
+    true
+}
+
+priv fn extend_sign(mut a: Wide, size: u32, out_size: u32) {
+    let negative = a.is_negative(size)
+    a.resize(std.num.max(size, out_size))
+    if negative { a.fill_from(8 * size.to_u64(), std.num.max(size, out_size)) }
+}

@@ -1,0 +1,524 @@
+namespace gutted.emulate
+
+/// What a step does with the numbers at `a` and `b`. All of them have at most eight bytes, apart from
+/// those of `Wide`, `Float`, `Load`, `Store` and `Clear`.
+@derive(Copy, Eq, Show)
+priv enum Kind {
+    Copy, SignExtend, Add, Subtract, Carry, SignedCarry, SignedBorrow, Negate, Not, Xor, And, Or
+    Left, Right, SignedRight, Multiply, Divide, SignedDivide, Remainder, SignedRemainder
+    Equal, NotEqual, Less, LessEqual, SignedLess, SignedLessEqual
+    BoolNot, PopCount, LeadingZeros, Piece, SubPiece
+    /// Any operation on whole numbers, with operands of any size. `opcode` says which.
+    Wide
+    /// Any operation on floating point numbers.
+    Float
+    /// Reads space `c` at the address in `a`, which counts units of `b` bytes.
+    Load
+    /// Writes `out_size` bytes from `out` to space `c`, at the address in `a`.
+    Store
+    LoadRegister, StoreRegister
+    /// Continues with step `out`.
+    Skip
+    SkipIf
+    /// Leaves the instruction for the byte address in `a`.
+    Jump
+    JumpIf
+    /// Leaves the instruction for the address in `a`, which counts words.
+    JumpTo
+    Call
+    CallTo
+    /// Runs the model of user operation `c`. The inputs are the `b` places from `a` on in `arguments`.
+    UserOperation
+    /// Sets `b` temporary bytes from `out` on to 0.
+    Clear
+    /// Stops, because there is no way to do `opcode`.
+    Refuse
+}
+
+/// One thing to do. The places are positions in `State.file`. The interpreter copies one with a single
+/// load when it has 32 bytes.
+@align(32)
+@derive(Copy)
+priv struct Step {
+    kind: Kind
+    opcode: gutted.pcode.Opcode
+    a_size: u16
+    b_size: u16
+    out_size: u16
+    /// The index of the p-code operation in its instruction.
+    operation: u16
+    a: u32
+    b: u32
+    c: u32
+    out: u32
+}
+
+/// A run of bytes in `State.file`.
+@derive(Copy, Eq, Show)
+priv struct Place { position: u32, size: u32 }
+
+/// The bytes of a temporary, or of several that overlap.
+@derive(Copy)
+priv struct Temporary { first: u64, end: u64, position: u32 }
+
+/// Turns p-code into steps. `State.file` holds the constants, which start after the temporaries.
+priv struct Translator {
+    steps: Vec<Step>
+    arguments: Vec<Place>
+    /// The registers that instructions use.
+    touched: Vec<Place>
+    temporaries: Vec<Temporary>
+    /// Bytes of scratch memory that the current instruction uses so far.
+    scratch: u32
+    /// For each byte of scratch memory, which stretch of straight code wrote it last.
+    written: Vec<u32>
+    /// The first step of each operation of the current instruction.
+    starts: Vec<u32>
+    /// Steps whose `out` is the index of an operation, and has to become the index of a step.
+    skips: Vec<u32>
+    /// Whether another operation can jump to an operation.
+    is_target: Vec<bool>
+}
+
+/// Larger operands are refused. The largest ones in Ghidra's definitions have 256 bytes. `load_long` has
+/// room for this many.
+priv const MOST_OPERAND: u32 = 1024
+/// Code before the first branch inside an instruction always runs.
+priv const ALWAYS: u32 = 1
+/// Constants below this limit have a fixed place.
+priv const SMALL_CONSTANTS: u64 = 256
+
+priv fn new_translator() -> Translator {
+    Translator {
+        steps: [], arguments: [], touched: [], temporaries: [], scratch: 0
+        written: Vec.filled(SCRATCH_SIZE.to_u64(), 0), starts: [], skips: [], is_target: []
+    }
+}
+
+priv fn blank_step(kind: Kind, operation: u64) -> Step {
+    Step { kind, opcode: .Copy, a_size: 0, b_size: 0, out_size: 0, operation: operation.to_u16(), a: 0, b: 0, c: 0, out: 0 }
+}
+
+/// Drops every constant, and puts the small ones back.
+priv fn reset_constants(mut s: State) {
+    s.file.truncate(s.map.size.to_u64() + SCRATCH_SIZE.to_u64())
+    for value in 0..SMALL_CONSTANTS { for at in 0u64..8 { s.file.push(if at == 0 { value.to_u8() } else { 0 }) } }
+    for _ in 0..PADDING { s.file.push(0) }
+}
+
+/// The place of a constant, which gets one if it is new. A constant of more than eight bytes is signed.
+priv fn constant_place(mut s: State, value: u64, size: u32) -> u32 {
+    if value < SMALL_CONSTANTS && size <= 8 { return s.map.size + SCRATCH_SIZE + value.to_u32() * 8 }
+    let at = s.file.len() - PADDING
+    s.file.truncate(at)
+    for i in 0..std.num.max(size, 8).to_u64() + PADDING {
+        s.file.push(if i < 8 {
+            (value >> (8 * i)).to_u8()
+        } else if i < size.to_u64() && value >> 63 == 1 {
+            0xFF
+        } else {
+            0
+        })
+    }
+    at.to_u32()
+}
+
+/// Appends the steps for all operations of an instruction, and returns the first one.
+priv fn translate(mut t: Translator, mut s: State, p: gutted.processors.Processor, code: gutted.pcode.Code) -> u32 {
+    let first = t.steps.len().to_u32()
+    let count = code.ops.len()
+    t.starts.clear()
+    t.skips.clear()
+    t.is_target.clear()
+    for _ in 0..=count { t.is_target.push(false) }
+    if count > std.u16.MAX || p.spaces().len() > MOST_SPACES || !t.place_temporaries(p, code) {
+        t.steps.push(blank_step(.Refuse, 0))
+        return first
+    }
+    for at in 0..count { if inner_target(code, at) is .Some(target) && target <= count { t.is_target[target] = true } }
+    t.steps.push(blank_step(.Clear, 0))
+    t.set_program_counter(mut s, p, code)
+    let stretch = ALWAYS
+    let unwritten: u32 = 0
+    for at in 0..count {
+        t.starts.push(t.steps.len().to_u32())
+        if t.is_target[at] { stretch += 1 }
+        let op = code.ops[at]
+        for input in code.inputs(op) { if t.reads_unwritten(p, s, input, stretch) { unwritten = t.scratch } }
+        t.translate_operation(mut s, p, code, at)
+        if op.output is .Some(output) { t.note_write(p, s, output, stretch) }
+        if op.opcode is .Branch | .BranchIf { stretch += 1 }
+    }
+    t.starts.push(t.steps.len().to_u32())
+    for skip in t.skips { t.steps[skip].out = t.starts[t.steps[skip].out] }
+    // Most instructions write every temporary before they read it.
+    if unwritten == 0 { return first + 1 }
+    t.steps[first].out = s.map.size
+    t.steps[first].b = unwritten
+    first
+}
+
+/// The operation that a branch inside the instruction leads to. The operation after the last one stands for the end.
+priv fn inner_target(code: gutted.pcode.Code, at: u64) -> Option<u64> {
+    let op = code.ops[at]
+    if !(op.opcode is .Branch | .BranchIf) || code.inputs(op).is_empty() { return .None }
+    let to = code.inputs(op)[0]
+    if to.space != gutted.pcode.CONSTANT || to.size == 0 { return .None }
+    let target = at.to_i64().wrapping_add(signed(to.offset, std.num.min(to.size, 8)))
+    if target < 0 { .Some(std.u64.MAX) } else { .Some(target.to_u64()) }
+}
+
+/// Gives every temporary a place in the scratch memory. The answer is `false` when it is too small.
+priv fn Translator.place_temporaries(mut t: Translator, p: gutted.processors.Processor, code: gutted.pcode.Code) -> bool {
+    t.temporaries.clear()
+    t.scratch = 0
+    let spaces = p.spaces()
+    for op in code.ops {
+        if op.output is .Some(output) && spaces[output.space.index].kind is .Unique { t.note_temporary(output) }
+        for input in code.inputs(op) { if spaces[input.space.index].kind is .Unique { t.note_temporary(input) } }
+    }
+    t.temporaries.sort_by { a, b => a.first.cmp(b.first) }
+    let kept: u64 = 0
+    for at in 0..t.temporaries.len() {
+        let next = t.temporaries[at]
+        if kept > 0 && next.first < t.temporaries[kept - 1].end {
+            t.temporaries[kept - 1].end = std.num.max(t.temporaries[kept - 1].end, next.end)
+        } else {
+            t.temporaries[kept] = next
+            kept += 1
+        }
+    }
+    t.temporaries.truncate(kept)
+    for at in 0..kept {
+        let length = t.temporaries[at].end - t.temporaries[at].first
+        if length > SCRATCH_SIZE - t.scratch { return false }
+        t.temporaries[at].position = t.scratch
+        t.scratch += length.to_u32()
+    }
+    for at in 0..t.scratch { t.written[at] = 0 }
+    true
+}
+
+priv fn Translator.note_temporary(mut t: Translator, v: gutted.pcode.Varnode) {
+    if v.size == 0 { return }
+    t.temporaries.push(Temporary { first: v.offset, end: v.offset.saturating_add(v.size.to_u64()), position: 0 })
+}
+
+/// The place of a temporary among the scratch bytes.
+priv fn Translator.scratch_offset(t: Translator, v: gutted.pcode.Varnode, big_endian: bool) -> u32 {
+    let at = t.temporaries.view_of().partition_point { temporary => temporary.end <= v.offset }
+    if at == t.temporaries.len() { return 0 }
+    let home = t.temporaries[at]
+    home.position + if big_endian {
+        (home.end - v.offset).to_u32() - v.size
+    } else {
+        (v.offset - home.first).to_u32()
+    }
+}
+
+/// Whether an operation can read bytes of a temporary that nothing wrote before.
+priv fn Translator.reads_unwritten(t: Translator, p: gutted.processors.Processor, s: State, v: gutted.pcode.Varnode, stretch: u32) -> bool {
+    if v.size == 0 || !(p.spaces()[v.space.index].kind is .Unique) { return false }
+    let first = t.scratch_offset(v, s.map.big_endian)
+    for at in first..first + v.size { if t.written[at] != ALWAYS && t.written[at] != stretch { return true } }
+    false
+}
+
+priv fn Translator.note_write(mut t: Translator, p: gutted.processors.Processor, s: State, v: gutted.pcode.Varnode, stretch: u32) {
+    if v.size == 0 || !(p.spaces()[v.space.index].kind is .Unique) { return }
+    let first = t.scratch_offset(v, s.map.big_endian)
+    for at in first..first + v.size { if t.written[at] != ALWAYS { t.written[at] = stretch } }
+}
+
+/// Gives the program counter the address of the instruction if an operation can read it as a register.
+priv fn Translator.set_program_counter(mut t: Translator, mut s: State, p: gutted.processors.Processor, code: gutted.pcode.Code) {
+    let .Some(register) = s.map.program_counter else { return }
+    if code.ops.is_empty() || register.size > 8 { return }
+    // A pointer can lead to a counter that is in memory.
+    let is_used = position_of(s.map, register) is .None || (for op in code.ops {
+        if op.opcode is .Load && reads_registers(p, code.inputs(op)) { break true }
+        if code.inputs(op).any({ input => overlaps(input, register) }) { break true }
+    } else {
+        false
+    })
+    if !is_used { return }
+    let step = blank_step(.Copy, 0)
+    let address = code.ops[0].address
+    step.a = constant_place(mut s, p.spaces()[address.space.index].word_of(address.offset), 8)
+    step.a_size = 8
+    let _ = t.finish_with_output(mut s, p, step, register)
+}
+
+priv fn overlaps(a: gutted.pcode.Varnode, b: gutted.pcode.Varnode) -> bool {
+    a.space == b.space && a.offset < b.offset.saturating_add(b.size.to_u64()) && b.offset < a.offset.saturating_add(a.size.to_u64())
+}
+
+/// Whether the inputs of a `LOAD` name a space of registers.
+priv fn reads_registers(p: gutted.processors.Processor, inputs: [gutted.pcode.Varnode]) -> bool {
+    p.spaces().any({ space => space.kind is .Register && !inputs.is_empty() && space.code == inputs[0].offset })
+}
+
+/// Room for a value on its way from or to memory.
+priv fn Translator.take_scratch(mut t: Translator, s: State, size: u32) -> Option<u32> {
+    if size > SCRATCH_SIZE - t.scratch { return .None }
+    let at = t.scratch
+    t.scratch += size
+    .Some(s.map.size + at)
+}
+
+/// The place of an input. A value in memory needs a step that loads it first, and so does a register
+/// that is too far from the others to be in `State.file`.
+priv fn Translator.input_place(mut t: Translator, mut s: State, p: gutted.processors.Processor, v: gutted.pcode.Varnode, operation: u64) -> Option<u32> {
+    if v.size == 0 || v.size > MOST_OPERAND { return .None }
+    match p.spaces()[v.space.index].kind {
+        .Constant => .Some(constant_place(mut s, v.offset, v.size)),
+        .Unique => .Some(s.map.size + t.scratch_offset(v, s.map.big_endian)),
+        _ => {
+            let register = t.register_place(s, v)
+            if register is .Some(_) { return register }
+            let .Some(place) = t.take_scratch(s, v.size) else { return .None }
+            let step = blank_step(.Load, operation)
+            step.a = constant_place(mut s, v.offset, 8)
+            step.a_size = 8
+            step.b = 1
+            step.c = v.space.index
+            step.out = place
+            step.out_size = v.size.to_u16()
+            t.steps.push(step)
+            .Some(place)
+        },
+    }
+}
+
+priv fn Translator.register_place(mut t: Translator, s: State, v: gutted.pcode.Varnode) -> Option<u32> {
+    let place = position_of(s.map, v)
+    if place is .Some(position) { t.touched.push(Place { position, size: v.size }) }
+    place
+}
+
+priv fn Translator.refuse(mut t: Translator, opcode: gutted.pcode.Opcode, operation: u64) {
+    let step = blank_step(.Refuse, operation)
+    step.opcode = opcode
+    t.steps.push(step)
+}
+
+priv fn Translator.translate_operation(mut t: Translator, mut s: State, p: gutted.processors.Processor, code: gutted.pcode.Code, at: u64) {
+    let op = code.ops[at]
+    if !t.try_operation(mut s, p, code, at) { t.refuse(op.opcode, at) }
+}
+
+/// Appends the steps of one operation, or answers `false` when there are none that do it.
+priv fn Translator.try_operation(mut t: Translator, mut s: State, p: gutted.processors.Processor, code: gutted.pcode.Code, at: u64) -> bool {
+    let op = code.ops[at]
+    let inputs = code.inputs(op)
+    match op.opcode {
+        .Branch | .BranchIf | .Call | .BranchIndirect | .CallIndirect | .Return => return t.translate_jump(mut s, p, code, at),
+        .Load | .Store => return t.translate_access(mut s, p, code, at),
+        .CallOther => return t.translate_user_operation(mut s, p, code, at),
+        _ => {},
+    }
+    let .Some(output) = op.output else { return false }
+    let is_float = is_float_operation(op.opcode)
+    let count = input_count(op.opcode)
+    if count == 0 || inputs.len() != count || output.size == 0 || output.size > MOST_OPERAND { return false }
+    let step = blank_step(.Wide, at)
+    step.opcode = op.opcode
+    step.a_size = inputs[0].size.to_u16()
+    let .Some(a) = t.input_place(mut s, p, inputs[0], at) else { return false }
+    step.a = a
+    if count == 2 {
+        let .Some(b) = t.input_place(mut s, p, inputs[1], at) else { return false }
+        step.b = b
+        step.b_size = inputs[1].size.to_u16()
+    }
+    let largest = std.num.max(std.num.max(step.a_size, step.b_size), output.size.to_u16())
+    step.kind = if is_float { .Float } else if largest <= 8 { narrow_kind(op.opcode) } else { .Wide }
+    t.finish_with_output(mut s, p, step, output)
+}
+
+/// Appends a step and gives it a place for its output. A value for memory needs another step that stores it.
+priv fn Translator.finish_with_output(mut t: Translator, mut s: State, p: gutted.processors.Processor, start: Step, output: gutted.pcode.Varnode) -> bool {
+    let step = start
+    step.out_size = output.size.to_u16()
+    match p.spaces()[output.space.index].kind {
+        .Constant => return false,
+        .Unique => step.out = s.map.size + t.scratch_offset(output, s.map.big_endian),
+        _ => {
+            if t.register_place(s, output) is .Some(place) {
+                step.out = place
+                t.steps.push(step)
+                return true
+            }
+            let .Some(place) = t.take_scratch(s, output.size) else { return false }
+            step.out = place
+            t.steps.push(step)
+            let store = blank_step(.Store, step.operation.to_u64())
+            store.a = constant_place(mut s, output.offset, 8)
+            store.a_size = 8
+            store.b = 1
+            store.c = output.space.index
+            store.out = place
+            store.out_size = step.out_size
+            t.steps.push(store)
+            return true
+        },
+    }
+    t.steps.push(step)
+    true
+}
+
+priv fn Translator.translate_access(mut t: Translator, mut s: State, p: gutted.processors.Processor, code: gutted.pcode.Code, at: u64) -> bool {
+    let op = code.ops[at]
+    let inputs = code.inputs(op)
+    let is_load = op.opcode is .Load
+    if inputs.len() != (if is_load { 2 } else { 3 }) { return false }
+    let spaces = p.spaces()
+    let .Some(space) = spaces.find_index({ space => space.code == inputs[0].offset }) else { return false }
+    if inputs[1].size > 8 { return false }
+    let .Some(pointer) = t.input_place(mut s, p, inputs[1], at) else { return false }
+    let step = blank_step(.Load, at)
+    step.a = pointer
+    step.a_size = inputs[1].size.to_u16()
+    step.b = spaces[space].word_size
+    step.c = space.to_u32()
+    match (spaces[space].kind, is_load) {
+        // Reading the constant space gives the address itself.
+        (.Constant, true) => step.kind = .Copy,
+        (.Memory, true) => {},
+        (.Memory, false) => step.kind = .Store,
+        (.Register, true) => step.kind = .LoadRegister,
+        (.Register, false) => step.kind = .StoreRegister,
+        _ => return false,
+    }
+    if is_load {
+        let .Some(output) = op.output else { return false }
+        if output.size == 0 || output.size > MOST_OPERAND { return false }
+        return t.finish_with_output(mut s, p, step, output)
+    }
+    let .Some(value) = t.input_place(mut s, p, inputs[2], at) else { return false }
+    step.out = value
+    step.out_size = inputs[2].size.to_u16()
+    t.steps.push(step)
+    true
+}
+
+priv fn Translator.translate_jump(mut t: Translator, mut s: State, p: gutted.processors.Processor, code: gutted.pcode.Code, at: u64) -> bool {
+    let op = code.ops[at]
+    let inputs = code.inputs(op)
+    let is_conditional = op.opcode is .BranchIf
+    if inputs.len() < (if is_conditional { 2 } else { 1 }) { return false }
+    let step = blank_step(.Jump, at)
+    step.opcode = op.opcode
+    if is_conditional {
+        let .Some(condition) = t.input_place(mut s, p, inputs[1], at) else { return false }
+        if inputs[1].size > 8 { return false }
+        step.b = condition
+        step.b_size = inputs[1].size.to_u16()
+    }
+    if inner_target(code, at) is .Some(target) {
+        if target > code.ops.len() { return false }
+        step.kind = if is_conditional { .SkipIf } else { .Skip }
+        step.out = target.to_u32()
+        t.skips.push(t.steps.len().to_u32())
+        t.steps.push(step)
+        return true
+    }
+    if op.opcode is .Branch | .BranchIf | .Call {
+        if inputs[0].space != p.code_space() { return false }
+        step.a = constant_place(mut s, inputs[0].offset, 8)
+        step.a_size = 8
+        step.kind = match op.opcode {
+            .BranchIf => .JumpIf,
+            .Call => .Call,
+            _ => .Jump,
+        }
+    } else {
+        if inputs[0].size > 8 { return false }
+        let .Some(target) = t.input_place(mut s, p, inputs[0], at) else { return false }
+        step.a = target
+        step.a_size = inputs[0].size.to_u16()
+        step.kind = if op.opcode is .CallIndirect { .CallTo } else { .JumpTo }
+    }
+    t.steps.push(step)
+    true
+}
+
+priv fn Translator.translate_user_operation(mut t: Translator, mut s: State, p: gutted.processors.Processor, code: gutted.pcode.Code, at: u64) -> bool {
+    let op = code.ops[at]
+    let inputs = code.inputs(op)
+    if inputs.is_empty() || inputs[0].space != gutted.pcode.CONSTANT { return false }
+    let places: Vec<Place> = []
+    for index in 1..inputs.len() {
+        let .Some(position) = t.input_place(mut s, p, inputs[index], at) else { return false }
+        places.push(Place { position, size: inputs[index].size })
+    }
+    let step = blank_step(.UserOperation, at)
+    step.opcode = .CallOther
+    step.a = t.arguments.len().to_u32()
+    step.b = places.len().to_u32()
+    step.c = inputs[0].offset.to_u32()
+    for place in places { t.arguments.push(place) }
+    let .Some(output) = op.output else {
+        t.steps.push(step)
+        return true
+    }
+    output.size > 0 && output.size <= MOST_OPERAND && t.finish_with_output(mut s, p, step, output)
+}
+
+/// How many inputs an operation has that computes a value from others, or 0 for all other operations.
+priv fn input_count(opcode: gutted.pcode.Opcode) -> u64 {
+    match opcode {
+        .Copy | .Cast | .IntZeroExtend | .IntSignExtend | .IntNegate | .IntNot | .BoolNot | .PopCount | .LeadingZeroCount
+        | .FloatIsNan | .FloatNegate | .FloatAbs | .FloatSqrt | .FloatFromInt | .FloatFromFloat | .FloatTruncate
+        | .FloatCeil | .FloatFloor | .FloatRound => 1,
+        .IntEqual | .IntNotEqual | .IntSignedLess | .IntSignedLessEqual | .IntLess | .IntLessEqual | .IntAdd | .IntSub
+        | .IntCarry | .IntSignedCarry | .IntSignedBorrow | .IntXor | .IntAnd | .IntOr | .IntLeft | .IntRight | .IntSignedRight
+        | .IntMult | .IntDiv | .IntSignedDiv | .IntRem | .IntSignedRem | .BoolXor | .BoolAnd | .BoolOr
+        | .FloatEqual | .FloatNotEqual | .FloatLess | .FloatLessEqual | .FloatAdd | .FloatDiv | .FloatMult | .FloatSub
+        | .Piece | .SubPiece | .PointerSub => 2,
+        _ => 0,
+    }
+}
+
+priv fn is_float_operation(opcode: gutted.pcode.Opcode) -> bool {
+    opcode is .FloatEqual | .FloatNotEqual | .FloatLess | .FloatLessEqual | .FloatIsNan | .FloatAdd | .FloatDiv | .FloatMult
+        | .FloatSub | .FloatNegate | .FloatAbs | .FloatSqrt | .FloatFromInt | .FloatFromFloat | .FloatTruncate | .FloatCeil
+        | .FloatFloor | .FloatRound
+}
+
+priv fn narrow_kind(opcode: gutted.pcode.Opcode) -> Kind {
+    match opcode {
+        .Copy | .Cast | .IntZeroExtend => .Copy,
+        .IntSignExtend => .SignExtend,
+        .IntAdd | .PointerSub => .Add,
+        .IntSub => .Subtract,
+        .IntCarry => .Carry,
+        .IntSignedCarry => .SignedCarry,
+        .IntSignedBorrow => .SignedBorrow,
+        .IntNegate => .Negate,
+        .IntNot => .Not,
+        .IntXor | .BoolXor => .Xor,
+        .IntAnd | .BoolAnd => .And,
+        .IntOr | .BoolOr => .Or,
+        .IntLeft => .Left,
+        .IntRight => .Right,
+        .IntSignedRight => .SignedRight,
+        .IntMult => .Multiply,
+        .IntDiv => .Divide,
+        .IntSignedDiv => .SignedDivide,
+        .IntRem => .Remainder,
+        .IntSignedRem => .SignedRemainder,
+        .IntEqual => .Equal,
+        .IntNotEqual => .NotEqual,
+        .IntLess => .Less,
+        .IntLessEqual => .LessEqual,
+        .IntSignedLess => .SignedLess,
+        .IntSignedLessEqual => .SignedLessEqual,
+        .BoolNot => .BoolNot,
+        .PopCount => .PopCount,
+        .LeadingZeroCount => .LeadingZeros,
+        .Piece => .Piece,
+        .SubPiece => .SubPiece,
+        _ => .Wide,
+    }
+}

@@ -1,0 +1,183 @@
+namespace gutted.processors
+
+/// The instructions that Ghidra decoded one after the other, in several runs of memory.
+priv struct Run { address: u64, bytes: Vec<u8>, text: str, pcode: str }
+
+priv fn read_runs(folder: str, word_size: u64) -> Vec<Run> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let operations: Map<str, str> = Map.new()
+    for line in std.sys.Fs.read_text("$folder/pcode.tsv")?.lines() {
+        let cells = line.split("\t")
+        let operation = std.text.join(cells.slice(2, cells.len()), " ")
+        let before = operations.lookup(cells[0]) ?? ""
+        operations.insert(cells[0].clone(), if before == "" { operation } else { "$before; $operation" })
+    }
+    let runs: Vec<Run> = []
+    for line in std.sys.Fs.read_text("$folder/instructions.tsv")?.lines() {
+        let cells = line.split("\t")
+        runs.push(Run { address: offset_of(cells[0], word_size)?, bytes: bytes_of(cells[1]), text: cells[2].clone(), pcode: operations.lookup(cells[0]) ?? "" })
+    }
+    runs
+}
+
+/// The offset of an address in hexadecimal, which counts words.
+priv fn offset_of(text: str, word_size: u64) -> u64 fails { std.Malformed } {
+    std.bytes.load_u64_be(std.text.from_hex("${"0".repeat(16 - text.len())}$text")?, 0) * word_size
+}
+
+/// Decodes a program the way a caller does, with the context following the flow, and returns the rows
+/// that differ from Ghidra.
+priv fn wrong_program(p: Processor, folder: str, least: u64) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let word_size = p.spaces()[p.code_space().index].word_size.to_u64()
+    let runs = read_runs("$EXPECTED/programs/$folder", word_size)?
+    let wrong: Vec<str> = if runs.len() < least { ["only ${runs.len()} rows"] } else { [] }
+    let pending: Vec<ContextChange> = []
+    let context = p.default_context(0)
+    let end: u64 = 0
+    let i = Instruction.new()
+    for at in 0..runs.len() {
+        let address = runs[at].address
+        if address == end { p.follow_flow(mut context, address) } else { context = p.default_context(address) }
+        for change in pending { if change.address == address { context.apply(change) } }
+        end = address + runs[at].bytes.len()
+        let bytes: Vec<u8> = []
+        for next in at..std.num.min(at + 8, runs.len()) {
+            if next > at && runs[next].address != runs[next - 1].address + runs[next - 1].bytes.len() { break }
+            bytes.push_bytes(runs[next].bytes)
+        }
+        let actual = describe(p, bytes, address, context)
+        let expected = "${runs[at].bytes.len()}\t${runs[at].text}\t${runs[at].pcode}"
+        if actual != expected { wrong.push("$address: $actual, expected $expected") }
+        if (try p.decode(bytes, address, context, mut i)).is_ok() { for change in i.changes() { pending.push(change) } }
+    }
+    wrong
+}
+
+test "ARM code changes the context of the code after it" {
+    provide { std.sys.Host } {
+        let p = load_language("ARM", "ARM.ldefs", "ARM:LE:32:v8")?
+        assert wrong_program(p, "ARM_LE_32_v8", 30)? == []
+    }
+}
+
+test "a call through mov lr,pc is a call only once" {
+    provide { std.sys.Host } {
+        let p = load_language("ARM", "ARM.ldefs", "ARM:LE:32:v8")?
+        let context = p.default_context(START)
+        let i = Instruction.new()
+        p.decode(bytes_of("0fe0a0e1"), START, context, mut i)?
+        assert [(c.address, c.follows_flow) for c in i.changes()] == [(START + 4, false)]
+        p.follow_flow(mut context, START + 4)
+        for change in i.changes() { context.apply(change) }
+
+        let targets: Vec<gutted.pcode.Address> = []
+        let kinds: Vec<FlowKind> = []
+        for address in [START + 4, START + 8] {
+            p.decode(bytes_of("13ff2fe1"), address, context, mut i)?
+            kinds.push(p.flow(mut i, mut targets).kind)
+            p.follow_flow(mut context, address + 4)
+        }
+        assert kinds == [.ComputedCall, .ComputedJump]
+    }
+}
+
+test "an IT block makes the Thumb instructions in it conditional" {
+    provide { std.sys.Host } {
+        let p = load_language("ARM", "ARM.ldefs", "ARM:LE:32:v8T")?
+        assert wrong_program(p, "ARM_LE_32_v8T", 40)? == []
+    }
+}
+
+test "the AVR skips the next instruction" {
+    provide { std.sys.Host } {
+        // An address counts two bytes here, also in the changes of the context.
+        let p = load_language("Atmel", "avr8.ldefs", "avr8:LE:16:default")?
+        assert wrong_program(p, "avr8_LE_16_default", 40)? == []
+    }
+}
+
+test "MIPS16 jumps have MIPS16 instructions in their delay slots" {
+    provide { std.sys.Host } {
+        let p = load_language("MIPS", "mips.ldefs", "MIPS:BE:32:16e")?
+        assert wrong_program(p, "MIPS_BE_32_16e", 80)? == []
+    }
+}
+
+test "Hexagon packets decode like Ghidra" {
+    provide { std.sys.Host } {
+        // These rows need named sections, labels inside labels, renamed registers and temporaries that
+        // depend on the address.
+        let p = load_language("Hexagon", "hexagon.ldefs", "Hexagon:LE:32:default")?
+        assert wrong_program(p, "Hexagon_LE_32_default", 180)? == []
+    }
+}
+
+test "AArch64 with 32-bit addresses decodes like Ghidra" {
+    provide { std.sys.Host } {
+        let p = load_language("AARCH64", "AARCH64.ldefs", "AARCH64:LE:32:ilp32")?
+        assert p.spaces()[p.code_space().index].pointer_size == 4
+        assert wrong_program(p, "AARCH64_LE_32_ilp32", 120)? == []
+    }
+}
+
+test "the operations of an instruction decide its flow the way Ghidra decides it" {
+    provide { std.sys.Host } {
+        let rows = std.sys.Fs.read_text("$EXPECTED/flow_flags.tsv")?.lines()
+        assert rows.len() == 256
+        for row in rows {
+            let cells = row.split("\t")
+            let digits = std.text.from_hex("${"0".repeat(4 - cells[0].len())}${cells[0]}")?
+            let flags = std.bytes.load_u16_be(digits, 0)
+            let scan = FlowScan {
+                returns: flags & 0x01 != 0, calls_computed: flags & 0x02 != 0, jumps_computed: flags & 0x04 != 0
+                calls: flags & 0x08 != 0, jumps: flags & 0x10 != 0, stops: flags & 0x20 != 0, skips: flags & 0x40 != 0
+                ends_in_label: flags & 0x100 != 0, ..new_scan()
+            }
+            assert "${cells[0]} ${kind_of(scan).name()}" == "${cells[0]} ${cells[1]}"
+        }
+    }
+}
+
+/// Loads the RISC-V definition with another specification.
+priv fn with_specification(text: str) -> Result<Processor, LoadError> needs { std.sys.Fs } fails { std.sys.IoError, LoadError } {
+    let folder = "$DEFINITIONS/RISCV/data/languages"
+    let variant = read_variants(std.sys.Fs.read("$folder/riscv.ldefs")?)?[0].clone()
+    try Processor.load(variant, std.sys.Fs.read("$folder/${variant.definition_file}")?, "<processor_spec>$text</processor_spec>")
+}
+
+test "a specification can rename registers and give addresses a segment" {
+    provide { std.sys.Host } {
+        let add = bytes_of("13010180")
+        let .Ok(plain) = with_specification("")? else { fail NotFound {} }
+        assert describe(plain, add, START, plain.default_context(0)).starts_with("4\taddi sp,sp,-0x800\t")
+        let .Ok(renamed) = with_specification("<register_data><register name=\"sp\" rename=\"stack\"/></register_data>")? else { fail NotFound {} }
+        assert describe(renamed, add, START, renamed.default_context(0)).starts_with("4\taddi stack,stack,-0x800\t")
+        let .Ok(segmented) = with_specification("<segmented_address space=\"ram\" type=\"protected\"/>")? else { fail NotFound {} }
+        assert describe(segmented, add, START, segmented.default_context(0)).starts_with("4\taddi sp,sp,-0x800\t")
+        assert segmented.spaces()[segmented.code_space().index].layout is .ProtectedMode
+        for space in ["const", "unique", "register", "nothing"] {
+            assert with_specification("<segmented_address space=\"$space\"/>")? is .Err(LoadError { defect: .BadSpecification, .. })
+        }
+    }
+}
+
+test "bits that hold for one instruction go back to the default of the next address" {
+    provide { std.sys.Host } {
+        let folder = "$DEFINITIONS/ARM/data/languages"
+        for variant in read_variants(std.sys.Fs.read("$folder/ARM.ldefs")?)? {
+            if variant.id != "ARM:LE:32:v8" { continue }
+            let specification = "<processor_spec><context_data><context_set space=\"ram\" first=\"0x2000\"><set name=\"LRset\" val=\"1\"/><set name=\"TMode\" val=\"1\"/></context_set></context_data></processor_spec>"
+            let p = Processor.load(variant, std.sys.Fs.read("$folder/${variant.definition_file}")?, specification)?
+            let .Some(link) = p.context_variables().find_index({ v => v.name == "LRset" }) else { fail NotFound {} }
+            let .Some(mode) = p.context_variables().find_index({ v => v.name == "TMode" }) else { fail NotFound {} }
+            assert !p.context_variables()[link].follows_flow && p.context_variables()[mode].follows_flow
+            let context = p.default_context(0x1FFC)
+            context.set(p.context_variables()[link], 1)
+            p.follow_flow(mut context, 0x1FFE)
+            assert context.get(p.context_variables()[link]) == 0
+            p.follow_flow(mut context, 0x2000)
+            assert context.get(p.context_variables()[link]) == 1
+            // The mode follows the flow, so the default of the new address does not matter.
+            assert context.get(p.context_variables()[mode]) == 0
+        }
+    }
+}

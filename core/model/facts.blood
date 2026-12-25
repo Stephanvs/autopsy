@@ -1,0 +1,621 @@
+/// To add a kind:
+///
+/// 1. Give it a case in `Slot`, with the key, and a case in `Fact`, with the value.
+/// 2. Give it a table in `Facts`, `Facts.new` and `Rows`, and an `impl Kind` that finds the table.
+/// 3. Add the arms that the compiler then asks for: `Fact.slot`, `Slot.area` and `sort_facts`.
+/// 4. Add a line to `absorb_facts`.
+/// 5. Add a reader for `Program` and one for `Lens` at the end of this file.
+///
+/// Origin, precedence, denial, undo, merging and waking analyses then work without more code.
+namespace gutted.model
+
+/// A space besides the three that always exist.
+@derive(Eq, std.Json)
+pub struct Memory {
+    pub name: str
+    /// The space that an overlay lies over. A pointer from the overlay to a place where it has no
+    /// bytes leads there.
+    pub covers: Option<Space> = .None
+}
+
+@derive(Eq, std.Json)
+pub struct Region {
+    pub name: str
+    pub size: u64
+    pub access: Access
+    /// Where the bytes are in the file. Whatever `size` has beyond them is zero.
+    pub file_offset: u64
+    pub file_size: u64
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct Access { pub read: bool = true, pub write: bool = false, pub execute: bool = false }
+
+@derive(Eq, std.Json)
+pub enum Cover {
+    /// Instructions one after another from the first byte. They are decoded again whenever someone
+    /// asks, because the bytes already say what they are. `context` holds the context words of the
+    /// processor for these instructions, and is empty for the default of the processor.
+    ///
+    /// `Draft.code` cuts runs at fixed lines, so that finding the instruction at an address takes a
+    /// few steps.
+    Code { size: u64, context: Vec<u32> = [] }
+    Data { size: u64, of: Type }
+    /// Bytes that the author wants left alone.
+    Nothing { size: u64 }
+}
+
+@derive(Eq, std.Json)
+pub struct Name { pub text: str, pub role: Role = .Label }
+
+@derive(Copy, Eq, std.Json)
+pub enum Role { Label, Function, Import, Export, Section }
+
+@derive(Copy, Eq, std.Json)
+pub enum LinkKind { Call, Jump, Read, Write, Pointer }
+
+/// The value of a kind where being there is all there is to say.
+@derive(Copy, Eq)
+pub enum Mark { Set }
+
+// ── Keys ─────────────────────────────────────────────────────────────────────────────────────────
+
+/// A reference. One operand can refer to several places, as a jump through a table does.
+@derive(Copy, Eq, Ord, std.Json)
+pub struct Link {
+    pub from: Address
+    /// The operand of the instruction, or 0 for data.
+    pub operand: u8 = 0
+    pub to: Address
+}
+
+@derive(Copy, Eq, Ord)
+priv struct Backlink { to: Address, from: Address, operand: u8 }
+
+/// Bytes that belong to a function. A function can have several parts, and functions can share one.
+/// `Draft.body` cuts parts at every `BODY_LINE` bytes, so every part that holds an address starts
+/// between that address and the line before it.
+@derive(Copy, Eq, Ord, std.Json)
+pub struct Part { pub at: Address, pub function: Address }
+
+priv const BODY_LINE: u64 = 1024
+priv const MOST_BODY: u64 = 1 << 26
+
+/// One of several things at an address. The number stands for what it says.
+@derive(Copy, Eq, Ord, std.Json)
+pub struct Item { pub at: Address, pub id: u64 }
+
+@derive(Copy, Eq, Ord, std.Json)
+pub struct Remark { pub at: Address, pub place: Place }
+
+@derive(Copy, Eq, Ord, std.Json)
+pub enum Place { Before, Beside, After, Function }
+
+/// Where a value lives before a program becomes variables. Registers and the stack are spaces too.
+@derive(Copy, Eq, Ord, std.Json)
+pub struct Storage { pub at: Address, pub size: u32 }
+
+/// A local variable. The decompiler can split or join variables between runs, so a person's word
+/// belongs to a place and the instruction that first sets it.
+@derive(Copy, Eq, Ord, std.Json)
+pub struct Local { pub function: Address, pub storage: Storage, pub set_at: Address }
+
+impl Near for Space { fn near(a: Space, b: Space) -> bool { false } }
+impl Near for TypeId { fn near(a: TypeId, b: TypeId) -> bool { false } }
+impl Near for Link { fn near(a: Link, b: Link) -> bool { Near.near(a.from, b.from) } }
+impl Near for Part { fn near(a: Part, b: Part) -> bool { false } }
+impl Near for Item { fn near(a: Item, b: Item) -> bool { false } }
+impl Near for Remark { fn near(a: Remark, b: Remark) -> bool { Near.near(a.at, b.at) } }
+impl Near for Local { fn near(a: Local, b: Local) -> bool { false } }
+impl Near for Slot { fn near(a: Slot, b: Slot) -> bool { false } }
+
+/// The smallest thing that a person can decide by itself. Edits, undo, merging, comparison and the
+/// links in printed text all name facts this way.
+///
+/// The order matters to a merge: types and spaces come before the facts that use them.
+@derive(Copy, Eq, Ord, std.Json)
+pub enum Slot {
+    Type { id: TypeId }
+    Space { space: Space }
+    Region { at: Address }
+    Byte { at: Address }
+    Cover { at: Address }
+    /// The name that counts at an address.
+    Name { at: Address }
+    Alias { item: Item }
+    Function { at: Address }
+    Returns { at: Address }
+    Thunk { at: Address }
+    Prototype { at: Address }
+    Body { part: Part }
+    Link { link: Link }
+    Comment { remark: Remark }
+    LocalName { local: Local }
+    LocalType { local: Local }
+    Problem { item: Item }
+}
+
+@derive(Eq, std.Json)
+pub enum Fact {
+    Type { declaration: Declaration }
+    Space { memory: Memory }
+    Region { at: Address, mapped: Region }
+    /// The byte here is another one than in the file.
+    Byte { at: Address, value: u8 }
+    Cover { at: Address, cover: Cover }
+    Name { at: Address, name: Name }
+    Alias { at: Address, name: Name }
+    Function { at: Address }
+    /// Whether the function comes back to its caller. Without a word, it does.
+    Returns { at: Address, returns: bool }
+    /// The function here only jumps to another one.
+    Thunk { at: Address, to: Address }
+    Prototype { at: Address, prototype: Prototype }
+    /// `Draft.body` makes these.
+    Body { part: Part, size: u32 }
+    Link { link: Link, kind: LinkKind }
+    Comment { remark: Remark, text: str }
+    LocalName { local: Local, name: str }
+    LocalType { local: Local, of: Type }
+    Problem { at: Address, problem: Problem }
+}
+
+pub fn Fact.slot(fact: Fact) -> Slot {
+    match fact {
+        .Type(declaration) => .Type(TypeId.of(declaration.name)),
+        .Space(memory) => .Space(Space.of(memory.name)),
+        .Region { at, .. } => .Region(at),
+        .Byte { at, .. } => .Byte(at),
+        .Cover { at, .. } => .Cover(at),
+        .Name { at, .. } => .Name(at),
+        .Alias { at, name } => .Alias(Item { at, id: digest(name.text) }),
+        .Function(at) => .Function(at),
+        .Returns { at, .. } => .Returns(at),
+        .Thunk { at, .. } => .Thunk(at),
+        .Prototype { at, .. } => .Prototype(at),
+        .Body { part, .. } => .Body(part),
+        .Link { link, .. } => .Link(link),
+        .Comment { remark, .. } => .Comment(remark),
+        .LocalName { local, .. } => .LocalName(local),
+        .LocalType { local, .. } => .LocalType(local),
+        .Problem { at, problem } => .Problem(Item { at, id: digest("${problem.cause.name()} ${problem.subject}") }),
+    }
+}
+
+/// The bytes that nobody else can describe at the same time, for regions and cover.
+pub fn Fact.extent(fact: Fact) -> Option<Extent> {
+    match fact {
+        .Region { at, mapped } => Extent.new(at, mapped.size),
+        .Cover { at, cover } => Extent.new(at, cover.size()),
+        _ => .None,
+    }
+}
+
+/// What a reader can ask about. A change wakes the readers of its topic.
+@derive(Copy, Eq, Ord)
+pub enum Topic {
+    Type, Space, Region, Byte, Cover, Name, Function, Returns, Thunk, Prototype, Body, LinkFrom, LinkTo, Comment, LocalName
+    LocalType, Problem
+}
+
+/// Where readers look for this slot. An `Area` covers the addresses that a question is about.
+pub fn Slot.area(slot: Slot) -> Area {
+    match slot {
+        .Type(id) => Area.one(.Type, Address.new(id.key)),
+        .Space(space) => Area.one(.Space, Address.new(space.key.to_u64())),
+        .Region(at) => Area.one(.Region, at),
+        .Byte(at) => Area.one(.Byte, at),
+        .Cover(at) => Area.one(.Cover, at),
+        .Name(at) => Area.one(.Name, at),
+        .Alias(item) => Area.one(.Name, item.at),
+        .Function(at) => Area.one(.Function, at),
+        .Returns(at) => Area.one(.Returns, at),
+        .Thunk(at) => Area.one(.Thunk, at),
+        .Prototype(at) => Area.one(.Prototype, at),
+        .Body(part) => Area { topic: .Body, start: part.at, last: part.at.offset() | (BODY_LINE - 1) },
+        .Link(link) => Area.one(.LinkFrom, link.from),
+        .Comment(remark) => Area.one(.Comment, remark.at),
+        .LocalName(local) => Area.one(.LocalName, local.function),
+        .LocalType(local) => Area.one(.LocalType, local.function),
+        .Problem(item) => Area.one(.Problem, item.at),
+    }
+}
+
+/// Everything that one author says. A loader, each analysis, an assistant and a person all fill the
+/// same shape.
+pub struct Facts {
+    pub types: Table<TypeId, Declaration>
+    pub spaces: Table<Space, Memory>
+    pub regions: Table<Address, Region>
+    pub bytes: Table<Address, u8>
+    pub cover: Table<Address, Cover>
+    pub names: Table<Address, Name>
+    pub aliases: Table<Item, Name>
+    pub functions: Table<Address, Mark>
+    pub returns: Table<Address, bool>
+    pub thunks: Table<Address, Address>
+    pub prototypes: Table<Address, Prototype>
+    pub bodies: Table<Part, u32>
+    pub links: Table<Link, LinkKind>
+    /// The keys of `links`, sorted by target.
+    priv backlinks: Track<Backlink, ()>
+    pub comments: Table<Remark, str>
+    pub local_names: Table<Local, str>
+    pub local_types: Table<Local, Type>
+    pub problems: Table<Item, Problem>
+    /// Slots that hold no fact, whatever weaker authors say. A person deletes a function this way,
+    /// and a later analysis cannot bring it back.
+    pub denials: Table<Slot, Mark>
+}
+
+pub fn Facts.new() -> Facts {
+    Facts {
+        types: Table.new()
+        spaces: Table.new()
+        regions: Table.new()
+        bytes: Table.new()
+        cover: Table.new()
+        names: Table.new()
+        aliases: Table.new()
+        functions: Table.new()
+        returns: Table.new()
+        thunks: Table.new()
+        prototypes: Table.new()
+        bodies: Table.new()
+        links: Table.new()
+        backlinks: Track.new()
+        comments: Table.new()
+        local_names: Table.new()
+        local_types: Table.new()
+        problems: Table.new()
+        denials: Table.new()
+    }
+}
+
+/// Finds the table of a kind, and the slot of a key in it. Generic code over all kinds uses it.
+priv trait Kind<K, V> {
+    fn table(facts: Facts) -> view Table<K, V>;
+    fn slot(key: K) -> Slot;
+}
+
+@derive(Copy)
+priv struct Types {}
+impl Kind<TypeId, Declaration> for Types {
+    fn table(facts: Facts) -> view Table<TypeId, Declaration> { facts.types }
+    fn slot(key: TypeId) -> Slot { .Type(key) }
+}
+@derive(Copy)
+priv struct Spaces {}
+impl Kind<Space, Memory> for Spaces {
+    fn table(facts: Facts) -> view Table<Space, Memory> { facts.spaces }
+    fn slot(key: Space) -> Slot { .Space(key) }
+}
+@derive(Copy)
+priv struct Regions {}
+impl Kind<Address, Region> for Regions {
+    fn table(facts: Facts) -> view Table<Address, Region> { facts.regions }
+    fn slot(key: Address) -> Slot { .Region(key) }
+}
+@derive(Copy)
+priv struct Bytes {}
+impl Kind<Address, u8> for Bytes {
+    fn table(facts: Facts) -> view Table<Address, u8> { facts.bytes }
+    fn slot(key: Address) -> Slot { .Byte(key) }
+}
+@derive(Copy)
+priv struct Covers {}
+impl Kind<Address, Cover> for Covers {
+    fn table(facts: Facts) -> view Table<Address, Cover> { facts.cover }
+    fn slot(key: Address) -> Slot { .Cover(key) }
+}
+@derive(Copy)
+priv struct Names {}
+impl Kind<Address, Name> for Names {
+    fn table(facts: Facts) -> view Table<Address, Name> { facts.names }
+    fn slot(key: Address) -> Slot { .Name(key) }
+}
+@derive(Copy)
+priv struct Aliases {}
+impl Kind<Item, Name> for Aliases {
+    fn table(facts: Facts) -> view Table<Item, Name> { facts.aliases }
+    fn slot(key: Item) -> Slot { .Alias(key) }
+}
+@derive(Copy)
+priv struct Functions {}
+impl Kind<Address, Mark> for Functions {
+    fn table(facts: Facts) -> view Table<Address, Mark> { facts.functions }
+    fn slot(key: Address) -> Slot { .Function(key) }
+}
+@derive(Copy)
+priv struct Returns {}
+impl Kind<Address, bool> for Returns {
+    fn table(facts: Facts) -> view Table<Address, bool> { facts.returns }
+    fn slot(key: Address) -> Slot { .Returns(key) }
+}
+@derive(Copy)
+priv struct Thunks {}
+impl Kind<Address, Address> for Thunks {
+    fn table(facts: Facts) -> view Table<Address, Address> { facts.thunks }
+    fn slot(key: Address) -> Slot { .Thunk(key) }
+}
+@derive(Copy)
+priv struct Prototypes {}
+impl Kind<Address, Prototype> for Prototypes {
+    fn table(facts: Facts) -> view Table<Address, Prototype> { facts.prototypes }
+    fn slot(key: Address) -> Slot { .Prototype(key) }
+}
+@derive(Copy)
+priv struct Bodies {}
+impl Kind<Part, u32> for Bodies {
+    fn table(facts: Facts) -> view Table<Part, u32> { facts.bodies }
+    fn slot(key: Part) -> Slot { .Body(key) }
+}
+@derive(Copy)
+priv struct Links {}
+impl Kind<Link, LinkKind> for Links {
+    fn table(facts: Facts) -> view Table<Link, LinkKind> { facts.links }
+    fn slot(key: Link) -> Slot { .Link(key) }
+}
+@derive(Copy)
+priv struct Comments {}
+impl Kind<Remark, str> for Comments {
+    fn table(facts: Facts) -> view Table<Remark, str> { facts.comments }
+    fn slot(key: Remark) -> Slot { .Comment(key) }
+}
+@derive(Copy)
+priv struct LocalNames {}
+impl Kind<Local, str> for LocalNames {
+    fn table(facts: Facts) -> view Table<Local, str> { facts.local_names }
+    fn slot(key: Local) -> Slot { .LocalName(key) }
+}
+@derive(Copy)
+priv struct LocalTypes {}
+impl Kind<Local, Type> for LocalTypes {
+    fn table(facts: Facts) -> view Table<Local, Type> { facts.local_types }
+    fn slot(key: Local) -> Slot { .LocalType(key) }
+}
+@derive(Copy)
+priv struct Problems {}
+impl Kind<Item, Problem> for Problems {
+    fn table(facts: Facts) -> view Table<Item, Problem> { facts.problems }
+    fn slot(key: Item) -> Slot { .Problem(key) }
+}
+
+priv struct Rows {
+    types: Vec<(TypeId, Declaration)> = []
+    spaces: Vec<(Space, Memory)> = []
+    regions: Vec<(Address, Region)> = []
+    bytes: Vec<(Address, u8)> = []
+    cover: Vec<(Address, Cover)> = []
+    names: Vec<(Address, Name)> = []
+    aliases: Vec<(Item, Name)> = []
+    functions: Vec<(Address, Mark)> = []
+    returns: Vec<(Address, bool)> = []
+    thunks: Vec<(Address, Address)> = []
+    prototypes: Vec<(Address, Prototype)> = []
+    bodies: Vec<(Part, u32)> = []
+    links: Vec<(Link, LinkKind)> = []
+    comments: Vec<(Remark, str)> = []
+    local_names: Vec<(Local, str)> = []
+    local_types: Vec<(Local, Type)> = []
+    problems: Vec<(Item, Problem)> = []
+}
+
+priv fn sort_facts(move facts: Vec<Fact>) -> Rows {
+    let rows = Rows {}
+    for fact in move facts {
+        let slot = fact.slot()
+        match move fact {
+            .Type(declaration) => { if slot is .Type(id) { rows.types.push((id, move declaration)) } }
+            .Space(memory) => { if slot is .Space(space) { rows.spaces.push((space, move memory)) } }
+            .Region { at, mapped } => rows.regions.push((at, move mapped)),
+            .Byte { at, value } => rows.bytes.push((at, value)),
+            .Cover { at, cover } => rows.cover.push((at, move cover)),
+            .Name { at, name } => rows.names.push((at, move name)),
+            .Alias { name, .. } => { if slot is .Alias(item) { rows.aliases.push((item, move name)) } }
+            .Function(at) => rows.functions.push((at, .Set)),
+            .Returns { at, returns } => rows.returns.push((at, returns)),
+            .Thunk { at, to } => rows.thunks.push((at, to)),
+            .Prototype { at, prototype } => rows.prototypes.push((at, move prototype)),
+            .Body { part, size } => rows.bodies.push((part, size)),
+            .Link { link, kind } => rows.links.push((link, kind)),
+            .Comment { remark, text } => rows.comments.push((remark, move text)),
+            .LocalName { local, name } => rows.local_names.push((local, move name)),
+            .LocalType { local, of } => rows.local_types.push((local, move of)),
+            .Problem { problem, .. } => { if slot is .Problem(item) { rows.problems.push((item, move problem)) } }
+        }
+    }
+    rows
+}
+
+/// Makes `draft` everything that `unit` says. The slots that somebody reads differently now go into
+/// `changes`. It answers whether the unit took back a function.
+priv fn absorb_facts(mut facts: Facts, unit: Unit, move draft: Draft, mut changes: Vec<Change>) -> bool {
+    let rows = sort_facts(move draft.facts)
+    replace<Types, TypeId, Declaration>(mut facts.types, unit, move rows.types, mut changes)
+    replace<Spaces, Space, Memory>(mut facts.spaces, unit, move rows.spaces, mut changes)
+    replace_extents<Regions, Region>(mut facts.regions, unit, move rows.regions, mut changes)
+    replace<Bytes, Address, u8>(mut facts.bytes, unit, move rows.bytes, mut changes)
+    replace_extents<Covers, Cover>(mut facts.cover, unit, move rows.cover, mut changes)
+    replace<Names, Address, Name>(mut facts.names, unit, move rows.names, mut changes)
+    replace<Aliases, Item, Name>(mut facts.aliases, unit, move rows.aliases, mut changes)
+    let lost = replace<Functions, Address, Mark>(mut facts.functions, unit, move rows.functions, mut changes)
+    replace<Returns, Address, bool>(mut facts.returns, unit, move rows.returns, mut changes)
+    replace<Thunks, Address, Address>(mut facts.thunks, unit, move rows.thunks, mut changes)
+    replace<Prototypes, Address, Prototype>(mut facts.prototypes, unit, move rows.prototypes, mut changes)
+    replace<Bodies, Part, u32>(mut facts.bodies, unit, move rows.bodies, mut changes)
+    let links_from = changes.len()
+    replace<Links, Link, LinkKind>(mut facts.links, unit, move rows.links, mut changes)
+    for i in links_from..changes.len() {
+        if changes[i].slot is .Link(link) { facts.follow_link(link) }
+    }
+    replace<Comments, Remark, str>(mut facts.comments, unit, move rows.comments, mut changes)
+    replace<LocalNames, Local, str>(mut facts.local_names, unit, move rows.local_names, mut changes)
+    replace<LocalTypes, Local, Type>(mut facts.local_types, unit, move rows.local_types, mut changes)
+    replace<Problems, Item, Problem>(mut facts.problems, unit, move rows.problems, mut changes)
+    let denials: Vec<(Slot, Mark)> = [(slot, Mark.Set) for slot in draft.denials]
+    let _ = facts.denials.write(unit, sorted(move denials)) { slot, _ => changes.push(Change.at(slot)) }
+    lost
+}
+
+priv fn Facts.follow_link(mut facts: Facts, link: Link) {
+    let back = Backlink { to: link.to, from: link.from, operand: link.operand }
+    if facts.links.word(link, .None).is_some() { let _ = facts.backlinks.put(back, ()) } else { let _ = facts.backlinks.remove(back) }
+}
+
+priv fn replace<Q: Kind<K, V>, K: Copy + Ord + Eq + Storable + Near, V: Eq + Storable>(
+    mut table: Table<K, V>, unit: Unit, move rows: Vec<(K, V)>, mut changes: Vec<Change>,
+) -> bool {
+    table.write(unit, sorted(move rows)) { key, _ => changes.push(Change.at(Kind.slot<Q>(key))) }
+}
+
+/// As `replace`, for facts that are about the bytes behind their key too.
+priv fn replace_extents<Q: Kind<Address, V>, V: Eq + Storable + Sized>(
+    mut table: Table<Address, V>, unit: Unit, move rows: Vec<(Address, V)>, mut changes: Vec<Change>,
+) {
+    let from = changes.len()
+    let _ = table.write(unit, sorted(move rows)) { at, old =>
+        let last = if old is .Some(value) { last_of(at, Sized.size<V>(value)) } else { at.offset() }
+        changes.push(Change { slot: Kind.slot<Q>(at), last })
+    }
+    for i in from..changes.len() {
+        let at = changes[i].slot.area().start
+        // A new first word hides the one that was first until now, which can be longer.
+        for except in [Option<Unit>.None, table.speaker(at)] {
+            if table.word(at, except) is .Some(value) { changes[i].last = std.num.max(changes[i].last, last_of(at, Sized.size<V>(value))) }
+        }
+    }
+}
+
+/// Sorts rows by key and keeps the last of each.
+priv fn sorted<K: Copy + Ord + Eq + Storable, V: Storable>(move rows: Vec<(K, V)>) -> Vec<(K, V)> {
+    let ordered = true
+    for i in 1..rows.len() { ordered = ordered && rows[i - 1].0 < rows[i].0 }
+    if ordered { return rows }
+    rows.reverse()
+    rows.sort_by { a, b => a.0.cmp(b.0) }
+    rows.dedup_by({ a, b => a.0 == b.0 })
+    rows
+}
+
+priv trait Sized { fn size(x: Self) -> u64; }
+
+impl Sized for Region { fn size(mapped: Region) -> u64 { mapped.size } }
+impl Sized for Cover { fn size(cover: Cover) -> u64 { cover.size() } }
+
+pub fn Cover.size(cover: Cover) -> u64 {
+    match cover {
+        .Code { size, .. } => size,
+        .Data { size, .. } => size,
+        .Nothing(size) => size,
+    }
+}
+
+/// The last offset of `size` bytes at `at`, or of the space when they do not fit.
+priv fn last_of(at: Address, size: u64) -> u64 {
+    if Extent.new(at, size) is .Some(extent) { extent.end } else if size == 0 { at.offset() } else { std.u64.MAX }
+}
+
+/// What one piece of work has to say, in any order. The last word on a slot counts.
+pub struct Draft {
+    priv facts: Vec<Fact> = []
+    priv denials: Vec<Slot> = []
+}
+
+pub fn Draft.new() -> Draft { Draft {} }
+
+pub fn Draft.say(mut draft: Draft, move fact: Fact) { draft.facts.push(move fact) }
+
+/// Says that nothing is there, whatever weaker authors say.
+pub fn Draft.deny(mut draft: Draft, slot: Slot) { draft.denials.push(slot) }
+
+pub fn Draft.facts(draft: Draft) -> [Fact] { draft.facts }
+
+/// The bytes of `extent` belong to `function`. A file can claim any size, so only the first
+/// `MOST_BODY` bytes count.
+pub fn Draft.body(mut draft: Draft, function: Address, extent: Extent) {
+    let at = extent.start.offset()
+    let end = at + std.num.min(extent.end - at, MOST_BODY - 1)
+    while true {
+        let last = std.num.min(at | (BODY_LINE - 1), end)
+        draft.say(.Body { part: Part { at: extent.start.space.at(at), function }, size: (last - at + 1).to_u32() })
+        if last == end { return }
+        at = last + 1
+    }
+}
+
+/// How long a run of code can get before the next instruction starts a new one.
+priv const CODE_LINE: u64 = 256
+
+/// `sizes` are the lengths of instructions that follow each other from `at` on.
+pub fn Draft.code(mut draft: Draft, at: Address, sizes: [u8], context: [u32]) {
+    let start = at.offset()
+    let next = start
+    for size in sizes {
+        if next / CODE_LINE != start / CODE_LINE {
+            draft.say(.Cover { at: at.space.at(start), cover: .Code { size: next - start, context: context.to_vec() } })
+            start = next
+        }
+        if size.to_u64() > std.u64.MAX - next { return }
+        next += size.to_u64()
+    }
+    if next > start { draft.say(.Cover { at: at.space.at(start), cover: .Code { size: next - start, context: context.to_vec() } }) }
+}
+
+pub fn Program.declaration(program: Program, id: TypeId) -> Option<Known<Declaration>> { word<Types, TypeId, Declaration>(program, id, .Nothing) }
+
+pub fn Lens.declaration(mut lens: Lens, id: TypeId) -> Option<Declaration> {
+    .Some(ask<Types, TypeId, Declaration>(mut lens, id)?.value.to_owned())
+}
+
+pub fn Program.memory(program: Program, space: Space) -> Option<Known<Memory>> { word<Spaces, Space, Memory>(program, space, .Nothing) }
+
+pub fn Lens.memory(mut lens: Lens, space: Space) -> Option<Memory> {
+    .Some(ask<Spaces, Space, Memory>(mut lens, space)?.value.to_owned())
+}
+
+pub fn Program.name_at(program: Program, at: Address) -> Option<Known<Name>> { word<Names, Address, Name>(program, at, .Nothing) }
+
+pub fn Lens.name_at(mut lens: Lens, at: Address) -> Option<Name> {
+    .Some(ask<Names, Address, Name>(mut lens, at)?.value.to_owned())
+}
+
+/// Whether a function starts here.
+pub fn Program.function_at(program: Program, at: Address) -> Option<Known<Mark>> { word<Functions, Address, Mark>(program, at, .Nothing) }
+
+pub fn Lens.function_at(mut lens: Lens, at: Address) -> bool { ask<Functions, Address, Mark>(mut lens, at).is_some() }
+
+pub fn Program.returns_at(program: Program, at: Address) -> Option<Known<bool>> { word<Returns, Address, bool>(program, at, .Nothing) }
+
+/// Whether the function here comes back, which it does unless somebody says otherwise.
+pub fn Lens.returns_at(mut lens: Lens, at: Address) -> bool { if ask<Returns, Address, bool>(mut lens, at) is .Some(known) { known.value.to_owned() } else { true } }
+
+pub fn Program.thunk_at(program: Program, at: Address) -> Option<Known<Address>> { word<Thunks, Address, Address>(program, at, .Nothing) }
+
+pub fn Lens.thunk_at(mut lens: Lens, at: Address) -> Option<Address> {
+    .Some(ask<Thunks, Address, Address>(mut lens, at)?.value.to_owned())
+}
+
+pub fn Program.prototype_at(program: Program, at: Address) -> Option<Known<Prototype>> { word<Prototypes, Address, Prototype>(program, at, .Nothing) }
+
+pub fn Lens.prototype_at(mut lens: Lens, at: Address) -> Option<Prototype> {
+    .Some(ask<Prototypes, Address, Prototype>(mut lens, at)?.value.to_owned())
+}
+
+pub fn Program.comment_at(program: Program, remark: Remark) -> Option<Known<str>> { word<Comments, Remark, str>(program, remark, .Nothing) }
+
+pub fn Lens.comment_at(mut lens: Lens, remark: Remark) -> Option<str> {
+    .Some(ask<Comments, Remark, str>(mut lens, remark)?.value.to_owned())
+}
+
+pub fn Program.local_name(program: Program, local: Local) -> Option<Known<str>> { word<LocalNames, Local, str>(program, local, .Nothing) }
+
+pub fn Lens.local_name(mut lens: Lens, local: Local) -> Option<str> {
+    .Some(ask<LocalNames, Local, str>(mut lens, local)?.value.to_owned())
+}
+
+pub fn Program.local_type(program: Program, local: Local) -> Option<Known<Type>> { word<LocalTypes, Local, Type>(program, local, .Nothing) }
+
+pub fn Lens.local_type(mut lens: Lens, local: Local) -> Option<Type> {
+    .Some(ask<LocalTypes, Local, Type>(mut lens, local)?.value.to_owned())
+}

@@ -1,0 +1,139 @@
+namespace gutted.load
+
+priv fn put(mut file: Vec<u8>, at: u64, size: u64, value: u64) { for i in 0..size { file[at + i] = (value >> i * 8).to_u8() } }
+
+/// A 64-bit ELF file with one segment and a symbol table: `f`, its weak alias `g`, and `h`, which
+/// has to come from another file.
+priv fn small() -> Vec<u8> {
+    let file: Vec<u8> = Vec.filled(512, 0)
+    for i in 0..6 { file[i] = b"\x7FELF\x02\x01"[i] }
+    put(mut file, 18, 2, 62)
+    put(mut file, 24, 8, 0x401000)
+    put(mut file, 32, 8, 64)
+    put(mut file, 40, 8, 128)
+    let counts: Vec<(u64, u64, u64)> = [(54, 2, 56), (56, 2, 1), (58, 2, 64), (60, 2, 3)]
+    // The segment: loadable, readable and executable, the whole file at 0x401000.
+    let segment: Vec<(u64, u64, u64)> = [(64, 4, 1), (68, 4, 5), (80, 8, 0x401000), (96, 8, 512), (104, 8, 4096)]
+    // Section 1 is a dynamic symbol table with 4 symbols at 384, and section 2 its texts at 480.
+    let sections: Vec<(u64, u64, u64)> = [(196, 4, 11), (216, 8, 384), (224, 8, 96), (232, 4, 2), (260, 4, 3), (280, 8, 480), (288, 8, 7)]
+    let symbols: Vec<(u64, u64, u64)> = [
+        (408, 4, 3), (412, 1, 0x22), (414, 2, 1), (416, 8, 0x401020),
+        (432, 4, 1), (436, 1, 0x12), (438, 2, 1), (440, 8, 0x401020),
+        (456, 4, 5), (460, 1, 0x12),
+    ]
+    for fields in [counts, segment, sections, symbols] { for field in fields { put(mut file, field.0, field.1, field.2) } }
+    file[481] = 'f'
+    file[483] = 'g'
+    file[485] = 'h'
+    file
+}
+
+priv fn load_elf(file: [u8]) -> Loaded {
+    let loaded = Loaded {}
+    elf_load(file, mut loaded)
+    loaded
+}
+
+/// The file as a program with one layer.
+priv fn program_of(file: Vec<u8>) -> gutted.model.Program {
+    let program = gutted.model.Program.new(file.clone(), [("elf", .Loaded)])
+    if program.layer_of("elf") is .Some(layer) {
+        let loaded = load_elf(file)
+        let _ = program.absorb(layer, .Whole, move loaded.draft)
+    }
+    program
+}
+
+priv fn problems_of(program: gutted.model.Program) -> Vec<str> {
+    let out: Vec<str> = []
+    program.for_each_problem { _, at, problem => out.push("$at ${problem.cause.name()} ${problem.subject}") }
+    out
+}
+
+test "an ELF file gives its regions, functions and language" {
+    assert load_elf(small()).language == "x86:LE:64:default"
+    let program = program_of(small())
+    assert problems_of(program).is_empty()
+    let .Some(found) = program.region_at(gutted.model.Address.new(0x401FFF)) else { fail NotFound {} }
+    assert found.value.size == 4096 && found.value.file_size == 512
+    assert found.value.access == gutted.model.Access { read: true, write: false, execute: true }
+    assert program.byte_at(gutted.model.Address.new(0x401001)) == .Some('E')
+    let names = [known.text.clone() for known in program.names_at(gutted.model.Address.new(0x401020))]
+    assert names == ["f", "g"]
+    assert program.function_at(gutted.model.Address.new(0x401000)).is_some()
+}
+
+test "a symbol from another file is an external function with a name" {
+    let program = program_of(small())
+    let found = program.find_names("h")
+    assert found.len() == 1 && "${found[0].at}" == "external:0x3"
+    assert program.function_at(found[0].at).is_some() && program.byte_at(found[0].at) == .None
+}
+
+test "a file that ends early gives what is there and says what is not" {
+    let file: Vec<u8> = small().slice(0, 100)
+    assert load_elf(file).language == "x86:LE:64:default"
+    assert problems_of(program_of(file)) == ["file:0x40 cut off program headers, 0 of 1 are there"]
+}
+
+test "many symbols with the same long name do not fill the memory" {
+    // 20,000 symbols that all point at 4,096 letters.
+    let file = small()
+    file.resize_u8(500_000, 'x')
+    put(mut file, 216, 8, 8192)
+    put(mut file, 224, 8, 480_000)
+    put(mut file, 280, 8, 600)
+    for n in 1..20_000 {
+        let symbol = 8192 + n * 24
+        put(mut file, symbol, 4, 0)
+        put(mut file, symbol + 4, 4, 0x1_0012)
+        put(mut file, symbol + 8, 8, 0x401000 + n)
+    }
+    let program = program_of(file)
+    let total: u64 = 0
+    let next = program.function_from(gutted.model.Address.new(0))
+    while next is .Some(at) {
+        for known in program.names_at(at) { total += known.text.len() }
+        next = program.function_from(gutted.model.next_address(at) ?? break)
+    }
+    assert total > 1_000_000 && total <= 4 * 500_000 + 5
+    assert problems_of(program).len() == 1
+}
+
+test "the functions of a real program are where its symbols say" {
+    let file = provide { std.sys.SystemFs } { std.sys.Fs.read("samples/bin/linux-x86_64/data_types-O0")? }
+    let program = program_of(file)
+    let found: Vec<str> = []
+    let next = program.function_from(gutted.model.Address.new(0))
+    while next is .Some(at) && at.space == gutted.model.Space.main() {
+        if program.name_at(at) is .Some(known) { found.push("$at ${known.value.text}") }
+        next = program.function_from(gutted.model.next_address(at) ?? break)
+    }
+    // Ghidra 12.2 puts the same functions at these addresses.
+    assert found == [
+        "0x1001cf0 _start", "0x1001d20 push", "0x1001e10 find", "0x1001e60 average_temperature",
+        "0x1001ee0 matrix_sum", "0x1001f60 apply", "0x1001fb0 set_room", "0x1002020 mirror",
+        "0x1002040 swap_bytes", "0x10020c0 split_seconds", "0x1002130 organ_name", "0x1002190 release",
+        "0x10021d0 main", "0x1002440 __libc_csu_init", "0x10024b0 __libc_csu_fini",
+    ]
+}
+
+test "no damage makes the loader trap" (seed: u64) {
+    let state = seed * 31 + 7
+    let good = small()
+    let regions: u64 = 0
+    for _ in 0..2000 {
+        let bad = good.clone()
+        for _ in 0..1 + state % 6 {
+            state = (state * 48271 + 11) % 2_147_483_647
+            // Bytes of 0xFF make the largest numbers, which is where arithmetic goes wrong.
+            bad[state % 512] = if state / 512 % 3 == 0 { 0xFF } else { (state >> 12).to_u8() }
+        }
+        let program = program_of(bad)
+        let _ = program.byte_at(gutted.model.Address.new(state))
+        if program.region_at(gutted.model.Address.new(0x401000)).is_some() { regions += 1 }
+        let _ = load_elf(bad[0..state % 512])
+    }
+    // The damage leaves enough to read, so the loader did get past the first check.
+    assert regions > 100
+}
