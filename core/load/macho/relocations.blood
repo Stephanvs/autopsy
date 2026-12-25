@@ -130,6 +130,8 @@ priv struct Place { value: u64 = 0, to: Option<gutted.model.Address> = .None, is
 /// What the relocations of one image share.
 priv struct Links {
     symbols: SymbolTable
+    thread_shifts: Vec<(u64, u64)> = []
+    in_descriptors: bool = false
     /// Variables that only have a size, by the number of the symbol, with the places that they got.
     given: Vec<(u64, u64)> = []
     /// Where pointers go that a linker would make, and the number of the pointer for each symbol.
@@ -241,7 +243,8 @@ priv fn apply(known: Known, mut links: Links, mut work: Work, relocation: Reloca
         if !is_pointer || use_.is_slot || use_.from == .Page { return }
         let target = if use_.from == .Nothing { inside } else { inside.wrapping_add(at).wrapping_add(ahead) }
         // A scattered one names the variable, from which the target can be some bytes away.
-        say_target(known, mut work, at, old, use_.size, use_.unit, in_space(header, target), mut loaded)
+        let written = old.wrapping_add(descriptor_shift(known, links, relocation))
+        say_target(known, mut work, at, written, use_.size, use_.unit, in_space(header, target), mut loaded)
         return
     }
     let place = if use_.is_slot { slot_place(known, mut links, mut work, relocation, mut loaded) } else { symbol_place(known, links, mut work, relocation, mut loaded) }
@@ -250,7 +253,7 @@ priv fn apply(known: Known, mut links: Links, mut work: Work, relocation: Reloca
     if use_.has_place { addend = addend.wrapping_add(at).wrapping_add(ahead) }
     let whole = with_addend(place, addend)
     let value = match use_.from {
-        .Nothing => whole,
+        .Nothing => whole.wrapping_add(descriptor_shift(known, links, relocation)),
         .Place(_) => whole.wrapping_sub(at).wrapping_sub(ahead),
         .Page => (whole & ~0xFFFu64).wrapping_sub(at & ~0xFFFu64),
     }
@@ -357,13 +360,48 @@ priv fn half_of(known: Known, first: Relocation) -> Option<Half> {
     .Some(Half { unit: 4, is_high, has_sign, is_difference, pieces: [gutted.load.Piece { shift, mask, add: if has_sign { 0x8000 } else { 0 } }] })
 }
 
+/// A thread gets a copy of the initialized data followed by zero fill. A descriptor holds
+/// the offset in that copy, while its fixup still leads to the variable in the object.
+priv fn thread_shifts(sections: Vec<Section>, mut loaded: gutted.load.Loaded) -> Vec<(u64, u64)> {
+    let shifts: Vec<(u64, u64)> = []
+    let next: u64 = 0
+    for kind in [THREAD_DATA, THREAD_ZEROS] {
+        for i in 0..sections.len() {
+            let section = sections.get_view(i) ?? break
+            if kind_of(section) != kind || section.size == 0 { continue }
+            if section.alignment_power >= 64 {
+                loaded.problem(.OutOfRange, "thread data alignment", section.from)
+                return []
+            }
+            let mask = (1u64 << section.alignment_power) - 1
+            if mask > std.u64.MAX - next || section.size > std.u64.MAX - ((next + mask) & ~mask) {
+                loaded.problem(.OutOfRange, "thread data size", section.from)
+                return []
+            }
+            let start = (next + mask) & ~mask
+            shifts.push((i + 1, start.wrapping_sub(section.at)))
+            next = start + section.size
+        }
+    }
+    shifts.sort_by { a, b => a.0.cmp(b.0) }
+    shifts
+}
+
+priv fn descriptor_shift(known: Known, links: Links, relocation: Relocation) -> u64 {
+    if !links.in_descriptors || relocation.kind != 0 { return 0 }
+    let section = if relocation.has_symbol {
+        (symbol_in(known.header, links.symbols, relocation.symbol) ?? return 0).section
+    } else { relocation.symbol }
+    gutted.load.find_row(links.thread_shifts, section) ?? 0
+}
+
 /// Loads what is special about an object file: variables without a place, and pointers that a linker makes.
 priv fn link_object(known: Known, symbols: SymbolTable, mut work: Work, mut loaded: gutted.load.Loaded) {
     let header = known.header
     let end: u64 = 0
     for section in known.sections { end = std.num.max(end, section.at.saturating_add(section.size)) }
     let highest: u64 = if header.is_wide { 1 << 62 } else { 0xFFF0_0000 }
-    let links = Links { symbols }
+    let links = Links { symbols, thread_shifts: thread_shifts(known.sections, mut loaded) }
     let start = std.num.min(end, highest) + 15 & ~15u64
     let next = start
     for n in 0..symbols.entries.size / symbol_size(header) {
@@ -386,6 +424,7 @@ priv fn link_object(known: Known, symbols: SymbolTable, mut work: Work, mut load
     for section in known.sections {
         if section.relocations.size == 0 || section.size == 0 || !known.image.holds(section.at, section.size) { continue }
         if section.relocations.size > header.fields.len().saturating_sub(section.relocations.start) { loaded.problem(.OutOfRange, "relocations of ${section.segment},${section.name}", section.from) }
+        links.in_descriptors = kind_of(section) == THREAD_DESCRIPTORS
         if !relocate(known, mut links, mut work, section.relocations, section.at, mut loaded) { break }
     }
     let used = links.slots.len() * header.word
