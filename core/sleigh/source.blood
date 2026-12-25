@@ -5,6 +5,7 @@ namespace gutted.sleigh
 
 priv struct Source {
     text: str
+    work: u64 = MOST_WORK
     /// Where each line of `text` comes from.
     lines: Vec<Place>
 }
@@ -22,7 +23,7 @@ priv struct Branch {
 
 priv struct Preprocessor {
     source: Source
-    macros: Map<str, str>
+    macros: std.SecureMap<str, str>
     includes: u32
 }
 
@@ -35,7 +36,7 @@ priv struct Stopped {}
 priv fn preprocess<E>(
     path: str, macros: Vec<(str, str)>, mut report: Report, read: str -> Option<Vec<u8>> fails E,
 ) -> Source fails { Stopped, E } {
-    let p = Preprocessor { source: Source { text: "", lines: [] }, macros: Map.new(), includes: 0 }
+    let p = Preprocessor { source: Source { text: "", lines: [] }, macros: std.SecureMap.with_key(name_key(path)), includes: 0 }
     for macro in macros { p.macros.insert(macro.0.clone(), macro.1.clone()) }
     read_file<E>(mut p, path, EVERYWHERE, 0, mut report, read)?
     if report.errors > 0 { fail Stopped {} }
@@ -43,18 +44,27 @@ priv fn preprocess<E>(
     source
 }
 
+priv fn spend_source(mut p: Preprocessor, cost: u64, place: Place, mut report: Report) fails { Stopped } {
+    if cost > p.source.work {
+        complain(mut report, place, "the definition is too complex to preprocess")
+        fail Stopped {}
+    }
+    p.source.work -= cost
+}
+
 priv fn read_file<E>(
     mut p: Preprocessor, path: str, from: Place, depth: u32, mut report: Report, read: str -> Option<Vec<u8>> fails E,
 ) fails { Stopped, E } {
     let file = report.files.len().to_u32()
     let contents = read(path)?
-    if contents is .None {
+    let .Some(bytes) = contents else {
         if file == 0 { report.files.push(path.clone()) }
         complain(mut report, from, "cannot read \"$path\"")
         fail Stopped {}
     }
     report.files.push(path.clone())
-    let text = to_text(contents ?? [])
+    spend_source(mut p, 16 * bytes.len() + path.len(), Place { file, line: 1 }, mut report)?
+    let text = to_text(bytes)
     let branches: Vec<Branch> = []
     let line: u32 = 0
     let start: u64 = 0
@@ -79,15 +89,19 @@ priv fn read_file<E>(
                     complain(mut report, place, "too many files are included, perhaps because a file includes itself")
                     fail Stopped {}
                 }
-                let target = expand(p, place, name, mut report).replace(SEAM, "")
+                let target = expand(mut p, place, name, mut report)?.replace(SEAM, "")
                 read_file<E>(mut p, resolve(path, target), place, depth + 1, mut report, read)?
             } else {
-                follow_directive(mut p, directive, place, mut branches, mut report)
+                follow_directive(mut p, directive, place, mut branches, mut report)?
+                if branches.len() > DEEPEST {
+                    complain(mut report, place, "conditional directives nest more than $DEEPEST levels deep")
+                    fail Stopped {}
+                }
             }
         } else if !all_count(branches) || content.trim().starts_with("#") {
             add_line(mut p, place, "", mut report)?
         } else if content.contains("$$(") {
-            let expanded = expand(p, place, content, mut report)
+            let expanded = expand(mut p, place, content, mut report)?
             add_line(mut p, place, expanded, mut report)?
         } else {
             add_line(mut p, place, content, mut report)?
@@ -132,8 +146,7 @@ priv fn resolve(path: str, target: str) -> str {
 }
 
 priv fn all_count(branches: Vec<Branch>) -> bool {
-    for branch in branches { if !branch.counts { return false } }
-    true
+    branches.is_empty() || branches[branches.len() - 1].counts
 }
 
 priv struct Directive { name: str, rest: str }
@@ -166,7 +179,7 @@ priv fn quoted(text: str) -> Option<str> {
 priv const SEAM: str = "\x08"
 
 /// Replaces each `$(NAME)` by the value of the macro.
-priv fn expand(p: Preprocessor, place: Place, text: str, mut report: Report) -> str {
+priv fn expand(mut p: Preprocessor, place: Place, text: str, mut report: Report) -> str fails { Stopped } {
     let out = ""
     let at: u64 = 0
     while out.len() <= MOST_TEXT {
@@ -189,10 +202,11 @@ priv fn expand(p: Preprocessor, place: Place, text: str, mut report: Report) -> 
         }
     }
     out.push(text[at..])
+    spend_source(mut p, 4 * out.len(), place, mut report)?
     out
 }
 
-priv fn follow_directive(mut p: Preprocessor, directive: Directive, place: Place, mut branches: Vec<Branch>, mut report: Report) {
+priv fn follow_directive(mut p: Preprocessor, directive: Directive, place: Place, mut branches: Vec<Branch>, mut report: Report) fails { Stopped } {
     let rest: view str = directive.rest
     let counts = all_count(branches)
     match directive.name {
@@ -218,11 +232,11 @@ priv fn follow_directive(mut p: Preprocessor, directive: Directive, place: Place
         "ifdef" | "ifndef" => {
             if !is_name(rest) { complain(mut report, place, "@${directive.name} needs the name of a macro") }
             let holds = (p.macros.get_view_str(rest) is .Some(_)) == (directive.name == "ifdef")
-            branches.push(Branch { place, counts: holds, decided: holds, in_else: false })
+            branches.push(Branch { place, counts: counts && holds, decided: holds, in_else: false })
         },
         "if" => {
-            let holds = condition_holds(p, place, rest, mut report)
-            branches.push(Branch { place, counts: holds, decided: holds, in_else: false })
+            let holds = condition_holds(mut p, place, rest, mut report)?
+            branches.push(Branch { place, counts: counts && holds, decided: holds, in_else: false })
         },
         "elif" | "else" => {
             let last = branches.len()
@@ -232,9 +246,10 @@ priv fn follow_directive(mut p: Preprocessor, directive: Directive, place: Place
             }
             let branch = branches[last - 1]
             if branch.in_else { complain(mut report, place, "@${directive.name} follows the @else of the same @if") }
-            let holds = !branch.decided && (directive.name == "else" || condition_holds(p, place, rest, mut report))
+            let holds = !branch.decided && (directive.name == "else" || condition_holds(mut p, place, rest, mut report)?)
+            let parent = last == 1 || branches[last - 2].counts
             branches[last - 1] = Branch {
-                place: branch.place, counts: holds, decided: branch.decided || holds, in_else: directive.name == "else"
+                place: branch.place, counts: parent && holds, decided: branch.decided || holds, in_else: directive.name == "else"
             }
         },
         "endif" => {
