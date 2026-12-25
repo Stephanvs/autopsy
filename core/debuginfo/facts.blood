@@ -1,0 +1,162 @@
+namespace gutted.debuginfo
+
+/// What `Info.facts` says.
+@derive(Copy)
+pub struct Choice {
+    pub functions: bool = true
+    /// Names and types of variables that are in registers or on the stack.
+    pub locals: bool = true
+    pub globals: bool = true
+    pub types: TypeChoice = .Used
+}
+
+@derive(Copy, Eq)
+pub enum TypeChoice {
+    None
+    /// The ones that the chosen functions and variables use, and what these need.
+    Used
+    All
+}
+
+/// The place that a register has in the register space of the processor. The package does not know
+/// the processors, so the caller answers this for names such as `RAX`, `x19` or `sp`.
+pub struct RegisterPlace { pub name: str, pub at: gutted.model.Address, pub size: u32 }
+
+/// The stack as a space of its own. Offset 0 is where the stack pointer was before the first
+/// instruction of a function, and offsets below it wrap around.
+pub fn stack_space() -> gutted.model.Space { gutted.model.Space.of("stack") }
+
+/// Says everything that the model has a place for. A name is the readable one, such as
+/// `zoo::Duck::legs`, and the encoded one is an alias.
+pub fn Info.facts(info: Info, choice: Choice, registers: [RegisterPlace]) -> gutted.model.Draft {
+    let draft = gutted.model.Draft.new()
+    let types = info.new_types()
+    let session = info.new_session()
+    let places: Map<str, u64> = Map.new()
+    for i in 0..registers.len() { places.insert(registers[i].name.clone(), i) }
+    let data: Vec<DataFact> = []
+    let code_left = std.num.min(info.input, 1 << 50) * CODE_FOR_EACH_BYTE + CODE_FOR_ANY_INPUT
+    for index in 0..info.unit_count() {
+        let contents = info.contents(mut session, UnitId { index })
+        if choice.functions || choice.locals {
+            for f in contents.functions {
+                if choice.functions { say_function(info, mut types, f, choice.types, mut code_left, mut draft) }
+                if choice.locals { say_variables(info, mut types, f, registers, places, choice.types, mut draft) }
+            }
+        }
+        if choice.globals { for g in contents.globals { say_global(info, mut types, g, choice.types, mut data, mut draft) } }
+        if choice.types == .All { for of in info.types_in(mut session, UnitId { index }) { let _ = info.type_of(mut types, of) } }
+        say_problems(contents.problems, mut draft)
+    }
+    if choice.globals { for g in info.shared_globals(mut session) { say_global(info, mut types, g, choice.types, mut data, mut draft) } }
+    if choice.types == .All { for of in info.shared_types(mut session) { let _ = info.type_of(mut types, of) } }
+    if choice.functions { for name in info.public_names(mut session) { say_public(name, mut draft) } }
+    say_data(move data, mut draft)
+    if choice.types != .None { for declaration in move info.finish_types(mut types) { draft.say(.Type(move declaration)) } }
+    say_problems(info.problems(), mut draft)
+    say_problems(session.take_problems(), mut draft)
+    say_problems(types.take_problems(), mut draft)
+    draft
+}
+
+priv fn say_problems(problems: [gutted.model.Problem], mut draft: gutted.model.Draft) {
+    for problem in problems { draft.say(.Problem { at: gutted.model.Space.file().at(0), problem: problem.clone() }) }
+}
+
+/// The readable name, and the encoded one as another name.
+priv fn say_names(at: gutted.model.Address, full: str, encoded: str, role: gutted.model.Role, mut draft: gutted.model.Draft) {
+    if full.is_empty() && encoded.is_empty() { return }
+    draft.say(.Name { at, name: .{ text: if full.is_empty() { encoded.clone() } else { full.clone() }, role } })
+    if !full.is_empty() && !encoded.is_empty() && encoded != full { draft.say(.Alias { at, name: .{ text: encoded.clone(), role } }) }
+}
+
+/// Debug information is larger than the code that it describes, or not much smaller. A damaged size
+/// would otherwise make a fact for each of a billion lines of code.
+priv const CODE_FOR_EACH_BYTE: u64 = 64
+priv const CODE_FOR_ANY_INPUT: u64 = 1 << 20
+
+priv fn say_function(info: Info, mut types: Types, f: Function, of_types: TypeChoice, mut code_left: u64, mut draft: gutted.model.Draft) {
+    draft.say(.Function(f.entry))
+    say_names(f.entry, f.full_name(), f.encoded, .Function, mut draft)
+    for extent in f.extents {
+        let size = extent.last().offset() - extent.start.offset()
+        if size >= code_left {
+            say_problems([.{ cause: .OutOfRange, subject: "size of the function ${f.full_name()}" }], mut draft)
+            continue
+        }
+        code_left -= size
+        draft.body(f.entry, extent)
+    }
+    if !f.returns { draft.say(.Returns { at: f.entry, returns: false }) }
+    if of_types != .None { draft.say(.Prototype { at: f.entry, prototype: info.prototype(mut types, f) }) }
+}
+
+/// A variable can move. Each place that it has is a local variable of its own for the model, from the
+/// first instruction for which the variable is there. Optimized code can have two variables in one
+/// place from the same instruction on, and then the first one counts, which is the parameter.
+priv fn say_variables(
+    info: Info, mut types: Types, f: Function, registers: [RegisterPlace], places: Map<str, u64>, of_types: TypeChoice, mut draft: gutted.model.Draft,
+) {
+    let found: Vec<(gutted.model.Local, u64)> = []
+    for i in 0..f.variables.len() {
+        let v = f.variables[i]
+        if v.name.is_empty() || v.lives.is_empty() { continue }
+        let said: Vec<gutted.model.Storage> = []
+        let size = small_number(info.size_of(mut types.session, v.of)) ?? 0
+        for life in v.lives {
+            let storage: gutted.model.Storage = match life.location {
+                .Register(name) => {
+                    let index = places.get_cloned(name) ?? continue
+                    .{ at: registers[index].at, size: if size == 0 { registers[index].size } else { std.num.min(size, registers[index].size) } }
+                }
+                _ => .{ at: stack_space().at((f.on_stack(life.location) ?? continue).to_u64()), size },
+            }
+            if storage.size == 0 || said.contains(storage) || said.len() == MOST_PLACES { continue }
+            said.push(storage)
+            let start = if life.during is .Some(during) { during.start } else { f.entry }
+            found.push((.{ function: f.entry, storage, set_at: start }, i))
+        }
+    }
+    found.sort()
+    for i in 0..found.len() {
+        let (local, index) = found[i]
+        if i > 0 && found[i - 1].0 == local { continue }
+        draft.say(.LocalName { local, name: f.variables[index].name.clone() })
+        if of_types != .None { draft.say(.LocalType { local, of: info.type_of(mut types, f.variables[index].of) }) }
+    }
+}
+
+/// A variable that moves more often than this says nothing useful with one more place.
+priv const MOST_PLACES: u64 = 16
+
+/// A global variable, and how many bytes it has.
+priv struct DataFact { at: u64, size: u64, of: gutted.model.Type }
+
+priv fn say_global(info: Info, mut types: Types, g: Global, of_types: TypeChoice, mut data: Vec<DataFact>, mut draft: gutted.model.Draft) {
+    let .Memory(at) = g.location else { return }
+    // Texts in the source are variables without a name.
+    if !g.name.is_empty() { say_names(at, g.full_name(), g.encoded, .Label, mut draft) }
+    if of_types == .None { return }
+    let size = info.size_of(mut types.session, g.of) ?? 0
+    if size > 0 { data.push(DataFact { at: at.offset(), size, of: info.type_of(mut types, g.of) }) }
+}
+
+/// Several units can describe the same variable, and a damaged file can say that variables overlap.
+/// The one that starts first counts.
+priv fn say_data(move data: Vec<DataFact>, mut draft: gutted.model.Draft) {
+    data.sort_by { a, b => a.at.cmp(b.at).then(b.size.cmp(a.size)) }
+    let free: u64 = 0
+    for fact in data {
+        if fact.at < free || fact.size > std.u64.MAX - fact.at { continue }
+        free = fact.at + fact.size
+        draft.say(.Cover { at: gutted.model.Address.new(fact.at), cover: .Data { size: fact.size, of: fact.of.clone() } })
+    }
+}
+
+/// The linker knew more names than the compiler described. All of them are other names here, because
+/// a readable name can be there already.
+priv fn say_public(name: PublicName, mut draft: gutted.model.Draft) {
+    let role: gutted.model.Role = if name.is_function { .Function } else { .Label }
+    if name.is_function { draft.say(.Function(name.at)) }
+    draft.say(.Alias { at: name.at, name: .{ text: name.name.clone(), role } })
+}

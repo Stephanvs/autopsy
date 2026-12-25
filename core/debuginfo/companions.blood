@@ -1,0 +1,156 @@
+/// Programs name the files that have their debug information. This reads the names and says whether a
+/// file is the right one. Looking for files is the work of the front end.
+namespace gutted.debuginfo
+
+@derive(Eq)
+pub enum Companion {
+    /// A PDB, from the debug directory of a Windows program or from the types of an object file.
+    Pdb { path: str, identity: PdbIdentity }
+    /// The object file with the types of a precompiled header, whose section `.debug$P` ends with
+    /// this number.
+    Precompiled { path: str, id: u32 }
+    /// A file with a CRC-32 of its whole contents, from `.gnu_debuglink`.
+    Linked { name: str, checksum: u32 }
+    /// A file with the same build id, from a note of the linker.
+    BuildId { id: Vec<u8> }
+    /// A dSYM with the same `LC_UUID`.
+    Uuid { id: Vec<u8> }
+    /// A `.dwo` file, or a `.dwp` file with this number in it.
+    Split { name: str, folder: str, id: u64 }
+    /// The file that `dwz` made, from `.gnu_debugaltlink`, with its build id.
+    Supplement { name: str, id: Vec<u8> }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Fit {
+    Same
+    /// A PDB of the same build that a tool changed later, or before the program was linked again. For
+    /// the types of an object file this is usual, because the compiler counts every object.
+    OtherAge
+    Other
+}
+
+/// Reads an entry of the debug directory of a Windows program that has the type CodeView (2).
+pub fn read_codeview_entry(entry: [u8]) -> Option<Companion> {
+    let c = Cursor { data: entry, at: 0 }
+    let kind = c.u32()
+    let guid = if kind == 0x5344_5352 { c.take(16).to_vec() } else if kind == 0x3031_424E {
+        // "NB10" has an offset that is always 0, and a time in place of the GUID.
+        c.skip(4)
+        c.take(4).to_vec()
+    } else { return .None }
+    let age = c.u32()
+    if c.broken { return .None }
+    let path = std.text.from_utf8_lossy(until_zero(part_of(entry, c.at, c.at + LONGEST_NAME)))
+    .Some(.Pdb { path: move path, identity: PdbIdentity { guid: move guid, age } })
+}
+
+priv fn until_zero(bytes: [u8]) -> [u8] { bytes[..std.bytes.find_byte(bytes, 0, bytes.len(), 0)] }
+
+/// Reads the section `.gnu_debuglink`: a name, zeros up to a multiple of four, and the checksum.
+pub fn read_debug_link(section: [u8], is_big_endian: bool) -> Option<Companion> {
+    let name = until_zero(part_of(section, 0, LONGEST_NAME))
+    let c = Cursor { data: section, at: (name.len() + 4) / 4 * 4, big: is_big_endian }
+    let checksum = c.u32()
+    if c.broken || name.is_empty() { .None } else { .Some(.Linked { name: std.text.from_utf8_lossy(name), checksum }) }
+}
+
+/// Reads the section `.gnu_debugaltlink`: a name and a build id.
+pub fn read_supplement_link(section: [u8]) -> Option<Companion> {
+    let name = until_zero(part_of(section, 0, LONGEST_NAME))
+    let id = part_of(section, name.len() + 1, name.len() + 1 + LONGEST_BUILD_ID)
+    if name.is_empty() || id.is_empty() { .None } else { .Some(.Supplement { name: std.text.from_utf8_lossy(name), id: id.to_vec() }) }
+}
+
+/// Linkers write 16 or 20 bytes, and a person can choose others.
+priv const LONGEST_BUILD_ID: u64 = 64
+
+/// Finds the build id in a section or a segment with notes.
+pub fn read_build_id(notes: [u8], is_big_endian: bool) -> Option<Companion> {
+    let c = Cursor { data: notes, at: 0, big: is_big_endian }
+    while c.has(12) {
+        let name_size = c.u32().to_u64()
+        let size = c.u32().to_u64()
+        let kind = c.u32()
+        let name = c.take(name_size).to_vec()
+        c.at = (c.at + 3) / 4 * 4
+        let id = c.take(size).to_vec()
+        c.at = (c.at + 3) / 4 * 4
+        if c.broken { return .None }
+        if kind == 3 && name.view_of().eq(b"GNU\0") && !id.is_empty() && id.len() <= LONGEST_BUILD_ID { return .Some(.BuildId(move id)) }
+    }
+    .None
+}
+
+/// The identity of a PDB. It reads only the first stream and a header.
+pub fn pdb_identity(file: [u8]) -> Option<PdbIdentity> {
+    let container = open_container(file)?
+    let work = Work.new(0)
+    let head = container.stream(PDB_STREAM)
+    let (identity, _) = read_pdb_head(head.bytes(), mut work)
+    identity.age = debug_age(container) ?? identity.age
+    .Some(move identity)
+}
+
+/// The age that the program has too. The one in the first stream also counts changes that did not
+/// touch the program.
+priv fn debug_age(container: PageFile) -> Option<u32> {
+    let chunk = container.read(DEBUG_STREAM, 0, 12)
+    let c = Cursor { data: chunk.bytes(), at: 8 }
+    let age = c.u32()
+    if c.broken { .None } else { .Some(age) }
+}
+
+/// Whether a PDB is the one that the program names.
+pub fn PdbIdentity.fit(wanted: PdbIdentity, found: PdbIdentity) -> Fit {
+    if wanted.guid.is_empty() || wanted.guid != found.guid { .Other } else if wanted.age == found.age { .Same } else { .OtherAge }
+}
+
+/// Whether `file` is the one that a program names. `id` is the build id or the UUID that a loader
+/// found in the file, or its section `.debug$P`, and `info` is what is in it, for a split file.
+pub fn Companion.fits(wanted: Companion, file: [u8], id: [u8], info: Info) -> Fit {
+    match wanted {
+        .Pdb { identity, .. } => if pdb_identity(file) is .Some(found) { identity.fit(found) } else { .Other },
+        .Linked { checksum, .. } => if std.hash.crc32(file) == checksum { .Same } else { .Other },
+        .BuildId(own) | .Uuid(own) | .Supplement { id: own, .. } => if !own.is_empty() && own.view_of().eq(id) { .Same } else { .Other },
+        .Precompiled { id: number, .. } => {
+            let end = id.len().saturating_sub(6)
+            let c = Cursor { data: id, at: end }
+            if c.u16() == LF_PRECOMPILED_END && c.u32() == number && !c.broken { .Same } else { .Other }
+        }
+        .Split { id: number, .. } => if info.has_split_unit(number) { .Same } else { .Other },
+    }
+}
+
+pub fn Info.has_split_unit(info: Info, id: u64) -> bool {
+    match info.source {
+        .Dwarf(dwarf) => {
+            for unit in dwarf.units { if unit.kind == UNIT_SPLIT_COMPILE && unit.signature == id { return true } }
+            false
+        }
+        .Pdb(_) => false,
+    }
+}
+
+/// The files that have a part of this debug information and that are not there yet: split files of
+/// units, or the types of an object file. Open the images again together with them, or pack the object
+/// again.
+pub fn Info.missing_files(info: Info, mut session: Session) -> Vec<Companion> {
+    let out: Vec<Companion> = []
+    session.work.allow(0)
+    let dwarf = match info.source {
+        .Dwarf(dwarf) => dwarf,
+        .Pdb(pdb) => {
+            if pdb.missing_types() is .Some(companion) { out.push(move companion) }
+            return out
+        }
+    }
+    let entry = Entry {}
+    for unit in dwarf.units {
+        if unit.kind != UNIT_SKELETON || unit.partner != NO_UNIT || !dwarf.read_entry(unit, unit.first, mut entry, mut session.work) { continue }
+        let name = dwarf.text_in(unit, entry, AT_SPLIT_NAME, mut session.work)
+        if name.is_empty() { name = dwarf.text_in(unit, entry, AT_GNU_SPLIT_NAME, mut session.work) }
+        if !name.is_empty() { out.push(.Split { name: move name, folder: dwarf.text_in(unit, entry, AT_COMPILATION_FOLDER, mut session.work), id: unit.signature }) }
+    }
+    out
+}

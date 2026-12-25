@@ -1,0 +1,216 @@
+namespace gutted.demangle
+
+priv fn itanium_part(mut p: Itanium) -> NodeId fails { Refused } {
+    expect(mut p.s, 'S')?
+    let standard: Option<StandardName> = match peek(p.s) {
+        'a' => .Some(.Allocator),
+        'b' => .Some(.BasicString),
+        's' => .Some(.String),
+        'i' => .Some(.InputStream),
+        'o' => .Some(.OutputStream),
+        'd' => .Some(.InputOutputStream),
+        _ => .None,
+    }
+    if standard is .Some(name) {
+        p.s.at += 1
+        let scope = add_name(mut p.s.tree, b"std")?
+        let short = add(mut p.s, .Standard { scope, name })?
+        let tagged = itanium_tags(mut p, short)?
+        if tagged != short { p.parts.push(tagged) }
+        return tagged
+    }
+    let index = itanium_sequence(mut p)?
+    if index >= p.parts.len() { fail Refused {} }
+    p.parts[index]
+}
+
+/// `T_` and its relatives name the arguments of an encoding, not those of a type.
+priv fn itanium_arguments(mut p: Itanium, of_encoding: bool) -> List fails { Refused } {
+    expect(mut p.s, 'I')?
+    if of_encoding {
+        p.templates.clear()
+        p.templates.push([])
+    }
+    let takes_arguments = std.mem.replace(mut p.takes_arguments, true)
+    let mark = start_list(p.s)
+    while !eat(mut p.s, 'E') {
+        let argument = itanium_argument(mut p)?
+        push_member(mut p.s, argument)?
+        if of_encoding {
+            let named = argument
+            if p.s.tree.at(argument) is .Pack(members) {
+                p.unsettled = true
+                named = add(mut p.s, .Chosen(members))?
+            }
+            if p.templates.is_empty() { fail Refused {} }
+            p.templates[0].push(named)
+        }
+        if eat(mut p.s, 'Q') {
+            // The condition on the arguments would only make the text longer.
+            let _ = itanium_constraint(mut p)?
+            expect(mut p.s, 'E')?
+            break
+        }
+    }
+    p.takes_arguments = takes_arguments
+    finish_list(mut p.s, mark)?
+}
+
+priv fn itanium_argument(mut p: Itanium) -> NodeId fails { Refused } {
+    enter(mut p.s)?
+    let argument = match peek(p.s) {
+        'X' => {
+            p.s.at += 1
+            let value = itanium_expression(mut p)?
+            expect(mut p.s, 'E')?
+            value
+        },
+        // GCC before version 4.7 has an `I` for a pack.
+        'J' | 'I' => {
+            p.s.at += 1
+            let mark = start_list(p.s)
+            while !eat(mut p.s, 'E') {
+                let member = itanium_argument(mut p)?
+                push_member(mut p.s, member)?
+            }
+            let members = finish_list(mut p.s, mark)?
+            add(mut p.s, .Pack(members))?
+        },
+        'L' if peek_at(p.s, 1) == 'Z' => {
+            p.s.at += 2
+            let object = itanium_encoding(mut p)?
+            expect(mut p.s, 'E')?
+            object
+        },
+        'L' => itanium_primary(mut p)?,
+        'T' if itanium_starts_declaration(p) => {
+            // The parameter that the argument belongs to. The argument alone says enough.
+            let _ = itanium_declaration(mut p, false)?
+            itanium_argument(mut p)?
+        },
+        _ => itanium_type(mut p)?,
+    }
+    leave(mut p.s)
+    argument
+}
+
+priv fn itanium_template_parameter(mut p: Itanium) -> NodeId fails { Refused } {
+    let from = p.s.at
+    expect(mut p.s, 'T')?
+    let level: u64 = 0
+    if eat(mut p.s, 'L') {
+        level = read_number(mut p.s)? + 1
+        expect(mut p.s, '_')?
+    }
+    let index: u64 = 0
+    if !eat(mut p.s, '_') {
+        index = read_number(mut p.s)? + 1
+        expect(mut p.s, '_')?
+    }
+    if p.keeps_parameters { return add(mut p.s, .Name(Text { from: from.to_u32(), to: (p.s.at - 1).to_u32() }))? }
+    if p.looks_ahead && level == 0 {
+        if index > LONGEST_NAME { fail Refused {} }
+        let later = add(mut p.s, .Later(index.to_u32()))?
+        p.waiting.push(later)
+        p.unsettled = true
+        return later
+    }
+    if level < p.templates.len() && index < p.templates[level].len() { return p.templates[level][index] }
+    if p.lambda_level is .Some(own) && own == level && level <= p.templates.len() {
+        if level == p.templates.len() { p.templates.push([]) }
+        return add(mut p.s, .Builtin(.Auto))?
+    }
+    fail Refused {}
+}
+
+priv fn itanium_starts_declaration(p: Itanium) -> bool {
+    if peek(p.s) != 'T' { return false }
+    match peek_at(p.s, 1) {
+        'y' | 'p' | 't' | 'n' | 'k' => true,
+        _ => false,
+    }
+}
+
+/// With `declares`, the innermost level of `templates` gets the parameter.
+priv fn itanium_declaration(mut p: Itanium, declares: bool) -> NodeId fails { Refused } {
+    enter(mut p.s)?
+    expect(mut p.s, 'T')?
+    let parameter = match next_byte(mut p.s)? {
+        'y' => {
+            let name = itanium_invent(mut p, .Type, declares)?
+            add(mut p.s, .TypeParameter { name, constraint: .None })?
+        },
+        'k' => {
+            let keeps = std.mem.replace(mut p.keeps_parameters, true)
+            let notes = NameNotes { of_encoding: false }
+            let concept = itanium_name(mut p, mut notes)?
+            p.keeps_parameters = keeps
+            let name = itanium_invent(mut p, .Type, declares)?
+            add(mut p.s, .TypeParameter { name, constraint: .Some(concept) })?
+        },
+        'n' => {
+            let name = itanium_invent(mut p, .Value, declares)?
+            let of = itanium_type(mut p)?
+            add(mut p.s, .ValueParameter { name, of })?
+        },
+        't' => itanium_template_declaration(mut p, declares)?,
+        'p' => {
+            let inner = itanium_declaration(mut p, declares)?
+            add(mut p.s, .PackParameter(inner))?
+        },
+        _ => fail Refused {},
+    }
+    leave(mut p.s)
+    parameter
+}
+
+priv fn itanium_template_declaration(mut p: Itanium, declares: bool) -> NodeId fails { Refused } {
+    let name = itanium_invent(mut p, .Template, declares)?
+    let levels = p.templates.len()
+    p.templates.push([])
+    let mark = start_list(p.s)
+    let constraint: Option<NodeId> = .None
+    while !eat(mut p.s, 'E') {
+        let inner = itanium_declaration(mut p, true)?
+        push_member(mut p.s, inner)?
+        if eat(mut p.s, 'Q') {
+            constraint = .Some(itanium_constraint(mut p)?)
+            expect(mut p.s, 'E')?
+            break
+        }
+    }
+    p.templates.truncate(levels)
+    let parameters = finish_list(mut p.s, mark)?
+    add(mut p.s, .TemplateParameter { name, parameters, constraint })?
+}
+
+@derive(Copy)
+priv enum ParameterSort { Type, Value, Template }
+
+/// The encoding has no names for template parameters. LLVM makes up `$T`, `$N` and `$TT`, with a number
+/// from the second one on.
+priv fn itanium_invent(mut p: Itanium, sort: ParameterSort, declares: bool) -> Text fails { Refused } {
+    let (letters, count) = match sort {
+        .Type => ("$$T", std.mem.replace(mut p.invented.types, p.invented.types + 1)),
+        .Value => ("$$N", std.mem.replace(mut p.invented.values, p.invented.values + 1)),
+        .Template => ("$$TT", std.mem.replace(mut p.invented.templates, p.invented.templates + 1)),
+    }
+    let name = if count == 0 { letters.clone() } else { "$letters${count - 1}" }
+    let text = write_text(mut p.s.tree, name)?
+    if declares {
+        let level = p.templates.len()
+        if level == 0 { fail Refused {} }
+        let parameter = add(mut p.s, .Name(text))?
+        p.templates[level - 1].push(parameter)
+    }
+    text
+}
+
+/// Parameters keep their encoded names in a constraint, because it can name those of enclosing
+/// templates, which the encoding does not give.
+priv fn itanium_constraint(mut p: Itanium) -> NodeId fails { Refused } {
+    let keeps = std.mem.replace(mut p.keeps_parameters, true)
+    let condition = itanium_expression(mut p)?
+    p.keeps_parameters = keeps
+    condition
+}

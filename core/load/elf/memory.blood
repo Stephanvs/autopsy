@@ -1,0 +1,212 @@
+namespace gutted.load.elf
+
+@derive(Copy)
+priv struct FileRange { start: u64, size: u64 }
+
+/// A run of memory whose bytes follow each other in the file too.
+@derive(Copy)
+priv struct Stretch { start: u64, last: u64, offset: u64, file_size: u64, can_execute: bool }
+
+/// Finds the bytes of the file behind an address, as the running program sees them.
+priv struct Image {
+    /// Sorted by address, without overlap.
+    stretches: Vec<Stretch>
+    /// Sections without instructions inside of memory that can be executed, sorted by address.
+    data_among_code: Vec<(u64, u64)>
+}
+
+priv const THREAD_SPACE: str = "thread-local data"
+
+priv fn thread_space() -> gutted.model.Space { gutted.model.Space.of(THREAD_SPACE) }
+
+/// The program headers decide what is in memory, as they do for the system. Section headers only name
+/// the parts, and count only where they say the same as the program headers.
+priv fn map_memory(header: Header, segments: [Segment], sections: [Section], mut loaded: gutted.load.Loaded) {
+    let named: gutted.model.Track<gutted.model.Address, u64> = gutted.model.Track.new()
+    for i in 0..sections.len() {
+        let section = sections[i]
+        let takes_no_memory = section.kind == NO_BYTES && section.flags & PER_THREAD != 0
+        if section.flags & IN_MEMORY != 0 && section.size > 0 && !takes_no_memory { let _ = named.put(gutted.model.Address.new(section.at), i) }
+    }
+    let has_segments = false
+    // Many headers can share one long name.
+    let name_bytes = header.fields.len()
+    let locked = locked_part(segments)
+    // The system maps them in the order of the file, so the last one wins.
+    for behind in 0..segments.len() {
+        let i = segments.len() - 1 - behind
+        if segments[i].kind == LOAD {
+            has_segments = true
+            map_segment(header, segments[i], i, locked, sections, mut named, mut name_bytes, mut loaded)
+        }
+    }
+    if !has_segments { map_sections(header, sections, named, mut name_bytes, mut loaded) }
+    for i in 0..segments.len() {
+        let segment = segments[i]
+        if segment.kind != THREAD_DATA || segment.size == 0 { continue }
+        loaded.draft.say(.Space(.{ name: THREAD_SPACE }))
+        loaded.map(thread_space().at(0), .{
+            name: THREAD_SPACE, size: segment.size, access: .{ read: true, write: true }
+            file_offset: segment.offset, file_size: bytes_there(header, segment, "bytes of segment $i", i, mut loaded)
+        })
+        break
+    }
+}
+
+priv fn bytes_there(header: Header, segment: Segment, subject: str, index: u64, mut loaded: gutted.load.Loaded) -> u64 {
+    let there = std.num.min(segment.file_size, header.fields.len().saturating_sub(segment.offset))
+    let at = header.segments.start + index * header.segments.stride
+    if there < segment.file_size { loaded.problem(.OutOfRange, subject, at) }
+    if segment.file_size > segment.size { loaded.problem(.Contradiction, "segment $index has more bytes in the file than in memory", at) }
+    std.num.min(there, segment.size)
+}
+
+priv fn map_segment(
+    header: Header, segment: Segment, index: u64, locked: Option<gutted.model.Extent>, sections: [Section]
+    mut named: gutted.model.Track<gutted.model.Address, u64>, mut name_bytes: u64, mut loaded: gutted.load.Loaded,
+) {
+    if segment.size == 0 { return }
+    let file_size = bytes_there(header, segment, "bytes of segment $index", index, mut loaded)
+    let last = segment.at + std.num.min(segment.size - 1, std.u64.MAX - segment.at)
+    let rest = gutted.model.Region { name: "segment $index", size: 0, access: segment.access, file_offset: segment.offset, file_size }
+    let from = segment.at
+    while true {
+        let cursor = named.seek(gutted.model.Address.new(segment.at))
+        let .Some(at) = named.key_at(cursor) else { break }
+        if at.offset() > last { break }
+        let i = named.remove_at(cursor) ?? break
+        let section = sections[i]
+        if !is_part_of(section, segment, last) {
+            loaded.problem(.Contradiction, "section $i is not where segment $index puts it", header.sections.start + i * header.sections.stride)
+            continue
+        }
+        let section_last = section.at + (section.size - 1)
+        if section_last < from { continue }
+        let start = std.num.max(section.at, from)
+        if start > from { map_part(segment.at, rest, from, start - 1, mut loaded) }
+        let part = rest.clone()
+        if section_name(header, sections, section, mut name_bytes) is .Some(name) { part.name = move name }
+        if locked is .Some(extent) && extent.contains(gutted.model.Address.new(start)) && extent.contains(gutted.model.Address.new(section_last)) { part.access.write = false }
+        map_part(segment.at, part, start, section_last, mut loaded)
+        if section_last == last { return }
+        from = section_last + 1
+    }
+    map_part(segment.at, rest, from, last, mut loaded)
+}
+
+/// The bytes `from..=last` of memory that begins at `at`.
+priv fn map_part(at: u64, whole: gutted.model.Region, from: u64, last: u64, mut loaded: gutted.load.Loaded) {
+    let skipped = from - at
+    let size = (last - from).saturating_add(1)
+    loaded.map(gutted.model.Address.new(from), .{
+        name: whole.name.clone(), size, access: whole.access
+        file_offset: whole.file_offset.saturating_add(skipped)
+        file_size: std.num.min(whole.file_size.saturating_sub(skipped), size)
+    })
+}
+
+priv fn is_part_of(section: Section, segment: Segment, last: u64) -> bool {
+    if section.size - 1 > last - section.at { return false }
+    let skipped = section.at - segment.at
+    if section.kind == NO_BYTES { return skipped >= segment.file_size }
+    section.offset.wrapping_sub(segment.offset) == skipped && skipped < segment.file_size
+}
+
+/// The memory that the dynamic linker makes read-only before the program starts.
+priv fn locked_part(segments: [Segment]) -> Option<gutted.model.Extent> {
+    let found: Option<gutted.model.Extent> = .None
+    for segment in segments {
+        if segment.kind == READ_ONLY_AFTER_START { found = gutted.model.Extent.new(gutted.model.Address.new(segment.at), segment.size) }
+    }
+    found
+}
+
+priv fn map_sections(
+    header: Header, sections: [Section], named: gutted.model.Track<gutted.model.Address, u64>, mut name_bytes: u64, mut loaded: gutted.load.Loaded,
+) {
+    named.for_each_from(named.start(), { _, i =>
+        let section = sections[i]
+        loaded.map(gutted.model.Address.new(section.at), .{
+            name: section_name(header, sections, section, mut name_bytes) ?? "section $i"
+            size: section.size
+            access: .{ read: true, write: section.flags & WRITABLE != 0, execute: section.flags & INSTRUCTIONS != 0 }
+            file_offset: section.offset
+            file_size: if section_range(header, section) is .Some(range) { range.size } else { 0 }
+        })
+        true
+    })
+}
+
+priv fn image_of(sections: [Section], loaded: gutted.load.Loaded) -> Image {
+    let stretches: Vec<Stretch> = []
+    for fact in loaded.draft.facts() {
+        if fact is .Region { at, mapped } && at.space == gutted.model.Space.main() {
+            let last = at.offset() + (mapped.size - 1)
+            stretches.push(Stretch { start: at.offset(), last, offset: mapped.file_offset, file_size: mapped.file_size, can_execute: mapped.access.execute })
+        }
+    }
+    stretches.sort_unstable_by { a, b => a.start.cmp(b.start) }
+    let joined: Vec<Stretch> = []
+    for next in stretches {
+        if !joined.is_empty() {
+            let before = joined[joined.len() - 1]
+            let size = before.last - before.start
+            // The size is one less than the number of bytes, which can be too large for a `u64`.
+            let goes_on = next.start - 1 == before.last && before.file_size > size && next.offset.wrapping_sub(before.offset) == size + 1
+            if goes_on && next.can_execute == before.can_execute {
+                joined[joined.len() - 1] = Stretch { last: next.last, file_size: before.file_size + next.file_size, ..before }
+                continue
+            }
+        }
+        joined.push(next)
+    }
+    let data_among_code: Vec<(u64, u64)> = []
+    for section in sections {
+        let is_data = section.flags & (IN_MEMORY | INSTRUCTIONS) == IN_MEMORY && section.size > 0
+        if is_data { data_among_code.push((section.at, section.at.saturating_add(section.size - 1))) }
+    }
+    data_among_code.sort_unstable_by { a, b => a.0.cmp(b.0) }
+    Image { stretches: move joined, data_among_code: move data_among_code }
+}
+
+priv fn stretch_at(image: Image, at: u64) -> Option<Stretch> {
+    let (low, high): (u64, u64) = (0, image.stretches.len())
+    while low < high {
+        let middle = low + (high - low) / 2
+        if image.stretches[middle].start <= at { low = middle + 1 } else { high = middle }
+    }
+    if low == 0 { return .None }
+    let stretch = image.stretches[low - 1]
+    if at <= stretch.last { .Some(stretch) } else { .None }
+}
+
+/// The bytes of the file from an address on, up to where the memory or the file ends.
+priv fn range_at(image: Image, at: u64) -> Option<FileRange> {
+    let stretch = stretch_at(image, at)?
+    let skipped = at - stretch.start
+    if skipped >= stretch.file_size { return .None }
+    .Some(FileRange { start: stretch.offset + skipped, size: stretch.file_size - skipped })
+}
+
+/// Whether all of `size` bytes are in memory.
+priv fn holds(image: Image, at: u64, size: u64) -> bool {
+    if stretch_at(image, at) is .Some(stretch) { size > 0 && size - 1 <= stretch.last - at } else { false }
+}
+
+/// A number in memory before anything is relocated. Memory that the file does not fill is zero.
+priv fn number_at(image: Image, fields: gutted.load.Fields, at: u64, size: u64) -> u64 {
+    let .Some(range) = range_at(image, at) else { return 0 }
+    if range.size < size { return 0 }
+    fields.number(range.start, size) ?? 0
+}
+
+priv fn is_code(image: Image, at: u64) -> bool {
+    let can_execute = if stretch_at(image, at) is .Some(stretch) { stretch.can_execute } else { false }
+    if !can_execute { return false }
+    let (low, high): (u64, u64) = (0, image.data_among_code.len())
+    while low < high {
+        let middle = low + (high - low) / 2
+        if image.data_among_code[middle].0 <= at { low = middle + 1 } else { high = middle }
+    }
+    low == 0 || at > image.data_among_code[low - 1].1
+}

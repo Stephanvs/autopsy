@@ -1,0 +1,492 @@
+namespace gutted.demangle
+
+priv struct GnuV2 {
+    s: Scan
+    /// The parameter types that `T` and `N` repeat. The class of a member function comes first.
+    types: Vec<NodeId>
+    /// Whether the current parameters belong to a type, whose parameters nothing can repeat.
+    in_type: bool
+    /// The arguments of the function template, which `X` names.
+    arguments: Vec<NodeId>
+}
+
+priv fn decode_gnu_v2(name: [u8]) -> Option<Tree> {
+    let p = GnuV2 { s: new_scan(.GnuV2, name), types: [], in_type: false, arguments: [] }
+    let .Ok(root) = try gnu_symbol(mut p) else { return .None }
+    p.s.tree.root = root
+    .Some(p.s.tree)
+}
+
+priv fn gnu_operator(code: [u8]) -> Option<Operator> {
+    if code.len() == 3 && code[0] == 'a' {
+        if code.eq(b"apl") { return .Some(.PlusAssign) }
+        if code.eq(b"ami") { return .Some(.MinusAssign) }
+        if code.eq(b"aml") || code.eq(b"amu") { return .Some(.StarAssign) }
+        if code.eq(b"adv") { return .Some(.DivideAssign) }
+        if code.eq(b"amd") { return .Some(.RemainderAssign) }
+        if code.eq(b"als") { return .Some(.ShiftLeftAssign) }
+        if code.eq(b"ars") { return .Some(.ShiftRightAssign) }
+        if code.eq(b"aad") { return .Some(.AndAssign) }
+        if code.eq(b"aor") { return .Some(.OrAssign) }
+        if code.eq(b"aer") { return .Some(.XorAssign) }
+        return .None
+    }
+    if code.len() != 2 { return .None }
+    let rows: [(str, Operator); 35] = [
+        ("nw", .New), ("dl", .Delete), ("vn", .NewArray), ("vd", .DeleteArray), ("as", .Assign), ("ne", .NotEqual), ("eq", .Equal)
+        ("ge", .GreaterEqual), ("gt", .Greater), ("le", .LessEqual), ("lt", .Less), ("pl", .Plus), ("mi", .Minus), ("ml", .Star)
+        ("mu", .Star), ("dv", .Divide), ("md", .Remainder), ("er", .Xor), ("ad", .And), ("or", .Or), ("aa", .AndAnd), ("oo", .OrOr)
+        ("nt", .Not), ("co", .Complement), ("ls", .ShiftLeft), ("rs", .ShiftRight), ("pp", .Increment), ("mm", .Decrement)
+        ("rf", .Arrow), ("rm", .ArrowStar), ("cl", .Call), ("vc", .Index), ("cm", .Comma), ("sz", .SizeOf), ("cn", .Question)
+    ]
+    for (text, operator) in rows { if code.eq(text) { return .Some(operator) } }
+    .None
+}
+
+priv fn gnu_symbol(mut p: GnuV2) -> NodeId fails { Refused } {
+    let mark = peek_at(p.s, 8)
+    if rest_of(p.s).starts_with(b"_GLOBAL_") && (mark == '.' || mark == '$') && peek_at(p.s, 10) == mark {
+        let what: Special = match peek_at(p.s, 9) {
+            'I' => .GlobalConstructors,
+            'D' => .GlobalDestructors,
+            _ => fail Refused {},
+        }
+        p.s.at += 11
+        let subject = gnu_inner(mut p)?
+        return add(mut p.s, .About { what, subject })?
+    }
+    if is_digit(peek_at(p.s, 8)) && eat_all(mut p.s, b"__thunk_") {
+        let distance = read_digits(mut p.s)
+        expect(mut p.s, '_')?
+        let subject = gnu_inner(mut p)?
+        return add(mut p.s, .MovedBy { distance, subject })?
+    }
+    if eat_all(mut p.s, b"_vt.") || eat_all(mut p.s, b"_vt$") || eat_all(mut p.s, b"__vt_") {
+        let subject = gnu_class(mut p)?
+        while eat(mut p.s, '.') || eat(mut p.s, '$') {
+            let name = gnu_class(mut p)?
+            subject = add(mut p.s, .Nested { scope: subject, name })?
+        }
+        return gnu_about(mut p, .VirtualTable, subject)?
+    }
+    if rest_of(p.s).starts_with(b"__ti") || rest_of(p.s).starts_with(b"__tf") {
+        let what: Special = if peek_at(p.s, 3) == 'i' { .TypeInfo } else { .TypeInfoFunction }
+        let read = try gnu_type_info(mut p, what)
+        if read is .Ok(root) { return root }
+        p.s.at = 0
+    }
+    if eat_all(mut p.s, b"_._") || eat_all(mut p.s, b"_$_") { return gnu_destructor(mut p)? }
+    if peek(p.s) == '_' && (is_digit(peek_at(p.s, 1)) || peek_at(p.s, 1) == 'Q' || peek_at(p.s, 1) == 't') {
+        if (try gnu_static_member(mut p)) is .Ok(root) { return root }
+        p.s.at = 0
+    }
+    gnu_function(mut p)?
+}
+
+priv fn gnu_inner(mut p: GnuV2) -> NodeId fails { Refused } {
+    enter(mut p.s)?
+    let start = p.s.at
+    let read = try {
+        if eat_all(mut p.s, b"_._") || eat_all(mut p.s, b"_$_") { gnu_destructor(mut p)? } else { gnu_function(mut p)? }
+    }
+    leave(mut p.s)
+    if read is .Ok(inner) { return inner }
+    p.s.at = start
+    let text = take(mut p.s, p.s.name.len() - start)?
+    if !is_c_name(p.s.tree.bytes(text)) { fail Refused {} }
+    add(mut p.s, .Name(text))?
+}
+
+priv fn gnu_about(mut p: GnuV2, what: Special, subject: NodeId) -> NodeId fails { Refused } {
+    if !at_end(p.s) { fail Refused {} }
+    add(mut p.s, .About { what, subject })?
+}
+
+priv fn gnu_type_info(mut p: GnuV2, what: Special) -> NodeId fails { Refused } {
+    p.s.at += 4
+    let subject = gnu_type(mut p)?
+    gnu_about(mut p, what, subject)?
+}
+
+priv fn gnu_destructor(mut p: GnuV2) -> NodeId fails { Refused } {
+    let class = gnu_class(mut p)?
+    if !at_end(p.s) { fail Refused {} }
+    let own = add(mut p.s, .Destructor(innermost(p.s.tree, class)))?
+    let name = add(mut p.s, .Nested { scope: class, name: own })?
+    gnu_declaration(mut p, name, Signature {})?
+}
+
+priv fn gnu_static_member(mut p: GnuV2) -> NodeId fails { Refused } {
+    p.s.at += 1
+    let scope = gnu_class(mut p)?
+    if !eat(mut p.s, '.') && !eat(mut p.s, '$') { fail Refused {} }
+    let text = take(mut p.s, p.s.name.len() - p.s.at)?
+    if !is_c_name(p.s.tree.bytes(text)) { fail Refused {} }
+    let name = add(mut p.s, .Name(text))?
+    add(mut p.s, .Nested { scope, name })?
+}
+
+priv fn gnu_declaration(mut p: GnuV2, name: NodeId, signature: Signature) -> NodeId fails { Refused } {
+    let of = add(mut p.s, .Function(signature))?
+    add(mut p.s, .Declaration { name, of: .Some(of), access: .None, storage: .Normal })?
+}
+
+/// Reads a name, `__` and a signature. The name can have a `__` too, so the first one that a whole
+/// signature follows counts.
+priv fn gnu_function(mut p: GnuV2) -> NodeId fails { Refused } {
+    let start = p.s.at
+    let end = p.s.name.len()
+    let at = start
+    while at + 2 < end {
+        if p.s.name[at] != '_' || p.s.name[at + 1] != '_' {
+            at += 1
+            continue
+        }
+        // Further underscores belong to the name.
+        let after = at + 2
+        while after < end && p.s.name[after] == '_' && at > start { after += 1 }
+        spend(mut p.s, after - at)?
+        let levels = p.s.levels
+        go_to(mut p.s, after)?
+        p.types.clear()
+        p.arguments.clear()
+        p.in_type = false
+        if (try gnu_signature(mut p, Text { from: start.to_u32(), to: (after - 2).to_u32() })) is .Ok(root) { return root }
+        p.s.levels = levels
+        p.s.pending.clear()
+        at += 1
+    }
+    fail Refused {}
+}
+
+/// Reads what stands behind `own_name` and its two underscores.
+priv fn gnu_signature(mut p: GnuV2, own_name: Text) -> NodeId fails { Refused } {
+    let is_template = eat(mut p.s, 'H')
+    let arguments = NOTHING
+    if is_template {
+        arguments = gnu_arguments(mut p)?
+        p.arguments = p.s.tree.list(arguments).to_vec()
+        expect(mut p.s, '_')?
+    }
+    let signature = Signature {}
+    let class: Option<NodeId> = .None
+    let is_static = false
+    if !eat(mut p.s, 'F') {
+        let start = p.s.at
+        loop {
+            if eat(mut p.s, 'C') {
+                signature.qualifiers.constant = true
+            } else if eat(mut p.s, 'V') {
+                signature.qualifiers.volatile = true
+            } else if eat(mut p.s, 'S') {
+                is_static = true
+            } else {
+                break
+            }
+        }
+        let c = peek(p.s)
+        if is_digit(c) || c == 'Q' || c == 't' {
+            let scope = gnu_class(mut p)?
+            class = .Some(scope)
+            p.types.push(scope)
+        } else {
+            // Only a function template can have its parameters here.
+            if !is_template { fail Refused {} }
+            p.s.at = start
+            signature.qualifiers = UNQUALIFIED
+        }
+    }
+    signature.parameters = gnu_parameters(mut p)?
+    let own = gnu_own_name(mut p, own_name, class)?
+    if is_template {
+        own = add(mut p.s, .Template { name: own, arguments })?
+        // An empty name is a constructor, which has no result.
+        if !own_name.is_empty() {
+            expect(mut p.s, '_')?
+            signature.result = .Some(gnu_type(mut p)?)
+        }
+    }
+    if !at_end(p.s) { fail Refused {} }
+    let name = if class is .Some(scope) { add(mut p.s, .Nested { scope, name: own })? } else { own }
+    let declaration = gnu_declaration(mut p, name, signature)?
+    if !is_static { return declaration }
+    let words = write_text(mut p.s.tree, b" static")?
+    add(mut p.s, .ObjectWords { declaration, words })?
+}
+
+priv fn gnu_own_name(mut p: GnuV2, name: Text, class: Option<NodeId>) -> NodeId fails { Refused } {
+    if name.is_empty() {
+        let .Some(scope) = class else { fail Refused {} }
+        return add(mut p.s, .Constructor(innermost(p.s.tree, scope)))?
+    }
+    if p.s.tree.bytes(name).starts_with(b"__op") {
+        let after = p.s.at
+        go_to(mut p.s, name.from.to_u64() + 4)?
+        let read = try gnu_type(mut p)
+        let whole = p.s.at == name.to.to_u64()
+        go_to(mut p.s, after)?
+        if read is .Ok(of) && whole { return add(mut p.s, .Conversion(of))? }
+    }
+    spend(mut p.s, length_of(name))?
+    let text = p.s.tree.bytes(name)
+    if text.starts_with(b"__") {
+        if text.eq(b"__mn") { return add_name(mut p.s.tree, b"operator<?")? }
+        if text.eq(b"__mx") { return add_name(mut p.s.tree, b"operator>?")? }
+        if gnu_operator(text[2..]) is .Some(operator) { return add(mut p.s, .OperatorName(operator))? }
+    }
+    if !is_c_name(text) { fail Refused {} }
+    add(mut p.s, .Name(name))?
+}
+
+/// Reads one digit, or a longer number between underscores.
+priv fn gnu_count(mut p: GnuV2) -> u64 fails { Refused } {
+    if eat(mut p.s, '_') {
+        let count = read_number(mut p.s)?
+        expect(mut p.s, '_')?
+        return count
+    }
+    let c = next_byte(mut p.s)?
+    if !is_digit(c) { fail Refused {} }
+    (c - '0').to_u64()
+}
+
+priv fn gnu_class(mut p: GnuV2) -> NodeId fails { Refused } {
+    enter(mut p.s)?
+    let class = if eat(mut p.s, 'Q') {
+        let count = gnu_count(mut p)?
+        if count == 0 || count > LONGEST_NAME { fail Refused {} }
+        let whole = gnu_class(mut p)?
+        for _ in 1..count {
+            let name = gnu_class(mut p)?
+            whole = add(mut p.s, .Nested { scope: whole, name })?
+        }
+        whole
+    } else if eat(mut p.s, 't') {
+        let name = gnu_plain_name(mut p)?
+        let arguments = gnu_arguments(mut p)?
+        add(mut p.s, .Template { name, arguments })?
+    } else {
+        gnu_plain_name(mut p)?
+    }
+    leave(mut p.s)
+    class
+}
+
+priv fn gnu_plain_name(mut p: GnuV2) -> NodeId fails { Refused } {
+    let length = read_number(mut p.s)?
+    if length == 0 { fail Refused {} }
+    let text = take(mut p.s, length)?
+    let bytes = p.s.tree.bytes(text)
+    if !is_c_name(bytes) { fail Refused {} }
+    if bytes.starts_with(b"_GLOBAL_") && bytes.len() > 9 && bytes[9] == 'N' { return add_name(mut p.s.tree, b"{anonymous}")? }
+    add(mut p.s, .Name(text))?
+}
+
+priv fn gnu_arguments(mut p: GnuV2) -> List fails { Refused } {
+    let count = gnu_count(mut p)?
+    let mark = start_list(p.s)
+    for _ in 0..count {
+        let argument = if eat(mut p.s, 'Z') { gnu_type(mut p)? } else { gnu_value(mut p)? }
+        push_member(mut p.s, argument)?
+    }
+    finish_list(mut p.s, mark)?
+}
+
+priv fn gnu_value(mut p: GnuV2) -> NodeId fails { Refused } {
+    let of = gnu_type(mut p)?
+    let is_pointer = p.s.tree.at(of) is .Pointer { .. } | .MemberPointer { .. }
+    if is_pointer {
+        let length = read_number(mut p.s)?
+        let text = take(mut p.s, length)?
+        if !is_c_name(p.s.tree.bytes(text)) { fail Refused {} }
+        let object = add(mut p.s, .Name(text))?
+        return add(mut p.s, .AddressOf(object))?
+    }
+    let bracketed = eat(mut p.s, '_')
+    let negative = eat(mut p.s, 'm')
+    let digits = read_digits(mut p.s)
+    if digits.is_empty() || (bracketed && !eat(mut p.s, '_')) { fail Refused {} }
+    if p.s.tree.at(of) is .Builtin(.Bool) {
+        let bytes = p.s.tree.bytes(digits)
+        return add(mut p.s, .Boolean(!bytes.eq(b"0")))?
+    }
+    let value = add(mut p.s, .Integer { of: .None, digits, negative })?
+    if p.s.tree.at(of) is .Builtin(.Char) {
+        let .Some(c) = byte_value(p.s.tree, value) else { fail Refused {} }
+        return add(mut p.s, .Character(c.to_u32()))?
+    }
+    value
+}
+
+priv fn gnu_parameters(mut p: GnuV2) -> List fails { Refused } {
+    let mark = start_list(p.s)
+    while !at_end(p.s) && peek(p.s) != '_' {
+        if eat(mut p.s, 'v') {
+            if count_members(p.s, mark) > 0 { fail Refused {} }
+            break
+        }
+        if eat(mut p.s, 'e') {
+            let rest = add(mut p.s, .Builtin(.Ellipsis))?
+            push_member(mut p.s, rest)?
+            break
+        }
+        let c = peek(p.s)
+        if c == 'T' || c == 'N' {
+            p.s.at += 1
+            let times: u64 = 1
+            if c == 'N' { times = gnu_count(mut p)? }
+            let index = gnu_count(mut p)?
+            if index >= p.types.len() { fail Refused {} }
+            let of = p.types[index]
+            spend(mut p.s, times)?
+            for _ in 0..times {
+                push_member(mut p.s, of)?
+                if !p.in_type { p.types.push(of) }
+            }
+            continue
+        }
+        let of = gnu_type(mut p)?
+        push_member(mut p.s, of)?
+        if !p.in_type { p.types.push(of) }
+    }
+    finish_list(mut p.s, mark)?
+}
+
+priv fn gnu_builtin(code: u8) -> Option<Builtin> {
+    match code {
+        'v' => .Some(.Void),
+        'c' => .Some(.Char),
+        's' => .Some(.Short),
+        'i' => .Some(.Int),
+        'l' => .Some(.Long),
+        'x' => .Some(.LongLong),
+        'f' => .Some(.Float),
+        'd' => .Some(.Double),
+        'r' => .Some(.LongDouble),
+        'b' => .Some(.Bool),
+        'w' => .Some(.WideChar),
+        _ => .None,
+    }
+}
+
+priv fn gnu_unsigned(code: u8) -> Option<Builtin> {
+    match code {
+        'c' => .Some(.UnsignedChar),
+        's' => .Some(.UnsignedShort),
+        'i' => .Some(.UnsignedInt),
+        'l' => .Some(.UnsignedLong),
+        'x' => .Some(.UnsignedLongLong),
+        _ => .None,
+    }
+}
+
+priv fn gnu_type(mut p: GnuV2) -> NodeId fails { Refused } {
+    enter(mut p.s)?
+    let of = gnu_type_inside(mut p)?
+    leave(mut p.s)
+    of
+}
+
+priv fn gnu_type_inside(mut p: GnuV2) -> NodeId fails { Refused } {
+    let c = peek(p.s)
+    if is_digit(c) || c == 'Q' || c == 't' { return gnu_class(mut p)? }
+    p.s.at += 1
+    if gnu_builtin(c) is .Some(builtin) { return add(mut p.s, .Builtin(builtin))? }
+    match c {
+        'C' => gnu_qualified(mut p, Qualifiers { constant: true })?,
+        'V' => gnu_qualified(mut p, Qualifiers { volatile: true })?,
+        'u' => gnu_qualified(mut p, Qualifiers { restrict: true })?,
+        // The mark of a class that a function takes by value.
+        'G' => gnu_class(mut p)?,
+        'J' => {
+            let of = gnu_type(mut p)?
+            add(mut p.s, .Complex(of))?
+        },
+        'P' | 'p' => if peek(p.s) == 'M' || peek(p.s) == 'O' { gnu_member_pointer(mut p)? } else {
+            let to = gnu_type(mut p)?
+            add(mut p.s, .Pointer { to, sort: .Pointer, qualifiers: UNQUALIFIED })?
+        },
+        'R' => {
+            let to = gnu_type(mut p)?
+            add(mut p.s, .Pointer { to, sort: .Reference, qualifiers: UNQUALIFIED })?
+        },
+        'A' => {
+            let digits = read_digits(mut p.s)
+            expect(mut p.s, '_')?
+            let size: Option<NodeId> = .None
+            if !digits.is_empty() { size = .Some(add(mut p.s, .Integer { of: .None, digits, negative: false })?) }
+            let of = gnu_type(mut p)?
+            add(mut p.s, .Array { of, size })?
+        },
+        'F' => gnu_function_type(mut p, UNQUALIFIED)?,
+        'I' => gnu_sized_integer(mut p, "int")?,
+        'S' => {
+            if !eat(mut p.s, 'c') { fail Refused {} }
+            add(mut p.s, .Builtin(.SignedChar))?
+        },
+        'U' => {
+            if eat(mut p.s, 'I') { return gnu_sized_integer(mut p, "unsigned int")? }
+            let .Some(builtin) = gnu_unsigned(next_byte(mut p.s)?) else { fail Refused {} }
+            add(mut p.s, .Builtin(builtin))?
+        },
+        'X' => {
+            let index = gnu_count(mut p)?
+            // How many templates are around it. Only the function itself has arguments here.
+            let _ = gnu_count(mut p)?
+            if index >= p.arguments.len() { fail Refused {} }
+            p.arguments[index]
+        },
+        'T' => {
+            let index = gnu_count(mut p)?
+            if index >= p.types.len() { fail Refused {} }
+            p.types[index]
+        },
+        _ => fail Refused {},
+    }
+}
+
+priv fn gnu_qualified(mut p: GnuV2, qualifiers: Qualifiers) -> NodeId fails { Refused } {
+    let to = gnu_type(mut p)?
+    add(mut p.s, .Qualified { to, qualifiers })?
+}
+
+priv fn gnu_function_type(mut p: GnuV2, qualifiers: Qualifiers) -> NodeId fails { Refused } {
+    let outer = std.mem.replace(mut p.in_type, true)
+    let parameters = gnu_parameters(mut p)?
+    p.in_type = outer
+    expect(mut p.s, '_')?
+    let result = gnu_type(mut p)?
+    add(mut p.s, .Function(Signature { result: .Some(result), parameters, qualifiers }))?
+}
+
+priv fn gnu_member_pointer(mut p: GnuV2) -> NodeId fails { Refused } {
+    let of_function = next_byte(mut p.s)? == 'M'
+    let class = gnu_class(mut p)?
+    let to = if of_function {
+        let qualifiers = UNQUALIFIED
+        if eat(mut p.s, 'C') { qualifiers.constant = true }
+        if eat(mut p.s, 'V') { qualifiers.volatile = true }
+        expect(mut p.s, 'F')?
+        gnu_function_type(mut p, qualifiers)?
+    } else {
+        expect(mut p.s, '_')?
+        gnu_type(mut p)?
+    }
+    add(mut p.s, .MemberPointer { class, to, qualifiers: UNQUALIFIED })?
+}
+
+/// Reads the number of bits as two hexadecimal digits, or as more between underscores.
+priv fn gnu_sized_integer(mut p: GnuV2, word: str) -> NodeId fails { Refused } {
+    let bracketed = eat(mut p.s, '_')
+    let bits: u64 = 0
+    let count: u64 = 0
+    while count < (if bracketed { 4u64 } else { 2u64 }) {
+        let c = peek(p.s)
+        if !is_digit(c) && (c < 'a' || c > 'f') { break }
+        bits = bits * 16 + hex_value(c)
+        p.s.at += 1
+        count += 1
+    }
+    if count == 0 || (bracketed && !eat(mut p.s, '_')) { fail Refused {} }
+    add_name(mut p.s.tree, "$word${bits}_t")?
+}

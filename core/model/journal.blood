@@ -1,0 +1,244 @@
+namespace gutted.model
+
+/// The newest word on a slot counts.
+@derive(Eq, std.Json)
+pub enum Edit {
+    /// Says what is there. A region or a cover takes back earlier words about any of its bytes.
+    Say { fact: Fact }
+    /// Says that there is no such fact, whatever the analysis says.
+    Deny { slot: Slot }
+    /// Takes back my word, so that the analysis speaks again.
+    Withdraw { slot: Slot }
+}
+
+pub fn Edit.slot(edit: Edit) -> Slot {
+    match edit {
+        .Say(fact) => fact.slot(),
+        .Deny(slot) | .Withdraw(slot) => slot,
+    }
+}
+
+/// The front end gives it, because the core has no clock and knows no names.
+@derive(Eq, std.Json)
+pub struct Stamp {
+    /// Names the request. A front end that is not sure whether a request arrived sends it again with
+    /// the same id, and it does not count twice.
+    pub id: str
+    pub author: str
+    /// Seconds since 1970.
+    pub time: u64
+    /// Tells apart two requests that got the same id. Empty when nobody asked, as in a merge.
+    pub request: str = ""
+}
+
+@derive(Eq, std.Json)
+pub struct Entry {
+    pub stamp: Stamp
+    /// What the person hears about it, as in "Renamed entry to main."
+    pub label: str
+    pub act: Act
+}
+
+@derive(Eq, std.Json)
+pub enum Act {
+    /// Edits that belong together. Undo takes back all of them.
+    Did { edits: Vec<Edit> }
+    /// These name the entry that they are about, so that they mean the same when another line is
+    /// damaged.
+    Undid { id: str }
+    Redid { id: str }
+}
+
+/// Entries are only ever added at the end, also for an undo. A crash can cost the last line and
+/// nothing before it, and two copies of a journal share their beginning.
+pub struct Journal {
+    priv entries: Vec<Entry>
+    priv is_torn: bool
+}
+
+pub struct Recorded {
+    pub label: str
+    /// The text to add at the end of the journal file.
+    pub line: str
+}
+
+pub fn Journal.new() -> Journal { Journal { entries: [], is_torn: false } }
+
+pub fn Journal.entries(journal: Journal) -> [Entry] { journal.entries }
+
+pub fn Journal.find(journal: Journal, id: str) -> Option<view Entry> {
+    for entry in journal.entries { if entry.stamp.id == id { return .Some(entry) } }
+    .None
+}
+
+@derive(Copy, Eq)
+priv enum Standing {
+    Counts
+    /// A redo can bring it back.
+    TakenBack
+    /// Not an entry with edits, or one that was taken back before a newer edit.
+    Gone
+}
+
+/// What the first entries of a journal come to.
+priv struct Standings {
+    of: Vec<Standing>
+    /// The last one to be taken back comes last. It can also hold entries that count again.
+    taken_back: Vec<u64>
+}
+
+priv fn Journal.standings(journal: Journal, count: u64) -> Standings {
+    let out = Standings { of: Vec.filled(count, .Gone), taken_back: [] }
+    let with_id: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    for i in 0..count {
+        match journal.entries[i].act {
+            .Did(_) => {
+                for entry in out.taken_back { if out.of[entry] == .TakenBack { out.of[entry] = .Gone } }
+                out.taken_back.clear()
+                out.of[i] = .Counts
+                with_id.insert(journal.entries[i].stamp.id.clone(), i)
+            }
+            .Undid(id) => if with_id.get_cloned(id) is .Some(entry) && out.of[entry] == .Counts {
+                out.of[entry] = .TakenBack
+                out.taken_back.push(entry)
+            }
+            .Redid(id) => if with_id.get_cloned(id) is .Some(entry) && out.of[entry] == .TakenBack { out.of[entry] = .Counts }
+        }
+    }
+    out
+}
+
+pub fn Journal.record(mut journal: Journal, stamp: Stamp, label: str, move edits: Vec<Edit>) -> Recorded {
+    journal.add(Entry { stamp: stamp.clone(), label: label.clone(), act: .Did(move edits) })
+}
+
+pub fn Journal.undo(mut journal: Journal, stamp: Stamp) -> Option<Recorded> {
+    let standings = journal.standings(journal.entries.len())
+    let last = standings.of.len()
+    while last > 0 && standings.of[last - 1] != .Counts { last -= 1 }
+    if last == 0 { return .None }
+    let undone = Entry {
+        stamp: stamp.clone(), label: "Took back: ${journal.entries[last - 1].label}", act: .Undid(journal.entries[last - 1].stamp.id.clone())
+    }
+    .Some(journal.add(move undone))
+}
+
+pub fn Journal.redo(mut journal: Journal, stamp: Stamp) -> Option<Recorded> {
+    let standings = journal.standings(journal.entries.len())
+    let last = standings.taken_back.try_pop()?
+    while standings.of[last] != .TakenBack { last = standings.taken_back.try_pop()? }
+    let redone = Entry { stamp: stamp.clone(), label: journal.entries[last].label.clone(), act: .Redid(journal.entries[last].stamp.id.clone()) }
+    .Some(journal.add(move redone))
+}
+
+priv fn Journal.add(mut journal: Journal, move entry: Entry) -> Recorded {
+    let start = if journal.is_torn { "\n" } else { "" }
+    journal.is_torn = false
+    let recorded = Recorded { label: entry.label.clone(), line: "$start${std.json.encode(entry)}\n" }
+    journal.entries.push(move entry)
+    recorded
+}
+
+/// Reads a journal file, one entry on each line. A line that cannot be read is a problem, and the
+/// other lines still count. `name` says in the problem which file it is.
+pub fn Journal.parse(text: str, name: str, mut problems: Vec<Problem>) -> Journal {
+    let journal = Journal { entries: [], is_torn: !text.is_empty() && !text.ends_with("\n") }
+    let number: u64 = 0
+    for line in text.lines() {
+        number += 1
+        if line.is_empty() { continue }
+        match move try std.json.decode<Entry>(line) {
+            .Ok(entry) => journal.entries.push(move entry),
+            .Err(_) => problems.push(Problem { cause: .Unreadable, subject: "$name line $number" }),
+        }
+    }
+    journal
+}
+
+/// Extents that share no byte.
+priv struct DisjointExtents {
+    /// The last offset of each, by where it starts.
+    ends: Track<Address, u64>
+}
+
+priv fn DisjointExtents.new() -> DisjointExtents { DisjointExtents { ends: Track.new() } }
+
+/// Where the ones start that share a byte with `extent`.
+priv fn overlapping(extents: DisjointExtents, extent: Extent) -> Vec<Address> {
+    let out: Vec<Address> = []
+    let cursor = extents.ends.floor(extent.start) ?? extents.ends.start()
+    while extents.ends.key_at(cursor) is .Some(start) && start <= extent.last() {
+        if start.space == extent.start.space && extents.ends.value_at(cursor) >= .Some(extent.start.offset()) { out.push(start) }
+        cursor = extents.ends.after(cursor)
+    }
+    out
+}
+
+/// Drops the ones that share a byte with the new one, and answers where they started.
+priv fn DisjointExtents.insert(mut extents: DisjointExtents, extent: Extent) -> Vec<Address> {
+    let dropped = overlapping(extents, extent)
+    for start in dropped { let _ = extents.ends.remove(start) }
+    let _ = extents.ends.put(extent.start, extent.end)
+    dropped
+}
+
+priv fn DisjointExtents.remove(mut extents: DisjointExtents, start: Address) { let _ = extents.ends.remove(start) }
+
+/// The word that counts on each slot.
+priv struct Words {
+    edits: Track<Slot, Edit>
+    regions: DisjointExtents
+    cover: DisjointExtents
+}
+
+priv fn words_of(journal: Journal, count: u64) -> Words {
+    let words = Words { edits: Track.new(), regions: DisjointExtents.new(), cover: DisjointExtents.new() }
+    let standings = journal.standings(count)
+    for i in 0..count {
+        if standings.of[i] == .Counts && journal.entries[i].act is .Did(edits) { for edit in edits { apply_edit(mut words, edit) } }
+    }
+    words
+}
+
+priv fn apply_edit(mut words: Words, edit: Edit) {
+    let slot = edit.slot()
+    match slot {
+        .Region(at) => apply_extent(mut words.regions, mut words.edits, at, edit),
+        .Cover(at) => apply_extent(mut words.cover, mut words.edits, at, edit),
+        _ => (),
+    }
+    if edit is .Withdraw(_) { let _ = words.edits.remove(slot) } else { let _ = words.edits.put(slot, edit.clone()) }
+}
+
+priv fn apply_extent(mut taken: DisjointExtents, mut edits: Track<Slot, Edit>, at: Address, edit: Edit) {
+    taken.remove(at)
+    let .Say(fact) = edit else { return }
+    let .Some(extent) = fact.extent() else { return }
+    for start in taken.insert(extent) { let _ = edits.remove(if fact is .Region { .. } { .Region(start) } else { .Cover(start) }) }
+}
+
+/// Everything that the person says, ready to become their layer.
+pub fn Journal.draft(journal: Journal) -> Draft {
+    let draft = Draft {}
+    let words = words_of(journal, journal.entries.len())
+    words.edits.for_each_from(words.edits.start()) { slot, edit =>
+        match edit {
+            .Say(fact) => draft.say(fact.clone()),
+            .Deny(_) => draft.deny(slot),
+            .Withdraw(_) => (),
+        }
+        true
+    }
+    draft
+}
+
+/// The words that count about places that `wanted` accepts, such as the suggestions for a function.
+pub fn Journal.words_about(journal: Journal, wanted: Slot -> bool) -> Vec<Edit> {
+    let out: Vec<Edit> = []
+    let words = words_of(journal, journal.entries.len())
+    words.edits.for_each_from(words.edits.start()) { slot, edit =>
+        if wanted(slot) { out.push(edit.clone()) }
+        true
+    }
+    out
+}

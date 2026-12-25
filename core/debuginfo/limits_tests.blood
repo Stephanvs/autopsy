@@ -1,0 +1,238 @@
+/// Small inputs that are built to cost much. Random damage does not find these.
+namespace gutted.debuginfo
+
+priv fn leb(mut w: Writer, value: u64) {
+    let rest = value
+    while rest >= 0x80 {
+        w.out.push((rest & 0x7F).to_u8() | 0x80)
+        rest >>= 7
+    }
+    w.out.push(rest.to_u8())
+}
+
+/// An abbreviation: a code, a tag, whether it has children, and pairs of attributes and forms.
+priv fn put_shape(mut w: Writer, code: u64, tag: u16, has_children: bool, fields: [(u16, u16)]) {
+    leb(mut w, code)
+    leb(mut w, tag.to_u64())
+    put(mut w, 1, if has_children { 1 } else { 0 })
+    for (attribute, form) in fields {
+        leb(mut w, attribute.to_u64())
+        leb(mut w, form.to_u64())
+    }
+    put(mut w, 2, 0)
+}
+
+/// A unit of DWARF 4 with 8-byte addresses around these entries.
+priv fn put_unit(mut w: Writer, abbreviations: u64, entries: [u8]) {
+    put(mut w, 4, entries.len() + 7)
+    put(mut w, 2, 4)
+    put(mut w, 4, abbreviations)
+    put(mut w, 1, 8)
+    put_all(mut w, entries)
+}
+
+priv fn has_cause(problems: [gutted.model.Problem], cause: gutted.model.Cause) -> bool {
+    for problem in problems { if problem.cause == cause { return true } }
+    false
+}
+
+/// All answers together may take this many times the size of the input, a fixed amount, and a little
+/// for each question.
+priv const MOST_GROWTH: u64 = 64
+priv const FREE_BYTES: u64 = 4 << 20
+priv const BYTES_FOR_A_QUESTION: u64 = 8192
+
+/// Asks about everything, and checks that the answers stay in proportion. It returns all problems.
+priv fn check_costs(info: Info, input: u64) -> Vec<gutted.model.Problem> {
+    let start = std.perf.now_ns()
+    let before = std.perf.heap_bytes()
+    let session = info.new_session()
+    let problems = info.problems().to_vec()
+    for index in 0..info.unit_count() {
+        let contents = info.contents(mut session, UnitId { index })
+        let lines = info.lines(mut session, UnitId { index })
+        problems.append_move(contents.problems.clone())
+        problems.append_move(lines.problems.clone())
+        let _ = info.unit(mut session, UnitId { index })
+    }
+    let _ = info.facts(Choice { types: .All }, [])
+    let used = std.perf.heap_bytes() - before
+    // Everything is read twice here, and lists copy themselves when they grow.
+    assert used <= 6 * (input * MOST_GROWTH + FREE_BYTES) + info.unit_count().to_u64() * 5 * BYTES_FOR_A_QUESTION
+    assert (std.perf.now_ns() - start) / 1_000_000 < 10_000
+    problems
+}
+
+test "a long name that every variable repeats is cut and then refused" {
+    let shapes = Writer {}
+    put_shape(mut shapes, 1, TAG_COMPILE_UNIT, true, [])
+    put_shape(mut shapes, 2, TAG_VARIABLE, false, [(AT_NAME, 0x0e), (AT_CONSTANT_VALUE, 0x0b)])
+    put(mut shapes, 1, 0)
+    let texts: Vec<u8> = Vec.filled(1 << 18, 'n')
+    texts.push(0)
+    let entries = Writer {}
+    put(mut entries, 1, 1)
+    for _ in 0..20_000u64 { put_all(mut entries, b"\x02\0\0\0\0\x07") }
+    let info = Writer {}
+    put_unit(mut info, 0, entries.out)
+    let opened = open_dwarf([Image { machine: .X86_64, sections: [Section { name: b".debug_abbrev", data: shapes.out }, Section { name: b".debug_info", data: info.out }, Section { name: b".debug_str", data: texts }] }])
+    let session = opened.new_session()
+    let contents = opened.contents(mut session, UnitId { index: 0 })
+    assert contents.globals[0].name.len() == LONGEST_NAME && contents.globals.len() < 20_000
+    assert has_cause(contents.problems, .TooMany) && has_cause(contents.problems, .GaveUp)
+    let _ = check_costs(opened, info.out.len() + texts.len())
+}
+
+test "one list of places that every variable shares ends the reading" {
+    let shapes = Writer {}
+    put_shape(mut shapes, 1, TAG_COMPILE_UNIT, true, [])
+    put_shape(mut shapes, 2, TAG_VARIABLE, false, [(AT_LOCATION, 0x17)])
+    put(mut shapes, 1, 0)
+    let places = Writer {}
+    for i in 0..20_000u64 {
+        put(mut places, 8, i + 1)
+        put(mut places, 8, i + 2)
+        put(mut places, 2, 1)
+        put(mut places, 1, 0x50)
+    }
+    for _ in 0..2u64 { put(mut places, 8, 0) }
+    let entries = Writer {}
+    put(mut entries, 1, 1)
+    for _ in 0..20_000u64 { put_all(mut entries, b"\x02\0\0\0\0") }
+    let info = Writer {}
+    put_unit(mut info, 0, entries.out)
+    let opened = open_dwarf([Image { machine: .X86_64, sections: [Section { name: b".debug_abbrev", data: shapes.out }, Section { name: b".debug_info", data: info.out }, Section { name: b".debug_loc", data: places.out }] }])
+    assert has_cause(check_costs(opened, info.out.len() + places.out.len()), .GaveUp)
+}
+
+test "units whose abbreviations overlap do not multiply them" {
+    let shapes = Writer {}
+    for _ in 0..50_000u64 { put_all(mut shapes, b"\x01\x11\x00\0\0") }
+    let info = Writer {}
+    for i in 0..20_000u64 { put_unit(mut info, i * 5, b"\x01") }
+    let opened = open_dwarf([Image { machine: .X86_64, sections: [Section { name: b".debug_abbrev", data: shapes.out }, Section { name: b".debug_info", data: info.out }] }])
+    assert has_cause(opened.problems(), .GaveUp)
+    let _ = check_costs(opened, shapes.out.len() + info.out.len())
+}
+
+test "a list of ranges that every unit shares does not multiply" {
+    let shapes = Writer {}
+    put_shape(mut shapes, 1, TAG_COMPILE_UNIT, false, [(AT_RANGES, 0x17)])
+    put(mut shapes, 1, 0)
+    let ranges = Writer {}
+    for i in 0..20_000u64 {
+        put(mut ranges, 8, i * 4 + 4)
+        put(mut ranges, 8, i * 4 + 6)
+    }
+    for _ in 0..2u64 { put(mut ranges, 8, 0) }
+    let info = Writer {}
+    for _ in 0..20_000u64 { put_unit(mut info, 0, b"\x01\0\0\0\0") }
+    let opened = open_dwarf([Image { machine: .X86_64, sections: [Section { name: b".debug_abbrev", data: shapes.out }, Section { name: b".debug_info", data: info.out }, Section { name: b".debug_ranges", data: ranges.out }] }])
+    assert has_cause(check_costs(opened, ranges.out.len() + info.out.len()), .GaveUp)
+}
+
+
+priv fn first_type(at: u64) -> TypeRef { TypeRef { key: reference_to(0, false, at) } }
+
+test "types in a circle end" {
+    // 12: a pointer to itself. 17: a type name for itself. 24: a constant of an array of itself.
+    let table = Writer {}
+    put_shape(mut table, 1, TAG_COMPILE_UNIT, true, [])
+    put_shape(mut table, 2, TAG_POINTER, false, [(AT_TYPE, 0x13)])
+    put_shape(mut table, 3, TAG_TYPEDEF, false, [(AT_NAME, 0x08), (AT_TYPE, 0x13)])
+    put_shape(mut table, 4, TAG_CONST, false, [(AT_TYPE, 0x13)])
+    put_shape(mut table, 5, TAG_ARRAY, false, [(AT_TYPE, 0x13)])
+    put(mut table, 1, 0)
+    let all = Writer {}
+    put_all(mut all, b"\x01\x02\x0c\0\0\0\x03t\0\x11\0\0\0\x04\x1d\0\0\0\x05\x18\0\0\0")
+    let info = Writer {}
+    put_unit(mut info, 0, all.out)
+    let opened = open_dwarf([Image { machine: .X86_64, sections: [Section { name: b".debug_abbrev", data: table.out }, Section { name: b".debug_info", data: info.out }] }])
+    let types = opened.new_types()
+    for at in [12u64, 17, 24, 29] { let _ = opened.type_of(mut types, first_type(at)) }
+    let declared = opened.finish_types(mut types)
+    assert declared.len() == 1 && declared[0].name == "t"
+    assert has_cause(types.take_problems(), .TooMany)
+    let session = opened.new_session()
+    assert opened.size_of(mut session, first_type(17)).is_none() && opened.size_of(mut session, first_type(29)).is_none()
+    let _ = check_costs(opened, info.out.len())
+}
+
+test "function types that double with every step are cut" {
+    // Each of 40 function types takes the next one twice, which would be 2 to the power of 40 types.
+    let table = Writer {}
+    put_shape(mut table, 1, TAG_COMPILE_UNIT, true, [])
+    put_shape(mut table, 2, TAG_SUBROUTINE_TYPE, true, [])
+    put_shape(mut table, 3, TAG_FORMAL_PARAMETER, false, [(AT_TYPE, 0x13)])
+    put(mut table, 1, 0)
+    let all = Writer {}
+    put(mut all, 1, 1)
+    for i in 0..40u64 {
+        let next = 12 + (i + 1) * 12
+        put(mut all, 1, 2)
+        for _ in 0..2u64 {
+            put(mut all, 1, 3)
+            put(mut all, 4, next)
+        }
+        put(mut all, 1, 0)
+    }
+    let info = Writer {}
+    put_unit(mut info, 0, all.out)
+    let opened = open_dwarf([Image { machine: .X86_64, sections: [Section { name: b".debug_abbrev", data: table.out }, Section { name: b".debug_info", data: info.out }] }])
+    let types = opened.new_types()
+    let before = std.perf.heap_bytes()
+    let _ = opened.type_of(mut types, first_type(12))
+    assert std.perf.heap_bytes() - before < 1 << 20
+    assert has_cause(types.take_problems(), .TooMany)
+}
+
+test "a function that completes itself, and scopes in a circle, end" {
+    let table = Writer {}
+    put_shape(mut table, 1, TAG_COMPILE_UNIT, true, [])
+    put_shape(mut table, 2, TAG_SUBPROGRAM, true, [(AT_SPECIFICATION, 0x13), (AT_LOW_PC, 0x01), (AT_HIGH_PC, 0x06)])
+    put_shape(mut table, 3, TAG_NAMESPACE, true, [(AT_NAME, 0x08), (AT_SPECIFICATION, 0x13)])
+    put(mut table, 1, 0)
+    let all = Writer {}
+    // The function at 12 completes the namespace inside it, which completes the function.
+    put_all(mut all, b"\x01\x02\x1d\0\0\0\0\x10\0\0\0\0\0\0\x10\0\0\0\x03n\0\x0c\0\0\0\0\0\0")
+    let info = Writer {}
+    put_unit(mut info, 0, all.out)
+    let opened = open_dwarf([Image { machine: .X86_64, sections: [Section { name: b".debug_abbrev", data: table.out }, Section { name: b".debug_info", data: info.out }] }])
+    let session = opened.new_session()
+    let contents = opened.contents(mut session, UnitId { index: 0 })
+    assert contents.functions.len() == 1 && contents.functions[0].entry == gutted.model.Address.new(0x1000) && contents.functions[0].name == "n"
+}
+
+test "namespaces that lie deep in each other do not write their names again and again" {
+    let table = Writer {}
+    put_shape(mut table, 1, TAG_COMPILE_UNIT, true, [])
+    put_shape(mut table, 2, TAG_NAMESPACE, true, [(AT_NAME, 0x08)])
+    put_shape(mut table, 3, TAG_VARIABLE, false, [(AT_CONSTANT_VALUE, 0x0b)])
+    put(mut table, 1, 0)
+    let all = Writer {}
+    put(mut all, 1, 1)
+    for _ in 0..50_000u64 { put_all(mut all, b"\x02abcdefgh\0\x03\x01") }
+    let info = Writer {}
+    put_unit(mut info, 0, all.out)
+    let _ = check_costs(open_dwarf([Image { machine: .X86_64, sections: [Section { name: b".debug_abbrev", data: table.out }, Section { name: b".debug_info", data: info.out }] }]), info.out.len())
+}
+
+test "compressed sections cannot explode" {
+    let zeros: Vec<u8> = Vec.filled(64 << 20, 0)
+    let packed = std.compress.deflate.deflate_zlib(zeros)
+    let section = Writer { big: true }
+    put_all(mut section, b"ZLIB")
+    put(mut section, 8, zeros.len())
+    put_all(mut section, packed)
+    let before = std.perf.heap_bytes()
+    let opened = open_dwarf([Image { machine: .X86_64, sections: [Section { name: b".zdebug_info", data: section.out }] }])
+    assert has_cause(opened.problems(), .TooMany)
+    assert std.perf.heap_bytes() - before < 1 << 20
+    // A size that is a lie is found too.
+    let lie = Writer { big: true }
+    put_all(mut lie, b"ZLIB")
+    put(mut lie, 8, 100)
+    put_all(mut lie, std.compress.deflate.deflate_zlib(b"short"))
+    let refused = open_dwarf([Image { machine: .X86_64, sections: [Section { name: b".zdebug_info", data: lie.out }] }])
+    assert has_cause(refused.problems(), .Contradiction)
+}

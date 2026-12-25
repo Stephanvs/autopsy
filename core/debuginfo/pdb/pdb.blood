@@ -1,0 +1,314 @@
+namespace gutted.debuginfo
+
+pub struct Pdb {
+    container: PageFile
+    image_base: u64
+    machine: Machine
+    registers: RegisterNames
+    identity: PdbIdentity
+    types: RecordTable
+    ids: RecordTable
+    modules: Vec<PdbModule>
+    /// The address of each section, less the image base, and its size.
+    sections: Vec<(u64, u64)>
+    /// How a tool moved the code after the compiler wrote the addresses: from where, and to where.
+    moves: Vec<(u32, u32)>
+    /// Which module has the code at an address.
+    spans: Vec<Span>
+    /// The code of each module, sorted by module.
+    parts: Vec<Span>
+    /// The stream with the symbols that no module has.
+    symbols: u64
+    /// Where the list of public symbols by address is.
+    publics: u64
+    publics_at: u64
+    publics_size: u64
+    /// The texts that line tables and variables name by offset.
+    names: Vec<u8>
+    problems: Vec<gutted.model.Problem> = []
+}
+
+/// What a program and its PDB have in common.
+@derive(Eq)
+pub struct PdbIdentity {
+    /// As in a program: the first three numbers are little-endian. Old PDBs have only a time in the
+    /// first four bytes.
+    pub guid: Vec<u8>
+    pub age: u32
+}
+
+@derive(Copy)
+priv struct PdbModule {
+    stream: u64
+    symbols_size: u64
+    old_lines_size: u64
+    lines_size: u64
+    /// Where its record is in the list of modules, for its names.
+    record_at: u64
+}
+
+priv const PDB_STREAM: u64 = 1
+priv const TYPE_STREAM: u64 = 2
+priv const DEBUG_STREAM: u64 = 3
+priv const ID_STREAM: u64 = 4
+priv const DEBUG_HEADER_SIZE: u64 = 64
+priv const NO_STREAM_NUMBER: u64 = 0xFFFF
+
+priv fn open_pdb_file(file: [u8], image_base: u64) -> Option<Pdb> {
+    let container = open_container(file)?
+    let work = Work.new(file.len())
+    if container.is_cut { work.problem(.Truncated, "list of streams in the PDB") }
+    let head = container.stream(PDB_STREAM)
+    let (identity, names_stream) = read_pdb_head(head.bytes(), mut work)
+    identity.age = debug_age(container) ?? identity.age
+    let types = read_record_table(container, TYPE_STREAM, mut work)
+    // Object files and old PDBs have the ids among the types.
+    let ids = read_record_table(container, if container.size(ID_STREAM) == 0 { TYPE_STREAM } else { ID_STREAM }, mut work)
+    let p = Pdb {
+        container: move container, image_base, machine: .Unknown, registers: RegisterNames.new(.Unknown, true), identity: move identity, types: move types, ids: move ids, modules: [], sections: [], moves: []
+        spans: [], parts: [], symbols: NO_STREAM_NUMBER, publics: NO_STREAM_NUMBER, publics_at: 0, publics_size: 0, names: []
+    }
+    p.read_names(names_stream)
+    p.read_debug_stream(mut work)
+    p.problems = move work.problems
+    .Some(move p)
+}
+
+/// The identity, and the number of the stream with the names.
+priv fn read_pdb_head(data: [u8], mut work: Work) -> (PdbIdentity, u64) {
+    let c = Cursor { data, at: 0 }
+    let version = c.u32()
+    let time = c.at
+    c.skip(4)
+    let identity = PdbIdentity { guid: [], age: c.u32() }
+    let names_stream = NO_STREAM_NUMBER
+    // GUIDs exist since the format of Visual C++ 7.
+    if version < 20_000_404 {
+        identity.guid = part_of(data, time, time + 4).to_vec()
+    } else { identity.guid = c.take(16).to_vec() }
+    let texts_size = c.u32().to_u64()
+    let texts_at = c.at
+    c.skip(texts_size)
+    let _ = c.u32()
+    let slots = c.u32()
+    let used_words = c.u32()
+    let used_at = c.at
+    c.skip(used_words.to_u64() * 4)
+    let deleted_words = c.u32()
+    c.skip(deleted_words.to_u64() * 4)
+    if c.broken { return (move identity, names_stream) }
+    for slot in 0..std.num.min(slots.to_u64(), used_words.to_u64() * 32) {
+        if data[used_at + slot / 8] >> (slot % 8).to_u8() & 1 == 0 { continue }
+        let name = Cursor { data: data[..texts_at + texts_size], at: texts_at + c.u32().to_u64() }
+        let stream = c.u32().to_u64()
+        if !c.broken && name.text().eq(b"/names") { names_stream = stream }
+    }
+    (move identity, names_stream)
+}
+
+pub fn Pdb.read_names(mut p: Pdb, stream: u64) {
+    let chunk = p.container.stream(stream)
+    let c = Cursor { data: chunk.bytes(), at: 0 }
+    if c.u32() != 0xEFFE_EFFE { return }
+    c.skip(4)
+    let size = c.u32().to_u64()
+    let names = c.take(std.num.min(size, c.data.len() - std.num.min(c.at, c.data.len()))).to_vec()
+    p.names = move names
+}
+
+/// A text of the table that all modules share.
+pub fn Pdb.name_at(p: Pdb, at: u64, mut work: Work) -> str {
+    let c = Cursor { data: p.names, at }
+    work.text(c.text())
+}
+
+pub fn Pdb.read_debug_stream(mut p: Pdb, mut work: Work) {
+    let head = p.container.read(DEBUG_STREAM, 0, DEBUG_HEADER_SIZE)
+    let c = Cursor { data: head.bytes(), at: 0 }
+    if p.container.size(DEBUG_STREAM) == 0 { return }
+    if c.u32() != 0xFFFF_FFFF {
+        work.problem(.Unsupported, "list of modules in the old format")
+        return
+    }
+    c.skip(8)
+    let _ = c.u16()
+    c.skip(2)
+    p.publics = c.u16().to_u64()
+    c.skip(2)
+    p.symbols = c.u16().to_u64()
+    c.skip(2)
+    let modules_size = c.u32().to_u64()
+    let parts_size = c.u32().to_u64()
+    let map_size = c.u32().to_u64()
+    let files_size = c.u32().to_u64()
+    let servers_size = c.u32().to_u64()
+    c.skip(4)
+    let streams_size = c.u32().to_u64()
+    let edits_size = c.u32().to_u64()
+    c.skip(2)
+    p.machine = match c.u16() { 0x14c => .X86, 0x8664 => .X86_64, 0x1c0 | 0x1c2 | 0x1c4 => .Arm, 0xaa64 | 0xa641 | 0xa64e => .Aarch64, _ => .Unknown }
+    p.registers = RegisterNames.new(p.machine, true)
+    if c.broken {
+        work.problem(.Truncated, "header of the list of modules")
+        return
+    }
+    p.read_modules(modules_size, mut work)
+    let streams_at = DEBUG_HEADER_SIZE + modules_size + parts_size + map_size + files_size + servers_size + edits_size
+    let streams = p.container.read(DEBUG_STREAM, streams_at, std.num.min(streams_size, 22))
+    let numbers = Cursor { data: streams.bytes(), at: 0 }
+    let special: Vec<u64> = []
+    for _ in 0..11u64 { special.push(if numbers.has(2) { numbers.u16().to_u64() } else { NO_STREAM_NUMBER }) }
+    // When a tool moved the code, the symbols still count in the sections as they were before.
+    let is_moved = special[4] != NO_STREAM_NUMBER && special[10] != NO_STREAM_NUMBER
+    p.read_sections(if is_moved { special[10] } else { special[5] })
+    if is_moved { p.read_moves(special[4], mut work) }
+    p.read_parts(DEBUG_HEADER_SIZE + modules_size, parts_size, mut work)
+    let publics = p.container.read(p.publics, 0, 28)
+    let list = Cursor { data: publics.bytes(), at: 0 }
+    let hashes_size = list.u32().to_u64()
+    let listed = list.u32().to_u64()
+    p.publics_at = 28 + hashes_size
+    p.publics_size = std.num.min(listed, p.container.size(p.publics).saturating_sub(p.publics_at))
+}
+
+pub fn Pdb.read_modules(mut p: Pdb, size: u64, mut work: Work) {
+    let chunk = p.container.read(DEBUG_STREAM, DEBUG_HEADER_SIZE, size)
+    let c = Cursor { data: chunk.bytes(), at: 0 }
+    let modules: Vec<PdbModule> = []
+    while c.at < c.data.len() && work.spend(16) {
+        let record_at = c.at
+        c.skip(34)
+        let stream = c.u16().to_u64()
+        let module = PdbModule { stream, symbols_size: c.u32().to_u64(), old_lines_size: c.u32().to_u64(), lines_size: c.u32().to_u64(), record_at }
+        c.skip(16)
+        let _ = c.text()
+        let _ = c.text()
+        if c.broken {
+            work.problem(.Truncated, "list of modules in the PDB")
+            break
+        }
+        c.at = (c.at + 3) / 4 * 4
+        modules.push(module)
+    }
+    p.modules = move modules
+}
+
+pub fn Pdb.read_sections(mut p: Pdb, stream: u64) {
+    let chunk = p.container.stream(stream)
+    let c = Cursor { data: chunk.bytes(), at: 0 }
+    let sections: Vec<(u64, u64)> = []
+    while c.has(40) {
+        c.skip(8)
+        let size = c.u32().to_u64()
+        let at = c.u32().to_u64()
+        sections.push((at, std.num.max(size, c.u32().to_u64())))
+        c.skip(20)
+    }
+    p.sections = move sections
+}
+
+pub fn Pdb.read_moves(mut p: Pdb, stream: u64, mut work: Work) {
+    let chunk = p.container.stream(stream)
+    let c = Cursor { data: chunk.bytes(), at: 0 }
+    let moves: Vec<(u32, u32)> = []
+    while c.has(8) && work.spend(1) {
+        let from = c.u32()
+        moves.push((from, c.u32()))
+    }
+    moves.sort()
+    p.moves = move moves
+}
+
+/// The address of a place in a section, or `None` when it is not in the program.
+pub fn Pdb.address(p: Pdb, section: u16, offset: u32) -> Option<u64> {
+    if section == 0 || section > p.sections.len() { return .None }
+    let at = p.sections[section - 1].0 + offset.to_u64()
+    if !p.moves.is_empty() {
+        let index = std.slice.partition_point(p.moves) { pair => pair.0 <= at }
+        if index == 0 || p.moves[index - 1].1 == 0 { return .None }
+        at = p.moves[index - 1].1.to_u64() + (at - p.moves[index - 1].0.to_u64())
+    }
+    .Some(p.image_base.wrapping_add(at))
+}
+
+/// Reads which module each part of the sections comes from.
+pub fn Pdb.read_parts(mut p: Pdb, at: u64, size: u64, mut work: Work) {
+    let chunk = p.container.read(DEBUG_STREAM, at, size)
+    let c = Cursor { data: chunk.bytes(), at: 0 }
+    let version = c.u32()
+    let entry_size: u64 = if version == 0xF131_51E4 { 32 } else { 28 }
+    let spans: Vec<Span> = []
+    while c.has(entry_size) && work.spend(4) {
+        let next = c.at + entry_size
+        let section = c.u16()
+        c.skip(2)
+        let offset = c.u32()
+        let length = c.u32().to_u64()
+        let is_code = c.u32() & 0x2000_0020 != 0
+        let module = c.u16().to_u32()
+        c.at = next
+        if !is_code || module >= p.modules.len() { continue }
+        if p.address(section, offset) is .Some(start) { spans.push(Span { start, end: start.saturating_add(length), value: module }) }
+    }
+    p.parts = spans.clone()
+    p.parts.sort_by { a, b => a.value.cmp(b.value).then(a.start.cmp(b.start)) }
+    p.spans = flatten(move spans)
+}
+
+/// The name of an object file, and of the library that it came out of.
+pub fn Pdb.module_names(p: Pdb, module: PdbModule, mut work: Work) -> (str, str) {
+    let head = p.container.read(DEBUG_STREAM, DEBUG_HEADER_SIZE + module.record_at + 64, 2 * LONGEST_NAME)
+    let c = Cursor { data: head.bytes(), at: 0 }
+    let name = work.text(c.text())
+    (move name, work.text(c.text()))
+}
+
+/// The encoded name of the public symbol at an address. The list is sorted by section and offset.
+/// Functions with the same code can share an address. Then `name` itself counts, or else the first
+/// one with `name` in it.
+pub fn Pdb.public_at(p: Pdb, section: u16, offset: u32, name: str, mut work: Work) -> str {
+    let low: u64 = 0
+    let high = p.publics_size / 4
+    while low < high && work.spend(8) {
+        let middle = (low + high) / 2
+        let .Some(symbol) = p.public_number(middle, mut work) else { return "" }
+        if symbol.section < section || symbol.section == section && symbol.offset < offset { low = middle + 1 } else { high = middle }
+    }
+    let first = ""
+    let similar = ""
+    for i in 0..MOST_SHARED_NAMES {
+        let .Some(symbol) = p.public_number(low + i, mut work) else { break }
+        if symbol.section != section || symbol.offset != offset { break }
+        let own = p.public_name(symbol, mut work)
+        if own == name { return own }
+        if similar.is_empty() && own.contains(name) { similar = own.clone() }
+        if i == 0 { first = move own }
+    }
+    if similar.is_empty() { first } else { similar }
+}
+
+priv const MOST_SHARED_NAMES: u64 = 32
+
+@derive(Copy)
+priv struct PublicSymbol { section: u16, offset: u32, flags: u32, at: u64, size: u64 }
+
+pub fn Pdb.public_number(p: Pdb, index: u64, mut work: Work) -> Option<PublicSymbol> {
+    if index >= p.publics_size / 4 { return .None }
+    let entry = p.container.read(p.publics, p.publics_at + index * 4, 4)
+    let e = Cursor { data: entry.bytes(), at: 0 }
+    let at = e.u32().to_u64()
+    let head = p.container.read(p.symbols, at, 14)
+    let c = Cursor { data: head.bytes(), at: 0 }
+    let size = c.u16().to_u64()
+    if c.u16() != S_PUBLIC { return .None }
+    let flags = c.u32()
+    let offset = c.u32()
+    let symbol = PublicSymbol { section: c.u16(), offset, flags, at: at + 14, size: size.saturating_sub(12) }
+    if e.broken || c.broken || !work.spend(4) { .None } else { .Some(symbol) }
+}
+
+pub fn Pdb.public_name(p: Pdb, symbol: PublicSymbol, mut work: Work) -> str {
+    let chunk = p.container.read(p.symbols, symbol.at, symbol.size)
+    let c = Cursor { data: chunk.bytes(), at: 0 }
+    work.text(c.text())
+}

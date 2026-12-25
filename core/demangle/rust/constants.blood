@@ -1,0 +1,149 @@
+namespace gutted.demangle
+
+/// A constant that is more than a number needs braces, unless it is `inside` another one.
+priv fn rust_constant(mut p: RustV0, inside: bool) -> NodeId fails { Refused } {
+    enter(mut p.s)?
+    let place = p.s.at
+    let sort: RustSort = if inside { .InnerConstant } else { .Constant }
+    let c = next_byte(mut p.s)?
+    let value = match c {
+        'p' => add(mut p.s, .Builtin(.RustInferred))?,
+        'h' | 't' | 'm' | 'y' | 'o' | 'j' => rust_integer(mut p, false)?,
+        'a' | 's' | 'l' | 'x' | 'n' | 'i' => {
+            let negative = eat(mut p.s, 'n')
+            rust_integer(mut p, negative)?
+        },
+        'b' => {
+            let digits = rust_hex(mut p)?
+            let bits = rust_small(p, digits)?
+            if bits > 1 { fail Refused {} }
+            add(mut p.s, .Boolean(bits == 1))?
+        },
+        'c' => {
+            let digits = rust_hex(mut p)?
+            let scalar = rust_small(p, digits)?
+            if scalar > 0x10_FFFF || (scalar >= 0xD800 && scalar < 0xE000) { fail Refused {} }
+            add(mut p.s, .Character(scalar.to_u32()))?
+        },
+        'R' if peek(p.s) == 'e' => {
+            p.s.at += 1
+            rust_characters(mut p)?
+        },
+        'e' => {
+            let characters = rust_characters(mut p)?
+            let text = add(mut p.s, .Prefix { operator: .Star, operand: characters })?
+            rust_braced(mut p, text, inside)?
+        },
+        'R' | 'Q' => {
+            let to = rust_constant(mut p, true)?
+            let borrow = add(mut p.s, .Borrow { to, mutable: c == 'Q', lifetime: .None })?
+            rust_braced(mut p, borrow, inside)?
+        },
+        'A' => {
+            let members = rust_constants(mut p)?
+            let list = add(mut p.s, .Pack(members))?
+            let array = add(mut p.s, .Slice { of: list, length: .None })?
+            rust_braced(mut p, array, inside)?
+        },
+        'T' => {
+            let members = rust_constants(mut p)?
+            let tuple = add(mut p.s, .Tuple(members))?
+            rust_braced(mut p, tuple, inside)?
+        },
+        'V' => {
+            let structure = rust_structure(mut p)?
+            rust_braced(mut p, structure, inside)?
+        },
+        'B' => rust_repeated(mut p, sort)?,
+        _ => fail Refused {},
+    }
+    leave(mut p.s)
+    rust_remember(mut p, place, sort, value)
+    value
+}
+
+priv fn rust_braced(mut p: RustV0, value: NodeId, inside: bool) -> NodeId fails { Refused } {
+    if inside { return value }
+    let mark = start_list(p.s)
+    push_member(mut p.s, value)?
+    let values = finish_list(mut p.s, mark)?
+    add(mut p.s, .Braces { of: .None, values })?
+}
+
+priv fn rust_constants(mut p: RustV0) -> List fails { Refused } {
+    let mark = start_list(p.s)
+    while !eat(mut p.s, 'E') {
+        let member = rust_constant(mut p, true)?
+        push_member(mut p.s, member)?
+    }
+    finish_list(mut p.s, mark)?
+}
+
+priv fn rust_hex(mut p: RustV0) -> Text fails { Refused } {
+    let from = p.s.at
+    while !eat(mut p.s, '_') {
+        let c = next_byte(mut p.s)?
+        if !is_digit(c) && (c < 'a' || c > 'f') { fail Refused {} }
+    }
+    Text { from: from.to_u32(), to: (p.s.at - 1).to_u32() }
+}
+
+priv fn rust_small(p: RustV0, digits: Text) -> u64 fails { Refused } {
+    let bytes = p.s.tree.bytes(digits)
+    // The compiler writes no zeros in front of a number.
+    let padded = bytes.len() > 1 && bytes[0] == '0'
+    if bytes.is_empty() || bytes.len() > 16 || padded { fail Refused {} }
+    let value: u64 = 0
+    for digit in bytes { value = (value << 4) | hex_value(digit) }
+    value
+}
+
+priv fn rust_integer(mut p: RustV0, negative: bool) -> NodeId fails { Refused } {
+    let digits = rust_hex(mut p)?
+    let text = if digits.to - digits.from > 16 {
+        if p.s.tree.bytes(digits)[0] == '0' { fail Refused {} }
+        let hex = std.bytes.Bytes.new()
+        hex.push_str("0x")
+        hex.push_bytes(p.s.tree.bytes(digits))
+        write_text(mut p.s.tree, hex)?
+    } else {
+        let value = rust_small(p, digits)?
+        write_text(mut p.s.tree, "$value")?
+    }
+    add(mut p.s, .Integer { of: .None, digits: text, negative })?
+}
+
+priv fn rust_characters(mut p: RustV0) -> NodeId fails { Refused } {
+    let digits = rust_hex(mut p)?
+    let hex = p.s.tree.bytes(digits)
+    if hex.len() % 2 != 0 { fail Refused {} }
+    let bytes: Vec<u8> = Vec.with_capacity(hex.len() / 2)
+    for i in 0..hex.len() / 2 { bytes.push((hex_value(hex[2 * i]) * 16 + hex_value(hex[2 * i + 1])).to_u8()) }
+    if !bytes.view_of().is_valid_utf8() { fail Refused {} }
+    let text = write_text(mut p.s.tree, bytes)?
+    add(mut p.s, .Characters(text))?
+}
+
+priv fn rust_structure(mut p: RustV0) -> NodeId fails { Refused } {
+    let name = rust_path(mut p, true)?
+    match next_byte(mut p.s)? {
+        'U' => add(mut p.s, .Structure { name, sort: .Unit, values: NOTHING })?,
+        'T' => {
+            let values = rust_constants(mut p)?
+            add(mut p.s, .Structure { name, sort: .Tuple, values })?
+        },
+        'S' => {
+            let mark = start_list(p.s)
+            while !eat(mut p.s, 'E') {
+                let _ = rust_marked(mut p, 's')?
+                let field = rust_identifier(mut p)?
+                let value = rust_constant(mut p, true)?
+                let member = add(mut p.s, .Field { name: field, value })?
+                push_member(mut p.s, member)?
+            }
+            let values = finish_list(mut p.s, mark)?
+            add(mut p.s, .Structure { name, sort: .Named, values })?
+        },
+        _ => fail Refused {},
+    }
+}

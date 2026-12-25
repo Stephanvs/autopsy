@@ -1,0 +1,375 @@
+namespace gutted.tools.loading_elf
+
+pub fn reference() -> gutted.tools.loading.Reference {
+    gutted.tools.loading.Reference {
+        format: .Elf
+        properties: ["interpreter", "needed libraries", "library name", "search path", "build id"]
+        runs: [
+            ["--elf-output-style=JSON", "--file-headers", "--program-headers", "--sections", "--symbols", "--dyn-symbols", "--relocations", "--version-info", "--dynamic-table", "--notes"]
+            ["--unwind"],
+        ]
+        read
+    }
+}
+
+priv struct Symbol { name: str, version: str = "", value: u64, kind: u64, section: u64, binding: u64, visibility: u64 }
+
+priv struct File {
+    bytes: [u8]
+    is_big: bool
+    word: u64
+    machine: u64
+    /// Address, size, file offset, file size and rights of what is in memory.
+    segments: Vec<(u64, u64, u64, u64, u64)>
+    /// Kind, flags, address and size of every section.
+    sections: Vec<(u64, u64, u64, u64)>
+}
+
+priv fn read(bytes: [u8], printed: Vec<str>, mut account: gutted.tools.loading.Account) {
+    let whole = std.json.Value.parse(without_predecessors(printed[0])) catch { std.json.Bad { at, .. } => {
+        account.say(.Property, "the reference wrote bad JSON at $at")
+        return
+    } }
+    let .Some(root) = whole.at_view(0) else { return }
+    let file = File {
+        bytes
+        is_big: number(root, ["ElfHeader", "Ident", "DataEncoding", "Value"]) == 2
+        word: if number(root, ["ElfHeader", "Ident", "Class", "Value"]) == 2 { 8 } else { 4 }
+        machine: number(root, ["ElfHeader", "Machine", "Value"])
+        segments: []
+        sections: []
+    }
+    for_each(root, "Sections", { item =>
+        if item.get_view("Section") is .Some(section) {
+            file.sections.push((number(section, ["Type", "Value"]), number(section, ["Flags", "Value"]), number(section, ["Address"]), number(section, ["Size"])))
+        }
+    })
+    let runs: Vec<gutted.tools.loading.Run> = []
+    let interpreter: (u64, u64) = (0, 0)
+    for_each(root, "ProgramHeaders", { item =>
+        if item.get_view("ProgramHeader") is .Some(header) {
+            let (at, size, offset, file_size) = (number(header, ["VirtualAddress"]), number(header, ["MemSize"]), number(header, ["Offset"]), number(header, ["FileSize"]))
+            let rights = number(header, ["Flags", "Value"])
+            if number(header, ["Type", "Value"]) == 3 {
+                interpreter = (offset, file_size)
+            }
+            if number(header, ["Type", "Value"]) == 1 {
+                file.segments.push((at, size, offset, file_size, rights))
+                runs.push(gutted.tools.loading.Run { at, size, file_offset: offset, file_size, can_execute: rights & 1 != 0 })
+            }
+        }
+    })
+    if text_of(root.get_view("ElfHeader") ?? return, "Type").starts_with("Relocatable") {
+        // Its sections have no addresses, so the two sides only agree on names.
+        account.unknown = [.Memory, .Symbol, .Export, .Relocation, .Function]
+        for symbol in symbols_in(root, "Symbols") {
+            if symbol.section == 0 && !symbol.name.is_empty() && symbol.name != "_gp_disp" && symbol.name != ".TOC." { account.say(.Import, "${symbol.name} ${if symbol.binding == 2 { "weak" } else { "-" }} ") }
+        }
+        say_properties(root, mut account)
+        return
+    }
+    account.say_memory(move runs)
+    if interpreter.1 != 0 {
+        let path = gutted.load.Fields.new(bytes, false).text(interpreter.0, interpreter.1) ?? ""
+        account.say(.Property, "interpreter: $path")
+    }
+    let entry = number(root, ["ElfHeader", "Entry"])
+    let is_marked = file.machine == 40 || file.machine == 8
+    if entry != 0 {
+        for topic in [gutted.tools.loading.Topic.Symbol, .Export] { account.say(topic, "${gutted.model.Address.new(if is_marked { entry & ~1u64 } else { entry })} entry") }
+    }
+    let needed = libraries_of(root)
+    let dynamic = symbols_in(root, "DynamicSymbols")
+    let versions: Vec<u64> = []
+    for_each(root, "VersionSymbols", { item => versions.push(number(item, ["Symbol", "Version"]) & 0x7FFF) })
+    for i in 0..dynamic.len() { if i < versions.len() && versions[i] > 1 { split_version(mut dynamic[i]) } }
+    let copied = say_relocations(root, file, dynamic, mut account)
+    say_mips_slots(root, file, dynamic, mut account)
+    for i in 0..dynamic.len() {
+        let symbol = dynamic[i]
+        let is_copied = symbol.section != 0 && symbol.kind != THREAD && copied.contains(symbol.value)
+        if symbol.section == 0 || is_copied {
+            if i == 0 || symbol.name.is_empty() { continue }
+            let library = if i < versions.len() { needed.get(versions[i]) ?? "" } else { "" }
+            let name = if is_copied { "copy at ${gutted.model.Address.new(symbol.value)}" } else { symbol.name.clone() }
+            let version = if !library.is_empty() { symbol.version.clone() } else if symbol.binding == 2 { "weak" } else { "-" }
+            account.say(.Import, "$name $version $library")
+            if !is_copied { continue }
+        }
+        say_symbol(file, symbol, !is_copied && symbol.binding != 0 && (symbol.visibility == 0 || symbol.visibility == 3), mut account)
+    }
+    for symbol in symbols_in(root, "Symbols") {
+        if symbol.section != 0 && !is_mark(file.machine, symbol) { say_symbol(file, symbol, false, mut account) }
+    }
+    say_properties(root, mut account)
+    say_functions(root, printed[1], file, dynamic, mut account)
+}
+
+/// The functions that symbols, the entry point, the lists of the linker and the unwind tables name.
+priv fn say_functions(root: std.json.Value, unwind: str, file: File, dynamic: Vec<Symbol>, mut account: gutted.tools.loading.Account) {
+    let starts: Vec<u64> = [number(root, ["ElfHeader", "Entry"])]
+    for symbol in dynamic { if symbol.kind == 2 || symbol.kind == 10 { starts.push(symbol.value) } }
+    for symbol in symbols_in(root, "Symbols") { if (symbol.kind == 2 || symbol.kind == 10) && symbol.section != 0 { starts.push(symbol.value) } }
+    let sizes: Map<u64, u64> = Map.new()
+    for_each(root, "DynamicSection", { item => sizes.insert(number(item, ["Tag"]), number(item, ["Value"])) })
+    for tag in [12u64, 13] { starts.push(sizes.get(tag) ?? 0) }
+    let slots: Map<u64, u64> = Map.new()
+    for_each(root, "Relocations", { table => for_each(table, "Relocs", { item =>
+        if item.get_view("Relocation") is .Some(relocation) && relocation.get_view("Type") is .Some(kind) {
+            let name = text_of(kind, "Name")
+            if name.ends_with("RELATIVE") { slots.insert(number(relocation, ["Offset"]), number(relocation, ["Addend"])) }
+            if name.ends_with("IRELATIVE") { starts.push(number(relocation, ["Addend"])) }
+        }
+    }) })
+    for (at_tag, size_tag) in [(25u64, 27u64), (26, 28), (32, 33)] {
+        let at = sizes.get(at_tag) ?? continue
+        for i in 0..(sizes.get(size_tag) ?? 0) / file.word {
+            let slot = at + i * file.word
+            let filled = slots.get(slot) ?? 0
+            starts.push(if filled == 0 { stored(file, slot) } else { filled })
+        }
+    }
+    push_unwound(unwind, mut starts)
+    let has_mode = file.machine == 40 || file.machine == 8
+    for start in starts {
+        let at = if has_mode { start & ~1u64 } else { start }
+        if at != 0 && (rights_at(file, at) ?? 0) & 1 != 0 { account.say(.Function, "${gutted.model.Address.new(at)}") }
+    }
+}
+
+/// Reads entries such as this one, and leaves out those whose program begins with a stack frame:
+///
+///     initial_location: 0x2020
+///     address_range: 0x120 (end : 0x2140)
+///
+///     Program:
+///       DW_CFA_def_cfa_offset: +16
+priv fn push_unwound(text: str, mut starts: Vec<u64>) {
+    let lines = text.lines()
+    let is_signal: Map<str, bool> = Map.new()
+    let rules = ""
+    let entry: Option<u64> = .None
+    let is_open = false
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.contains("] CIE length") {
+            rules = line.split("]")[0]
+            entry = .None
+        } else if line.starts_with("augmentation: ") {
+            is_signal.insert(rules.clone(), line.contains("S"))
+        } else if line.contains("] FDE length") {
+            let parts = line.split("cie=")
+            rules = parts[parts.len() - 1].split("]")[0]
+            is_open = false
+        } else if line.starts_with("initial_location: ") {
+            entry = if is_signal.get(rules) ?? false { .None } else { gutted.model.parse_offset(line.split(" ")[1]) }
+        } else if line.starts_with("FunctionAddress: ") {
+            // The line behind it is empty for the last entry, which only says where the code ends.
+            let is_last = i + 3 < lines.len() && lines[i + 1].contains("CantUnwind") && !lines[i + 3].contains("Entry")
+            if !is_last { starts.push(gutted.model.parse_offset(line.split(" ")[1]) ?? 0) }
+        } else if line == "Program:" {
+            is_open = true
+        } else if is_open && entry is .Some(start) && !line.starts_with("DW_CFA_nop") && !line.starts_with("DW_CFA_undefined") && !line.starts_with("DW_CFA_remember_state") {
+            if line.is_empty() || line.starts_with("DW_CFA_advance_loc") || line.starts_with("DW_CFA_set_loc") { starts.push(start) }
+            entry = .None
+        }
+    }
+}
+
+/// LLVM 23 writes the versions that a version follows as plain text into its JSON.
+priv fn without_predecessors(text: str) -> str {
+    let out = ""
+    let parts = text.split("Predecessors: [")
+    for i in 0..parts.len() {
+        if i == 0 { out.push(parts[i]) } else { out.push(parts[i][(parts[i].find("]\n") ?? 0) + 1..]) }
+    }
+    out
+}
+
+priv const THREAD: u64 = 6
+
+/// Takes the version from the end of a name, as in `puts@GLIBC_2.2.5`.
+priv fn split_version(mut symbol: Symbol) {
+    let parts = symbol.name.split("@")
+    if parts.len() < 2 { return }
+    symbol.name = parts[0].clone()
+    symbol.version = parts[parts.len() - 1].clone()
+}
+
+priv fn libraries_of(root: std.json.Value) -> Map<u64, str> {
+    let out: Map<u64, str> = Map.new()
+    for_each(root, "VersionRequirements", { item =>
+        if item.get_view("Dependency") is .Some(library) {
+            let name = if library.get_view("FileName") is .Some(text) { text.as_str() ?? "" } else { "" }
+            for_each(library, "Entries", { entry => out.insert(number(entry, ["Entry", "Index"]), name.clone()) })
+        }
+    })
+    out
+}
+
+priv fn is_mark(machine: u64, symbol: Symbol) -> bool {
+    if symbol.kind != 0 || symbol.binding != 0 || symbol.name.len() < 2 || symbol.name.byte(0) != '$' { return false }
+    match machine {
+        40 => symbol.name == "$$a" || symbol.name == "$$t" || symbol.name == "$$d" || symbol.name.starts_with("$$a.") || symbol.name.starts_with("$$t.") || symbol.name.starts_with("$$d."),
+        183 => symbol.name == "$$x" || symbol.name == "$$d" || symbol.name.starts_with("$$x.") || symbol.name.starts_with("$$d."),
+        243 => symbol.name.starts_with("$$x") || symbol.name == "$$d" || symbol.name.starts_with("$$d."),
+        _ => false,
+    }
+}
+
+priv fn say_symbol(file: File, symbol: Symbol, is_export: bool, mut account: gutted.tools.loading.Account) {
+    if symbol.kind == 3 || symbol.kind == 4 || symbol.name.is_empty() { return }
+    if symbol.section >= 0xFF00 && symbol.section != 0xFFFF && symbol.kind != THREAD && (symbol.value == 0 || rights_at(file, symbol.value).is_none()) { return }
+    let line = "${place(file, symbol, 0)} ${symbol.name}"
+    if is_export { account.say(.Export, line.clone()) }
+    account.say(.Symbol, move line)
+}
+
+priv fn place(file: File, symbol: Symbol, addend: u64) -> str {
+    let at = symbol.value.wrapping_add(addend)
+    if symbol.kind == THREAD { return "thread ${gutted.model.Address.new(at).offset_text()}" }
+    let is_marked = (file.machine == 40 || file.machine == 8) && (symbol.kind == 2 || symbol.kind == 10)
+    "${gutted.model.Address.new(if is_marked { at & ~1u64 } else { at })}"
+}
+
+priv fn rights_at(file: File, at: u64) -> Option<u64> {
+    for segment in file.segments { if at >= segment.0 && at - segment.0 < segment.1 { return .Some(segment.4) } }
+    .None
+}
+
+/// A number in memory, which is zero where the file has no bytes for it.
+priv fn stored(file: File, at: u64) -> u64 {
+    for segment in file.segments {
+        if at >= segment.0 && at - segment.0 < segment.3 { return gutted.load.Fields.new(file.bytes, file.is_big).number(segment.2 + (at - segment.0), file.word) ?? 0 }
+    }
+    0
+}
+
+/// The name of a relocation type without the processor, as in `JUMP_SLOT`.
+priv fn plain_type(name: str) -> str {
+    for prefix in ["R_X86_64_", "R_386_", "R_AARCH64_", "R_ARM_", "R_MIPS_", "R_RISCV_"] {
+        if name.starts_with(prefix) { return name[prefix.len()..] }
+    }
+    name.clone()
+}
+
+/// Answers the places that a library fills.
+priv fn say_relocations(root: std.json.Value, file: File, dynamic: Vec<Symbol>, mut account: gutted.tools.loading.Account) -> Vec<u64> {
+    let copied: Vec<u64> = []
+    for_each(root, "Relocations", { table =>
+        let index = number(table, ["SectionIndex"])
+        if index < file.sections.len() && file.sections[index].1 & 2 != 0 {
+            // The reference gives 0 for the addends that packed relocations leave in memory.
+            let leaves_addends = file.sections[index].0 == 0x6000_0001
+            for_each(table, "Relocs", { item => if item.get_view("Relocation") is .Some(relocation) { say_relocation(relocation, file, dynamic, leaves_addends, mut copied, mut account) } })
+        }
+    })
+    copied
+}
+
+priv fn say_relocation(relocation: std.json.Value, file: File, dynamic: Vec<Symbol>, leaves_addends: bool, mut copied: Vec<u64>, mut account: gutted.tools.loading.Account) {
+    let full_name = if relocation.get_view("Type") is .Some(kind) { text_of(kind, "Name") } else { "" }
+    let name = plain_type(full_name)
+    let at = number(relocation, ["Offset"])
+    if name.starts_with("NONE") || name.contains("DTPMOD") { return }
+    if name == "COPY" {
+        copied.push(at)
+        return
+    }
+    let size = if name.contains("REL32/R_MIPS_64") || name.contains("64") { 8 } else if name.contains("32") { 4 } else { file.word }
+    let symbol = number(relocation, ["Symbol", "Value"])
+    let is_slot = name.contains("SLOT") || name == "GLOB_DAT" || name.contains("DESC")
+    let addend = if !leaves_addends && relocation.get_view("Addend").is_some() { number(relocation, ["Addend"]) } else if is_slot { 0 } else { stored(file, at) }
+    if name.contains("DESC") { at += file.word }
+    let line = "${gutted.model.Address.new(at)} of $size"
+    let is_thread = name.contains("TPOFF") || name.contains("TPREL") || name.contains("DESC")
+    if name.contains("RELATIVE") || symbol == 0 && name.starts_with("REL32") {
+        line.push(" to ${gutted.model.Address.new(without_mark(file, addend))}")
+    } else if symbol == 0 {
+        if is_thread { line.push(" to thread ${gutted.model.Address.new(addend).offset_text()}") }
+    } else if symbol < dynamic.len() {
+        if dynamic[symbol].section == 0 { line.push(" to ${dynamic[symbol].name}") } else if dynamic[symbol].section != 0xFFF1 { line.push(" to ${place(file, dynamic[symbol], addend)}") }
+    }
+    account.say(.Relocation, move line)
+}
+
+/// The place of code that a pointer with a mode in its lowest bit leads to.
+priv fn without_mark(file: File, value: u64) -> u64 {
+    if (file.machine != 40 && file.machine != 8) || value & 1 == 0 || (rights_at(file, value) ?? 0) & 1 == 0 { return value }
+    for section in file.sections { if section.1 & 6 == 2 && value >= section.2 && value - section.2 < section.3 { return value } }
+    value - 1
+}
+
+priv fn say_mips_slots(root: std.json.Value, file: File, dynamic: Vec<Symbol>, mut account: gutted.tools.loading.Account) {
+    if file.machine != 8 { return }
+    let (table, local_count, first): (u64, u64, u64) = (0, 0, 0)
+    for_each(root, "DynamicSection", { item =>
+        match number(item, ["Tag"]) {
+            3 => table = number(item, ["Value"]),
+            0x7000_000A => local_count = number(item, ["Value"]),
+            0x7000_0013 => first = number(item, ["Value"]),
+            _ => (),
+        }
+    })
+    if table == 0 { return }
+    for i in 2..local_count {
+        let at = table + i * file.word
+        let value = stored(file, at)
+        if value & 0xFFFF != 0 && rights_at(file, value).is_some() { account.say(.Relocation, "${gutted.model.Address.new(at)} of ${file.word} to ${gutted.model.Address.new(without_mark(file, value))}") }
+    }
+    for i in first..dynamic.len() {
+        let to = if dynamic[i].section == 0 { dynamic[i].name.clone() } else { place(file, dynamic[i], 0) }
+        account.say(.Relocation, "${gutted.model.Address.new(table + (local_count + i - first) * file.word)} of ${file.word} to $to")
+    }
+}
+
+priv fn say_properties(root: std.json.Value, mut account: gutted.tools.loading.Account) {
+    let libraries: Vec<str> = []
+    for_each(root, "DynamicSection", { item =>
+        match number(item, ["Tag"]) {
+            1 => libraries.push(text_of(item, "Library")),
+            14 => account.say(.Property, "library name: ${text_of(item, "Name")}"),
+            15 | 29 => {
+                let folders: Vec<str> = []
+                for_each(item, "Path", { folder => folders.push(folder.as_str() ?? "") })
+                account.say(.Property, "search path: ${std.text.join(folders, ":")}")
+            }
+            _ => (),
+        }
+    })
+    for_each(root, "NoteSections", { item => if item.get_view("NoteSection") is .Some(section) {
+        for_each(section, "Notes", { note => if !text_of(note, "Build ID").is_empty() { account.say(.Property, "build id: ${text_of(note, "Build ID")}") } })
+    } })
+    if !libraries.is_empty() { account.say(.Property, "needed libraries: ${std.text.join(libraries, ", ")}") }
+}
+
+priv fn text_of(value: std.json.Value, key: str) -> str { if value.get_view(key) is .Some(text) { text.as_str() ?? "" } else { "" } }
+
+priv fn number(value: std.json.Value, path: [str]) -> u64 {
+    let at: view std.json.Value = value
+    for key in path { at = at.get_view(key) ?? return 0 }
+    at.as_u64() ?? (if at.as_i64() is .Some(signed) { signed.to_u64() } else { 0 })
+}
+
+priv fn for_each(root: std.json.Value, key: str, visit: std.json.Value -> ()) {
+    let .Some(items) = root.get_view(key) else { return }
+    for i in 0..items.len() { if items.at_view(i) is .Some(item) { visit(item) } }
+}
+
+priv fn symbols_in(root: std.json.Value, key: str) -> Vec<Symbol> {
+    let out: Vec<Symbol> = []
+    for_each(root, key, { item =>
+        if item.get_view("Symbol") is .Some(symbol) {
+            let name = if symbol.get_view("Name") is .Some(named) { text_of(named, "Name") } else { "" }
+            out.push(Symbol {
+                name: move name
+                value: number(symbol, ["Value"])
+                kind: number(symbol, ["Type", "Value"])
+                section: number(symbol, ["Section", "Value"])
+                binding: number(symbol, ["Binding", "Value"])
+                visibility: number(symbol, ["Other", "Value"]) & 3
+            })
+        }
+    })
+    out
+}

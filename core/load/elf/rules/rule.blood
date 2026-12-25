@@ -1,0 +1,248 @@
+namespace gutted.load.elf
+
+/// What stands for the symbol in the formula of a relocation. The addend, which is in memory when the
+/// relocation has none, comes on top.
+@derive(Copy, Eq)
+priv enum Operand {
+    Nothing
+    Symbol
+    /// The symbol, for a slot of the global offset table. Until its first use, the memory of a slot holds
+    /// something else than an addend.
+    Slot
+    /// As `Slot`, for a slot that a stub calls through.
+    CallSlot
+    /// Only the addend, which moves with the file.
+    Base
+    /// What the function at the addend returns when the program starts.
+    Choice
+    /// The first value of a variable, which a library has.
+    Copy
+    /// The number of the file that has a thread-local variable.
+    Module
+    /// The place of a variable in the thread-local data of its file, less `bias`.
+    InBlock { bias: u64 }
+    /// The distance of a variable from the thread pointer, or the other way round.
+    FromThreadPointer
+    ToThreadPointer
+    /// Two words, a function that finds a thread-local variable and what it needs for that.
+    ThreadDescriptor
+    /// The rest are for object files, whose global offset table does not exist yet.
+    ///
+    /// The address of the slot for a symbol, or for the high part of its address.
+    SlotOf
+    PageSlotOf
+    /// The address of the slot with the distance of a variable from the thread pointer.
+    ThreadSlotOf
+    /// The address of two slots, for the number of a file and the place of a variable in its block.
+    ModuleSlotOf
+    /// The global offset table.
+    Table
+    /// What the register for small data holds.
+    GlobalPointer
+    /// The size of the symbol.
+    Size
+    /// What the relocation for the high part computed, which is at the place that the symbol names.
+    PartnerOf
+    /// 0, so that only the addend counts. It takes the result of the relocation before it at one place.
+    Zero
+}
+
+/// What the result is a distance from.
+@derive(Copy, Eq)
+priv enum From {
+    Nothing
+    Place
+    /// The place, where both sides are cut to pages of 4 KB. The operand goes up to the next page from
+    /// `round` bytes before it on.
+    Page { round: u64 }
+    /// The place, cut to a multiple of four.
+    WordOfPlace
+    /// Some processors count from the instruction behind the place.
+    Behind { bytes: u64 }
+    Table
+    /// The register that reaches small data, such as `gp` or the table of contents.
+    Global
+    /// The result is negated.
+    Negated
+}
+
+/// Bits of the value, from the one with the number `shift` on, that go to the bits of `mask`, from the
+/// lowest one up. `add` comes on top first, so that the high part fits to a low part with a sign.
+@derive(Copy, Eq)
+priv struct Piece { shift: u64, mask: u64, add: u64 = 0 }
+
+@derive(Copy, Eq)
+priv enum Effect { Replaces, Adds, Subtracts }
+
+@derive(Copy, Eq)
+priv enum Twist {
+    Plain
+    /// In a long branch of Thumb, two bits are inverted when they equal the sign.
+    ThumbBranch
+    /// A move of 16 bits turns into its complement for a negative number.
+    MoveWide
+    /// Seven bits in each byte, as many bytes as there are.
+    Leb
+    /// SPARC builds a negative number from the complement of its high part, and a low part with a sign.
+    Complement
+    LowComplement
+    /// The field depends on the instruction and on how many bits it had by itself.
+    HexagonPart { width: u64 }
+}
+
+priv struct Rule {
+    operand: Operand
+    from: From = .Nothing
+    /// How many bytes it changes.
+    size: u64
+    /// The parts of that which the processor reads one after another, the highest bits first.
+    unit: u64 = 0
+    /// Whether the bytes are in the order of instructions.
+    is_code: bool = false
+    /// Empty when the value takes all bytes.
+    pieces: Vec<Piece> = []
+    effect: Effect = .Replaces
+    twist: Twist = .Plain
+    calls: bool = false
+    /// Whether the call can change between ARM and Thumb code.
+    switches: bool = false
+    /// Whether the instruction only has the lowest six bits, because the one before it has the others.
+    keeps_low: bool = false
+    /// Whether the addend says something else than a distance.
+    ignores_addend: bool = false
+    /// Whether the type has a second addend, which comes on top of the lowest ten bits of the result.
+    second_addend: bool = false
+    /// How many bytes behind the place it begins to write.
+    skips: u64 = 0
+    /// How far the processor is ahead of the place when it adds the distance.
+    ahead: u64 = 0
+}
+
+priv fn bits(shift: u64, mask: u64) -> Piece { Piece { shift, mask } }
+
+/// The part above `shift` when the part below has a sign.
+priv fn high(shift: u64, mask: u64) -> Piece { Piece { shift, mask, add: 1 << (shift - 1) } }
+
+priv fn data(operand: Operand, size: u64) -> Rule { Rule { operand, size } }
+
+priv fn distance(operand: Operand, size: u64) -> Rule { Rule { operand, size, from: .Place } }
+
+/// One instruction of four bytes.
+priv fn code(operand: Operand, from: From, move pieces: Vec<Piece>) -> Rule { Rule { operand, from, size: 4, is_code: true, pieces: move pieces } }
+
+/// One instruction of two bytes.
+priv fn short_code(operand: Operand, from: From, move pieces: Vec<Piece>) -> Rule { Rule { operand, from, size: 2, is_code: true, pieces: move pieces } }
+
+/// An instruction of two halves.
+priv fn halves(operand: Operand, from: From, move pieces: Vec<Piece>) -> Rule { Rule { operand, from, size: 4, unit: 2, is_code: true, pieces: move pieces } }
+
+priv fn nothing() -> Rule { Rule { operand: .Nothing, size: 0 } }
+
+/// The rule for a relocation type, by its number in the ABI document of the processor.
+priv fn rule_of(header: Header, kind: u64) -> Option<Rule> {
+    match header.machine {
+        MACHINE_X86_64 => x86_64_rule(kind, header.word),
+        MACHINE_386 => x86_rule(kind),
+        MACHINE_AARCH64 => aarch64_rule(kind, header.word),
+        MACHINE_ARM => arm_rule(kind),
+        MACHINE_RISCV => riscv_rule(kind, header.word),
+        MACHINE_MIPS => mips_rule(kind, header.word),
+        MACHINE_POWERPC => powerpc_rule(kind),
+        MACHINE_POWERPC64 => powerpc64_rule(kind),
+        MACHINE_SPARC | MACHINE_SPARC32_PLUS | MACHINE_SPARC64 => sparc_rule(kind, header.word),
+        MACHINE_LOONGARCH => loongarch_rule(kind, header.word),
+        MACHINE_HEXAGON => hexagon_rule(kind),
+        MACHINE_AVR => avr_rule(kind),
+        MACHINE_AVR32 => avr32_rule(kind),
+        MACHINE_MSP430 => msp430_rule(kind, is_msp430_extended(header)),
+        MACHINE_SUPERH => superh_rule(kind),
+        MACHINE_EBPF => ebpf_rule(kind),
+        MACHINE_XTENSA => xtensa_rule(kind),
+        MACHINE_NDS32 => nds32_rule(kind),
+        MACHINE_TRICORE => tricore_rule(kind),
+        MACHINE_PIC30 => pic30_rule(kind),
+        _ => .None,
+    }
+}
+
+/// Puts the lowest bits of `value` where `mask` has bits.
+priv fn spread(value: u64, mask: u64) -> u64 {
+    let (out, left, from): (u64, u64, u64) = (0, mask, value)
+    while left != 0 {
+        let lowest = left & (0u64).wrapping_sub(left)
+        if from & 1 != 0 { out |= lowest }
+        from >>= 1
+        left ^= lowest
+    }
+    out
+}
+
+/// The opposite of `spread`.
+priv fn gather(value: u64, mask: u64) -> u64 {
+    let (out, left, count): (u64, u64, u64) = (0, mask, 0)
+    while left != 0 {
+        let lowest = left & (0u64).wrapping_sub(left)
+        if value & lowest != 0 { out |= 1 << count }
+        count += 1
+        left ^= lowest
+    }
+    out
+}
+
+/// The word `old` with `value` in it.
+priv fn encoded(rule: Rule, old: u64, value: u64) -> u64 {
+    if rule.twist is .HexagonPart(width) {
+        let mask = hexagon_mask(old, width)
+        let shift = if rule.pieces.is_empty() { 0 } else { rule.pieces[0].shift }
+        return old & ~mask | spread(value >> shift, mask)
+    }
+    if rule.pieces.is_empty() { return value }
+    let (out, twisted) = (old, value)
+    match rule.twist {
+        .Plain | .Leb | .HexagonPart { .. } => (),
+        .Complement => twisted = ~value,
+        .LowComplement => twisted = value & 0x3FF | 0x1C00,
+        .ThumbBranch => twisted = twist_thumb(value),
+        .MoveWide => {
+            // Bit 30 chooses between a move and a move of the complement.
+            if value.to_i64() < 0 {
+                twisted = ~value
+                out &= ~0x4000_0000u64
+            } else {
+                out |= 0x4000_0000
+            }
+        }
+    }
+    for piece in rule.pieces { out = out & ~piece.mask | spread(twisted.wrapping_add(piece.add) >> piece.shift, piece.mask) }
+    out
+}
+
+/// The addend that a word holds, with its sign.
+priv fn decoded(rule: Rule, word: u64) -> u64 {
+    let (value, highest): (u64, u64) = (0, 0)
+    for piece in rule.pieces {
+        value |= gather(word, piece.mask) << piece.shift
+        highest = std.num.max(highest, piece.shift + piece.mask.popcount())
+    }
+    if rule.twist == .ThumbBranch { value = twist_thumb(value) }
+    if highest > 0 && highest < 64 && value >> (highest - 1) & 1 != 0 { value |= std.u64.MAX << highest }
+    value
+}
+
+/// Turns the bits 22 and 23 round unless they equal bit 24, the sign. Doing it twice changes nothing.
+priv fn twist_thumb(value: u64) -> u64 { if value >> 24 & 1 == 0 { value ^ 0x00C0_0000 } else { value } }
+
+/// What the thread pointer adds to an offset in the thread-local data of the program itself.
+priv fn thread_pointer_distance(header: Header, size: u64, alignment: u64) -> u64 {
+    match header.machine {
+        MACHINE_X86_64 | MACHINE_386 | MACHINE_SPARC | MACHINE_SPARC32_PLUS | MACHINE_SPARC64 | MACHINE_HEXAGON => (0u64).wrapping_sub(rounded_up(size, alignment)),
+        MACHINE_ARM | MACHINE_AARCH64 | MACHINE_SUPERH | MACHINE_XTENSA => rounded_up(2 * header.word, alignment),
+        MACHINE_MIPS | MACHINE_POWERPC | MACHINE_POWERPC64 => (0u64).wrapping_sub(0x7000),
+        _ => 0,
+    }
+}
+
+priv fn rounded_up(size: u64, alignment: u64) -> u64 {
+    let over = if alignment == 0 { 0 } else { size % alignment }
+    if over == 0 { size } else { size.wrapping_add(alignment - over) }
+}

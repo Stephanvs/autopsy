@@ -1,0 +1,169 @@
+namespace gutted.analysis
+
+/// Follows known numbers through each function, and says to which places its instructions refer.
+pub fn constants_pass() -> Pass {
+    Pass { name: "constants", about: "Follow known numbers to the places they mean", strength: .Derived, phase: .Shape, wakes: each_function, run: constants_run }
+}
+
+priv fn constants_run(mut work: Work) {
+    let .Function(entry) = work.unit else { return }
+    if work.knowledge.processor.is_none() { return }
+    let reached = reach(mut work, entry, entry_context(work.knowledge, mut work.lens, entry), false) { mut work, move at => decode_here(mut work, at) }
+    let body = body_of(mut work, entry, mut reached)
+    let joins = joins_of(mut reached, entry)
+    // The state in which code reaches each place where paths meet or part. It only ever loses values, so this
+    // ends. In the order of the addresses, most paths have met before the code behind them runs.
+    let known: Vec<Option<Vec<Held>>> = [.None for _ in joins]
+    let found: Vec<Option<Effects>> = [.None for _ in joins]
+    // Where computed jumps and calls go, with the context there.
+    let starts: Vec<Option<(gutted.model.Address, gutted.processors.Context)>> = [.None for _ in joins]
+    let start = number_at(mut reached.places, entry) ?? return
+    known[start] = .Some(entry_state(work.knowledge, entry).held)
+    let waiting: std.BTreeSet<(gutted.model.Address, u32)> = std.BTreeSet.new()
+    let _ = waiting.insert((entry, start))
+    while waiting.first_cloned() is .Some(place) {
+        let _ = waiting.remove(place)
+        let number = place.1
+        work.scratch.state.held = known[number].clone() ?? break
+        while work.lens.step() {
+            let node = reached.instructions[number]
+            let effects = run_step(work.knowledge, mut work.lens, mut work.scratch, node.at, reached.contexts[node.context]) ?? break
+            let first = node.first_successor.to_u64()
+            let last = first + node.successor_count.to_u64()
+            if effects.calls || effects.returns {
+                // A call of the next instruction only finds out where it is.
+                let is_real = !reached.successors.view_of()[first..last].any({ to => effects.callee == .Some(to) })
+                let callee = if effects.callee.is_some() { effects.callee } else { effects.target }
+                if effects.calls && callee is .Some(to) {
+                    effects.callbacks = callbacks_of(mut work, to)
+                    if is_real && tells_own_address(mut work, to, reached.contexts[node.context]) { is_real = false }
+                }
+                if !effects.calls || is_real { note_taken(work.knowledge, work.scratch.state, mut effects) }
+                if effects.calls && is_real { forget_after_call(work.knowledge, mut work.scratch.state) }
+            } else if body[number] {
+                // The last jump of a function hands arguments over, like a call.
+                let leaves = effects.target.is_some()
+                for i in first..last { if !is_inside(mut reached.places, body, reached.successors[i]) { leaves = true } }
+                if leaves { note_taken(work.knowledge, work.scratch.state, mut effects) }
+            }
+            starts[number] = .None
+            if effects.target is .Some(to) {
+                let context = reached.contexts[node.context].clone()
+                set_modes_of_jump(work.knowledge, work.scratch.state, mut context)
+                starts[number] = .Some((to, move context))
+            }
+            found[number] = .Some(move effects)
+            let next: Option<u32> = .None
+            for i in first..last {
+                let to = number_at(mut reached.places, reached.successors[i]) ?? continue
+                if reached.instructions[to].only_in_delay_slot { continue }
+                if !joins[to] && next.is_none() {
+                    next = .Some(to)
+                    continue
+                }
+                let is_news = if known[to] is .Some(before) {
+                    let both = before.clone()
+                    let is_less = keep_common(mut both, work.scratch.state.held)
+                    if is_less { known[to] = .Some(move both) }
+                    is_less
+                } else {
+                    known[to] = .Some(work.scratch.state.held.clone())
+                    true
+                }
+                if is_news { let _ = waiting.insert((reached.instructions[to].at, to)) }
+            }
+            number = next ?? break
+        }
+    }
+    // A known target of a computed jump is a function, like that of a call. Only a table has more than one, and
+    // that is not known here.
+    for one in starts {
+        let .Some(start) = one else { continue }
+        if can_run(mut work.lens, start.0) && !work.lens.given_function_at(start.0) { work.draft.say(.Function(start.0)) }
+        say_modes(work.knowledge, mut work.draft, start.0, start.1)
+    }
+    say_references(mut work, mut reached, body, found)
+}
+
+/// Whether the callee only copies its return address into a register, for code that needs its own address on
+/// a processor without a way to ask. The state is then what holds behind the call.
+priv fn tells_own_address(mut work: Work, callee: gutted.model.Address, context: gutted.processors.Context) -> bool {
+    let .Some(processor) = work.knowledge.processor else { return false }
+    let .Some(convention) = work.knowledge.convention else { return false }
+    // Larger processors of this kind can address memory from where the code is.
+    if (convention.popped ?? 0) == 0 || convention.stack_pointer.size > 4 || processor.alignment() != 1 { return false }
+    let before = work.scratch.state.held.clone()
+    let copy = work.decode(callee, context) ?? return false
+    if copy.kind is .Next && copy.next is .Some(next) && work.decode(next, context) is .Some(last) && last.kind is .End {
+        let copied = run_step(work.knowledge, mut work.lens, mut work.scratch, callee, context)
+        let returned = run_step(work.knowledge, mut work.lens, mut work.scratch, next, context)
+        if copied is .Some(effects) && !effects.writes_memory && effects.uses.is_empty() && returned.is_some() { return true }
+    }
+    work.scratch.state.held = move before
+    false
+}
+
+/// For each instruction, whether more than one path leads to it.
+priv fn joins_of(mut reached: Reached, entry: gutted.model.Address) -> Vec<bool> {
+    let once: Vec<bool> = Vec.filled(reached.instructions.len(), false)
+    let joins: Vec<bool> = Vec.filled(reached.instructions.len(), false)
+    if number_at(mut reached.places, entry) is .Some(start) { once[start] = true }
+    for number in 0..joins.len() {
+        let node = reached.instructions[number]
+        for i in node.first_successor..node.first_successor + node.successor_count {
+            let to = number_at(mut reached.places, reached.successors[i]) ?? continue
+            if once[to] { joins[to] = true }
+            once[to] = true
+        }
+    }
+    joins
+}
+
+/// Calls count for the whole walk, also behind the start of another function. Which code belongs to a
+/// function can depend on them, so they must not depend on that.
+priv fn say_references(mut work: Work, mut reached: Reached, body: Vec<bool>, found: Vec<Option<Effects>>) {
+    let counted_on: Vec<bool> = Vec.filled(found.len(), false)
+    let taken: Vec<bool> = Vec.filled(found.len(), false)
+    for one in found {
+        let .Some(effects) = one else { continue }
+        for at in effects.counted_on { if number_at(mut reached.places, at) is .Some(number) { counted_on[number] = true } }
+        for at in effects.taken { if number_at(mut reached.places, at) is .Some(number) { taken[number] = true } }
+    }
+    let has_whole_addresses = if work.knowledge.processor is .Some(processor) { processor.alignment() == 1 } else { false }
+    for number in 0..found.len() {
+        let .Some(effects) = found[number] else { continue }
+        let at = reached.instructions[number].at
+        for callback in effects.callbacks { say_callback(mut work, callback) }
+        if effects.target is .Some(to) { say_reference(mut work, at, to, if effects.calls { .Call } else { .Jump }) }
+        if !body[number] { continue }
+        // Processors whose instructions all have the same size build an address in two steps. There, a
+        // number is only one when somebody takes it as it is.
+        let is_complete = has_whole_addresses || effects.counted_on.is_empty() && !counted_on[number]
+        if taken[number] || is_complete {
+            // A jump can leave the address behind it in a register or on the stack, and nobody means that place.
+            let behind = at.offset() + reached.instructions[number].size.to_u64()
+            for made in effects.made { if made != behind || effects.target.is_none() && !effects.writes_memory { say_reference(mut work, at, gutted.model.Address.new(made), .Pointer) } }
+        }
+        for one in effects.uses { say_reference(mut work, at, one.to, one.kind) }
+    }
+}
+
+priv fn say_reference(mut work: Work, from: gutted.model.Address, to: gutted.model.Address, kind: gutted.model.LinkKind) {
+    if is_place(mut work.lens, to) { work.draft.say(.Link { link: .{ from, to }, kind }) }
+}
+
+/// Notes whose numbers leave the function: a call and a last jump take the registers of the arguments, and a
+/// return takes the result.
+priv fn note_taken(knowledge: Knowledge, state: State, mut effects: Effects) {
+    let .Some(known) = knowledge.convention else { return }
+    let registers: Vec<gutted.pcode.Varnode> = if effects.returns && !effects.calls { [] } else { known.arguments.clone() }
+    if effects.returns && known.result is .Some(result) { registers.push(result) }
+    for register in registers {
+        if find_held(state, register.space.index, register.offset, register.size) is .Some(held) && held.known.made_at is .Some(maker) { effects.taken.push(maker) }
+    }
+}
+
+/// Whether there is anything at `at`, here or in another file.
+priv fn is_place(mut lens: gutted.model.Lens, at: gutted.model.Address) -> bool {
+    at.space == gutted.model.Space.external() || lens.region_at(at).is_some()
+}

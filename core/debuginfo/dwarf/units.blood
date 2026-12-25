@@ -1,0 +1,329 @@
+namespace gutted.debuginfo
+
+pub struct Dwarf {
+    sections: Sections
+    supplement: Option<u32>
+    abbreviations: Abbreviations
+    /// Sorted by file, section and offset.
+    units: Vec<DwarfUnit>
+    /// The units that a `UnitId` counts.
+    roots: Vec<u32>
+    /// Which `UnitId` has the code at an address.
+    spans: Vec<Span>
+    /// The type units and what refers to them, sorted.
+    signatures: Vec<(u64, u32)>
+    /// Sorted by address.
+    frames: Vec<FrameEntry>
+    is_wide: bool
+    registers: RegisterNames
+    problems: Vec<gutted.model.Problem> = []
+}
+
+priv const NO_UNIT: u32 = 0xFFFF_FFFF
+
+@derive(Copy)
+pub struct DwarfUnit {
+    file: u32
+    in_types: bool
+    kind: u8
+    version: u16
+    address_size: u8
+    offset_size: u8
+    language: Language = .Unknown
+    /// The index of its abbreviations.
+    table: u32 = 0
+    /// The skeleton of a split unit, and the split unit of a skeleton.
+    partner: u32 = NO_UNIT
+    start: u64
+    /// The offset of the first entry.
+    first: u64
+    end: u64
+    /// Of the type in a type unit, or of the split unit that belongs to a skeleton.
+    signature: u64 = 0
+    type_at: u64 = 0
+    abbreviations_at: u64
+    low_pc: u64 = 0
+    lines_at: Option<u64> = .None
+    // Where the parts of this unit start in the tables that units share.
+    text_offsets: u64 = 0
+    addresses: u64 = 0
+    range_lists: u64 = 0
+    location_lists: u64 = 0
+    old_ranges: u64 = 0
+    // Where the parts of this unit start in the sections of a `.dwp` file.
+    lines_base: u64 = 0
+    old_locations: u64 = 0
+}
+
+pub fn Dwarf.unit_cursor(d: Dwarf, unit: DwarfUnit, at: u64) -> Cursor {
+    let part: Part = if unit.in_types { .Types } else { .Info }
+    d.sections.cursor(unit.file, part, at).until(unit.end)
+}
+
+/// Reads what is needed to find everything else: the units, their abbreviations and their code. The
+/// program has to be the first image.
+priv fn open_images(images: [Image]) -> Dwarf {
+    let sections = collect_sections(images)
+    let work = Work.new(sections.size())
+    let supplement = Option<u32>.None
+    let units: Vec<DwarfUnit> = []
+    for file in 0..sections.files.len().to_u32() {
+        if sections.files[file].role == .Supplement { supplement = .Some(file) }
+        let shares = read_package_index(sections, file, mut work)
+        for in_types in [false, true] { find_units(sections, file, in_types, shares, mut units, mut work) }
+    }
+    let d = Dwarf {
+        sections: move sections, supplement, abbreviations: .{ tables: [], shapes: [], fields: [] }, units: move units, roots: [], spans: [], signatures: [], frames: []
+        is_wide: images.is_empty() || images[0].is_wide
+        registers: RegisterNames.new(if images.is_empty() { .Unknown } else { images[0].machine }, false)
+    }
+    d.read_tables(mut work)
+    d.read_roots(mut work)
+    d.link_split_units()
+    d.place_units(mut work)
+    if !images.is_empty() { d.frames = list_frames(d.sections, if d.is_wide { 8 } else { 4 }, mut work) }
+    d.problems = d.sections.problems.clone()
+    d.problems.append_move(move work.problems)
+    d
+}
+
+priv fn find_units(sections: Sections, file: u32, in_types: bool, shares: [PackageShare], mut units: Vec<DwarfUnit>, mut work: Work) {
+    let part: Part = if in_types { .Types } else { .Info }
+    let c = sections.cursor(file, part, 0)
+    while c.at < c.data.len() {
+        let start = c.at
+        let offset_size: u8 = 4
+        let length = c.u32().to_u64()
+        if length == 0xFFFF_FFFF {
+            offset_size = 8
+            length = c.u64()
+        }
+        // Linkers can put zeros between units.
+        if length == 0 && !c.broken { continue }
+        let from = c.at
+        if c.broken || length > c.data.len() - from {
+            work.problem(.Truncated, "unit at $start")
+            if c.broken { return }
+            length = c.data.len() - from
+        }
+        // Entries are counted from the start of their unit with 32 bits.
+        let end = from + std.num.min(length, 0xFFFF_0000)
+        if !work.spend(16) { return }
+        if read_unit_header(mut c, sections.files[file].is_split, file, in_types, start, end, offset_size) is .Some(header) {
+            let unit = header
+            let index = std.slice.partition_point(shares) { share => share.in_types < in_types || share.in_types == in_types && share.info < start }
+            if index < shares.len() && shares[index].info == start && shares[index].in_types == in_types { unit.add_share(shares[index]) }
+            if unit.first < end { units.push(unit) }
+        } else { work.problem(.Unsupported, "unit at $start") }
+        c.at = from + length
+        c.broken = false
+    }
+}
+
+priv fn read_unit_header(mut c: Cursor, is_split: bool, file: u32, in_types: bool, start: u64, end: u64, offset_size: u8) -> Option<DwarfUnit> {
+    let version = c.u16()
+    if version < 2 || version > 5 { return .None }
+    let unit = DwarfUnit {
+        file, in_types, kind: if in_types { UNIT_TYPE } else { UNIT_COMPILE }, version, address_size: 0, offset_size, start, first: 0, end, abbreviations_at: 0
+    }
+    if version >= 5 {
+        unit.kind = c.u8()
+        unit.address_size = c.u8()
+        unit.abbreviations_at = c.number(offset_size.to_u64())
+    } else {
+        unit.abbreviations_at = c.number(offset_size.to_u64())
+        unit.address_size = c.u8()
+    }
+    match unit.kind {
+        UNIT_SKELETON | UNIT_SPLIT_COMPILE => unit.signature = c.u64(),
+        UNIT_TYPE | UNIT_SPLIT_TYPE => {
+            unit.signature = c.u64()
+            unit.type_at = start + std.num.min(c.number(offset_size.to_u64()), end - start)
+        }
+        _ => (),
+    }
+    if is_split {
+        // The tables of a `.dwo` file start with a header, and nothing says where they are.
+        let header: u64 = if offset_size == 8 { 16 } else { 8 }
+        if version >= 5 {
+            unit.text_offsets = header
+            unit.range_lists = header + 4
+            unit.location_lists = header + 4
+        }
+        if unit.kind == UNIT_COMPILE { unit.kind = UNIT_SPLIT_COMPILE }
+    }
+    unit.first = c.at
+    if c.broken || c.at > end || !(unit.address_size is 2 | 4 | 8) { .None } else { .Some(unit) }
+}
+
+pub fn DwarfUnit.add_share(mut unit: DwarfUnit, share: PackageShare) {
+    unit.abbreviations_at = share.abbreviations.saturating_add(unit.abbreviations_at)
+    unit.text_offsets = unit.text_offsets.saturating_add(share.text_offsets)
+    unit.range_lists = unit.range_lists.saturating_add(share.range_lists)
+    unit.location_lists = unit.location_lists.saturating_add(share.locations)
+    unit.old_locations = share.locations
+    unit.lines_base = share.lines
+    if unit.signature == 0 { unit.signature = share.signature }
+}
+
+pub fn Dwarf.read_tables(mut d: Dwarf, mut work: Work) {
+    let wanted: Vec<(u32, u64)> = [(unit.file, unit.abbreviations_at) for unit in d.units]
+    wanted.sort()
+    wanted.dedup()
+    for (file, at) in wanted { d.abbreviations.read(d.sections, file, at, mut work) }
+    for unit in mut d.units {
+        if d.abbreviations.index_of(unit.file, unit.abbreviations_at) is .Some(table) { unit.table = table } else { unit.end = unit.first }
+    }
+}
+
+/// Takes what the first entry of each unit says about the whole unit.
+pub fn Dwarf.read_roots(mut d: Dwarf, mut work: Work) {
+    let entry = Entry {}
+    for i in 0..d.units.len() {
+        let unit = d.units[i]
+        if !d.read_entry(unit, unit.first, mut entry, mut work) { continue }
+        if entry.tag == 0x3c { unit.kind = UNIT_PARTIAL }
+        if entry.number(AT_STRING_OFFSETS_BASE) is .Some(at) { unit.text_offsets = at }
+        for attribute in [AT_ADDRESS_BASE, AT_GNU_ADDRESS_BASE] { if entry.number(attribute) is .Some(at) { unit.addresses = at } }
+        if entry.number(AT_RANGE_LISTS_BASE) is .Some(at) { unit.range_lists = at }
+        if entry.number(AT_LOCATION_LISTS_BASE) is .Some(at) { unit.location_lists = at }
+        if entry.number(AT_GNU_RANGES_BASE) is .Some(at) { unit.old_ranges = at }
+        if entry.number(AT_GNU_SPLIT_ID) is .Some(id) { unit.signature = id }
+        if entry.find(AT_GNU_SPLIT_NAME).is_some() && !d.sections.files[unit.file].is_split { unit.kind = UNIT_SKELETON }
+        unit.language = dwarf_language(entry.number(AT_LANGUAGE) ?? 0)
+        unit.lines_at = if entry.number(AT_STATEMENTS) is .Some(at) { .Some(unit.lines_base.saturating_add(at)) } else { .None }
+        if entry.find(AT_LOW_PC) is .Some(low) { unit.low_pc = d.address_of(unit, low) ?? 0 }
+        d.units[i] = unit
+        if unit.kind == UNIT_TYPE || unit.kind == UNIT_SPLIT_TYPE { d.signatures.push((unit.signature, i.to_u32())) }
+    }
+    d.signatures.sort()
+}
+
+/// A skeleton and its split unit have the same number, and each needs something from the other.
+pub fn Dwarf.link_split_units(mut d: Dwarf) {
+    let split: Vec<(u64, u32)> = []
+    for i in 0..d.units.len() { if d.units[i].kind == UNIT_SPLIT_COMPILE { split.push((d.units[i].signature, i.to_u32())) } }
+    split.sort()
+    for i in 0..d.units.len() {
+        let skeleton = d.units[i]
+        if skeleton.kind != UNIT_SKELETON { continue }
+        let index = std.slice.partition_point(split) { pair => pair.0 < skeleton.signature }
+        if index == split.len() || split[index].0 != skeleton.signature { continue }
+        let partner = split[index].1
+        if d.units[partner].partner != NO_UNIT { continue }
+        d.units[i].partner = partner
+        let unit = d.units[partner]
+        unit.partner = i.to_u32()
+        unit.addresses = skeleton.addresses
+        unit.low_pc = skeleton.low_pc
+        unit.old_ranges = skeleton.old_ranges
+        unit.lines_at = skeleton.lines_at
+        if unit.language == .Unknown { unit.language = skeleton.language }
+        d.units[partner] = unit
+    }
+    for i in 0..d.units.len() {
+        let unit = d.units[i]
+        let is_root: bool = match unit.kind { UNIT_COMPILE | UNIT_SKELETON => true, UNIT_SPLIT_COMPILE => unit.partner == NO_UNIT, _ => false }
+        if is_root && unit.file != (d.supplement ?? NO_UNIT) { d.roots.push(i.to_u32()) }
+    }
+}
+
+pub fn Dwarf.place_units(mut d: Dwarf, mut work: Work) {
+    let spans: Vec<Span> = []
+    let entry = Entry {}
+    for id in 0..d.roots.len() {
+        let unit = d.units[d.roots[id]]
+        if !d.read_entry(unit, unit.first, mut entry, mut work) { continue }
+        let ranges = d.ranges_of(unit, entry, mut work)
+        // Some assemblers and old compilers only say in the line table where the code is.
+        if ranges.is_empty() && unit.lines_at.is_some() { ranges = d.read_lines(unit, mut work).ranges() }
+        for (start, end) in ranges { spans.push(Span { start, end, value: id.to_u32() }) }
+    }
+    d.spans = flatten(move spans)
+}
+
+/// The unit with the entries that a `UnitId` stands for.
+pub fn Dwarf.body_of(d: Dwarf, id: UnitId) -> Option<DwarfUnit> {
+    if id.index >= d.roots.len() { return .None }
+    let unit = d.units[d.roots[id.index]]
+    .Some(if unit.kind == UNIT_SKELETON && unit.partner != NO_UNIT { d.units[unit.partner] } else { unit })
+}
+
+/// The index of the unit that holds the entry.
+pub fn Dwarf.unit_with(d: Dwarf, of: TypeRef) -> Option<u32> {
+    let file = (of.key >> OFFSET_BITS + 1).to_u32()
+    let in_types = of.key >> OFFSET_BITS & 1 == 1
+    let at = of.key & LARGEST_OFFSET
+    let index = std.slice.partition_point(d.units) { unit =>
+        unit.file < file || unit.file == file && (unit.in_types < in_types || unit.in_types == in_types && unit.start <= at)
+    }
+    if index == 0 { return .None }
+    let unit = d.units[index - 1]
+    if unit.file == file && unit.in_types == in_types && at >= unit.first && at < unit.end { .Some((index - 1).to_u32()) } else { .None }
+}
+
+pub fn Dwarf.describe_unit(d: Dwarf, id: UnitId, mut work: Work) -> Unit {
+    let unit: Unit = .{ name: "", folder: "", language: .Unknown, compiler: "", options: "", extents: [] }
+    if id.index >= d.roots.len() { return unit }
+    let head = d.units[d.roots[id.index]]
+    unit.language = head.language
+    let entry = Entry {}
+    // The split unit has the names, and the skeleton has the addresses.
+    for part in [d.body_of(id) ?? head, head] {
+        if !d.read_entry(part, part.first, mut entry, mut work) { continue }
+        if unit.name.is_empty() { unit.name = d.text_in(part, entry, AT_NAME, mut work) }
+        if unit.folder.is_empty() { unit.folder = d.text_in(part, entry, AT_COMPILATION_FOLDER, mut work) }
+        if unit.compiler.is_empty() { unit.compiler = d.text_in(part, entry, AT_PRODUCER, mut work) }
+        if unit.options.is_empty() { unit.options = d.text_in(part, entry, AT_APPLE_FLAGS, mut work) }
+        if unit.language == .Unknown { unit.language = dwarf_language(entry.number(AT_LANGUAGE) ?? 0) }
+    }
+    for (start, end) in d.ranges_of(head, entry, mut work) { if extent_of(start, end) is .Some(extent) { unit.extents.push(extent) } }
+    // GCC writes its options behind its version.
+    if unit.options.is_empty() && unit.compiler.starts_with("GNU ") {
+        let cut = unit.compiler.find(" -") ?? unit.compiler.len()
+        let compiler = std.text.from_utf8_lossy(unit.compiler[..cut])
+        unit.options = unit.compiler[cut..].trim()
+        unit.compiler = move compiler
+    }
+    unit
+}
+
+/// The text of an attribute, or an empty one.
+pub fn Dwarf.text_in(d: Dwarf, unit: DwarfUnit, entry: Entry, attribute: u16, mut work: Work) -> str {
+    let .Some(value) = entry.find(attribute) else { return "" }
+    d.text_of(unit, value, mut work)
+}
+
+pub fn Dwarf.text_of(d: Dwarf, unit: DwarfUnit, value: Value, mut work: Work) -> str {
+    let c = match value.held {
+        .TextHere => d.unit_cursor(unit, value.number),
+        .TextInStrings => d.sections.cursor(unit.file, .Text, value.number),
+        .TextInLines => d.sections.cursor(unit.file, .LineText, value.number),
+        .TextInSupplement => if d.supplement is .Some(index) { d.sections.cursor(index, .Text, value.number) } else { return "" },
+        .TextIndex => {
+            let size = unit.offset_size.to_u64()
+            if value.number > LARGEST_OFFSET { return "" }
+            let offsets = d.sections.cursor(unit.file, .TextOffsets, unit.text_offsets.saturating_add(value.number * size))
+            let at = offsets.number(size)
+            if offsets.broken { return "" }
+            d.sections.cursor(unit.file, .Text, at)
+        }
+        _ => return "",
+    }
+    work.text(c.text())
+}
+
+/// The address in an attribute.
+pub fn Dwarf.address_of(d: Dwarf, unit: DwarfUnit, value: Value) -> Option<u64> {
+    match value.held { .Address => .Some(value.number), .AddressIndex => d.indexed_address(unit, value.number), _ => .None }
+}
+
+pub fn Dwarf.indexed_address(d: Dwarf, unit: DwarfUnit, index: u64) -> Option<u64> {
+    if index > LARGEST_OFFSET { return .None }
+    // The addresses of a split unit are in the file with its skeleton.
+    let file = if unit.partner != NO_UNIT && unit.kind == UNIT_SPLIT_COMPILE { d.units[unit.partner].file } else { unit.file }
+    let size = unit.address_size.to_u64()
+    let c = d.sections.cursor(file, .Addresses, unit.addresses.saturating_add(index * size))
+    let at = c.number(size)
+    if c.broken { .None } else { .Some(at) }
+}

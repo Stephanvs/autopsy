@@ -1,0 +1,862 @@
+namespace gutted.model
+
+/// How much an author's word weighs, weakest first. Analyses write `Guess` and `Derived`. Their words
+/// can depend on each other, and the engine works them out again. All other words stand by themselves.
+@derive(Copy, Eq, Ord)
+pub enum Strength {
+    /// Speculation, such as code found by scanning. It yields even to the file's own tables.
+    Guess
+    Loaded
+    Derived
+    /// What an assistant proposes and no person has confirmed.
+    Suggested
+    Stated
+}
+
+priv fn is_worked_out(strength: Strength) -> bool { strength is .Guess | .Derived }
+
+pub struct Layer {
+    /// The loader, the analysis or the person, as in "elf" or "strings".
+    pub author: str
+    pub strength: Strength
+    pub facts: Facts
+    /// For each unit with something to say, the tables that it is in, as in `Diffs`.
+    priv units: Track<Unit, u32>
+}
+
+/// A file, and what everybody says about it.
+///
+/// Each layer belongs to one author and only that author writes it. Nobody overwrites anybody. Who
+/// wins is decided when a fact is read: the strongest layer that has a word on the slot.
+pub struct Program {
+    /// It never changes. Patches are facts.
+    pub file: Vec<u8>
+    /// Strongest first. Among equals, the layer that was added first wins.
+    priv layers: Vec<Layer>
+    priv revision: Revision
+    priv recent: Vec<(Revision, Change)>
+    /// The revision of the last change that is not in `recent` any more.
+    priv forgotten: Revision
+}
+
+priv const MOST_RECENT: u64 = 0x1_0000
+
+@derive(Copy, Eq, Ord)
+pub struct Revision { priv count: u64 }
+
+/// Tables keep one for each unit, so it is half as long there. After four billion changes, all are
+/// equally new, which only costs work.
+priv fn short(revision: Revision) -> u32 { std.num.min(revision.count, std.u32.MAX.to_u64()).to_u32() }
+
+/// Names a layer of one program. Layers are never removed, only emptied, so an id stays good.
+@derive(Copy, Eq, Ord)
+pub struct LayerId { priv index: u64 }
+
+@derive(Copy)
+pub struct Known<V> {
+    pub value: view V
+    pub by: LayerId
+}
+
+/// The part of an extent that a reader sees after stronger layers have cut into it.
+@derive(Copy)
+pub struct Visible<V> {
+    pub extent: Extent
+    /// Where the extent itself begins. A stronger one can hide its beginning.
+    pub begins: Address
+    pub value: view V
+    pub by: LayerId
+}
+
+@derive(Copy)
+priv struct Located {
+    extent: Extent
+    begins: Address
+    by: LayerId
+    at: Cursor
+    /// A change to any of these offsets can make the visible part longer or shorter.
+    depends_from: u64
+    depends_to: u64
+}
+
+/// Every layer has to be declared here before the first fact is written.
+pub fn Program.new(move file: Vec<u8>, move authors: Vec<(str, Strength)>) -> Program {
+    authors.sort_by { a, b => b.1.cmp(a.1) }
+    let layers: Vec<Layer> = []
+    for row in move authors {
+        let (author, strength) = move row
+        layers.push(Layer { author: move author, strength, facts: Facts.new(), units: Track.new() })
+    }
+    let start = Revision { count: 0 }
+    Program { file: move file, layers: move layers, revision: start, recent: [], forgotten: start }
+}
+
+pub fn Program.revision(program: Program) -> Revision { program.revision }
+
+pub fn Program.layer(program: Program, id: LayerId) -> view Layer { program.layers[id.index] }
+
+pub fn Program.layer_of(program: Program, author: str) -> Option<LayerId> {
+    for i in 0..program.layers.len() {
+        if program.layers[i].author == author { return .Some(LayerId { index: i }) }
+    }
+    .None
+}
+
+pub struct Report { pub layer: LayerId, pub unit: Unit, pub words: Saying }
+
+pub enum Saying {
+    /// Everything that the unit has to say from now on.
+    Anew { draft: Draft }
+    /// The unit was in doubt and looked again, once for each of `Program.ages_of`. A word stays when the
+    /// look for its age has it too. All other words go, and nothing new comes.
+    Confirmed { looks: Vec<(Ages, Draft)> }
+}
+
+/// Replaces everything that `unit` said in this layer, and answers where that makes a difference. Doing
+/// it twice changes nothing the second time.
+pub fn Program.absorb(mut program: Program, layer: LayerId, unit: Unit, move draft: Draft) -> Vec<Change> {
+    [row.1 for row in program.absorb_all([Report { layer, unit, words: .Anew(move draft) }])]
+}
+
+/// How a report changes the program, ready to write.
+pub struct Prepared { layer: LayerId, unit: Unit, edits: Diffs }
+
+/// Compares a report with what the unit says now. This is most of the work of writing, and several threads
+/// can do it at the same time. The program may not change until the answer is written.
+pub fn Program.prepare(program: Program, move report: Report) -> Prepared {
+    let Report { layer, unit, words } = move report
+    let facts = program.layers[layer.index].facts
+    let tables = tables_of(program, layer, unit)
+    let edits = match move words {
+        .Anew(draft) => edits_for(facts, unit, tables, move draft),
+        .Confirmed(looks) => edits_to_confirm(facts, unit, tables, move looks),
+    }
+    Prepared { layer, unit, edits: move edits }
+}
+
+/// As `absorb` for several units. The reports are sorted by layer and unit, and each unit comes once. The
+/// answer has the number of the report that made each change.
+pub fn Program.absorb_all(mut program: Program, move reports: Vec<Report>) -> Vec<(u32, Change)> {
+    let prepared: Vec<Prepared> = []
+    for report in move reports { prepared.push(program.prepare(move report)) }
+    let layers = [one.layer for one in prepared]
+    let changes: Vec<Noted> = []
+    for batch in move batches_of(move prepared) {
+        let Batch { layer, first, units, tables, columns } = move batch
+        let writers = open_writers(mut program, layer, first, units, tables)
+        let from = changes.len()
+        apply_columns(mut program.layers[layer.index].facts, writers, mut columns, mut changes)
+        for i in from..changes.len() { changes[i].by += first }
+    }
+    close_writers(mut program, layers.len())
+    let out = finished_changes(program, layers, changes, 0, changes.len())
+    remember(mut program, out)
+    out
+}
+
+/// As `absorb_all`, on several threads.
+pub fn Program.absorb_round(mut program: Program, move prepared: Vec<Prepared>) -> Vec<(u32, Change)> needs { std.tasks.Tasks } {
+    let layers = [one.layer for one in prepared]
+    let changes: Vec<Noted> = []
+    for batch in move batches_of(move prepared) {
+        let Batch { layer, first, units, tables, columns } = move batch
+        let writers = open_writers(mut program, layer, first, units, tables)
+        let from = changes.len()
+        // Starting threads takes longer than writing what a few units say.
+        if units.len() > FEW_UNITS { apply_large_columns(mut program.layers[layer.index].facts, writers, mut columns, mut changes) }
+        apply_columns(mut program.layers[layer.index].facts, writers, mut columns, mut changes)
+        for i in from..changes.len() { changes[i].by += first }
+    }
+    close_writers(mut program, layers.len())
+    let out = finished_on_threads(program, layers, changes)
+    remember(mut program, out)
+    out
+}
+
+priv const FEW_UNITS: u64 = 64
+priv const CHANGES_PER_THREAD: u64 = 4096
+
+priv fn finished_on_threads(program: Program, layers: Vec<LayerId>, changes: Vec<Noted>) -> Vec<(u32, Change)> needs { std.tasks.Tasks } {
+    if changes.len() <= CHANGES_PER_THREAD { return finished_changes(program, layers, changes, 0, changes.len()) }
+    let starts = [i * CHANGES_PER_THREAD for i in 0..(changes.len() + CHANGES_PER_THREAD - 1) / CHANGES_PER_THREAD]
+    let parts = std.tasks.par_map_dynamic(starts, 1, { start => finished_changes(program, layers, changes, start, std.num.min(start + CHANGES_PER_THREAD, changes.len())) })
+    let out: Vec<(u32, Change)> = Vec.with_capacity(changes.len())
+    for part in move parts { out.append_move(move part) }
+    out
+}
+
+/// What several units of one layer say. They are numbered from `first` on.
+priv struct Batch { layer: LayerId, first: u32, units: Vec<Unit>, tables: Vec<u32>, columns: Columns }
+
+priv fn batches_of(move prepared: Vec<Prepared>) -> Vec<Batch> {
+    let batches: Vec<Batch> = []
+    let number: u32 = 0
+    for one in move prepared {
+        let Prepared { layer, unit, edits } = move one
+        if batches.is_empty() || batches[batches.len() - 1].layer != layer {
+            batches.push(Batch { layer, first: number, units: [], tables: [], columns: Columns {} })
+        }
+        let last = batches.len() - 1
+        batches[last].tables.push(edits.tables)
+        add_to_columns(batches[last].units.len().to_u32(), move edits, mut batches[last].columns)
+        batches[last].units.push(unit)
+        number += 1
+    }
+    batches
+}
+
+/// Notes in which tables the units have rows then.
+priv fn open_writers(mut program: Program, layer: LayerId, first: u32, units: Vec<Unit>, tables: Vec<u32>) -> Writers {
+    for by in 0..units.len() {
+        if tables[by] == tables_of(program, layer, units[by]) { continue }
+        let _ = if tables[by] == 0 { program.layers[layer.index].units.remove(units[by]) } else { program.layers[layer.index].units.put(units[by], tables[by]) }
+    }
+    Writers { units: units.clone(), now: Revision { count: program.revision.count + 1 + first.to_u64() } }
+}
+
+/// Each unit had a revision of its own, also without a change.
+priv fn close_writers(mut program: Program, count: u64) { program.revision = Revision { count: program.revision.count + count } }
+
+/// What the changes from `start` to `end` mean for readers of the whole program, after all are written.
+priv fn finished_changes(program: Program, layers: Vec<LayerId>, changes: Vec<Noted>, start: u64, end: u64) -> Vec<(u32, Change)> {
+    let out: Vec<(u32, Change)> = []
+    for i in start..end {
+        let noted = changes[i]
+        let layer = layers[noted.by]
+        let change = noted.change
+        let stands_by_itself = !is_worked_out(program.layers[layer.index].strength)
+        change.is_given = stands_by_itself
+        // A denial hides also what others say.
+        if !noted.is_denial && change.slot is .Function(at) && is_given_function(program, at, Unseen { own: .WholeLayer(layer) }) { continue }
+        match change.slot {
+            .Region(at) => change.last = std.num.max(change.last, last_affected_offset<Regions, Region>(program, at)),
+            .Cover(at) => change.last = std.num.max(change.last, last_affected_offset<Covers, Cover>(program, at)),
+            _ => {
+                if change.slot is .Returns(at) { change.is_about_return = change.is_about_return || is_said_to_return(program, at) }
+                let hides = change.effect is .Added && (has_default(change.slot) || stands_by_itself && hides_weaker_word(program, change.slot, layer))
+                if hides { change.effect = .Replaced }
+            }
+        }
+        out.push((noted.by, change))
+    }
+    out
+}
+
+priv fn tables_of(program: Program, layer: LayerId, unit: Unit) -> u32 {
+    if program.layers[layer.index].units.find(unit) is .Some(tables) { tables.to_owned() } else { 0 }
+}
+
+/// How often a unit in doubt looks again at most.
+priv const MOST_LOOKS: u64 = 8
+
+/// The ages of what a unit says, oldest first. Ages next to each other can be one range, and then a look
+/// for the oldest of them has to do for all.
+pub fn Program.ages_of(program: Program, layer: LayerId, unit: Unit) -> Vec<Ages> {
+    let ages = ages_in(program.layers[layer.index].facts, unit, tables_of(program, layer, unit))
+    let size = std.num.max((ages.len() + MOST_LOOKS - 1) / MOST_LOOKS, 1)
+    [Ages { first: ages[i * size], last: ages[std.num.min(i * size + size, ages.len()) - 1] } for i in 0..(ages.len() + size - 1) / size]
+}
+
+pub fn Program.has_words(program: Program, layer: LayerId, unit: Unit) -> bool { program.layers[layer.index].units.find(unit).is_some() }
+
+priv fn hides_weaker_word(program: Program, slot: Slot, layer: LayerId) -> bool {
+    for i in layer.index + 1..program.layers.len() {
+        // A denial that went away is an `Added` too, and hides nothing any more.
+        if has_word(program.layers[i].facts, slot, NOTHING_HIDDEN) { return has_word(program.layers[layer.index].facts, slot, NOTHING_HIDDEN) }
+    }
+    false
+}
+
+priv fn remember(mut program: Program, changes: Vec<(u32, Change)>) {
+    if program.recent.len() + changes.len() > MOST_RECENT {
+        let last_kept = if program.recent.is_empty() { program.forgotten } else { program.recent[program.recent.len() - 1].0 }
+        program.recent.clear()
+        program.forgotten = last_kept
+    }
+    if changes.len() > MOST_RECENT {
+        program.forgotten = program.revision
+        return
+    }
+    for row in changes { if !(row.1.effect is .Thinned) { program.recent.push((program.revision, row.1)) } }
+}
+
+/// Whether an answer about one of these areas may have changed after `since`. A kept result asks
+/// this about everything that it read.
+pub fn Program.changed_since(program: Program, areas: Vec<Area>, since: Revision) -> bool {
+    if areas.is_empty() { return false }
+    if program.forgotten > since { return true }
+    let changed = false
+    for i in 0..program.recent.len() {
+        let (at, change) = program.recent[program.recent.len() - 1 - i]
+        if changed || at <= since { break }
+        change.for_each_area { area => for read in areas { changed = changed || touches(read, area, 0) } }
+    }
+    changed
+}
+
+/// What a reader does without.
+@derive(Copy, Eq)
+priv struct Unseen {
+    own: Own = .Nothing
+    /// The age of the newest words of analyses that it sees. All others stand by themselves.
+    newest: u32 = std.u32.MAX
+}
+
+@derive(Copy, Eq)
+priv enum Own {
+    Nothing
+    WholeLayer { layer: LayerId }
+    OneUnit { layer: LayerId, unit: Unit }
+}
+
+priv const ALL_SEEN: Unseen = Unseen {}
+
+/// For a reader that asks only what the file, assistants and people say.
+priv const GIVEN_ONLY: Unseen = Unseen { newest: 0 }
+
+priv fn hides_layer(program: Program, unseen: Unseen, index: u64) -> bool {
+    let is_own = if unseen.own is .WholeLayer(layer) { layer.index == index } else { false }
+    // No word is as old as that.
+    is_own || unseen.newest == 0 && is_worked_out(program.layers[index].strength)
+}
+
+/// What the reader does without in layer number `index`.
+priv fn hidden_in(program: Program, unseen: Unseen, index: u64) -> Hidden {
+    let unit: Option<Unit> = if unseen.own is .OneUnit { layer, unit } && layer.index == index { .Some(unit) } else { .None }
+    Hidden { unit, newest: if is_worked_out(program.layers[index].strength) { unseen.newest } else { std.u32.MAX } }
+}
+
+/// Whether somebody has a word on the slot that nobody denies.
+priv fn has_answer(program: Program, slot: Slot, unseen: Unseen) -> bool {
+    for i in 0..program.layers.len() {
+        let hidden = hidden_in(program, unseen, i)
+        if has_word(program.layers[i].facts, slot, hidden) { return true }
+        if program.layers[i].facts.denials.find(slot, hidden).is_some() { return false }
+    }
+    false
+}
+
+@derive(Copy)
+priv struct Spoken { by: LayerId, at: Cursor }
+
+priv fn speaker<Q: Kind<K, V>, K: Copy + Ord + Eq + Storable, V>(program: Program, key: K, unseen: Unseen) -> Option<Spoken> {
+    let slot = Kind.slot<Q>(key)
+    for i in 0..program.layers.len() {
+        if hides_layer(program, unseen, i) { continue }
+        let hidden = hidden_in(program, unseen, i)
+        if Kind.table<Q>(program.layers[i].facts).find(key, hidden) is .Some(at) { return .Some(Spoken { by: LayerId { index: i }, at }) }
+        if program.layers[i].facts.denials.find(slot, hidden).is_some() { return .None }
+    }
+    .None
+}
+
+priv fn without_own_layer(unseen: Unseen) -> Unseen { if unseen.own is .OneUnit { layer, .. } { Unseen { own: .WholeLayer(layer), ..unseen } } else { unseen } }
+
+priv fn word<Q: Kind<K, V>, K: Copy + Ord + Eq + Storable, V>(program: Program, key: K, unseen: Unseen) -> Option<Known<V>> {
+    let spoken = speaker<Q, K, V>(program, key, unseen)?
+    .Some(Known { value: Kind.table<Q>(program.layers[spoken.by.index].facts).at(spoken.at)?, by: spoken.by })
+}
+
+/// Whether the answer is a function that somebody besides the analyses says is there. What an analysis
+/// says about it is no news then, and nobody depends on it.
+priv fn is_given_function(program: Program, at: Address, unseen: Unseen) -> bool {
+    for i in 0..program.layers.len() {
+        if hides_layer(program, unseen, i) { continue }
+        let layer = program.layers[i]
+        if !is_worked_out(layer.strength) && layer.facts.functions.find(at, hidden_in(program, unseen, i)).is_some() { return true }
+        if layer.facts.denials.find(.Function(at), hidden_in(program, unseen, i)).is_some() { return false }
+    }
+    false
+}
+
+/// Whether a layer that is stronger than number `index` says that there is no such fact.
+priv fn is_denied(program: Program, slot: Slot, index: u64, unseen: Unseen) -> bool {
+    for i in 0..index {
+        if !hides_layer(program, unseen, i) && program.layers[i].facts.denials.find(slot, hidden_in(program, unseen, i)).is_some() { return true }
+    }
+    false
+}
+
+/// How many denied extents in a row a search passes. More of them end the extent before them.
+priv const MOST_DENIED: u64 = 64
+
+/// The extent that holds `at`. The strongest one wins, and a weaker one ends where a stronger one
+/// begins. Within a layer, an extent ends where the next one begins. A denied extent is not there.
+priv fn locate<Q: Kind<Address, V>, V: Sized>(program: Program, at: Address, unseen: Unseen) -> Option<Located> {
+    let stronger_start: Option<Address> = .None
+    // Behind the last byte of the stronger extents that begin before `at`.
+    let free_from: u64 = 0
+    let next_start: Option<Address> = .None
+    for i in 0..program.layers.len() {
+        if hides_layer(program, unseen, i) { continue }
+        let rows = Kind.table<Q>(program.layers[i].facts)
+        if rows.is_empty() { continue }
+        let (floor, above) = rows.around(at)
+        let stronger_next = next_start
+        if next_undenied<Q, V>(program, i, at.space, above, next_start, unseen) is .Some(start) { next_start = .Some(start) }
+        let begins = last_undenied<Q, V>(program, i, at.space, floor, unseen) ?? continue
+        if stronger_start is .Some(stop) && stop >= begins { continue }
+        let cursor = rows.find(begins, hidden_in(program, unseen, i)) ?? continue
+        let .Some(value) = rows.at(cursor) else { continue }
+        let end = last_of(begins, Sized.size<V>(value))
+        if end < at.offset() {
+            stronger_start = .Some(begins)
+            free_from = std.num.max(free_from, end + 1)
+            continue
+        }
+        let first = std.num.max(free_from, begins.offset())
+        let depends_from = if first > begins.offset() { first - 1 } else { first }
+        // Counted from its beginning, the extent has the same end for every address in it.
+        if floor != .Some(begins) {
+            next_start = stronger_next
+            if next_undenied<Q, V>(program, i, at.space, rows.above(begins), stronger_next, unseen) is .Some(start) { next_start = .Some(start) }
+        }
+        let last = end
+        let depends_to = end
+        if next_start is .Some(stop) && stop.offset() <= end {
+            last = stop.offset() - 1
+            depends_to = stop.offset()
+        }
+        let extent = Extent { start: at.space.at(first), end: last }
+        return .Some(Located { extent, begins, by: LayerId { index: i }, at: cursor, depends_from, depends_to })
+    }
+    .None
+}
+
+priv fn visible<Q: Kind<Address, V>, V: Sized>(program: Program, at: Address, unseen: Unseen) -> Option<Visible<V>> {
+    let there = locate<Q, V>(program, at, unseen)?
+    let value = Kind.table<Q>(program.layers[there.by.index].facts).at(there.at)?
+    .Some(Visible { extent: there.extent, begins: there.begins, value, by: there.by })
+}
+
+/// Whether the reader does without the extent that begins at `start`, or somebody denies it.
+priv fn is_absent<Q: Kind<Address, V>, V>(program: Program, index: u64, start: Address, unseen: Unseen) -> bool {
+    let is_hidden = unseen.newest != std.u32.MAX && Kind.table<Q>(program.layers[index].facts).find(start, hidden_in(program, unseen, index)).is_none()
+    is_hidden || is_denied(program, Kind.slot<Q>(start), index, unseen)
+}
+
+/// The last extent of a layer from `floor` backwards that is there.
+priv fn last_undenied<Q: Kind<Address, V>, V>(
+    program: Program, index: u64, space: Space, floor: Option<Address>, unseen: Unseen,
+) -> Option<Address> {
+    let start = floor?
+    for _ in 0..MOST_DENIED {
+        if start.space != space { return .None }
+        if !is_absent<Q, V>(program, index, start, unseen) { return .Some(start) }
+        start = Kind.table<Q>(program.layers[index].facts).below(start)?
+    }
+    .None
+}
+
+/// The first extent of a layer from `above` on that is there, if it begins before `limit`.
+priv fn next_undenied<Q: Kind<Address, V>, V>(
+    program: Program, index: u64, space: Space, above: Option<Address>, limit: Option<Address>, unseen: Unseen,
+) -> Option<Address> {
+    let start = above?
+    for step in 1..=MOST_DENIED {
+        if start.space != space || nearer(limit, start) != .Some(start) { return .None }
+        if step == MOST_DENIED || !is_absent<Q, V>(program, index, start, unseen) { return .Some(start) }
+        start = Kind.table<Q>(program.layers[index].facts).above(start)?
+    }
+    .None
+}
+
+/// The last offset where an extent at `at` makes a difference: its own end in every layer, and the
+/// end of whatever began before it and is hidden behind it.
+priv fn last_affected_offset<Q: Kind<Address, V>, V: Sized>(program: Program, at: Address) -> u64 {
+    let last = at.offset()
+    for i in 0..program.layers.len() {
+        let rows = Kind.table<Q>(program.layers[i].facts)
+        if rows.is_empty() { continue }
+        if rows.word(at, NOTHING_HIDDEN) is .Some(value) { last = std.num.max(last, last_of(at, Sized.size<V>(value))) }
+        let before = rows.below(at)
+        for _ in 0..MOST_DENIED {
+            let .Some(start) = before else { break }
+            if start.space != at.space { break }
+            if rows.word(start, NOTHING_HIDDEN) is .Some(value) { last = std.num.max(last, last_of(start, Sized.size<V>(value))) }
+            // A denied extent counts too, because the layer that denies it does not see its own denial.
+            if !is_denied(program, Kind.slot<Q>(start), i, ALL_SEEN) { break }
+            before = rows.below(start)
+        }
+    }
+    last
+}
+
+pub fn Program.cover_at(program: Program, at: Address) -> Option<Visible<Cover>> {
+    visible<Covers, Cover>(program, at, ALL_SEEN)
+}
+
+pub fn Program.region_at(program: Program, at: Address) -> Option<Visible<Region>> {
+    visible<Regions, Region>(program, at, ALL_SEEN)
+}
+
+/// How many overlays can lie over each other. A file can also claim that they lie in a circle.
+priv const MOST_OVERLAYS: u64 = 8
+
+/// `space`, and the spaces that it lies over, from the top down.
+priv fn spaces_below(space: Space, covers: Space -> Option<Space>) -> Vec<Space> {
+    let out: Vec<Space> = [space]
+    while out.len() < MOST_OVERLAYS && covers(out[out.len() - 1]) is .Some(below) { out.push(below) }
+    out
+}
+
+priv fn space_below(program: Program, space: Space) -> Option<Space> { program.memory(space)?.value.covers }
+
+/// Where a pointer with this value leads. An overlay hands over the addresses that it has no bytes
+/// for to the space below it.
+pub fn Program.resolve(program: Program, at: Address) -> Address {
+    let spaces = spaces_below(at.space) { space => space_below(program, space) }
+    resolve(program, ALL_SEEN, spaces, at.offset())
+}
+
+priv fn resolve(program: Program, unseen: Unseen, spaces: Vec<Space>, offset: u64) -> Address {
+    for space in spaces { if locate<Regions, Region>(program, space.at(offset), unseen).is_some() { return space.at(offset) } }
+    spaces[spaces.len() - 1].at(offset)
+}
+
+/// Copies the bytes from `at` on into `out`, as they are in memory with fixups and patches, and answers
+/// how many there were. It stops at the first address without a region. `Program.file_address` leads to
+/// the bytes as they are in the file.
+pub fn Program.read(program: Program, at: Address, mut out: [u8]) -> u64 {
+    let spaces = spaces_below(at.space) { space => space_below(program, space) }
+    read_bytes(program, ALL_SEEN, spaces, at.offset(), mut out)
+}
+
+/// The byte at `at` as it is in memory, or `None` outside every region.
+pub fn Program.byte_at(program: Program, at: Address) -> Option<u8> {
+    let out: Vec<u8> = [0]
+    if program.read(at, mut out) == 1 { .Some(out[0]) } else { .None }
+}
+
+/// Bytes that come from one region.
+@derive(Copy)
+priv struct Piece { at: Address, count: u64, by: LayerId, row: Cursor, skipped: u64 }
+
+/// The bytes from `offset` on, at most `most`, that come from the same region.
+priv fn next_piece(program: Program, unseen: Unseen, spaces: Vec<Space>, offset: u64, most: u64) -> Option<Piece> {
+    let behind = most
+    for space in spaces {
+        let at = space.at(offset)
+        if locate<Regions, Region>(program, at, without_own_layer(unseen)) is .Some(found) {
+            let count = std.num.min(behind - 1, found.extent.end - offset) + 1
+            return .Some(Piece { at, count, by: found.by, row: found.at, skipped: offset - found.begins.offset() })
+        }
+        // This space gets bytes again further on, and then it counts before the ones below it.
+        if region_above(program, at) is .Some(start) && start.space == space { behind = std.num.min(behind, start.offset() - offset) }
+    }
+    .None
+}
+
+priv fn read_bytes(program: Program, unseen: Unseen, spaces: Vec<Space>, offset: u64, mut out: [u8]) -> u64 {
+    if spaces[0] == Space.file() { return copy_file(program.file, offset, mut out) }
+    let done: u64 = 0
+    while done < out.len() && done <= std.u64.MAX - offset {
+        let piece = next_piece(program, unseen, spaces, offset + done, out.len() - done) ?? break
+        let .Some(mapped) = program.layers[piece.by.index].facts.regions.at(piece.row) else { break }
+        for i in done..done + piece.count { out[i] = 0 }
+        if piece.skipped < mapped.file_size && mapped.file_offset <= std.u64.MAX - piece.skipped {
+            let there = std.num.min(piece.count, mapped.file_size - piece.skipped)
+            let _ = copy_file(program.file, mapped.file_offset + piece.skipped, mut out[done..done + there])
+        }
+        apply_fixups(program, unseen, piece.at, mut out[done..done + piece.count])
+        apply_patches(program, unseen, piece.at, mut out[done..done + piece.count])
+        done += piece.count
+    }
+    done
+}
+
+priv fn copy_file(file: [u8], from: u64, mut out: [u8]) -> u64 {
+    if from >= file.len() { return 0 }
+    let count = std.num.min(out.len(), file.len() - from)
+    for i in 0..count { out[i] = file[from + i] }
+    count
+}
+
+/// Where the byte at `at` is in the file, or `None` for a byte that is not from there.
+pub fn Program.file_address(program: Program, at: Address) -> Option<Address> { file_address(program, ALL_SEEN, spaces_below(at.space) { space => space_below(program, space) }, at) }
+
+priv fn file_address(program: Program, unseen: Unseen, spaces: Vec<Space>, at: Address) -> Option<Address> {
+    let piece = next_piece(program, unseen, spaces, at.offset(), 1)?
+    let mapped = program.layers[piece.by.index].facts.regions.at(piece.row)?
+    if piece.skipped >= mapped.file_size { return .None }
+    let there = Space.file().at(mapped.file_offset).plus(piece.skipped)?
+    if there.offset() < program.file.len() { .Some(there) } else { .None }
+}
+
+priv fn apply_fixups(program: Program, unseen: Unseen, at: Address, mut out: [u8]) {
+    let last = at.plus(out.len() - 1) ?? return
+    for found in fixups_in(program, unseen, Extent { start: at, end: last.offset() }) {
+        let (start, fixup) = found
+        for i in 0..fixup.size() {
+            if start.plus(i) is .Some(place) && place.since(at) is .Some(index) && index < out.len() { out[index] = fixup.byte(i) }
+        }
+    }
+}
+
+/// The fixups with a byte in `extent`, in order.
+pub fn Program.fixups_in(program: Program, extent: Extent) -> Vec<(Address, Fixup)> { fixups_in(program, ALL_SEEN, extent) }
+
+/// Memory is read for each instruction, so this walks over the rows once instead of searching for each
+/// word.
+priv fn fixups_in(program: Program, unseen: Unseen, extent: Extent) -> Vec<(Address, Fixup)> {
+    let first = extent.start.offset()
+    let from = extent.start.space.at(first - std.num.min(first, LONGEST_FIXUP - 1))
+    let found: Vec<(Address, Fixup)> = []
+    let is_mixed = false
+    for i in 0..program.layers.len() {
+        if hides_layer(program, unseen, i) || program.layers[i].facts.fixups.is_empty() { continue }
+        let stronger = found.len()
+        program.layers[i].facts.fixups.for_each_seen(from, extent.last(), hidden_in(program, unseen, i)) { at, _, fixup =>
+            // Units of one layer follow each other, and any word of a stronger layer hides this one.
+            let is_first = found.len() == stronger || found[found.len() - 1].0 != at
+            if is_first && !is_denied(program, .Fixup(at), i, unseen) { found.push((at, fixup)) }
+        }
+        is_mixed = is_mixed || stronger > 0 && found.len() > stronger
+    }
+    if is_mixed {
+        // The sort is stable, so the strongest word on an address stays the first one.
+        found.sort_by { a, b => a.0.cmp(b.0) }
+        found.dedup_by({ a, b => a.0 == b.0 })
+    }
+    found.retain { row => last_of(row.0, row.1.size()) >= first }
+    found
+}
+
+/// The first address at or after `at` that has a fixup, also in the spaces behind it.
+pub fn Program.fixup_from(program: Program, at: Address) -> Option<Address> { fixup_from(program, ALL_SEEN, at) }
+
+priv fn fixup_from(program: Program, unseen: Unseen, at: Address) -> Option<Address> { first_from<Fixups, Fixup>(program, unseen, at) }
+
+/// The first address at or after `at` that has a word of this kind.
+priv fn first_from<Q: Kind<Address, V>, V>(program: Program, unseen: Unseen, at: Address) -> Option<Address> {
+    let from = at
+    while true {
+        let next: Option<Address> = .None
+        for i in 0..program.layers.len() {
+            let rows = Kind.table<Q>(program.layers[i].facts)
+            if rows.is_empty() { continue }
+            if rows.from(from) is .Some(start) { next = nearer(next, start) }
+        }
+        let start = next?
+        if speaker<Q, Address, V>(program, start, unseen).is_some() { return .Some(start) }
+        from = next_address(start)?
+    }
+    .None
+}
+
+priv fn apply_patches(program: Program, unseen: Unseen, at: Address, mut out: [u8]) {
+    let last = at.plus(out.len() - 1) ?? return
+    for layer in program.layers {
+        let next = layer.facts.bytes.from(at)
+        while next is .Some(place) && place <= last {
+            if word<Bytes, Address, u8>(program, place, unseen) is .Some(known) { out[place.since(at) ?? 0] = known.value.to_owned() }
+            next = layer.facts.bytes.above(place)
+        }
+    }
+}
+
+/// The first function at or after `at`, also in the spaces behind it.
+pub fn Program.function_from(program: Program, at: Address) -> Option<Address> { function_from(program, ALL_SEEN, at) }
+
+priv fn function_from(program: Program, unseen: Unseen, at: Address) -> Option<Address> { first_from<Functions, Mark>(program, unseen, at) }
+
+priv fn nearer(a: Option<Address>, b: Address) -> Option<Address> { if a is .Some(x) && x < b { a } else { .Some(b) } }
+
+/// The first address at or after `at` that has a name which counts, also in the spaces behind it.
+pub fn Program.name_from(program: Program, at: Address) -> Option<Address> { first_from<Names, Name>(program, ALL_SEEN, at) }
+
+/// The first address at or after `at` where a variable of the processor changes, also in the spaces
+/// behind it.
+pub fn Program.mode_from(program: Program, at: Address) -> Option<Address> {
+    let from = at
+    while true {
+        let next: Option<Address> = .None
+        for layer in program.layers { if layer.facts.modes.from(Item { at: from, id: 0 }) is .Some(item) { next = nearer(next, item.at) } }
+        let start = next?
+        if !mode_items(program, ALL_SEEN, start).is_empty() { return .Some(start) }
+        from = next_address(start)?
+    }
+    .None
+}
+
+/// What the variables of the processor become at `at`.
+pub fn Program.modes_at(program: Program, at: Address) -> Vec<(Mode, LayerId)> {
+    let out: Vec<(Mode, LayerId)> = []
+    for item in mode_items(program, ALL_SEEN, at) { if word<Modes, Item, Mode>(program, item, ALL_SEEN) is .Some(known) { out.push((known.value.to_owned(), known.by)) } }
+    out
+}
+
+/// The modes at `at` that have a word.
+priv fn mode_items(program: Program, unseen: Unseen, at: Address) -> Vec<Item> {
+    let out: Vec<Item> = []
+    for layer in program.layers { layer.facts.modes.for_each_in(Item { at, id: 0 }, Item { at, id: std.u64.MAX }) { item, _, _ => out.push(item) } }
+    out.sort()
+    out.dedup()
+    out.retain { item => speaker<Modes, Item, Mode>(program, item, unseen).is_some() }
+    out
+}
+
+/// What is known about the file as a whole, sorted by name.
+pub fn Program.properties(program: Program) -> Vec<(Property, LayerId)> {
+    let ids: std.BTreeSet<PropertyId> = std.BTreeSet.new()
+    for layer in program.layers { layer.facts.properties.for_each { id, _, _ => let _ = ids.insert(id) } }
+    let out: Vec<(Property, LayerId)> = []
+    for id in ids.to_vec_cloned() { if word<Properties, PropertyId, Property>(program, id, ALL_SEEN) is .Some(known) { out.push((known.value.to_owned(), known.by)) } }
+    out.sort_by { a, b => a.0.name.cmp(b.0.name) }
+    out
+}
+
+/// The types that somebody declared, sorted by name.
+pub fn Program.declarations(program: Program) -> Vec<(Declaration, LayerId)> {
+    let ids: std.BTreeSet<TypeId> = std.BTreeSet.new()
+    for layer in program.layers { layer.facts.types.for_each { id, _, _ => let _ = ids.insert(id) } }
+    let out: Vec<(Declaration, LayerId)> = []
+    for id in ids.to_vec_cloned() { if program.declaration(id) is .Some(known) { out.push((known.value.to_owned(), known.by)) } }
+    out.sort_by { a, b => a.0.name.cmp(b.0.name) }
+    out
+}
+
+/// The first address behind `at` where any layer has a region, seen or not.
+priv fn region_above(program: Program, at: Address) -> Option<Address> {
+    let next: Option<Address> = .None
+    for layer in program.layers { if layer.facts.regions.above(at) is .Some(start) { next = nearer(next, start) } }
+    next
+}
+
+/// The first visible part of a region that ends at or after `at`, also in the spaces behind it.
+pub fn Program.region_from(program: Program, at: Address) -> Option<Visible<Region>> {
+    let from = at
+    while true {
+        if program.region_at(from) is .Some(found) { return .Some(found) }
+        from = region_above(program, from)?
+    }
+    .None
+}
+
+/// The address behind `at`, which can be the first one of the next space.
+pub fn next_address(at: Address) -> Option<Address> {
+    if at.offset() < std.u64.MAX { return at.plus(1) }
+    if at.space.key == std.u32.MAX { .None } else { .Some(Space { key: at.space.key + 1 }.at(0)) }
+}
+
+/// The functions with a part of their body in `extent`, in order. Compilers share code between
+/// functions, so there can be several at one address.
+pub fn Program.functions_in(program: Program, extent: Extent) -> Vec<Address> { functions_in(program, ALL_SEEN, extent) }
+
+priv fn functions_in(program: Program, unseen: Unseen, extent: Extent) -> Vec<Address> {
+    let out: Vec<Address> = []
+    for_each_part(program, unseen, extent) { part => out.push(part.function) }
+    out.sort()
+    out.dedup()
+    out
+}
+
+priv fn for_each_part(program: Program, unseen: Unseen, extent: Extent, visit: Part -> ()) {
+    let first = extent.start.offset()
+    let from = Part { at: extent.start.space.at(first / BODY_LINE * BODY_LINE), function: Address.new(0) }
+    for i in 0..program.layers.len() {
+        program.layers[i].facts.bodies.for_each_seen(from, Part { at: extent.last(), function: LAST }, hidden_in(program, unseen, i)) { part, _, size =>
+            if last_of(part.at, size.to_u64()) >= first && !is_denied(program, .Body(part), i, unseen) { visit(part) }
+        }
+    }
+}
+
+/// Every reference to `to`, strongest layer first, each one once.
+pub fn Program.links_to(program: Program, to: Address) -> Vec<(Link, LinkKind)> { links_to(program, ALL_SEEN, to) }
+
+priv fn links_to(program: Program, unseen: Unseen, to: Address) -> Vec<(Link, LinkKind)> {
+    let out: Vec<(Link, LinkKind)> = []
+    for i in 0..program.layers.len() {
+        let back = program.layers[i].facts.backlinks
+        let cursor = back.seek(Backlink { to, from: Address.new(0), operand: 0 })
+        while back.key_at(cursor) is .Some(link) && link.to == to {
+            push_link(program, unseen, i, Link { from: link.from, operand: link.operand, to }, mut out)
+            cursor = back.after(cursor)
+        }
+    }
+    out
+}
+
+/// Every reference from `from`, strongest layer first, each one once.
+pub fn Program.links_from(program: Program, from: Address) -> Vec<(Link, LinkKind)> { links_from(program, ALL_SEEN, from) }
+
+priv fn links_from(program: Program, unseen: Unseen, from: Address) -> Vec<(Link, LinkKind)> {
+    let out: Vec<(Link, LinkKind)> = []
+    for i in 0..program.layers.len() {
+        let links = program.layers[i].facts.links
+        let next = links.from(Link { from, operand: 0, to: Address.new(0) })
+        while next is .Some(link) && link.from == from {
+            push_link(program, unseen, i, link, mut out)
+            next = links.above(link)
+        }
+    }
+    out
+}
+
+priv fn push_link(program: Program, unseen: Unseen, index: u64, link: Link, mut out: Vec<(Link, LinkKind)>) {
+    if word<Links, Link, LinkKind>(program, link, unseen) is .Some(known) && known.by.index == index { out.push((link, known.value.to_owned())) }
+}
+
+pub struct Naming {
+    pub at: Address
+    pub text: str
+    pub by: LayerId
+    pub counts: bool
+}
+
+/// Every name at `at`, each text once. The one that counts comes first. The others are the aliases, and
+/// the names from weaker authors.
+pub fn Program.names_at(program: Program, at: Address) -> Vec<Naming> {
+    let out: Vec<Naming> = []
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    if program.name_at(at) is .Some(known) {
+        let _ = seen.insert(known.value.text.clone())
+        out.push(Naming { at, text: known.value.text.clone(), by: known.by, counts: true })
+    }
+    for i in 0..program.layers.len() {
+        let facts = program.layers[i].facts
+        let by = LayerId { index: i }
+        if facts.names.word(at, NOTHING_HIDDEN) is .Some(name) && !is_denied(program, .Name(at), i, ALL_SEEN) && seen.insert(name.text.clone()) {
+            out.push(Naming { at, text: name.text.clone(), by, counts: false })
+        }
+        facts.aliases.for_each_in(Item { at, id: 0 }, Item { at, id: std.u64.MAX }) { item, _, name =>
+            if !is_denied(program, .Alias(item), i, ALL_SEEN) && seen.insert(name.text.clone()) {
+                out.push(Naming { at, text: name.text.clone(), by, counts: false })
+            }
+        }
+    }
+    out
+}
+
+/// Every place that has this name, in order. It searches all names, which takes some milliseconds
+/// in a large program.
+pub fn Program.find_names(program: Program, text: str) -> Vec<Naming> {
+    let places: Vec<(Address, LayerId)> = []
+    for i in 0..program.layers.len() {
+        let by = LayerId { index: i }
+        program.layers[i].facts.names.for_each { at, _, name =>
+            if name.text == text && !is_denied(program, .Name(at), i, ALL_SEEN) { places.push((at, by)) }
+        }
+        program.layers[i].facts.aliases.for_each { item, _, name =>
+            if name.text == text && !is_denied(program, .Alias(item), i, ALL_SEEN) { places.push((item.at, by)) }
+        }
+    }
+    places.sort()
+    places.dedup_by({ a, b => a.0 == b.0 })
+    let out: Vec<Naming> = []
+    for place in places {
+        let (at, by) = place
+        let counts = if program.name_at(at) is .Some(known) { known.value.text == text } else { false }
+        out.push(Naming { at, text: text.clone(), by, counts })
+    }
+    out
+}
+
+/// Every problem with its author, strongest author first. Problems do not compete.
+pub fn Program.for_each_problem(program: Program, visit: (LayerId, Address, Problem) -> ()) {
+    for i in 0..program.layers.len() {
+        program.layers[i].facts.problems.for_each { item, _, problem =>
+            if !is_denied(program, .Problem(item), i, ALL_SEEN) { visit(LayerId { index: i }, item.at, problem) }
+        }
+    }
+}
