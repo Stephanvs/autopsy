@@ -12,6 +12,21 @@ blood run gutted.tools.sleigh.main -- correct <Ghidra's Processors folder> libra
 
 The command compiles the definitions that a patch changes, and runs the tests in the patches with our emulator. It also decodes many instructions with Ghidra's definition and with the corrected one, and reports each one that differs although no patch names it. `--oracle` adds the instructions of an oracle folder to that comparison. It writes no files. [Update the library](../README.md#update-the-library) when it finds nothing wrong.
 
+## Check AArch64 vector instructions
+
+Run this from the repository root with Python 3.10 or later, Clang and llvm-objdump on the path.
+
+```sh
+blood build gutted.tools.sleigh.main -o build/sleigh
+python tools/sleigh_neon.py build/sleigh
+```
+
+The script checks the definitions in the library. Rebuild them first after changing a patch.
+It compares operand text with LLVM for Armv8.6-A, including FP16, FP16FML, BF16 and I8MM.
+An encoding that only LLVM decodes counts as a difference. The script also assembles examples
+and checks register results for rounded shifts, pairwise sums, multiply-accumulates and indexed
+dot products. Use `--seed` to change the random sample or `--samples 0` to run just the assembled cases.
+
 ## Write one
 
 A patch starts with one line that says what it does. Then come the reason and these lines, and then a unified diff.
