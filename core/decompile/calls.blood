@@ -1,0 +1,94 @@
+namespace gutted.decompile
+
+/// Drops the last arguments of calls without a prototype that nobody can have meant: registers that hold
+/// what they held when the function started, or what another call left in them.
+priv fn settle_calls(mut lens: gutted.model.Lens, mut f: gutted.ir.Function, convention: Convention) {
+    for block in f.order() {
+        for at in 0..f.blocks[block.index].effects.len() {
+            let effect = f.blocks[block.index].effects[at]
+            let v = f.values[effect.index]
+            if !(v.op is .Call) { continue }
+            let target = f.calls[v.number].target
+            let first: u64 = if target.is_none() { 1 } else { 0 }
+            if target is .Some(to) && prototype_at(mut lens, gutted.model.Address.new(to)) is .Some(known) {
+                if !known.variadic { continue }
+                first = known.parameters.len()
+            }
+            let args = f.args(effect).to_vec()
+            let shift: u64 = if target.is_none() { 1 } else { 0 }
+            while args.len() > first && is_left_over(f, args[args.len() - 1], convention.arguments[args.len() - 1 - shift], 0) { args.truncate(args.len() - 1) }
+            // A register that was filled with 4 bytes is an argument of 4 bytes.
+            for at in first..args.len() { if f.op(args[at]) is .ZeroExtend && f.width(args[at]) == 8 && f.width(f.arg(args[at], 0)) == 4 { args[at] = f.arg(args[at], 0) } }
+            f.set_args(effect, args)
+        }
+    }
+}
+
+priv fn is_left_over(f: gutted.ir.Function, id: gutted.ir.ValueId, register: u64, depth: u32) -> bool {
+    match f.op(id) {
+        .Unknown => true,
+        .Input => f.inputs[f.values[id.index].number] == .Register(register),
+        .Phi => depth < 4 && {
+            for arg in f.args(id) { if arg != id && !is_left_over(f, arg, register, depth + 1) { return false } }
+            true
+        },
+        _ => false,
+    }
+}
+
+/// Decides what the function returns: the width of the result, or nothing.
+priv fn settle_result(mut lens: gutted.model.Lens, mut f: gutted.ir.Function, convention: Convention) {
+    let known = prototype_at(mut lens, gutted.model.Address.new(f.address))
+    let width: u8 = 0
+    if known is .Some(prototype) {
+        width = size_of(prototype.result)
+    } else {
+        for block in f.order() {
+            let .Return { value: .Some(id) } = f.blocks[block.index].end else { continue }
+            let here = result_width(mut lens, f, id, convention, 0)
+            if here == UNTOUCHED { continue }
+            // One way out without a result means that the function has none.
+            if here == 0 {
+                width = 0
+                break
+            }
+            width = std.num.max(width, here)
+        }
+    }
+    for block in f.order() {
+        let .Return { value: .Some(id) } = f.blocks[block.index].end else { continue }
+        let value: Option<gutted.ir.ValueId> = if width == 0 { .None } else { .Some(resized(mut f, id, width, f.values[id.index].origin)) }
+        f.blocks[block.index].end = .Return { value }
+    }
+}
+
+/// The register of the result still holds the first argument, which can be meant or not.
+priv const UNTOUCHED: u8 = 0xFF
+
+priv fn result_width(mut lens: gutted.model.Lens, f: gutted.ir.Function, id: gutted.ir.ValueId, convention: Convention, depth: u32) -> u8 {
+    let v = f.values[id.index]
+    match v.op {
+        .Unknown => 0,
+        .Input => if f.inputs[v.number] != .Register(convention.result) { v.width } else if convention.arguments.contains(convention.result) { UNTOUCHED } else { 0 },
+        .Phi => {
+            let width: u8 = 0
+            let is_missing = false
+            for arg in f.args(id) {
+                if arg == id || depth > 6 { continue }
+                let here = result_width(mut lens, f, arg, convention, depth + 1)
+                // Deeper inside, a path without a value is one that the code takes care of in another way, as with a
+                // flag that says whether the value is there.
+                if here == 0 && depth == 0 { return 0 }
+                if here == 0 { is_missing = true }
+                if here != UNTOUCHED { width = std.num.max(width, here) }
+            }
+            if width > 0 { width } else if is_missing { 0 } else { UNTOUCHED }
+        },
+        // The code only wrote the low part, and the rest is what was there before.
+        .Or => if f.op(f.arg(id, 0)) is .And && f.op(f.arg(id, 1)) is .ZeroExtend { f.width(f.arg(f.arg(id, 1), 0)) } else { v.width },
+        .Call => v.width,
+        // The address of something in the program is no number of 4 bytes.
+        .Constant => if v.number >= 0x1000 && lens.region_at(gutted.model.Address.new(v.number)).is_some() { v.width } else if f.bits(id) <= 32 { std.num.min(v.width, 4) } else { v.width },
+        _ => if f.bits(id) <= 32 { std.num.min(v.width, 4) } else { v.width },
+    }
+}

@@ -1,0 +1,167 @@
+namespace gutted.load.macho
+
+priv struct Segment {
+    name: str
+    at: u64
+    size: u64
+    offset: u64
+    file_size: u64
+    access: gutted.model.Access
+    flags: u64
+    /// Where its command is in the file.
+    from: u64
+}
+
+/// The number of a section counts from 1 over all segments, and symbols use it.
+priv struct Section { segment: str, name: str, at: u64, size: u64, offset: u64, relocations: gutted.load.FileRange, flags: u64, first_symbol: u64, stub_size: u64, from: u64 }
+
+/// The system takes away the right to write here when all pointers are in place.
+priv const READ_ONLY_AFTER_START: u64 = 0x10
+/// Apple encrypts some of its own programs, and the kernel decrypts their pages.
+priv const PROTECTED: u64 = 0x8
+
+/// The lowest byte of the flags of a section says what is in it.
+priv const ZEROS: u64 = 0x1
+priv const POINTERS: u64 = 0x6
+priv const LAZY_POINTERS: u64 = 0x7
+priv const STUBS: u64 = 0x8
+priv const INITIALIZERS: u64 = 0x9
+priv const FINALIZERS: u64 = 0xA
+priv const MANY_ZEROS: u64 = 0xC
+priv const LATE_POINTERS: u64 = 0x10
+priv const THREAD_ZEROS: u64 = 0x12
+priv const THREAD_POINTERS: u64 = 0x14
+priv const THREAD_INITIALIZERS: u64 = 0x15
+priv const INITIALIZER_OFFSETS: u64 = 0x16
+
+/// Whether a section has only instructions, or at least some.
+priv const INSTRUCTIONS: u64 = 0x8000_0400
+
+priv fn kind_of(section: Section) -> u64 { section.flags & 0xFF }
+
+priv fn has_bytes(section: Section) -> bool { !(kind_of(section) == ZEROS || kind_of(section) == MANY_ZEROS || kind_of(section) == THREAD_ZEROS) }
+
+/// More than the size of the file allows is damage.
+priv fn read_segments(header: Header, commands: [Command], mut sections: Vec<Section>) -> Vec<Segment> {
+    let out: Vec<Segment> = []
+    let fields = header.fields
+    for command in commands {
+        if command.kind != SEGMENT && command.kind != WIDE_SEGMENT { continue }
+        // Each kind belongs to one width, but the kernel only looks at the one of the header.
+        let is_wide = command.kind == WIDE_SEGMENT
+        let size: u64 = if is_wide { 8 } else { 4 }
+        let numbers = command.at + 24
+        let behind = numbers + 4 * size
+        let rights = fields.number(behind + 4, 4) ?? 0
+        let count = fields.number(behind + 8, 4) ?? 0
+        out.push(Segment {
+            name: fields.text(command.at + 8, 16) ?? ""
+            at: fields.number(numbers, size) ?? 0
+            size: fields.number(numbers + size, size) ?? 0
+            offset: fields.number(numbers + 2 * size, size) ?? 0
+            file_size: fields.number(numbers + 3 * size, size) ?? 0
+            access: .{ read: rights & 1 != 0, write: rights & 2 != 0, execute: rights & 4 != 0 }
+            flags: fields.number(behind + 12, 4) ?? 0
+            from: command.at
+        })
+        let stride: u64 = if is_wide { 80 } else { 68 }
+        let first = behind + 16
+        for i in 0..std.num.min(count, (command.at + command.size).saturating_sub(first) / stride) {
+            let at = first + i * stride
+            let rest = at + 32 + 2 * size
+            sections.push(Section {
+                name: fields.text(at, 16) ?? ""
+                segment: fields.text(at + 16, 16) ?? ""
+                at: fields.number(at + 32, size) ?? 0
+                size: fields.number(at + 32 + size, size) ?? 0
+                offset: fields.number(rest, 4) ?? 0
+                relocations: gutted.load.FileRange { start: fields.number(rest + 8, 4) ?? 0, size: 8 * (fields.number(rest + 12, 4) ?? 0) }
+                flags: fields.number(rest + 16, 4) ?? 0
+                first_symbol: fields.number(rest + 20, 4) ?? 0
+                stub_size: fields.number(rest + 24, 4) ?? 0
+                from: at
+            })
+        }
+    }
+    out
+}
+
+/// Segments decide what is in memory. Sections only name the parts of them, and count only where they say
+/// the same as their segment.
+priv fn map_memory(header: Header, segments: [Segment], sections: Vec<Section>, mut loaded: gutted.load.Loaded) {
+    if header.kind == OBJECT_FILE {
+        for section in sections { map_section(header, section, mut loaded) }
+        return
+    }
+    let named: gutted.model.Track<gutted.model.Address, u64> = gutted.model.Track.new()
+    for i in 0..sections.len() { if sections[i].size > 0 { let _ = named.put(gutted.model.Address.new(sections[i].at), i) } }
+    for segment in segments {
+        // Such a segment only keeps other memory away from its place.
+        let is_guard = segment.file_size == 0 && !segment.access.read && !segment.access.write && !segment.access.execute
+        // The companion of a program for debuggers has the addresses of the program without its bytes.
+        let is_elsewhere = header.kind == DEBUG_COMPANION && segment.file_size == 0
+        if segment.size > 0 && !is_guard && !is_elsewhere { map_segment(header, segment, sections, mut named, mut loaded) }
+        if segment.flags & PROTECTED != 0 { loaded.problem(.Unsupported, "${segment.name}, whose code Apple encrypted, so its bytes are no instructions", segment.from) }
+    }
+}
+
+priv fn map_segment(header: Header, segment: Segment, sections: Vec<Section>, mut named: gutted.model.Track<gutted.model.Address, u64>, mut loaded: gutted.load.Loaded) {
+    let there = std.num.min(segment.file_size, header.fields.len().saturating_sub(segment.offset))
+    if there < segment.file_size { loaded.problem(.OutOfRange, "bytes of ${segment.name}", segment.from) }
+    if segment.file_size > segment.size { loaded.problem(.Contradiction, "${segment.name} has more bytes in the file than in memory", segment.from) }
+    let whole = gutted.model.Region { name: segment.name.clone(), size: segment.size, access: segment.access, file_offset: segment.offset, file_size: std.num.min(there, segment.size) }
+    if segment.flags & READ_ONLY_AFTER_START != 0 { whole.access.write = false }
+    let last = segment.at + std.num.min(segment.size - 1, std.u64.MAX - segment.at)
+    let from = segment.at
+    while true {
+        let cursor = named.seek(gutted.model.Address.new(segment.at))
+        let .Some(at) = named.key_at(cursor) else { break }
+        if at.offset() > last { break }
+        let section = sections.get_view(named.remove_at(cursor) ?? break) ?? break
+        let skipped = section.at - segment.at
+        let is_inside = section.size - 1 <= last - section.at
+        let is_there = if has_bytes(section) { section.offset.wrapping_sub(segment.offset) == skipped } else { skipped >= whole.file_size || segment.file_size == 0 }
+        if !is_inside || !is_there {
+            loaded.problem(.Contradiction, "${section.segment},${section.name} is not where ${segment.name} puts it", section.from)
+            continue
+        }
+        let section_last = section.at + (section.size - 1)
+        if section_last < from { continue }
+        let start = std.num.max(section.at, from)
+        if start > from { loaded.map_part(gutted.model.Address.new(segment.at), whole, from, start - 1) }
+        loaded.map_part(gutted.model.Address.new(segment.at), .{ name: "${section.segment},${section.name}", ..whole.clone() }, start, section_last)
+        if section_last == last { return }
+        from = section_last + 1
+    }
+    loaded.map_part(gutted.model.Address.new(segment.at), whole, from, last)
+}
+
+/// An object file has one segment without a name, and a linker looks only at its sections.
+priv fn map_section(header: Header, section: Section, mut loaded: gutted.load.Loaded) {
+    if section.size == 0 { return }
+    let there = if has_bytes(section) { std.num.min(section.size, header.fields.len().saturating_sub(section.offset)) } else { 0 }
+    if has_bytes(section) && there < section.size { loaded.problem(.OutOfRange, "bytes of ${section.segment},${section.name}", section.from) }
+    // Only tools read this one, and a linker leaves it out of memory.
+    if section.segment == "__DWARF" || section.segment == "__LD" || section.segment == "__LLVM" { return }
+    loaded.map(gutted.model.Address.new(section.at), .{
+        name: "${section.segment},${section.name}"
+        size: section.size
+        access: .{ read: true, write: !section.segment.starts_with("__TEXT"), execute: section.flags & INSTRUCTIONS != 0 }
+        file_offset: section.offset
+        file_size: there
+    })
+}
+
+priv fn image_of(header: Header, base: u64, sections: [Section], loaded: gutted.load.Loaded) -> gutted.load.Image {
+    let data: Vec<(u64, u64)> = []
+    if header.kind != OBJECT_FILE { data.push((base, base.saturating_add(header_size(header) + header.commands_size - 1))) }
+    for section in sections { if section.flags & INSTRUCTIONS == 0 && section.size > 0 { data.push((section.at, section.at.saturating_add(section.size - 1))) } }
+    gutted.load.Image.new(loaded, move data)
+}
+
+/// Where the header of the image is in memory. Many tables count from here.
+priv fn base_of(header: Header, segments: [Segment]) -> u64 {
+    for segment in segments { if segment.offset == header.start && segment.file_size > 0 { return segment.at } }
+    for segment in segments { if segment.name == "__TEXT" { return segment.at } }
+    0
+}

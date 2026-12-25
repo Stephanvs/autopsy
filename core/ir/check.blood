@@ -1,0 +1,200 @@
+namespace gutted.ir
+
+/// Checks a complete stage, once all pending redirects have been applied. Structural faults
+/// stop the check before a traversal can follow a bad index.
+pub fn Function.faults(f: Function) -> Vec<str> {
+    if f.bad_reference() is .Some(problem) { return [problem] }
+    let order = f.order()
+    let place = Vec.filled(f.blocks.len(), NOT_THERE)
+    for at in 0..order.len() { place[order[at].index] = at.to_u32() }
+    let edges: Map<(u32, u32), i64> = Map.new()
+    for block in order {
+        for to in f.targets(block) { edges.insert((block.index, to.index), (edges.lookup((block.index, to.index)) ?? 0) + 1) }
+        for from in f.blocks[block.index].before {
+            let edge = (from.index, block.index)
+            edges.insert(edge, (edges.lookup(edge) ?? 0) - 1)
+        }
+    }
+    for edge in edges.keys_view() {
+        if edges.lookup(edge) != .Some(0) { return ["the edge from block ${edge.0} to block ${edge.1} is not at both ends"] }
+    }
+    if !f.blocks[0].before.is_empty() { return ["something jumps to the entry"] }
+    let need: Vec<Option<Position>> = Vec.filled(f.values.len(), .None)
+    for block in order {
+        let b = f.blocks[block.index]
+        for phi in b.phis {
+            if need[phi.index].is_some() { return ["phi ${phi.index} occurs twice"] }
+            need[phi.index] = .Some(Position { block: block.index })
+            if b.before.is_empty() || f.values[phi.index].count != b.before.len() { return ["phi ${phi.index} has no matching predecessor list"] }
+        }
+        for i in 0..b.effects.len() {
+            let effect = b.effects[i]
+            if need[effect.index].is_some() { return ["effect ${effect.index} occurs twice"] }
+            need[effect.index] = .Some(Position { block: block.index, after: i + 1 })
+        }
+    }
+    let parents = f.dominators(order)
+    let (values, live) = f.live_values(order)
+    for id in values {
+        let v = f.values[id.index]
+        let first = Position { block: 0 }
+        if v.op.is_division() && v.number != 0 {
+            first.block = (v.number - 1).to_u32()
+            if place[first.block] == NOT_THERE { return ["division ${id.index} has no reachable block"] }
+        }
+        for arg in f.args(id) {
+            let .Some(other) = need[arg.index] else { return ["value ${id.index} depends on an unavailable value ${arg.index}"] }
+            if first.precedes(other, parents, place) {
+                first = other
+            } else if !other.precedes(first, parents, place) {
+                return ["value ${id.index} needs two blocks that exclude each other"]
+            }
+        }
+        if v.op.has_effect() {
+            let .Some(home) = need[id.index] else { return ["effect ${id.index} is outside a block"] }
+            if !first.precedes(home, parents, place) || first == home { return ["effect ${id.index} reads an operand too early"] }
+        } else {
+            need[id.index] = .Some(first)
+        }
+    }
+    for block in order {
+        let b = f.blocks[block.index]
+        if b.end.reads() is .Some(id) && !available(need[id.index], block, parents, place) { return ["the end of block ${block.index} reads ${id.index} too early"] }
+        for phi in b.phis {
+            if !live[phi.index] { continue }
+            for at in 0..b.before.len() {
+                let arg = f.arg(phi, at.to_u32())
+                if !available(need[arg.index], b.before[at], parents, place) { return ["phi ${phi.index} reads ${arg.index} too early"] }
+            }
+        }
+    }
+    []
+}
+
+/// The earliest point at which a value is available, counting effects within a block.
+@derive(Copy, Eq)
+priv struct Position { block: u32, after: u64 = 0 }
+
+priv fn Position.precedes(a: Position, b: Position, parents: [u32], place: [u32]) -> bool {
+    if a.block == b.block { a.after <= b.after } else { dominates(parents, place, a.block, b.block) }
+}
+
+priv fn available(point: Option<Position>, block: BlockId, parents: [u32], place: [u32]) -> bool {
+    point is .Some(p) && dominates(parents, place, p.block, block.index)
+}
+
+priv fn Function.bad_reference(f: Function) -> Option<str> {
+    if f.blocks.is_empty() { return .Some("the function has no entry block") }
+    if f.values.len() != f.redirects.len() { return .Some("the value and redirect tables disagree") }
+    for i in 0..f.values.len() {
+        let v = f.values[i]
+        let id = ValueId { index: i.to_u32() }
+        if f.redirects[i] != id { return .Some("value $i has a pending redirect") }
+        if v.origin.index >= f.origins.len() { return .Some("value $i has an invalid origin") }
+        if v.first.to_u64() + v.count.to_u64() > f.operands.len() { return .Some("value $i has an invalid operand list") }
+        if !v.has_right_arity() { return .Some("${v.op.name()} $i has the wrong number of operands") }
+        for arg in f.args(id) {
+            if arg.index >= f.values.len() || f.width(arg) == 0 { return .Some("value $i reads an invalid operand ${arg.index}") }
+        }
+        if !f.has_right_widths(id) { return .Some("${v.op.name()} $i has an invalid width") }
+        match v.op {
+            .Input if v.number >= f.inputs.len() => return .Some("input $i has no source"),
+            .Call if v.number >= f.calls.len() => return .Some("call $i has no site"),
+            .Call if f.calls[v.number].target.is_none() && v.count == 0 => return .Some("indirect call $i has no target"),
+            .Named if v.number >= f.names.len() => return .Some("operation $i has no name"),
+            _ => if v.op.is_division() && v.number > f.blocks.len() { return .Some("division $i has an invalid block") },
+        }
+    }
+    for table in f.tables {
+        if table.targets.len() != table.values.len() { return .Some("switch cases and targets differ in number") }
+        for target in table.targets { if target.index >= f.blocks.len() { return .Some("a switch target is outside the function") } }
+    }
+    for i in 0..f.blocks.len() {
+        let b = f.blocks[i]
+        if b.end_origin.index >= f.origins.len() { return .Some("block $i has an invalid origin") }
+        for from in b.before { if from.index >= f.blocks.len() { return .Some("block $i has an invalid predecessor") } }
+        for phi in b.phis { if phi.index >= f.values.len() || !(f.op(phi) is .Phi) { return .Some("block $i has an invalid phi") } }
+        for effect in b.effects { if effect.index >= f.values.len() || !f.op(effect).has_effect() { return .Some("block $i has an invalid effect") } }
+        if b.end.reads() is .Some(id) && (id.index >= f.values.len() || f.width(id) == 0) { return .Some("block $i ends with an invalid value") }
+        match b.end {
+            .Jump(to) if to.index >= f.blocks.len() => return .Some("block $i jumps outside the function"),
+            .Branch { yes, no, condition } => {
+                if yes.index >= f.blocks.len() || no.index >= f.blocks.len() { return .Some("block $i branches outside the function") }
+                if f.width(condition) != 1 { return .Some("block $i branches on more than one byte") }
+            },
+            .Switch { table, other, .. } if table >= f.tables.len() || other.index >= f.blocks.len() => return .Some("block $i has an invalid switch"),
+            _ => {},
+        }
+    }
+    .None
+}
+
+priv fn Value.has_right_arity(v: Value) -> bool {
+    match v.op {
+        .Constant | .Input | .Unknown => v.count == 0,
+        .Load | .ZeroExtend | .SignExtend | .Truncate | .PopCount | .LeadingZeros => v.count == 1,
+        .Select => v.count == 3,
+        .Call | .Named | .Phi => true,
+        _ => v.count == 2,
+    }
+}
+
+priv fn Function.has_right_widths(f: Function, id: ValueId) -> bool {
+    let v = f.values[id.index]
+    if v.width == 0 { return v.op is .Store | .Call | .Named }
+    if !(v.width is 1 | 2 | 4 | 8 | 16) { return false }
+    if v.op is .Constant { return v.number <= mask_of(v.width) }
+    if v.op is .Phi { return f.args(id).all({ arg => f.width(arg) == v.width }) }
+    if v.count == 0 { return true }
+    let a = f.width(f.arg(id, 0))
+    let b = if v.count > 1 { f.width(f.arg(id, 1)) } else { a }
+    if v.op.compares() { return v.width == 1 && a == b }
+    match v.op {
+        .Add | .Sub | .Mul | .And | .Or | .Xor | .Div | .SignedDiv | .Rem | .SignedRem | .MulHigh | .SignedMulHigh | .Shl | .Shr | .Sar => a == v.width && b == v.width,
+        .ZeroExtend | .SignExtend => a < v.width,
+        .Truncate => a > v.width,
+        .Select => a == 1 && b == v.width && f.width(f.arg(id, 2)) == v.width,
+        .Store => false,
+        _ => true,
+    }
+}
+
+/// For each block its closest dominator, by index. The entry has itself.
+pub fn Function.dominators(f: Function, order: [BlockId]) -> Vec<u32> {
+    let place = Vec.filled(f.blocks.len(), NOT_THERE)
+    for at in 0..order.len() { place[order[at].index] = at.to_u32() }
+    let parents: Vec<u32> = Vec.filled(f.blocks.len(), NOT_THERE)
+    if order.is_empty() { return parents }
+    parents[order[0].index] = order[0].index
+    let changed = true
+    while changed {
+        changed = false
+        for block in order[1..] {
+            let best: u32 = NOT_THERE
+            for from in f.blocks[block.index].before {
+                if parents[from.index] == NOT_THERE { continue }
+                if best == NOT_THERE {
+                    best = from.index
+                    continue
+                }
+                let other = from.index
+                while best != other {
+                    if place[best] > place[other] { best = parents[best] } else { other = parents[other] }
+                }
+            }
+            if parents[block.index] != best {
+                parents[block.index] = best
+                changed = true
+            }
+        }
+    }
+    parents
+}
+
+/// Whether every way to block `below` passes block `above`.
+pub fn dominates(parents: [u32], place: [u32], above: u32, below: u32) -> bool {
+    if place[above] == 0 { return place[below] != NOT_THERE }
+    let at = below
+    while place[at] > place[above] { at = parents[at] }
+    at == above
+}

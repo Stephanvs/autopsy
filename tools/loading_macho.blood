@@ -1,0 +1,397 @@
+/// What llvm-objdump says about a Mach-O file.
+namespace gutted.tools.loading_macho
+
+pub fn reference() -> gutted.tools.loading.Reference {
+    gutted.tools.loading.Reference {
+        format: .MachO
+        program: "llvm-objdump"
+        properties: ["interpreter", "needed libraries", "library name", "search path", "build id", "minimum system version", "source version"]
+        runs: [
+            [
+                "--macho", "--private-headers", "--syms", "--exports-trie", "--function-starts=addrs", "--indirect-symbols", "--rebase", "--bind", "--weak-bind", "--lazy-bind"
+                "--dyld-info", "--reloc",
+            ],
+        ]
+        read
+    }
+}
+
+priv struct Segment { name: str = "", at: u64 = 0, size: u64 = 0, offset: u64 = 0, file_size: u64 = 0, rights: str = "", has_zeros: bool = false, has_starters: bool = false, is_code: bool = false }
+
+priv struct File {
+    bytes: [u8]
+    is_big: bool
+    word: u64
+    is_arm: bool
+    is_object: bool
+    segments: Vec<Segment> = []
+    sections: Vec<Segment> = []
+    libraries: Vec<str> = []
+    paths: Vec<str> = []
+    /// The names that the image has itself.
+    defined: Map<str, u64> = Map.new()
+    /// Where each pointer leads. A later table counts more than an earlier one.
+    pointers: Vec<(u64, str)> = []
+    /// Symbols of other files that only the tables of pointers and exports name.
+    named: Map<str, str> = Map.new()
+    /// Where the symbols and their names are, and how many there are.
+    symbols_at: u64 = 0
+    symbol_count: u64 = 0
+    names_at: u64 = 0
+    has_libraries: bool = false
+}
+
+@derive(Copy, Eq)
+priv enum Part { Headers, Symbols, Exports, Starts, Stubs, OtherPointers, Rebases, Binds, WeakBinds, LazyBinds, Chains, Relocations, Unknown }
+
+priv fn part_of(line: str) -> Option<Part> {
+    match line {
+        "Mach header" => return .Some(.Headers),
+        "SYMBOL TABLE:" => return .Some(.Symbols),
+        "Exports trie:" => return .Some(.Exports),
+        "Rebase table:" => return .Some(.Rebases),
+        "Bind table:" => return .Some(.Binds),
+        "Weak bind table:" => return .Some(.WeakBinds),
+        "Lazy bind table:" => return .Some(.LazyBinds),
+        "dyld information:" => return .Some(.Chains),
+        _ => (),
+    }
+    if line.starts_with("Indirect symbols for (") { return .Some(if line.contains("stub") { .Stubs } else { .OtherPointers }) }
+    if line.starts_with("Relocation information") { return .Some(.Relocations) }
+    .None
+}
+
+priv fn number(text: str) -> u64 { gutted.model.parse_offset(if text.starts_with("0x") { text.clone() } else { "0x$text" }) ?? 0 }
+
+priv fn decimal(text: str) -> u64 {
+    let out: u64 = 0
+    for i in 0..text.len() { if text.byte(i) >= '0' && text.byte(i) <= '9' { out = 10 * out + (text.byte(i) - '0').to_u64() } }
+    out
+}
+
+/// The words of a line, without the empty ones between spaces.
+priv fn words(line: str) -> Vec<str> {
+    let out = line.split(" ")
+    out.retain { word => !word.is_empty() }
+    out
+}
+
+/// What stands behind the first `count` words of a line.
+priv fn behind(line: str, count: u64) -> str {
+    let at: u64 = 0
+    for _ in 0..count {
+        while at < line.len() && line.byte(at) == ' ' { at += 1 }
+        while at < line.len() && line.byte(at) != ' ' { at += 1 }
+    }
+    line[at..].trim().clone()
+}
+
+priv fn place(at: u64) -> str { "${gutted.model.Address.new(at)}" }
+
+priv fn read(bytes: [u8], printed: Vec<str>, mut account: gutted.tools.loading.Account) {
+    let magic = gutted.load.Fields.new(bytes, true).number(0, 4) ?? 0
+    let is_big = magic == 0xFEED_FACE || magic == 0xFEED_FACF
+    let fields = gutted.load.Fields.new(bytes, is_big)
+    let file = File {
+        bytes, is_big, word: if (fields.number(0, 4) ?? 0) == 0xFEED_FACF { 8 } else { 4 }
+        is_arm: (fields.number(4, 4) ?? 0) == 12, is_object: (fields.number(12, 4) ?? 0) == 1
+    }
+    let lines = printed[0].lines()
+    read_headers(lines, mut file, mut account)
+    if file.is_object { account.unknown = [.Export, .Function, .Relocation] }
+    let part: Part = .Unknown
+    let has_starts = false
+    // Pointers can lead to symbols whose table comes later.
+    for i in 0..2 * lines.len() {
+        let line = lines[i % lines.len()].clone()
+        let next = part_of(line)
+        if next.is_some() {
+            part = next ?? part
+            continue
+        }
+        // The function starts have no title.
+        if line.len() >= 8 && line.byte(0) == '0' && !line.contains(" ") { part = .Starts }
+        let is_pointer = match part {
+            .Rebases | .Binds | .WeakBinds | .LazyBinds | .Chains => true,
+            _ => false,
+        }
+        if is_pointer == i >= lines.len() { read_line(line, part, mut has_starts, mut file, mut account) }
+    }
+    let has_programs = printed[0].contains("LC_DYLD_INFO") || printed[0].contains("LC_DYLD_CHAINED_FIXUPS")
+    if !has_programs { account.unknown.push(.Relocation) }
+    if !has_starts { account.unknown.push(.Function) }
+    file.pointers.sort_by { a, b => a.0.cmp(b.0) }
+    for i in 0..file.pointers.len() {
+        if i + 1 < file.pointers.len() && file.pointers[i + 1].0 == file.pointers[i].0 { continue }
+        let (at, to) = file.pointers[i].clone()
+        // The table of function starts leaves some of these out.
+        for section in file.sections { if section.has_starters && at >= section.at && at - section.at < section.size && to.starts_with(" to 0x") { account.say(.Function, to[4..].clone()) } }
+        account.say(.Relocation, "${place(at)} of ${file.word}$to")
+    }
+    say_imports(file, mut account)
+}
+
+/// Reads a line of a table.
+priv fn read_line(line: str, part: Part, mut has_starts: bool, mut file: File, mut account: gutted.tools.loading.Account) {
+    match part {
+        .Symbols => read_symbol(line, mut file, mut account),
+        .Exports => read_export(line, mut file, mut account),
+        .Starts => {
+            let at = number(line)
+            if is_code(file, at) {
+                has_starts = true
+                account.say(.Function, place(if file.is_arm { at & ~1u64 } else { at }))
+            }
+        }
+        .Stubs => if line.starts_with("0x") { account.say(.Function, place(number(words(line)[0]))) },
+        .Rebases | .Binds | .WeakBinds | .LazyBinds | .Chains => read_pointer(line, part, mut file),
+        _ => (),
+    }
+}
+
+/// The reference leaves out from which library a symbol comes, so this reads the table itself.
+priv fn say_imports(file: File, mut account: gutted.tools.loading.Account) {
+    let known: Map<str, bool> = Map.new()
+    let fields = gutted.load.Fields.new(file.bytes, file.is_big)
+    for i in 0..file.symbol_count {
+        let at = file.symbols_at + i * (8 + file.word)
+        let (kind, description) = (fields.number(at + 4, 1) ?? return, fields.number(at + 6, 2) ?? return)
+        if kind & 0xE0 != 0 || kind & 0xF != 1 || fields.number(at + 8, file.word) != .Some(0) { continue }
+        let name = fields.text(file.names_at + (fields.number(at, 4) ?? 0), 4096) ?? ""
+        // Without two levels, only the table of pointers can know the library.
+        let bound = file.named.get(name) ?? ""
+        if !file.has_libraries && !bound.is_empty() { continue }
+        let library = match description >> 8 {
+            0 => "this image",
+            0xFF => "the main program",
+            0xFE => "",
+            n => if n <= file.paths.len() { file.paths[n - 1].clone() } else { "" },
+        }
+        known.insert(name.clone(), true)
+        account.say(.Import, "$name ${if description & 0x40 != 0 || bound.starts_with("weak ") { "weak" } else { "-" }} ${if file.has_libraries { library } else { "" }}")
+    }
+    for name in file.named.keys_view() { if !known.contains_str(name) { account.say(.Import, "$name ${file.named.get(name) ?? ""}") } }
+}
+
+priv fn is_code(file: File, at: u64) -> bool {
+    for section in file.sections { if at >= section.at && at - section.at < section.size { return section.is_code } }
+    false
+}
+
+/// Reads lines such as `  vmaddr 0x0000000100000000`, which belong to the command or the section above them.
+priv fn read_headers(lines: Vec<str>, mut file: File, mut account: gutted.tools.loading.Account) {
+    let (command, paths): (str, Vec<str>) = ("", [])
+    let (system, entry, is_section, has_minimum): (str, Option<u64>, bool, bool) = ("", .None, false, false)
+    let (current, is_open, start): (Segment, bool, Option<u64>) = (Segment {}, false, .None)
+    for line in lines {
+        if part_of(line) is .Some(part) { is_open = part == .Headers }
+        if !is_open { continue }
+        let text = line.trim()
+        let parts = words(text)
+        if parts.is_empty() { continue }
+        let word = parts[0].clone()
+        let value = if parts.len() > 1 { parts[1].clone() } else { "" }
+        if text.starts_with("Load command ") || text == "Section" {
+            finish(mut file, std.mem.replace(mut current, Segment {}), command, is_section)
+            is_section = text == "Section"
+            if !is_section { command = "" }
+            continue
+        }
+        match word {
+            "cmd" => command = value.clone(),
+            "segname" => current.name = value.clone(),
+            "vmaddr" | "addr" => current.at = number(value),
+            "vmsize" => current.size = number(value),
+            "size" => if is_section { current.size = number(value) },
+            "fileoff" | "offset" => if command.starts_with("LC_SEGMENT") { current.offset = decimal(value) },
+            "filesize" => current.file_size = decimal(value),
+            "initprot" => current.rights = value.clone(),
+            "type" => {
+                current.has_zeros = value.contains("ZEROFILL")
+                current.has_starters = value.contains("MOD_INIT") || value.contains("MOD_TERM")
+            }
+            "attributes" => current.is_code = text.contains("INSTRUCTIONS"),
+            "uuid" => if command == "LC_UUID" { account.say(.Property, "build id: $value") },
+            "name" => {
+                let name = text[4..text.find(" (offset") ?? text.len()].trim().clone()
+                match command {
+                    "LC_ID_DYLIB" => account.say(.Property, "library name: $name"),
+                    "LC_LOAD_DYLINKER" | "LC_ID_DYLINKER" => account.say(.Property, "interpreter: $name"),
+                    _ => if command.contains("DYLIB") {
+                        file.libraries.push(short_name(name))
+                        file.paths.push(name.clone())
+                    },
+                }
+            }
+            "symoff" => file.symbols_at = decimal(value),
+            "nsyms" => file.symbol_count = decimal(value),
+            "stroff" => file.names_at = decimal(value),
+            "MH_MAGIC" | "MH_MAGIC_64" | "MH_CIGAM" | "MH_CIGAM_64" => file.has_libraries = text.contains("TWOLEVEL"),
+            "path" => if command == "LC_RPATH" { paths.push(text[4..text.find(" (offset") ?? text.len()].trim().clone()) },
+            "platform" => system = value.clone(),
+            "minos" => if !has_minimum {
+                has_minimum = true
+                account.say(.Property, "minimum system version: ${system_name(system)} $value")
+            },
+            "version" => if command.starts_with("LC_VERSION_MIN_") { account.say(.Property, "minimum system version: ${system_name(command[15..].clone())} $value") } else if command == "LC_SOURCE_VERSION" && value != "0.0" {
+                account.say(.Property, "source version: $value")
+            },
+            "rax" | "r12" | "r0" | "eax" | "ss" | "x28" | "rflags" | "r15" | "pc" | "eip" | "rip" => for i in 0..parts.len() - 1 {
+                if command == "LC_UNIXTHREAD" && (parts[i] == "rip" || parts[i] == "eip" || parts[i] == "pc") { start = .Some(number(parts[i + 1])) }
+            },
+            "entryoff" => entry = .Some(decimal(value)),
+            _ => (),
+        }
+    }
+    finish(mut file, move current, command, is_section)
+    account.say(.Property, "needed libraries: ${std.text.join(file.paths, ", ")}")
+    if file.paths.is_empty() { let _ = account.lines.pop() ?? (gutted.tools.loading.Topic.Property, "") }
+    if !paths.is_empty() { account.say(.Property, "search path: ${std.text.join(paths, ", ")}") }
+    if start is .Some(at) { for topic in [gutted.tools.loading.Topic.Symbol, .Export] { account.say(topic, "${place(at)} entry") } }
+    if entry is .Some(offset) {
+        for segment in file.segments {
+            if segment.offset != 0 || segment.file_size == 0 { continue }
+            for topic in [gutted.tools.loading.Topic.Symbol, .Export] { account.say(topic, "${place(segment.at + offset)} entry") }
+        }
+    }
+    let runs: Vec<gutted.tools.loading.Run> = []
+    if file.is_object {
+        for section in file.sections {
+            if section.name == "__DWARF" || section.name == "__LD" || section.name == "__LLVM" { continue }
+            runs.push(gutted.tools.loading.Run { at: section.at, size: section.size, file_offset: section.offset, file_size: if section.has_zeros { 0 } else { section.size }, can_execute: section.is_code })
+        }
+    } else {
+        for segment in file.segments {
+            if segment.rights == "---" && segment.file_size == 0 { continue }
+            runs.push(gutted.tools.loading.Run { at: segment.at, size: segment.size, file_offset: segment.offset, file_size: segment.file_size, can_execute: segment.rights.contains("x") })
+        }
+    }
+    account.say_memory(move runs)
+}
+
+priv fn finish(mut file: File, move current: Segment, command: str, is_section: bool) {
+    if !command.starts_with("LC_SEGMENT") { return }
+    if is_section { file.sections.push(move current) } else { file.segments.push(move current) }
+}
+
+priv fn system_name(name: str) -> str {
+    match name {
+        "macos" | "macosx" | "MACOSX" => "macOS",
+        "ios" | "IPHONEOS" => "iOS",
+        "tvos" | "TVOS" => "tvOS",
+        "watchos" | "WATCHOS" => "watchOS",
+        "bridgeos" => "bridgeOS",
+        "macCatalyst" | "maccatalyst" => "Mac Catalyst",
+        "iossimulator" | "iossim" => "iOS Simulator",
+        "tvossimulator" | "tvossim" => "tvOS Simulator",
+        "watchossimulator" | "watchossim" => "watchOS Simulator",
+        "driverkit" => "DriverKit",
+        "xros" | "visionos" => "visionOS",
+        "xrsimulator" | "xros-simulator" | "xrossim" => "visionOS Simulator",
+        _ => name.clone(),
+    }
+}
+
+/// How the reference shortens the path of a library, as in `libSystem` for `/usr/lib/libSystem.B.dylib`.
+priv fn short_name(path: str) -> str {
+    let parts = path.split("/")
+    let last = parts[parts.len() - 1].clone()
+    let count = parts.len()
+    if count >= 2 && parts[count - 2] == "$last.framework" || count >= 4 && parts[count - 3] == "Versions" && parts[count - 4] == "$last.framework" { return last }
+    let base = last.strip_suffix(".dylib") ?? return path.clone()
+    let length = base.len()
+    if length >= 3 && base.byte(length - 2) == '.' { base[..length - 2].clone() } else { base.clone() }
+}
+
+/// Reads `0000000100004000 l     F __TEXT,__text _helper`.
+priv fn read_symbol(line: str, mut file: File, mut account: gutted.tools.loading.Account) {
+    let start = 2 * file.word
+    if line.len() < start + 9 || line.byte(start) != ' ' { return }
+    let at = number(line[..start])
+    let marks = line[start + 1..start + 8].clone()
+    let rest = line[start + 9..].clone()
+    let section = words(rest).get(0) ?? return
+    let name = behind(rest, 1)
+    let is_hidden = name.starts_with(".hidden ")
+    if is_hidden { name = name[8..].clone() }
+    if name.is_empty() || marks.contains("d") { return }
+    if section == "*UND*" || section == "*ABS*" && !file.segments.any({ segment => segment.at == at && at != 0 && segment.offset == 0 && segment.file_size > 0 }) || section == "*COM*" { return }
+    if marks.contains("g") || marks.contains("w") { file.defined.insert(name.clone(), at) }
+    if marks.contains("g") && !is_hidden { account.say(.Export, "${place(at)} $name") }
+    account.say(.Symbol, "${place(at)} $name")
+}
+
+/// Reads `0x100001678  _main [weak_def]`, and `[re-export] _name (from libOther)`.
+priv fn read_export(line: str, mut file: File, mut account: gutted.tools.loading.Account) {
+    if line.starts_with("[re-export] ") {
+        let name = words(line).get(1) ?? return
+        account.say(.Export, "$name of another library")
+        let library = line[(line.find(" (from ") ?? return) + 7..].strip_suffix(")") ?? return
+        file.named.insert(name.clone(), "- ${path_of(file, library)}")
+        return
+    }
+    if !line.starts_with("0x") { return }
+    let at = number(words(line)[0])
+    let name = behind(line, 1)
+    for mark in [" [weak_def", " [per-thread", " [absolute", " [resolver="] { name = name[..name.find(mark) ?? name.len()].clone() }
+    file.defined.insert(name.clone(), at)
+    let start = if file.is_arm { at & ~1u64 } else { at }
+    account.say(.Export, "${place(start)} $name")
+    account.say(.Symbol, "${place(start)} $name")
+}
+
+/// Where a pointer leads without the bits that are no address.
+priv fn stored(file: File, at: u64) -> u64 {
+    for segment in file.segments {
+        if at >= segment.at && at - segment.at < segment.file_size { return gutted.load.Fields.new(file.bytes, file.is_big).number(segment.offset + (at - segment.at), file.word) ?? 0 }
+    }
+    0
+}
+
+priv fn read_pointer(line: str, part: Part, mut file: File) {
+    let parts = words(line)
+    if parts.len() < 4 || !parts[2].starts_with("0x") { return }
+    let at = number(parts[2])
+    match part {
+        .Rebases => {
+            let to = stored(file, at)
+            file.pointers.push((at, " to ${place(if file.is_arm && to & 1 != 0 && is_code(file, to) { to - 1 } else { to })}"))
+        }
+        .Binds => lead_to_symbol(at, behind(line, 5), mut file),
+        .WeakBinds => {
+            let name = behind(line, 5)
+            if !file.defined.contains_str(name) { file.pointers.push((at, " to $name")) }
+        }
+        .LazyBinds => lead_to_symbol(at, behind(line, 3), mut file),
+        .Chains => {
+            if parts[4] == "rebase" { file.pointers.push((at, " to ${place(number(parts[5]) & 0xFF_FFFF_FFFF_FFFF)}")) } else { lead_to_symbol(at, behind(line, 6), mut file) }
+        }
+        _ => (),
+    }
+}
+
+priv fn path_of(file: File, library: str) -> str {
+    for i in 0..file.libraries.len() { if file.libraries[i] == library { return file.paths[i].clone() } }
+    match library {
+        "this-image" => "this image",
+        "main-executable" => "the main program",
+        _ => "",
+    }
+}
+
+/// `text` is a library and a name, as in `libSystem _printf (weak import)`.
+priv fn lead_to_symbol(at: u64, text: str, mut file: File) {
+    let name = text.replace(" (weak import)", "").replace(" (weak_import)", "")
+    let is_weak = name.len() < text.len()
+    let library = ""
+    for i in 0..file.libraries.len() {
+        if name.starts_with("${file.libraries[i]} ") && file.libraries[i].len() > library.len() { library = file.libraries[i].clone() }
+    }
+    let count = if library.is_empty() { (words(name).get(0) ?? "").len() } else { library.len() }
+    if library.is_empty() { library = name[..count].clone() }
+    name = name[count..].trim().clone()
+    let is_own = (library == "this-image" || library == "weak") && file.defined.contains_str(name)
+    if !is_own { file.named.insert(name.clone(), "${if is_weak { "weak" } else { "-" }} ${path_of(file, library)}") }
+    let to = if is_own { place(file.defined.get(name) ?? 0) } else { name }
+    file.pointers.push((at, " to $to"))
+}

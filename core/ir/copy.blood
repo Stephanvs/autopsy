@@ -1,0 +1,355 @@
+namespace gutted.ir
+
+/// Copies what is in use into a new function in normal form. It follows redirects, drops blocks that
+/// nothing reaches and values that nothing reads, joins blocks that always follow each other, and replaces
+/// phis whose arguments are all the same.
+pub fn Function.normalize(move f: Function, rules: Rules) -> Function {
+    f.settle_ends()
+    f.skip_empty_blocks()
+    f.fold_joins()
+    f.join_blocks()
+    f.drop_phi_groups()
+    f.drop_trivial_phis()
+    let order = f.order()
+    let new_block: Vec<Option<BlockId>> = Vec.filled(f.blocks.len(), .None)
+    for at in 0..order.len() { new_block[order[at].index] = .Some(BlockId { index: at.to_u32() }) }
+    let out = Function {
+        address: f.address, inputs: f.inputs.clone(), calls: f.calls.clone(), names: f.names.clone(), origins: f.origins.clone(), lowest: f.lowest.clone()
+    }
+    for _ in order { out.blocks.push(Block {}) }
+    let b = Builder.new(move out, rules)
+    let (values, effect_users) = f.live_values(order)
+    let map: Vec<ValueId> = Vec.filled(f.values.len(), ValueId { index: NOT_THERE })
+    for block in order {
+        for phi in f.blocks[block.index].phis {
+            if f.settled(phi) != phi || !effect_users[phi.index] { continue }
+            let v = f.values[phi.index]
+            let new = b.f.push(.Phi, v.width, [], 0, v.origin)
+            map[phi.index] = new
+            b.f.blocks[new_index(new_block, block)].phis.push(new)
+        }
+    }
+    let args: Vec<ValueId> = []
+    for id in values {
+        let v = f.values[id.index]
+        args.clear()
+        for arg in f.args(id) { args.push(map[f.settled(arg).index]) }
+        let number = if v.op.is_division() && v.number != 0 {
+            // The block of a division can only be gone when nothing reaches the division.
+            if new_block[v.number - 1] is .Some(home) { home.index.to_u64() + 1 } else { 0 }
+        } else {
+            v.number
+        }
+        map[id.index] = match v.op {
+            .Constant => b.constant(v.width, v.number, v.origin),
+            .Input | .Unknown => b.keep(v.op, v.width, number, v.origin),
+            _ => b.make(v.op, v.width, args, number, v.origin),
+        }
+    }
+    for block in order {
+        let old = f.blocks[block.index]
+        let at = new_index(new_block, block)
+        for effect in old.effects { if effect_users[effect.index] { b.f.blocks[at].effects.push(map[effect.index]) } }
+        b.f.blocks[at].end_origin = old.end_origin
+        b.f.blocks[at].end = match old.end {
+            .Jump(to) => .Jump(BlockId { index: new_index(new_block, to).to_u32() }),
+            .Branch { condition, yes, no } => .Branch {
+                condition: map[f.settled(condition).index]
+                yes: BlockId { index: new_index(new_block, yes).to_u32() }, no: BlockId { index: new_index(new_block, no).to_u32() }
+            },
+            .Switch { index, table, other } => {
+                let targets = [BlockId { index: new_index(new_block, to).to_u32() } for to in f.tables[table].targets]
+                b.f.tables.push(Table { values: f.tables[table].values.clone(), targets: move targets })
+                .Switch { index: map[f.settled(index).index], table: (b.f.tables.len() - 1).to_u32(), other: BlockId { index: new_index(new_block, other).to_u32() } }
+            },
+            .Return { value } => .Return { value: if value is .Some(id) { .Some(map[f.settled(id).index]) } else { .None } },
+            .Stop => .Stop,
+        }
+        for before in old.before {
+            if new_block[before.index] is .Some(from) { b.f.blocks[at].before.push(from) }
+        }
+        for phi in old.phis {
+            if map[phi.index].index == NOT_THERE || f.settled(phi) != phi { continue }
+            args.clear()
+            for i in 0..old.before.len() {
+                if new_block[old.before[i].index].is_some() { args.push(map[f.settled(f.arg(phi, i.to_u32())).index]) }
+            }
+            b.f.set_args(map[phi.index], args)
+        }
+    }
+    move b.f
+}
+
+/// Normalizes until nothing changes, or for a few rounds. Each round only costs a walk over the function.
+pub fn Function.simplify(move f: Function, rules: Rules) -> Function {
+    let now = f.normalize(rules)
+    for _ in 0..MOST_ROUNDS {
+        let size = now.values.len()
+        let blocks = now.blocks.len()
+        now = now.normalize(rules)
+        if now.values.len() == size && now.blocks.len() == blocks { break }
+    }
+    now
+}
+
+priv const MOST_ROUNDS: u32 = 8
+
+priv fn new_index(map: Vec<Option<BlockId>>, block: BlockId) -> u64 { if map[block.index] is .Some(to) { to.index.to_u64() } else { 0 } }
+
+/// Turns branches whose way is known into jumps.
+priv fn Function.settle_ends(mut f: Function) {
+    for at in 0..f.blocks.len() {
+        if f.blocks[at].end is .Switch { index, table, other } && f.constant(f.settled(index)) is .Some(number) {
+            let way = f.tables[table].values.find_index({ v => v == number })
+            let to = if way is .Some(i) { f.tables[table].targets[i] } else { other }
+            for gone in f.targets(BlockId { index: at.to_u32() }) { if gone != to { f.drop_edge(BlockId { index: at.to_u32() }, gone) } }
+            f.blocks[at].end = .Jump(to)
+        }
+        let .Branch { condition, yes, no } = f.blocks[at].end else { continue }
+        let known = f.constant(f.settled(condition))
+        if yes != no && known.is_none() { continue }
+        let to = if known == .Some(0) { no } else { yes }
+        f.blocks[at].end = .Jump(to)
+        if yes != no { f.drop_edge(BlockId { index: at.to_u32() }, if to == yes { no } else { yes }) }
+    }
+    // A block that nothing reaches is no longer a predecessor.
+    let reached = Vec.filled(f.blocks.len(), false)
+    for block in f.order() { reached[block.index] = true }
+    for at in 0..f.blocks.len() {
+        if reached[at] { continue }
+        for to in f.targets(BlockId { index: at.to_u32() }) { if reached[to.index] { f.drop_edge(BlockId { index: at.to_u32() }, to) } }
+        f.blocks[at] = Block {}
+    }
+}
+
+/// Removes one edge, with its arguments.
+pub fn Function.drop_edge(mut f: Function, from: BlockId, to: BlockId) {
+    let .Some(at) = f.blocks[to.index].before.find_index({ b => b == from }) else { return }
+    for i in 0..f.blocks[to.index].phis.len() {
+        let phi = f.blocks[to.index].phis[i]
+        let args: Vec<ValueId> = []
+        for arg in f.args(phi) { args.push(arg) }
+        let _ = try args.remove(at)
+        f.set_args(phi, args)
+    }
+    let _ = try f.blocks[to.index].before.remove(at)
+}
+
+/// Leads the only way into a block that does nothing to where the block leads.
+priv fn Function.skip_empty_blocks(mut f: Function) {
+    for block in f.order() {
+        let b = f.blocks[block.index]
+        if block == ENTRY || !b.phis.is_empty() || !b.effects.is_empty() || b.before.len() != 1 { continue }
+        let .Jump(to) = b.end else { continue }
+        let from = b.before[0]
+        if to == block { continue }
+        // Two edges between the same blocks have to bring the same arguments, and then one is enough. The other
+        // edge can also go through a block like this one.
+        let twin: Option<BlockId> = .None
+        for other in f.blocks[to.index].before {
+            let is_like = other == from || other != block && f.blocks[other.index].before.len() == 1 && f.blocks[other.index].before[0] == from
+                && f.blocks[other.index].phis.is_empty() && f.blocks[other.index].effects.is_empty() && f.blocks[other.index].end == .Jump(to)
+            if is_like && f.brings_same(to, block, other) { twin = .Some(if other == from { to } else { other }) }
+        }
+        if twin is .Some(instead) {
+            f.drop_edge(block, to)
+            f.retarget(from, block, instead)
+            f.blocks[block.index] = Block {}
+            continue
+        }
+        if f.blocks[to.index].before.contains(from) { continue }
+        f.retarget(from, block, to)
+        for before in mut f.blocks[to.index].before { if before == block { before = from } }
+        f.blocks[block.index] = Block {}
+    }
+}
+
+/// Whether two ways into a block give its phis the same values.
+priv fn Function.brings_same(f: Function, to: BlockId, a: BlockId, b: BlockId) -> bool {
+    let before = f.blocks[to.index].before.view_of()
+    let (i, j) = (before.find_index({ x => x == a }) ?? 0, before.find_index({ x => x == b }) ?? 0)
+    for phi in f.blocks[to.index].phis { if f.settled(f.arg(phi, i.to_u32())) != f.settled(f.arg(phi, j.to_u32())) { return false } } else { true }
+}
+
+/// Makes one join of two, when the first one only chooses values for the second.
+priv fn Function.fold_joins(mut f: Function) {
+    let order = f.order()
+    let place = Vec.filled(f.blocks.len(), NOT_THERE)
+    for at in 0..order.len() { place[order[at].index] = at.to_u32() }
+    let uses: Vec<u32> = Vec.filled(f.values.len(), 0)
+    let (values, is_live) = f.live_values(order)
+    for id in values { for arg in f.args(id) { uses[f.settled(arg).index] += 1 } }
+    for block in order {
+        for phi in f.blocks[block.index].phis { if is_live[phi.index] { for arg in f.args(phi) { uses[f.settled(arg).index] += 1 } } }
+        if f.blocks[block.index].end.reads() is .Some(id) { uses[f.settled(id).index] += 1 }
+    }
+    for block in order {
+        let b = f.blocks[block.index]
+        let .Jump(to) = b.end else { continue }
+        if block == ENTRY || b.phis.is_empty() || !b.effects.is_empty() || place[to.index] <= place[block.index] { continue }
+        let .Some(edge) = f.blocks[to.index].before.find_index({ x => x == block }) else { continue }
+        let fits = true
+        for before in b.before { if place[before.index] >= place[block.index] || f.blocks[to.index].before.contains(before) { fits = false } }
+        for phi in b.phis {
+            let inside: u32 = 0
+            for next in f.blocks[to.index].phis { if is_live[next.index] && f.settled(f.arg(next, edge.to_u32())) == phi { inside += 1 } }
+            if f.settled(phi) != phi || inside != uses[phi.index] { fits = false }
+        }
+        if !fits { continue }
+        let gone = std.mem.replace(mut f.blocks[block.index], Block {})
+        for next in f.blocks[to.index].phis.clone() {
+            let args = f.args(next).to_vec()
+            let through = f.settled(args[edge])
+            let own = gone.phis.contains(through)
+            args[edge] = if own { f.arg(through, 0) } else { through }
+            for at in 1..gone.before.len() { args.push(if own { f.arg(through, at.to_u32()) } else { through }) }
+            f.set_args(next, args)
+        }
+        f.blocks[to.index].before[edge] = gone.before[0]
+        for at in 1..gone.before.len() { f.blocks[to.index].before.push(gone.before[at]) }
+        for before in gone.before {
+            f.retarget(before, block, to)
+        }
+        f.move_divisions(block, to)
+    }
+}
+
+/// Joins a block with the only block that follows it, when nothing else leads there.
+priv fn Function.join_blocks(mut f: Function) {
+    for block in f.order() {
+        let at = block.index
+        while f.blocks[at].end is .Jump(next) && next != block && next != ENTRY && f.blocks[next.index].before.len() == 1 {
+            let follower = std.mem.replace(mut f.blocks[next.index], Block {})
+            for phi in follower.phis { f.redirect(phi, f.arg(phi, 0)) }
+            for effect in follower.effects { f.blocks[at].effects.push(effect) }
+            f.blocks[at].end = follower.end
+            f.blocks[at].end_origin = follower.end_origin
+            f.move_divisions(next, block)
+            for to in f.targets(block) {
+                for before in mut f.blocks[to.index].before { if before == next { before = block } }
+            }
+        }
+    }
+}
+
+/// Divisions of the block `from` belong to `to` now.
+pub fn Function.move_divisions(mut f: Function, from: BlockId, to: BlockId) {
+    if !f.has_divisions { return }
+    for v in mut f.values { if v.op.is_division() && v.number == from.index.to_u64() + 1 { v.number = to.index.to_u64() + 1 } }
+}
+
+/// A loop with several entries can pass an unchanged value through mutually dependent phis.
+/// Each phi moves from unseen to one value to conflicting values, so each edge runs at most twice.
+priv fn Function.drop_phi_groups(mut f: Function) {
+    let users: Map<ValueId, Vec<ValueId>> = Map.new()
+    let source: Map<ValueId, ValueId> = Map.new()
+    let work: Vec<ValueId> = []
+    for block in f.blocks {
+        for phi in block.phis {
+            if f.settled(phi) != phi { continue }
+            for arg in f.args(phi) {
+                let value = f.settled(arg)
+                if f.op(value) is .Phi {
+                    if value != phi { users.push_entry(value, phi) }
+                } else {
+                    offer_source(mut source, mut work, phi, value)
+                }
+            }
+        }
+    }
+    while work.try_pop() is .Some(phi) {
+        let .Some(readers) = users.get_view(phi) else { continue }
+        let value = source.lookup(phi) ?? phi
+        for reader in readers.view_of() { offer_source(mut source, mut work, reader, value) }
+    }
+    source.for_each { phi, value => if phi != value { f.redirect(phi, value) } }
+}
+
+priv fn offer_source(mut source: Map<ValueId, ValueId>, mut work: Vec<ValueId>, phi: ValueId, value: ValueId) {
+    let old = source.lookup(phi)
+    if old == .Some(phi) || old == .Some(value) { return }
+    source.insert(phi, if old.is_none() { value } else { phi })
+    work.push(phi)
+}
+
+/// Redirects a phi whose arguments are all the same, and one of two equal phis in a block.
+priv fn Function.drop_trivial_phis(mut f: Function) {
+    for _ in 0..MOST_ROUNDS {
+        let changed = false
+        for at in 0..f.blocks.len() {
+            let seen: Map<Vec<u32>, ValueId> = Map.new()
+            for i in 0..f.blocks[at].phis.len() {
+                let phi = f.blocks[at].phis[i]
+                if f.settled(phi) != phi { continue }
+                let same: Option<ValueId> = .None
+                let differs = false
+                let key: Vec<u32> = [f.width(phi).to_u32()]
+                for arg in f.args(phi) {
+                    let value = f.settled(arg)
+                    key.push(if value == phi { NOT_THERE } else { value.index })
+                    if value == phi || same == .Some(value) { continue }
+                    if same.is_some() { differs = true }
+                    same = .Some(value)
+                }
+                if !differs && same is .Some(value) {
+                    f.redirect(phi, value)
+                    changed = true
+                } else if seen.lookup(key) is .Some(twin) {
+                    f.redirect(phi, twin)
+                    changed = true
+                } else {
+                    seen.insert(move key, phi)
+                }
+            }
+        }
+        if !changed { return }
+    }
+}
+
+/// The values other than phis that something needs, each behind its arguments, and which values are needed.
+pub fn Function.live_values(f: Function, order: [BlockId]) -> (Vec<ValueId>, Vec<bool>) {
+    let values: Vec<ValueId> = []
+    let is_live = Vec.filled(f.values.len(), false)
+    let open: Vec<(ValueId, u32)> = []
+    let phis: Vec<ValueId> = []
+    let phi_at: u64 = 0
+    let roots: Vec<ValueId> = []
+    for block in order {
+        for effect in f.blocks[block.index].effects { if !(f.op(effect) is .Load) { roots.push(effect) } }
+        if f.blocks[block.index].end.reads() is .Some(id) { roots.push(id) }
+    }
+    let root_at: u64 = 0
+    loop {
+        if open.is_empty() {
+            let next = if root_at < roots.len() {
+                root_at += 1
+                roots[root_at - 1]
+            } else if phi_at < phis.len() {
+                // The arguments of phis are needed as well.
+                phi_at += 1
+                for arg in f.args(phis[phi_at - 1]) { roots.push(arg) }
+                continue
+            } else {
+                break
+            }
+            let id = f.settled(next)
+            if is_live[id.index] { continue }
+            is_live[id.index] = true
+            if f.op(id) is .Phi { phis.push(id) } else { open.push((id, 0)) }
+            continue
+        }
+        let top = open.len() - 1
+        let (id, next) = open[top]
+        if next == f.values[id.index].count {
+            values.push(id)
+            open.truncate(top)
+            continue
+        }
+        open[top].1 = next + 1
+        let arg = f.settled(f.arg(id, next))
+        if is_live[arg.index] { continue }
+        is_live[arg.index] = true
+        if f.op(arg) is .Phi { phis.push(arg) } else { open.push((arg, 0)) }
+    }
+    (values, is_live)
+}

@@ -1,0 +1,165 @@
+namespace gutted.ir
+
+/// A function with one parameter of 4 bytes that returns what `build` makes of it.
+priv fn returning(rules: Rules, build: (mut Builder, ValueId) -> ValueId) -> Function {
+    let b = Builder.new(Function.new(0x1000), rules)
+    b.f.blocks.push(Block {})
+    let x = b.f.input(.Parameter(0), 4)
+    let result = build(mut b, x)
+    b.f.blocks[0].end = .Return { value: .Some(result) }
+    move b.f
+}
+
+priv fn result_of(f: Function) -> ValueId fails { NotFound } { f.blocks[0].end.reads() ?? fail NotFound {} }
+
+test "a rewritten value knows all instructions that it came from" {
+    let rules = Rules.new(true)?
+    let f = returning(rules, { b, x =>
+        let first = b.f.one_origin(0x1000)
+        let second = b.f.one_origin(0x1004)
+        let five = b.constant(4, 5, first)
+        let sum = b.make(.Add, 4, [x, five], 0, first)
+        b.make(.Add, 4, [sum, five], 0, second)
+    })
+    let result = result_of(f)?
+    assert f.op(result) == .Add && f.constant(f.arg(result, 1)) == .Some(10)
+    assert f.addresses(f.values[result.index].origin) == [0x1000, 0x1004]
+    assert f.first_address(f.values[result.index].origin) == .Some(0x1000)
+}
+
+test "a multiplication that a compiler made of a division becomes the division again" {
+    let rules = Rules.none()
+    for d in 3u64..400 {
+        if d & (d - 1) == 0 { continue }
+        // The least shift for which rounding the fraction up is exact for all numbers of 32 bits.
+        let shift: u64 = 32
+        while ((1u64 << shift) / d + 1) * d - (1u64 << shift) > 1u64 << (shift - 32) { shift += 1 }
+        let factor = (1u64 << shift) / d + 1
+        if factor >> 32 != 0 { continue }
+        for wrong in [false, true] {
+            let f = returning(rules, { b, x =>
+                let wide = b.make(.ZeroExtend, 8, [x], 0, NOWHERE)
+                // Two less is a fraction that is too small, and it gives another quotient for some numbers.
+                let fraction = b.constant(8, if wrong { factor - 2 } else { factor }, NOWHERE)
+                let product = b.make(.Mul, 8, [wide, fraction], 0, NOWHERE)
+                b.make(.Truncate, 4, [b.make(.Shr, 8, [product, b.constant(8, shift, NOWHERE)], 0, NOWHERE)], 0, NOWHERE)
+            })
+            let result = result_of(f)?
+            assert (f.op(result) == .Div && f.constant(f.arg(result, 1)) == .Some(d)) != wrong
+        }
+    }
+}
+
+test "the checker finds an edge that only one side knows" {
+    let f = returning(Rules.none(), { _, x => x })
+    assert f.faults() == []
+    f.blocks.push(Block { end: .Stop, before: [] })
+    f.blocks[0].end = .Jump(BlockId { index: 1 })
+    assert f.faults() == ["the edge from block 0 to block 1 is not at both ends"]
+}
+
+test "the checker rejects invalid references before walking the graph" {
+    let f = Function.new(0)
+    assert f.faults() == ["the function has no entry block"]
+    f.blocks.push(Block { end: .Jump(BlockId { index: 1 }) })
+    assert f.faults() == ["block 0 jumps outside the function"]
+    let missing = ValueId { index: NOT_THERE }
+    f.blocks[0].end = .Return { value: .Some(missing) }
+    assert f.faults() == ["block 0 ends with an invalid value"]
+    let n = f.push(.Constant, 1, [], 1, NOWHERE)
+    f.blocks[0].end = .Switch { index: n, table: 0, other: ENTRY }
+    assert f.faults() == ["block 0 has an invalid switch"]
+    f.tables.push(Table { values: [0], targets: [] })
+    assert f.faults() == ["switch cases and targets differ in number"]
+    f.tables.clear()
+    f.blocks[0].end = .Stop
+    let x = f.push(.Select, 1, [n, n], 0, NOWHERE)
+    assert f.faults() == ["select 1 has the wrong number of operands"]
+    f.set_args(x, [n, n, missing])
+    assert f.faults() == ["value 1 reads an invalid operand 4294967295"]
+    f.set_args(x, [n, n, x])
+    f.blocks[0].end = .Return { value: .Some(x) }
+    assert f.faults() == ["value 1 depends on an unavailable value 1"]
+}
+
+test "the checker rejects malformed widths and incomplete effect records" {
+    let f = Function.new(0)
+    f.blocks.push(Block {})
+    let x = f.push(.Constant, 1, [], 256, NOWHERE)
+    assert f.faults() == ["constant 0 has an invalid width"]
+    f.values[x.index].width = 2
+    let wide = f.push(.ZeroExtend, 16, [x], 0, NOWHERE)
+    let y = f.push(.Add, 16, [x, wide], 0, NOWHERE)
+    assert f.faults() == ["add 2 has an invalid width"]
+    f.set_args(y, [wide, wide])
+    f.values[wide.index].width = 32
+    assert f.faults() == ["zero_extend 1 has an invalid width"]
+    f.values[wide.index].width = 16
+    let call = f.push(.Call, 0, [], 0, NOWHERE)
+    f.blocks[0].effects.push(call)
+    assert f.faults() == ["call 3 has no site"]
+    f.calls.push(CallSite { target: .None, instruction: 0 })
+    assert f.faults() == ["indirect call 3 has no target"]
+    f.set_args(call, [x])
+    assert f.faults() == []
+    f.blocks[0].end = .Return { value: .Some(call) }
+    assert f.faults() == ["block 0 ends with an invalid value"]
+}
+
+test "a store cannot read a computed result of a later load in the same block" {
+    let f = Function.new(0)
+    let address = f.input(.Parameter(0), 8)
+    let loaded = f.push(.Load, 8, [address], 0, NOWHERE)
+    let sum = f.push(.Add, 8, [loaded, address], 0, NOWHERE)
+    let store = f.push(.Store, 0, [address, sum], 0, NOWHERE)
+    f.blocks.push(Block { effects: [store, loaded] })
+    assert f.faults() == ["effect 3 reads an operand too early"]
+    f.blocks[0].effects = [loaded, store]
+    assert f.faults() == []
+    f.blocks[0].effects = [store]
+    assert f.faults() == ["effect 1 is outside a block"]
+}
+
+test "a division tied to a branch cannot feed the other branch" {
+    let f = Function.new(0)
+    let condition = f.input(.Parameter(0), 1)
+    let x = f.input(.Parameter(1), 8)
+    let y = f.input(.Parameter(2), 8)
+    let q = f.push(.Div, 8, [x, y], 2, NOWHERE)
+    let yes = BlockId { index: 1 }
+    let no = BlockId { index: 2 }
+    f.blocks.push(Block { end: .Branch { condition, yes, no } })
+    f.blocks.push(Block { before: [ENTRY], end: .Return { value: .Some(q) } })
+    f.blocks.push(Block { before: [ENTRY], end: .Return { value: .Some(q) } })
+    assert f.faults() == ["the end of block 2 reads 3 too early"]
+    f.blocks[no.index].end = .Stop
+    assert f.faults() == []
+}
+
+test "a loop with two entries shares a value only when both bring the same one" {
+    let left = BlockId { index: 1 }
+    let right = BlockId { index: 2 }
+    let done = BlockId { index: 3 }
+    for shared in [true, false] {
+        let f = Function.new(0)
+        let side = f.input(.Parameter(0), 1)
+        let again = f.input(.Parameter(1), 1)
+        let x = f.input(.Parameter(2), 4)
+        let y = f.input(.Parameter(3), 4)
+        let a = f.push(.Phi, 4, [], 0, NOWHERE)
+        let b = f.push(.Phi, 4, [if shared { x } else { y }, a], 0, NOWHERE)
+        f.set_args(a, [x, b])
+        let result = f.push(.Phi, 4, [a, b], 0, NOWHERE)
+        f.blocks.push(Block { end: .Branch { condition: side, yes: left, no: right } })
+        f.blocks.push(Block { before: [ENTRY, right], phis: [a], end: .Branch { condition: again, yes: right, no: done } })
+        f.blocks.push(Block { before: [ENTRY, left], phis: [b], end: .Branch { condition: again, yes: left, no: done } })
+        f.blocks.push(Block { before: [left, right], phis: [result], end: .Return { value: .Some(result) } })
+        assert f.faults() == []
+        f = f.simplify(Rules.none())
+        assert f.faults() == []
+        let world = World.new()
+        assert f.run([1, 0, 7, 42], mut world, 4) == .Returned(.Some(7))
+        assert f.run([0, 0, 7, 42], mut world, 4) == .Returned(.Some(if shared { 7 } else { 42 }))
+        if shared { assert f.blocks[3].phis.is_empty() }
+    }
+}

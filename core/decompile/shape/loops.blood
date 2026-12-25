@@ -1,0 +1,151 @@
+namespace gutted.decompile
+
+/// A loop with one way in and one way back.
+@derive(Copy)
+priv struct SimpleLoop { head: gutted.ir.BlockId, entry: gutted.ir.BlockId, latch: gutted.ir.BlockId, in_edge: u32, back_edge: u32 }
+
+priv fn simple_loops(f: gutted.ir.Function) -> Vec<SimpleLoop> {
+    let order = f.order()
+    let place = places_of(f, order)
+    let parents = f.dominators(order)
+    let loops: Vec<SimpleLoop> = []
+    for head in order {
+        let before = f.blocks[head.index].before.view_of()
+        if before.len() != 2 { continue }
+        for back in 0u32..2 {
+            let (latch, entry) = (before[back], before[1 - back])
+            if gutted.ir.dominates(parents, place, head.index, latch.index) && !gutted.ir.dominates(parents, place, head.index, entry.index) {
+                loops.push(SimpleLoop { head, entry, latch, in_edge: 1 - back, back_edge: back })
+            }
+        }
+    }
+    loops
+}
+
+/// Whether a value stays the same in the loop with these blocks. `home` has the block of phis and effects.
+priv fn is_fixed(f: gutted.ir.Function, members: [u32], home: [u32], id: gutted.ir.ValueId) -> bool {
+    let open: Vec<gutted.ir.ValueId> = [id]
+    let seen: Set<u32> = Set.new()
+    while open.try_pop() is .Some(at) {
+        if !seen.insert(at.index) { continue }
+        // A value that a pass has just made is pure.
+        if at.index < home.len() && home[at.index] != gutted.ir.NOT_THERE {
+            if members.find_index({ m => m == home[at.index] }).is_some() { return false }
+            continue
+        }
+        for arg in f.args(at) { open.push(f.settled(arg)) }
+    }
+    true
+}
+
+priv fn homes(f: gutted.ir.Function) -> Vec<u32> {
+    let home: Vec<u32> = Vec.filled(f.values.len(), gutted.ir.NOT_THERE)
+    for block in f.order() {
+        for phi in f.blocks[block.index].phis { home[phi.index] = block.index }
+        for effect in f.blocks[block.index].effects { home[effect.index] = block.index }
+    }
+    home
+}
+
+/// Turns `if (test) do { } while (test)` back into loops that test first, and answers whether there was one. A
+/// loop next to one that has just changed has to wait for the next call.
+priv fn unrotate(mut b: gutted.ir.Builder) -> bool {
+    let home = homes(b.f)
+    let touched: Set<gutted.ir.BlockId> = Set.new()
+    for l in simple_loops(b.f) {
+        if touched.contains(l.head) || touched.contains(l.latch) || touched.contains(l.entry) { continue }
+        let .Branch { condition: again, yes, no } = b.f.blocks[l.latch.index].end else { continue }
+        let exit = if yes == l.head { no } else { yes }
+        if exit == l.head || l.latch == l.entry { continue }
+        // Between the first test and the loop there can be a block that does nothing.
+        let guard = l.entry
+        let below = l.head
+        if b.f.blocks[guard.index].end is .Jump(_) && b.f.blocks[guard.index].effects.is_empty() && b.f.blocks[guard.index].phis.is_empty() && b.f.blocks[guard.index].before.len() == 1 {
+            below = guard
+            guard = b.f.blocks[guard.index].before[0]
+        }
+        if touched.contains(guard) || touched.contains(exit) { continue }
+        let .Branch { condition: first, yes: first_yes, no: first_no } = b.f.blocks[guard.index].end else { continue }
+        if !(first_yes == below && first_no == exit) && !(first_no == below && first_yes == exit) { continue }
+        let phis = b.f.blocks[l.head.index].phis.clone()
+        // The test in terms of what the loop starts each round with.
+        let stay = if yes == l.head { again } else { b.opposite(again, gutted.ir.NOWHERE) }
+        let start = if first_yes == below { first } else { b.opposite(first, gutted.ir.NOWHERE) }
+        let ends = [b.f.arg(phi, l.back_edge) for phi in phis]
+        let starts = [b.f.arg(phi, l.in_edge) for phi in phis]
+        let members = loop_members_before(b.f, l)
+        // The test can also ask for the old value of a counter, which is the new one without the step.
+        let (old, new) = (ends.clone(), phis.clone())
+        for at in 0..phis.len() {
+            if !(b.f.op(ends[at]) is .Add) || b.f.arg(ends[at], 0) != phis[at] { continue }
+            let .Some(step) = b.f.constant(b.f.arg(ends[at], 1)) else { continue }
+            let width = b.f.width(phis[at])
+            old.push(phis[at])
+            new.push(b.make(.Add, width, [phis[at], b.constant(width, 0u64.wrapping_sub(step), gutted.ir.NOWHERE)], 0, gutted.ir.NOWHERE))
+        }
+        let .Some(check) = substitute(mut b, stay, old, new, members, home, 0) else { continue }
+        let .Some(at_start) = substitute(mut b, check, phis, starts, [], [], 0) else { continue }
+        if at_start != start { continue }
+        // The new block tests, and the old start of the loop follows it.
+        let top = gutted.ir.BlockId { index: b.f.blocks.len().to_u32() }
+        b.f.blocks.push(gutted.ir.Block { end: .Branch { condition: check, yes: l.head, no: exit }, end_origin: b.f.blocks[l.latch.index].end_origin, before: [guard, l.latch] })
+        b.f.blocks[top.index].phis = phis.clone()
+        for at in 0..phis.len() { b.f.set_args(phis[at], [starts[at], ends[at]]) }
+        b.f.blocks[l.head.index].phis = []
+        b.f.blocks[l.head.index].before = [top]
+        b.f.blocks[guard.index].end = .Jump(top)
+        b.f.blocks[l.latch.index].end = .Jump(top)
+        if below != l.head { b.f.blocks[below.index] = gutted.ir.Block {} }
+        let (from_guard, from_latch) = (edge_of(b.f, exit, guard), edge_of(b.f, exit, l.latch))
+        for phi in b.f.blocks[exit.index].phis.clone() {
+            let args = b.f.args(phi).to_vec()
+            let (a, c) = (args[from_guard], args[from_latch])
+            let same = [at for at in 0..phis.len() if starts[at] == a && ends[at] == c]
+            args[from_latch] = if a == c { a } else if !same.is_empty() { phis[same[0]] } else {
+                let new = b.f.push(.Phi, b.f.width(phi), [a, c], 0, b.f.values[phi.index].origin)
+                b.f.blocks[top.index].phis.push(new)
+                new
+            }
+            b.f.set_args(phi, args)
+        }
+        b.f.blocks[exit.index].before[from_latch] = top
+        b.f.drop_edge(guard, exit)
+        for block in [l.head, l.latch, guard, below, exit, top] { let _ = touched.insert(block) }
+    }
+    touched.len() > 0
+}
+
+/// The blocks of a loop, found from its end backwards.
+priv fn loop_members_before(f: gutted.ir.Function, l: SimpleLoop) -> Vec<u32> {
+    let members: Vec<u32> = [l.head.index]
+    let seen: Set<u32> = Set.new()
+    let _ = seen.insert(l.head.index)
+    let open: Vec<u32> = [l.latch.index]
+    while open.try_pop() is .Some(at) {
+        if !seen.insert(at) { continue }
+        members.push(at)
+        for before in f.blocks[at].before { open.push(before.index) }
+    }
+    members
+}
+
+/// `id` with every value of `old` replaced by the one of `new`, or `None` when something else in it changes in
+/// the loop.
+priv fn substitute(
+    mut b: gutted.ir.Builder, id: gutted.ir.ValueId, old: [gutted.ir.ValueId], new: [gutted.ir.ValueId], members: [u32], home: [u32], depth: u32,
+) -> Option<gutted.ir.ValueId> {
+    if old.find_index({ o => o == id }) is .Some(at) { return .Some(new[at]) }
+    let v = b.f.values[id.index]
+    if members.is_empty() {
+        if v.op is .Phi || v.op.has_effect() { return .Some(id) }
+    } else if is_fixed(b.f, members, home, id) {
+        return .Some(id)
+    } else if v.op is .Phi || v.op.has_effect() {
+        return .None
+    }
+    if v.op is .Constant | .Input | .Unknown { return .Some(id) }
+    if depth > 12 { return .None }
+    let args = b.f.args(id).to_vec()
+    for arg in mut args { arg = substitute(mut b, arg, old, new, members, home, depth + 1)? }
+    .Some(b.make(v.op, v.width, args, v.number, v.origin))
+}

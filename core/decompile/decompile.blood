@@ -1,0 +1,252 @@
+/// From the machine code of a function to C.
+namespace gutted.decompile
+
+/// Everything that is the same for all functions of a processor. One can serve many threads.
+pub struct Decompiler {
+    processor: view gutted.processors.Processor
+    pub convention: Convention
+    rules: gutted.ir.Rules
+    last_rules: gutted.ir.Rules
+    /// Prints the text at an address instead of the address.
+    pub shows_texts: bool = true
+}
+
+@derive(Copy, Eq, Show)
+pub struct NoConvention {}
+
+pub struct Decompiled {
+    pub text: gutted.model.Text
+    pub tree: Tree
+    pub troubles: Vec<Trouble>
+}
+
+pub fn Decompiler.new(processor: gutted.processors.Processor) -> Decompiler fails { NoConvention, gutted.ir.BadRule } {
+    let .Some(convention) = Convention.of(processor) else { fail NoConvention {} }
+    Decompiler { processor, convention: move convention, rules: gutted.ir.Rules.new(false)?, last_rules: gutted.ir.Rules.new(true)? }
+}
+
+pub fn Decompiler.for_convention(processor: gutted.processors.Processor, convention: gutted.library.Convention) -> Decompiler fails { NoConvention, gutted.ir.BadRule } {
+    let .Some(abi) = convention_from_library(processor, convention) else { fail NoConvention {} }
+    Decompiler { processor, convention: move abi, rules: gutted.ir.Rules.new(false)?, last_rules: gutted.ir.Rules.new(true)? }
+}
+
+/// How often a stage may reveal work for the ones before it. Each round needs a new slot or a new block, so
+/// real functions stop after two or three.
+priv const MOST_ROUNDS: u32 = 6
+
+priv fn checked(stage: str, f: gutted.ir.Function, mut troubles: Vec<Trouble>) -> Option<()> {
+    for fault in f.faults() {
+        troubles.push(Trouble { at: f.address, what: "invalid intermediate code after $stage: $fault" })
+        return .None
+    }
+    .Some(())
+}
+
+/// The function as values, after all rewriting, and the boundaries of saved registers. `watch` sees the
+/// function after every stage.
+pub fn Decompiler.analyze(d: Decompiler, mut lens: gutted.model.Lens, address: u64, mut troubles: Vec<Trouble>, watch: (str, gutted.ir.Function) -> ()) -> Option<(gutted.ir.Function, Vec<i64>)> {
+    let jumps: Map<u64, Vec<u64>> = Map.new()
+    let found: Vec<Trouble> = []
+    let f = gutted.ir.Function.new(address)
+    let saved: Vec<i64> = []
+    // Only the last round has all the code, so only that one is shown.
+    let shown: Vec<(str, gutted.ir.Function)> = []
+    for _ in 0..MOST_ROUNDS {
+        found.clear()
+        shown.clear()
+        f = lift(mut lens, d.processor, d.convention, address, jumps, mut found)
+        checked("lift", f, mut troubles)?
+        shown.push(("lift", f.clone()))
+        f = f.simplify(d.rules)
+        checked("simplify", f, mut troubles)?
+        shown.push(("simplify", f.clone()))
+        saved = [0]
+        for _ in 0..MOST_ROUNDS {
+            record_saves(f, d.convention, mut saved)
+            if !promote_stack(mut f, d.convention, saved) { break }
+            f = f.simplify(d.rules)
+        }
+        checked("stack", f, mut troubles)?
+        shown.push(("stack", f.clone()))
+        if !find_jumps(mut lens, f, mut jumps) { break }
+    }
+    for stage in shown { watch(stage.0, stage.1) }
+    troubles.append_cloned(found)
+    name_cases(mut lens, mut f)
+    f = f.simplify(d.rules)
+    checked("cases", f, mut troubles)?
+    watch("cases", f)
+    settle_calls(mut lens, mut f, d.convention)
+    settle_result(mut lens, mut f, d.convention)
+    f = f.simplify(d.rules)
+    checked("calls", f, mut troubles)?
+    watch("calls", f)
+    for _ in 0..MOST_ROUNDS {
+        let size = f.values.len()
+        narrow(mut f)
+        f = f.simplify(d.rules)
+        if f.values.len() == size { break }
+    }
+    checked("narrow", f, mut troubles)?
+    watch("narrow", f)
+    join_returns(mut f)
+    f = f.simplify(d.rules)
+    f = choose_values(move f, d.rules)
+    checked("choices", f, mut troubles)?
+    watch("choices", f)
+    let b = gutted.ir.Builder.adopt(move f, d.rules)
+    compare_with_sign(mut b)
+    f = move b.f
+    f = f.simplify(d.rules)
+    b = gutted.ir.Builder.adopt(move f, d.rules)
+    compare_by_order(mut b)
+    for _ in 0..b.f.blocks.len() { if !unrotate(mut b) { break } }
+    f = move b.f
+    f = f.simplify(d.rules)
+    checked("loops", f, mut troubles)?
+    watch("loops", f)
+    b = gutted.ir.Builder.adopt(move f, d.rules)
+    join_counters(mut b)
+    f = move b.f
+    f = f.simplify(d.rules)
+    b = gutted.ir.Builder.adopt(move f, d.rules)
+    start_counters(mut b)
+    f = move b.f
+    f = f.simplify(d.rules)
+    // Some loops only show now that the test in front of them is their own.
+    b = gutted.ir.Builder.adopt(move f, d.rules)
+    compare_by_order(mut b)
+    for _ in 0..b.f.blocks.len() { if !unrotate(mut b) { break } }
+    f = move b.f
+    f = f.simplify(d.rules)
+    // An inner loop can only be sure about its end once the outer one is.
+    for _ in 0..3 {
+        b = gutted.ir.Builder.adopt(move f, d.rules)
+        count_with_ints(mut b)
+        f = move b.f
+        f = f.simplify(d.rules)
+        b = gutted.ir.Builder.adopt(move f, d.rules)
+        compare_with_sign(mut b)
+        f = move b.f
+        f = f.simplify(d.rules)
+    }
+    f = choose_values(move f, d.rules)
+    checked("counters", f, mut troubles)?
+    watch("counters", f)
+    b = gutted.ir.Builder.adopt(move f, d.rules)
+    ask_quotients(mut b)
+    f = move b.f
+    reuse_known_values(mut f)
+    f = f.simplify(d.rules)
+    checked("signs", f, mut troubles)?
+    watch("signs", f)
+    split_returns(mut f)
+    f = f.simplify(d.last_rules)
+    ask_next(mut f)
+    split_edges(mut f)
+    checked("edges", f, mut troubles)?
+    watch("edges", f)
+    .Some((move f, move saved))
+}
+
+/// Whether an address comes from a fixed place plus an index, as in the table of a switch.
+priv fn reads_table(f: gutted.ir.Function, pointer: gutted.ir.ValueId) -> bool {
+    let open: Vec<gutted.ir.ValueId> = [pointer]
+    let steps: u32 = 0
+    while open.try_pop() is .Some(id) {
+        steps += 1
+        if steps > 100 { return false }
+        if f.op(id) is .Load {
+            let address = f.arg(id, 0)
+            if f.op(address) is .Add && (f.constant(f.arg(address, 1)) ?? 0) >= 0x1000 { return true }
+            continue
+        }
+        if f.op(id) is .Phi | .Call | .Named { continue }
+        for arg in f.args(id) { open.push(arg) }
+    }
+    false
+}
+
+/// Says where arguments behind the fixed ones of a prototype are missing. Only those in registers are found.
+priv fn note_open_arguments(mut lens: gutted.model.Lens, convention: Convention, f: gutted.ir.Function, mut troubles: Vec<Trouble>) {
+    if prototype_at(mut lens, gutted.model.Address.new(f.address)) is .Some(own) && own.variadic { troubles.push(Trouble { at: f.address, what: "this function takes variable arguments, which are not supported" }) }
+    for block in f.order() {
+        for effect in f.blocks[block.index].effects {
+            if !(f.op(effect) is .Call) { continue }
+            let site = f.calls[f.values[effect.index].number]
+            let .Some(target) = site.target else { continue }
+            let .Some(known) = prototype_at(mut lens, gutted.model.Address.new(target)) else { continue }
+            if !known.variadic || known.parameters.is_empty() { continue }
+            let args = f.args(effect).to_vec()
+            let last = known.parameters.len() - 1
+            let wanted: Option<u64> = if args.len() > last && f.constant(args[last]) is .Some(at) && text_at(mut lens, at) is .Some(format) { .Some(count_conversions(format)) } else { .None }
+            let given = args.len() - std.num.min(known.parameters.len(), args.len())
+            let is_short = if wanted is .Some(count) { count > given } else { args.len() >= convention.arguments.len() }
+            if is_short { troubles.push(Trouble { at: site.instruction, what: "this call can have more arguments on the stack" }) }
+        }
+    }
+}
+
+/// How many arguments a format such as "%d of %*s" takes.
+priv fn count_conversions(format: str) -> u64 {
+    let (at, count) = (0u64, 0u64)
+    while at < format.len() {
+        if format.byte(at) != '%' {
+            at += 1
+            continue
+        }
+        at += 1
+        while at < format.len() && format.byte(at) < 128 && "0123456789.-+#* lhzjtL".contains(format[at..at + 1]) {
+            if format.byte(at) == '*' { count += 1 }
+            at += 1
+        }
+        if at < format.len() && format.byte(at) != '%' { count += 1 }
+        at += 1
+    }
+    count
+}
+
+/// Says where the output reads something that no convention and no code gives a value.
+priv fn note_missing_values(d: Decompiler, f: gutted.ir.Function, mut troubles: Vec<Trouble>) {
+    let (values, _) = f.live_values(f.order())
+    for id in values {
+        let v = f.values[id.index]
+        let at = f.first_address(v.origin) ?? f.address
+        if v.op is .Call && f.calls[v.number].target.is_none() && f.calls[v.number].is_jump && reads_table(f, f.arg(id, 0)) {
+            troubles.push(Trouble { at: f.calls[v.number].instruction, what: "this jump goes through a table that was not found, and stands here as a call" })
+        }
+        if v.op is .Unknown { troubles.push(Trouble { at, what: "the value of a register after a call is not known" }) }
+        if !(v.op is .Input) { continue }
+        match f.inputs[v.number] {
+            .Register(offset) => if !d.convention.arguments.contains(offset) {
+                let name = d.processor.register_name(gutted.pcode.Varnode { space: d.convention.registers, size: 8, offset }) ?? "$offset"
+                troubles.push(Trouble { at, what: "the function starts with a value in register $name that has no meaning here" })
+            },
+            .Stack(offset) => if offset < 0 { troubles.push(Trouble { at, what: "the function reads a variable on the stack that nothing gave a value" }) },
+            _ => {},
+        }
+    }
+}
+
+pub fn Decompiler.decompile(d: Decompiler, mut lens: gutted.model.Lens, address: u64, watch: (str, gutted.ir.Function) -> ()) -> Decompiled {
+    let troubles: Vec<Trouble> = []
+    let .Some((f, saved)) = d.analyze(mut lens, address, mut troubles, watch) else {
+        return Decompiled { text: gutted.model.Text {}, tree: Tree {}, troubles: move troubles }
+    }
+    note_missing_values(d, f, mut troubles)
+    note_open_arguments(mut lens, d.convention, f, mut troubles)
+    let (tree, origins) = make_tree(mut lens, d.convention, d.shows_texts, saved, move f)
+    for expression in tree.expressions {
+        if expression.form is .Call { name: "frame_address", at: .None, .. } {
+            troubles.push(Trouble { at: origins.first_address(expression.origin) ?? address, what: "the address is outside the recovered stack frame" })
+            break
+        }
+    }
+    let text = tree.write_c(origins)
+    let seen: Set<(u64, str)> = Set.new()
+    let unique: Vec<Trouble> = []
+    for problem in move troubles {
+        if seen.insert((problem.at, problem.what.clone())) { unique.push(move problem) }
+    }
+    Decompiled { text: move text, tree: move tree, troubles: move unique }
+}

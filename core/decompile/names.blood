@@ -1,0 +1,331 @@
+namespace gutted.decompile
+
+/// Makes the tree for a function whose values are final. The function comes back, because the writer looks
+/// up in it where things came from.
+priv fn make_tree(mut lens: gutted.model.Lens, convention: Convention, shows_texts: bool, saved: [i64], move f: gutted.ir.Function) -> (Tree, gutted.ir.Function) {
+    let known = prototype_at(mut lens, gutted.model.Address.new(f.address))
+    let parameters = find_parameters(f, convention, known)
+    let readable = read_program(mut lens, f, shows_texts)
+    let copy = f.clone()
+    let plan = new_plan(move f, Set.new())
+    let variables = find_variables(plan, parameters)
+    // A new name for `i + 1` next to `i` is worse than writing `i + 1` twice.
+    let copies = needless_names(plan, variables)
+    if copies.len() > 0 {
+        plan = new_plan(move copy, move copies)
+        variables = find_variables(plan, parameters)
+    }
+    let typing = infer_types(mut lens, plan, variables, [(p.0, p.1) for p in parameters if p.0.index != gutted.ir.NOT_THERE], readable.texts)
+    let tree = Tree { name: name_of(mut lens, plan.f.address) }
+    let e = Expresser { plan: move plan, variables: move variables, typing: move typing, tree: move tree, names: [], objects: [], readable: move readable }
+    e.name_variables(mut lens, parameters, known)
+    e.name_objects(saved)
+    e.tree.result = result_type(mut e, known)
+    let origins = e.plan.f.clone()
+    let made = shape(move e)
+    declare_variables(mut made)
+    number_names(mut made)
+    (move made, move origins)
+}
+
+/// Numbers the variables without a name of their own in the order in which a reader meets them.
+priv fn number_names(mut tree: Tree) {
+    let order: Vec<u32> = []
+    // The first statement is on top.
+    let open = tree.body.clone()
+    open.reverse()
+    while open.try_pop() is .Some(id) {
+        let inner: Vec<StatementId> = []
+        match tree.statements[id.index] {
+            .Assign { to, value } => {
+                variables_of(tree, value, mut order)
+                variables_of(tree, to, mut order)
+            },
+            .Declare { variable, value } => {
+                if value is .Some(first) { variables_of(tree, first, mut order) }
+                order.push(variable.index)
+            },
+            .Do(value) | .Return(.Some(value)) => variables_of(tree, value, mut order),
+            .If { condition, yes, no } => {
+                variables_of(tree, condition, mut order)
+                inner.append_copy(yes)
+                inner.append_copy(no)
+            },
+            .While { condition, body } => {
+                if condition is .Some(check) { variables_of(tree, check, mut order) }
+                inner.append_copy(body)
+            },
+            .DoWhile { body, .. } => inner.append_copy(body),
+            .For { first, body, .. } => {
+                inner.push(first)
+                inner.append_copy(body)
+            },
+            .Switch { on, cases } => {
+                variables_of(tree, on, mut order)
+                for case in cases { inner.append_copy(case.body) }
+            },
+            _ => {},
+        }
+        inner.reverse()
+        open.append_copy(inner)
+    }
+    let taken: Set<str> = Set.new()
+    for variable in tree.variables { if variable.name != COUNTER && variable.name != OTHER && variable.name != WAITING { let _ = taken.insert(variable.name.clone()) } }
+    for v in order {
+        let kind = tree.variables[v].name.clone()
+        if kind != COUNTER && kind != OTHER && kind != WAITING { continue }
+        let number: u64 = 0
+        loop {
+            let name = if kind == COUNTER { counter_name(number) } else if kind == OTHER { "v${number + 1}" } else if number == 0 { "next" } else { "next${number + 1}" }
+            number += 1
+            if !taken.insert(name.clone()) { continue }
+            tree.variables[v].name = move name
+            break
+        }
+    }
+}
+
+// What a variable is called until all of them get their numbers. No name has a space in it.
+priv const COUNTER: str = "a counter"
+priv const OTHER: str = "a value"
+priv const WAITING: str = "a next value"
+
+/// Values that are a phi and a constant, and that could not share the variable of the phi.
+priv fn needless_names(plan: Plan, variables: Variables) -> Set<gutted.ir.ValueId> {
+    let found: Set<gutted.ir.ValueId> = Set.new()
+    for index in 0..plan.f.values.len().to_u32() {
+        let id = gutted.ir.ValueId { index }
+        if !plan.is_named[index] || !(plan.f.op(id) is .Add) || plan.f.constant(plan.f.arg(id, 1)).is_none() { continue }
+        let base = plan.f.arg(id, 0)
+        if plan.f.op(base) is .Phi && variables.of[index] != variables.of[base.index] { let _ = found.insert(id) }
+    }
+    found
+}
+
+/// An explicit declaration on the stub takes precedence over its target.
+priv fn prototype_at(mut lens: gutted.model.Lens, start: gutted.model.Address) -> Option<gutted.model.Prototype> {
+    let at = start
+    for _ in 0u32..8 {
+        if lens.prototype_at(at) is .Some(known) { return .Some(known) }
+        at = lens.thunk_at(at)?
+    }
+    .None
+}
+
+priv fn name_of(mut lens: gutted.model.Lens, address: u64) -> str {
+    let at = gutted.model.Address.new(address)
+    for _ in 0u32..8 {
+        if lens.name_at(at) is .Some(name) && is_word(name.text) { return name.text }
+        let .Some(target) = lens.thunk_at(at) else { break }
+        at = target
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_hex(address, 1, .Lower)
+    "function_${out.to_str() ?? ""}"
+}
+
+/// Whether C accepts the text as a name.
+priv fn is_word(text: str) -> bool {
+    if text.is_empty() { return false }
+    for at in 0..text.len() {
+        let c = text.byte(at)
+        let is_letter = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_'
+        if !is_letter && !(at > 0 && c >= '0' && c <= '9') { return false }
+    }
+    true
+}
+
+/// The value and the type of each parameter, in order. A parameter that the function does not read has no value.
+priv fn find_parameters(f: gutted.ir.Function, convention: Convention, known: Option<gutted.model.Prototype>) -> Vec<(gutted.ir.ValueId, CType)> {
+    let none = gutted.ir.ValueId { index: gutted.ir.NOT_THERE }
+    let (values, _) = f.live_values(f.order())
+    let found: Vec<gutted.ir.ValueId> = []
+    for id in values {
+        if !(f.op(id) is .Input) { continue }
+        let at: Option<u64> = match f.inputs[f.values[id.index].number] {
+            .Register(register) => convention.arguments.find_index({ a => a == register }),
+            .Stack(offset) => if offset >= convention.stack_arguments.to_i64() {
+                .Some(convention.arguments.len() + (offset.to_u64() - convention.stack_arguments) / 8)
+            } else {
+                .None
+            },
+            _ => .None,
+        }
+        let .Some(position) = at else { continue }
+        if position >= MOST_PARAMETERS { continue }
+        while found.len() <= position { found.push(none) }
+        found[position] = id
+    }
+    let result: Vec<(gutted.ir.ValueId, CType)> = []
+    if known is .Some(prototype) {
+        for at in 0..prototype.parameters.len() { result.push((found.get_cloned(at) ?? none, from_model(prototype.parameters[at].of))) }
+        for at in result.len()..found.len() { result.push((found[at], ANY_POINTER)) }
+        return result
+    }
+    [(id, CType { base: .Void, stars: 0 }) for id in found]
+}
+
+priv const MOST_PARAMETERS: u64 = 64
+
+/// Reads the names, the texts and the prototypes that the function refers to.
+priv fn read_program(mut lens: gutted.model.Lens, f: gutted.ir.Function, shows_texts: bool) -> Readable {
+    let readable = Readable { names: Map.new(), texts: Map.new(), results: Map.new(), parameters: Map.new() }
+    for call in f.calls {
+        let .Some(target) = call.target else { continue }
+        readable.names.insert(target, name_of(mut lens, target))
+        if prototype_at(mut lens, gutted.model.Address.new(target)) is .Some(known) {
+            readable.results.insert(target, from_model(known.result))
+            readable.parameters.insert(target, [from_model(parameter.of) for parameter in known.parameters])
+        }
+    }
+    if !shows_texts { return readable }
+    for v in f.values {
+        if !(v.op is .Constant) || v.width != 8 || v.number < 0x100 || readable.texts.contains(v.number) { continue }
+        if text_at(mut lens, v.number) is .Some(text) { readable.texts.insert(v.number, move text) }
+    }
+    readable
+}
+
+/// The text at an address that cannot be written to.
+priv fn text_at(mut lens: gutted.model.Lens, address: u64) -> Option<str> {
+    let place = gutted.model.Address.new(address)
+    let there = lens.region_at(place)?
+    if there.value.access.write { return .None }
+    let bytes: [u8; 256] = [0; 256]
+    let count = lens.read(place, mut bytes)
+    for at in 0..count {
+        let c = bytes[at]
+        if c == 0 { return if at < 2 { .None } else { .Some(std.text.from_utf8_lossy(bytes[0..at])) } }
+        if !(c >= 32 && c < 127 || c >= 9 && c <= 13) { return .None }
+    }
+    .None
+}
+
+/// Gives every variable a name and a type. What a person says comes first, and then what a prototype says.
+priv fn Expresser.name_variables(mut e: Expresser, mut lens: gutted.model.Lens, parameters: [(gutted.ir.ValueId, CType)], known: Option<gutted.model.Prototype>) {
+    let given: Vec<Option<VariableId>> = Vec.filled(e.variables.values.len(), .None)
+    for at in 0..parameters.len() {
+        let (id, declared) = parameters[at]
+        let name = VariableId { index: e.tree.variables.len().to_u32() }
+        let is_read = id.index != gutted.ir.NOT_THERE
+        let of = if declared.size() > 0 && !(declared == ANY_POINTER) { declared } else if is_read { e.typing.type_of(e.plan.f, id, 0) } else if declared.size() > 0 { declared } else { CType.integer(8, true) }
+        let given_name = if known is .Some(prototype) && at < prototype.parameters.len() { prototype.parameters[at].name.clone() } else { "" }
+        let local = if is_read && e.variables.of[id.index] is .Some(variable) { Option.Some(local_of(e.plan, e.variables.values[variable.index])) } else { Option<gutted.model.Local>.None }
+        if chosen_name(mut lens, local) is .Some(chosen) { given_name = move chosen }
+        e.tree.variables.push(Variable { name: if is_word(given_name) { given_name } else { letter_name(at) }, of, about: slot_of_local(local) })
+        e.tree.parameters.push(name)
+        if is_read && e.variables.of[id.index] is .Some(variable) { given[variable.index] = .Some(name) }
+    }
+    for index in 0..given.len() {
+        if given[index] is .Some(name) {
+            e.names.push(name)
+            continue
+        }
+        let values = e.variables.values[index].clone()
+        let of = e.typing.type_of(e.plan.f, values[0], 0)
+        // Values that are always 0 or 1 can share a variable with others that are not.
+        for id in values { if of == BOOL && e.typing.type_of(e.plan.f, id, 0) != BOOL { of = CType.integer(1, false) } }
+        let name = if !of.is_pointer() && e.is_counter(values) {
+            COUNTER.clone()
+        } else {
+            OTHER.clone()
+        }
+        let local = Option.Some(local_of(e.plan, values))
+        if chosen_name(mut lens, local) is .Some(chosen) { name = move chosen }
+        e.names.push(VariableId { index: e.tree.variables.len().to_u32() })
+        e.tree.variables.push(Variable { name: move name, of, about: slot_of_local(local) })
+    }
+}
+
+/// What a variable is called in the facts of a person. The numbers of values and variables change with every new
+/// rule, but the instruction that first sets a variable does not.
+priv fn local_of(plan: Plan, values: [gutted.ir.ValueId]) -> gutted.model.Local {
+    let set_at = std.u64.MAX
+    for id in values {
+        if plan.f.op(id) is .Phi { continue }
+        set_at = std.num.min(set_at, plan.f.first_address(plan.f.values[id.index].origin) ?? plan.f.address)
+    }
+    // A variable that only phis set is known by the first instruction that uses it.
+    if set_at == std.u64.MAX { set_at = plan.f.address }
+    let first = values[0]
+    let register = if plan.f.op(first) is .Input && plan.f.inputs[plan.f.values[first.index].number] is .Register(offset) { offset } else { 0 }
+    let space = gutted.model.Space.of(if plan.f.op(first) is .Input { "register" } else { "value" })
+    .{ function: gutted.model.Address.new(plan.f.address), storage: .{ at: space.at(register), size: plan.f.width(first).to_u32() }, set_at: gutted.model.Address.new(set_at) }
+}
+
+priv fn slot_of_local(local: Option<gutted.model.Local>) -> Option<gutted.model.Slot> { if local is .Some(known) { .Some(.LocalName(known)) } else { .None } }
+
+priv fn chosen_name(mut lens: gutted.model.Lens, local: Option<gutted.model.Local>) -> Option<str> {
+    let name = lens.local_name(local?)?
+    if is_word(name) { .Some(move name) } else { .None }
+}
+
+priv fn letter_name(at: u64) -> str { if at < 8 { "abcdefgh"[at..at + 1].clone() } else { "a${at + 1}" } }
+
+priv fn counter_name(at: u64) -> str { if at < 6 { "ijklmn"[at..at + 1].clone() } else { "i$at" } }
+
+/// Whether the variable starts at a constant and changes by one.
+priv fn Expresser.is_counter(e: Expresser, values: [gutted.ir.ValueId]) -> bool {
+    let f = e.plan.f
+    for id in values {
+        if !(f.op(id) is .Phi) { continue }
+        let (starts, steps) = (false, false)
+        for arg in f.args(id) {
+            if f.op(arg) is .Constant | .Add && !(f.op(arg) is .Add && f.arg(arg, 0) == id) { starts = true }
+            if f.op(arg) is .Add && f.arg(arg, 0) == id && f.constant(f.arg(arg, 1)) is .Some(step) { steps = step == 1 || step == gutted.ir.mask_of(f.width(id)) }
+        }
+        if starts && steps { return true }
+    }
+    false
+}
+
+/// Makes variables for the objects in the frame that stayed in memory.
+priv fn Expresser.name_objects(mut e: Expresser, saved: [i64]) {
+    let (values, _) = e.plan.f.live_values(e.plan.order)
+    let objects = shared_objects(e.plan.f, e.plan.order, values, saved)
+    for object in objects {
+        let end = if object.1 == std.i64.MAX { object.0 + 8 } else { object.1 }
+        let size: u8 = 0
+        let is_even = true
+        let of = CType.integer(1, false)
+        for id in values {
+            if !(e.plan.f.op(id) is .Load | .Store) { continue }
+            let reach = reach_of(e.plan, e.typing, e.plan.f.arg(id, 0), .None)
+            let .Some(start) = (if reach.base is .Some(base) { frame_offset(e.plan.f, base) } else { Option<i64>.None }) else { continue }
+            let offset = start + reach.offset
+            if offset < object.0 || offset >= end { continue }
+            let value = if e.plan.f.op(id) is .Load { id } else { e.plan.f.arg(id, 1) }
+            let width = e.plan.f.width(value)
+            if size != 0 && size != width || (offset - object.0) % width.to_i64() != 0 { is_even = false }
+            size = width
+            let own = e.typing.type_of(e.plan.f, value, 0)
+            if own != BOOL && !(e.plan.f.op(value) is .Constant) || of.size() != width { of = if own == BOOL { CType.integer(1, false) } else { own } }
+        }
+        // A function that gets the address can say what is there.
+        for id in values {
+            if frame_offset(e.plan.f, id) != .Some(object.0) { continue }
+            if e.typing.type_of(e.plan.f, id, 0).base is .Character && size <= 1 { of = CType { base: .Character } }
+        }
+        if !is_even || size == 0 || of.size() != size { of = CType { base: .Character } }
+        let count = (end - object.0).to_u64() / std.num.max(of.size(), 1).to_u64()
+        let name = VariableId { index: e.tree.variables.len().to_u32() }
+        e.tree.variables.push(Variable { name: "local_${0u64.wrapping_sub(object.0.to_u64())}", of, count: if count == 1 { .None } else { .Some(count) } })
+        e.objects.push((object.0, end, name))
+    }
+}
+
+priv fn result_type(mut e: Expresser, known: Option<gutted.model.Prototype>) -> CType {
+    if known is .Some(prototype) { return from_model(prototype.result) }
+    for block in e.plan.order {
+        let .Return { value: .Some(id) } = e.plan.f.blocks[block.index].end else { continue }
+        if e.plan.f.op(id) is .Constant { continue }
+        let of = e.typing.type_of(e.plan.f, id, 0)
+        return if of == BOOL { CType.integer(4, true) } else { of }
+    }
+    for block in e.plan.order {
+        if e.plan.f.blocks[block.index].end is .Return { value: .Some(id) } {
+            return if e.readable.texts.contains(e.plan.f.values[id.index].number) { CType { base: .Character, stars: 1 } } else { CType.integer(e.plan.f.width(id), true) }
+        }
+    }
+    CType { base: .Void }
+}
