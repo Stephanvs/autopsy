@@ -65,7 +65,7 @@ priv fn processor(id: str) -> gutted.processors.Processor needs { std.sys.Fs } f
     fail NotFound {}
 }
 
-priv fn answers(p: gutted.processors.Processor, f: gutted.ir.Function, code: [u8], cases: [Case], calls: [Call]) -> Vec<Answer> fails { gutted.emulate.MemoryFull, std.Malformed } {
+priv fn answers(p: gutted.processors.Processor, f: gutted.ir.Function, code: [u8], cases: [Case], calls: [Call]) -> Vec<Answer> fails { gutted.emulate.MemoryFull, std.Malformed, gutted.ir.Failure } {
     let .Some(abi) = gutted.emulate.Convention.of(p) else { return [] }
     let e = gutted.emulate.Emulator.new(p, .{})
     e.state.write(.{ space: p.code_space(), offset: f.entry, size: code.len().to_u32() }, code)?
@@ -73,6 +73,13 @@ priv fn answers(p: gutted.processors.Processor, f: gutted.ir.Function, code: [u8
         if call.bytes.is_empty() { continue }
         let body = std.text.from_hex(call.bytes)?
         e.state.write(.{ space: p.code_space(), offset: call.address, size: body.len().to_u32() }, body)?
+        let callee = gutted.ir.lift(p, body, call.address, [], .{})?
+        for s in callee.storage {
+            if s.scope.is_none() && p.spaces()[s.space.index].kind is .Register {
+                let zeros: Vec<u8> = Vec.filled(s.size.to_u64(), 0)
+                e.state.write(.{ space: s.space, offset: s.offset, size: s.size }, zeros)?
+            }
+        }
     }
     for s in f.storage {
         if s.scope.is_none() && p.spaces()[s.space.index].kind is .Register {
@@ -98,10 +105,12 @@ priv fn answers(p: gutted.processors.Processor, f: gutted.ir.Function, code: [u8
 priv fn run(args: Args) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails {
     std.sys.IoError, std.Malformed, std.json.Bad, gutted.ir.Failure, gutted.processors.LoadError, NotFound, gutted.emulate.MemoryFull,
 } {
-    let job = std.json.decode<Job>(std.sys.Fs.read_text(args.job)?)?
+    let input = std.sys.Fs.read_regular_bounded(args.job, 33_554_432)?
+    let job = std.json.decode<Job>(input.to_str()?)?
     if job.bytes.len() > 131_072 || job.cases.len() > 4096 { fail gutted.ir.Failure.Limit }
     if job.calls.len() > 64 { fail gutted.ir.Failure.Limit }
-    for call in job.calls { if call.bytes.len() > 131_072 { fail gutted.ir.Failure.Limit } }
+    if job.parameters.len() > 32 { fail gutted.ir.Failure.Limit }
+    for call in job.calls { if call.bytes.len() > 131_072 || call.parameters.len() > 32 { fail gutted.ir.Failure.Limit } }
     for c in job.cases { if c.data.len() > 4096 || c.arguments.len() > 32 { fail gutted.ir.Failure.Limit } }
     let bytes = std.text.from_hex(job.bytes)?
     let p = processor(job.language)?
@@ -109,9 +118,12 @@ priv fn run(args: Args) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails {
     let abi = gutted.decompile.Abi {
         arguments: convention.arguments.clone(), result: convention.result, stack_pointer: convention.stack_pointer
         link: convention.link, stack_arguments: convention.stack_arguments
+        memory_code: p.spaces()[p.code_space().index].code
     }
     let own = callable(job.entry, job.name, job.result, job.parameters)?
     let calls = [callable(c.address, c.name, c.result, c.parameters)? for c in job.calls]
+    let allocated = std.perf.heap_bytes()
+    let allocations = std.perf.heap_allocs()
     let start = std.perf.now_ns()
     let f = gutted.ir.lift(p, bytes, job.entry, abi.storage(), .{})?
     let lifted = std.perf.now_ns()
@@ -120,9 +132,11 @@ priv fn run(args: Args) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails {
     } }
     let result = gutted.decompile.render(f, abi, own, calls, view)?
     let emitted = std.perf.now_ns()
+    let used_allocations = std.perf.heap_allocs() - allocations
+    let used_bytes = std.perf.heap_bytes() - allocated
     std.sys.Stdio.write_out(gutted.decompile.c_support())?
     std.sys.Stdio.write_out(result.text)?
-    std.sys.Stdio.eprintln("${f.instruction_count} instructions, ${f.operations.len()} ops, ${f.blocks.len()} blocks, ${f.storage.len()} storage, ${result.text.len()} C bytes; lift ${(lifted - start) / 1000} us, emit ${(emitted - lifted) / 1000} us")
+    std.sys.Stdio.eprintln("${f.instruction_count} instructions, ${f.operations.len()} ops, ${f.blocks.len()} blocks, ${f.storage.len()} storage, ${result.text.len()} C bytes; lift ${(lifted - start) / 1000} us, emit ${(emitted - lifted) / 1000} us; $used_allocations allocations, $used_bytes allocated bytes")
     if !args.answers.is_empty() { std.sys.write_text(args.answers, std.json.encode(answers(p, f, bytes, job.cases, job.calls)?))? }
     0
 }

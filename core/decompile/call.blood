@@ -6,6 +6,7 @@ pub struct Abi {
     pub stack_pointer: gutted.pcode.Varnode
     pub link: Option<gutted.pcode.Varnode>
     pub stack_arguments: u64
+    pub memory_code: u64
 }
 
 pub fn Abi.storage(abi: Abi) -> Vec<gutted.pcode.Varnode> {
@@ -28,7 +29,33 @@ priv fn identifier(name: str) -> bool {
         let c = name.byte(i)
         if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || (i > 0 && c >= '0' && c <= '9')) { return false }
     }
-    true
+    !" auto break case char const continue default do double else enum extern float for goto if inline int long register restrict return short signed sizeof static struct switch typedef union unsigned void volatile while _Alignas _Alignof _Atomic _Bool _Complex _Generic _Imaginary _Noreturn _Static_assert _Thread_local ".contains(" $name ")
+}
+
+priv fn runtime_name(name: str) -> bool {
+    " bm sx ud sd sh subpiece cy sc pc lz ld st u128 i128 uint8_t uint16_t uint32_t uint64_t int8_t int16_t int32_t int64_t uintptr_t size_t UINT64_C UINT64_MAX INT64_MIN NULL ".contains(" $name ")
+}
+
+priv fn generated_name(name: str) -> bool {
+    if name == "frame" || runtime_name(name) { return true }
+    for prefix in ["local_", "stack_", "next_", "condition_"] { if name.starts_with(prefix) { return true } }
+    if name.len() > 1 && (name.byte(0) == 'v' || name.byte(0) == 't') {
+        let digits = true
+        for at in 1..name.len() { if name.byte(at) < '0' || name.byte(at) > '9' { digits = false } }
+        if digits { return true }
+    }
+    false
+}
+
+priv fn parameter_name(call: Callable, at: u64, calls: [Callable]) -> str {
+    let given = call.prototype.parameters[at].name
+    let repeated = false
+    for i in 0..at { if call.prototype.parameters[i].name == given { repeated = true } }
+    let shadows_call = given == call.name || (calls.any { target => target.name == given })
+    if identifier(given) && !generated_name(given) && !repeated && !shadows_call { return given.clone() }
+    let name = "arg_$at"
+    while name == call.name || (calls.any { target => target.name == name }) || (call.prototype.parameters.any { p => p.name == name }) { name.push("_") }
+    name
 }
 
 priv fn c_type(t: gutted.model.Type) -> str fails { gutted.ir.Failure } {
@@ -55,14 +82,14 @@ priv fn type_size(t: gutted.model.Type) -> u32 fails { gutted.ir.Failure } {
     }
 }
 
-priv fn declaration(call: Callable) -> str fails { gutted.ir.Failure } {
-    if !identifier(call.name) || call.prototype.parameters.len() > 32 || call.prototype.variadic { fail .Malformed }
+priv fn declaration(call: Callable, calls: [Callable]) -> str fails { gutted.ir.Failure } {
+    if !identifier(call.name) || runtime_name(call.name) || call.prototype.parameters.len() > 32 || call.prototype.variadic { fail .Malformed }
     let out = "${c_type(call.prototype.result)?} ${call.name}("
     for at in 0..call.prototype.parameters.len() {
         if at != 0 { out.push(", ") }
         let p = call.prototype.parameters[at]
-        if !identifier(p.name) { fail .Malformed }
-        out.push("${c_type(p.of)?} ${p.name}")
+        if type_size(p.of)? == 0 { fail .Malformed }
+        out.push("${c_type(p.of)?} ${parameter_name(call, at, calls)}")
     }
     if call.prototype.parameters.is_empty() { out.push("void") }
     out.push(")")
@@ -71,4 +98,51 @@ priv fn declaration(call: Callable) -> str fails { gutted.ir.Failure } {
 
 priv fn abi_place(f: gutted.ir.Function, n: gutted.pcode.Varnode) -> gutted.ir.Place fails { gutted.ir.Failure } {
     f.place(n, .None) ?? fail gutted.ir.Failure.Malformed
+}
+
+priv fn call_temporary(mut f: gutted.ir.Function, size: u32) -> gutted.ir.Place fails { gutted.ir.Failure } {
+    if f.storage.len() >= 8192 { fail .Limit }
+    let index = f.storage.len()
+    f.storage.push(.{ space: gutted.pcode.CONSTANT, offset: 0, size, scope: .Some(std.u64.MAX - index) })
+    gutted.ir.Place { variable: .{ index }, byte: 0, size }
+}
+
+/// Makes argument reads explicit before memory promotion can replace their storage.
+priv fn bind_calls(f: gutted.ir.Function, abi: Abi, own: Callable, calls: [Callable]) -> gutted.ir.Function fails { gutted.ir.Failure } {
+    let result = gutted.ir.Function { entry: f.entry, storage: f.storage.clone(), operations: [], blocks: [], instruction_count: f.instruction_count }
+    for b in f.blocks {
+        let first = result.operations.len()
+        for original in f.operations[b.first..b.end] {
+            let op = original.clone()
+            if op.opcode is .Call && op.inputs.len() == 1 {
+                let .Constant { value: address, .. } = op.inputs[0] else { fail .Malformed }
+                let call = find_call(own, calls, address)?
+                if call.prototype.parameters.len() > 32 { fail .Limit }
+                for at in 0..call.prototype.parameters.len() {
+                    if at < abi.arguments.len() { op.inputs.push(.Read(abi_place(f, abi.arguments[at])?)); continue }
+                    let pointer = call_temporary(mut result, 8)?
+                    let value = call_temporary(mut result, type_size(call.prototype.parameters[at].of)?)?
+                    result.operations.push(.{ opcode: .IntAdd, output: .Some(pointer), inputs: [
+                        .Read(abi_place(f, abi.stack_pointer)?), .Constant { value: abi.stack_arguments + (at - abi.arguments.len()) * 8, size: 8 }
+                    ], origins: op.origins.clone() })
+                    result.operations.push(.{ opcode: .Load, output: .Some(value), inputs: [
+                        .Constant { value: abi.memory_code, size: 8 }, .Read(pointer)
+                    ], origins: op.origins.clone() })
+                    op.inputs.push(.Read(value))
+                }
+            }
+            result.operations.push(move op)
+            if result.operations.len() > 65_536 { fail .Limit }
+        }
+        result.blocks.push(.{ first, end: result.operations.len(), exit: b.exit, origins: b.origins.clone() })
+    }
+    if !result.check() { fail .Malformed }
+    result
+}
+
+priv fn bound_arguments(call: Callable, inputs: [gutted.ir.Operand]) -> str fails { gutted.ir.Failure } {
+    let args: Vec<str> = []
+    if inputs.len() != call.prototype.parameters.len() + 1 { fail .Malformed }
+    for at in 0..call.prototype.parameters.len() { args.push("(${c_type(call.prototype.parameters[at].of)?})(uintptr_t)(${read_operand(inputs[at + 1])})") }
+    std.text.join(args, ", ")
 }

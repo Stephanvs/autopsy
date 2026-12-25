@@ -2,10 +2,11 @@ namespace gutted.decompile
 
 priv enum Effect {
     Load { result: gutted.ir.ValueId, address: gutted.ir.ValueId, size: u32 }
-    Store { address: gutted.ir.ValueId, value: gutted.ir.ValueId, size: u32 }
-    Call { result: Option<gutted.ir.ValueId>, call: u64, arguments: Vec<gutted.ir.ValueId> }
+    Store { address: gutted.ir.ValueId, value: gutted.ir.ValueId, size: u32, origin: gutted.ir.OriginId }
+    Call { result: Option<gutted.ir.ValueId>, call: u64, arguments: Vec<gutted.ir.ValueId>, origin: gutted.ir.OriginId }
 }
 
+@derive(Copy)
 priv enum End {
     Jump(gutted.ir.BlockId)
     If { condition: gutted.ir.ValueId, yes: gutted.ir.BlockId, no: gutted.ir.BlockId }
@@ -40,47 +41,47 @@ priv fn set_value(mut values: gutted.ir.Values, mut state: Vec<gutted.ir.ValueId
     state[p.variable.index] = values.insert(state[p.variable.index], narrowed, p.byte, origin)
 }
 
-priv fn lower_values(f: gutted.ir.Function, abi: Abi, own: Callable, calls: [Callable]) -> Plan fails { gutted.ir.Failure } {
+priv fn lower_values(f: gutted.ir.Function, abi: Abi, own: Callable, calls: [Callable], known: [Vec<Option<ConstantFact>>]) -> Plan fails { gutted.ir.Failure } {
     let plan = Plan { values: gutted.ir.Values.new(), blocks: [] }
-    for b in f.blocks {
-        if f.storage.len() > 262_144 || plan.values.nodes.len() > 262_144 - f.storage.len() { fail .Limit }
+    for bi in 0..f.blocks.len() {
+        let b = f.blocks[bi]
+        if f.storage.len() > 131_072 || plan.values.nodes.len() > 262_144 - f.storage.len() * 2 { fail .Limit }
         plan.values.start_block()
         let origin = plan.values.origins.direct(b.origins)
         let first = plan.values.nodes.len()
         let inputs = [plan.values.add(.Input(.{ index: at }), f.storage[at].size, origin) for at in 0..f.storage.len()]
         let state = inputs.clone()
+        if bi < known.len() {
+            for i in 0..std.num.min(state.len(), known[bi].len()) {
+                if known[bi][i] is .Some(fact) {
+                    let from = plan.values.origins.direct(fact.origins)
+                    let combined = plan.values.origins.join(origin, from)
+                    state[i] = plan.values.constant(fact.value, f.storage[i].size, combined)
+                }
+            }
+        }
         let effects: Vec<Effect> = []
         for at in b.first..b.end {
             let op = f.operations[at]
             let from = plan.values.origins.direct(op.origins)
             let args = [value_of(mut plan.values, state, a, from) for a in op.inputs]
+            let combined = from
+            for arg in args { combined = plan.values.origins.join(combined, plan.values.nodes[arg.index].origin) }
             if op.opcode is .Load {
                 let .Some(to) = op.output else { fail .Malformed }
-                let value = plan.values.add(.Pinned, to.size, from)
+                let value = plan.values.add(.Pinned, to.size, combined)
                 effects.push(.Load { result: value, address: args[1], size: to.size })
                 set_value(mut plan.values, mut state, to, value, from)
             } else if op.opcode is .Store {
-                effects.push(.Store { address: args[1], value: args[2], size: operand_size(op.inputs[2]) })
+                effects.push(.Store { address: args[1], value: args[2], size: operand_size(op.inputs[2]), origin: combined })
             } else if op.opcode is .Call {
                 let .Constant { value: address, .. } = op.inputs[0] else { fail .Malformed }
                 let call = find_call(own, calls, address)?
-                let arguments: Vec<gutted.ir.ValueId> = []
-                for i in 0..call.prototype.parameters.len() {
-                    if i < abi.arguments.len() {
-                        arguments.push(value_at(mut plan.values, state, abi_place(f, abi.arguments[i])?, from))
-                    } else {
-                        let sp = value_at(mut plan.values, state, abi_place(f, abi.stack_pointer)?, from)
-                        let offset = plan.values.constant(abi.stack_arguments + (i - abi.arguments.len()) * 8, 8, from)
-                        let pointer = plan.values.compute(.IntAdd, [sp, offset], 8, from)
-                        let size = type_size(call.prototype.parameters[i].of)?
-                        let value = plan.values.add(.Pinned, size, from)
-                        effects.push(.Load { result: value, address: pointer, size })
-                        arguments.push(value)
-                    }
-                }
+                if args.len() != call.prototype.parameters.len() + 1 { fail .Malformed }
+                let arguments = args.slice(1, args.len())
                 let size = type_size(call.prototype.result)?
-                let result: Option<gutted.ir.ValueId> = if size == 0 { .None } else { .Some(plan.values.add(.Pinned, size, from)) }
-                effects.push(.Call { result, call: address, arguments: move arguments })
+                let result: Option<gutted.ir.ValueId> = if size == 0 { .None } else { .Some(plan.values.add(.Pinned, size, combined)) }
+                effects.push(.Call { result, call: address, arguments: move arguments, origin: combined })
                 if result is .Some(value) { set_value(mut plan.values, mut state, abi_place(f, abi.result)?, value, from) }
                 if abi.link.is_none() {
                     let p = abi_place(f, abi.stack_pointer)?
@@ -93,7 +94,7 @@ priv fn lower_values(f: gutted.ir.Function, abi: Abi, own: Callable, calls: [Cal
                 let value = plan.values.compute(op.opcode, args, to.size, from)
                 set_value(mut plan.values, mut state, to, value, from)
             }
-            if plan.values.nodes.len() > 262_144 { fail .Limit }
+            if plan.values.nodes.len() > 262_144 || plan.values.origins.len() > 1_048_576 || plan.values.work > 8_000_000 { fail .Limit }
         }
         let exit: End = match b.exit {
             .Jump(to) => .Jump(to),
@@ -111,7 +112,7 @@ priv fn lower_values(f: gutted.ir.Function, abi: Abi, own: Callable, calls: [Cal
             },
             .TailCall(address) => fail gutted.ir.Failure.Outside(address),
         }
-        if plan.values.nodes.len() > 262_144 { fail .Limit }
+        if plan.values.nodes.len() > 262_144 || plan.values.origins.len() > 1_048_576 || plan.values.work > 8_000_000 { fail .Limit }
         plan.blocks.push(ValuesBlock { first, end: plan.values.nodes.len(), inputs: move inputs, outputs: move state, effects: move effects, exit: move exit, origin })
     }
     plan

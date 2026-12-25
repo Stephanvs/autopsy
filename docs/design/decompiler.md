@@ -52,7 +52,7 @@ An optional, bounded equality search may later optimize a single pure expression
 Reject a translated Ghidra `Funcdata`. Its heritage, type propagation, speculative merging, and actions share more mutable state than this project needs.
 Ghidra's delayed stack heritage is useful evidence for keeping memory promotion reversible, not a reason to duplicate its object hierarchy.
 
-The candidates were compared serially by one author, as required by the brief. There was no cross-model judge.
+One author compared these candidates independently.
 Both were screened for shallow modules, information leakage, execution-order modules, and pass-through APIs.
 The selected split follows knowledge: bit-vector semantics, effects and calls, source reconstruction, and program facts.
 
@@ -83,6 +83,7 @@ This gives O(1) unions and avoids copying a growing address set at every rewrite
 Expansion is iterative and visits each union node once. Origin growth consumes the same function budget as other IR growth.
 The slice implements this union DAG, canonical overlapping storage, typed IDs, and block-local value DAGs.
 Its instruction and operation limits bound the simpler linear storage searches.
+Partial-register extraction is iterative. Repeated extraction and origin expansion consume cumulative work counters.
 
 ## Stages and their checks
 
@@ -97,9 +98,9 @@ Its instruction and operation limits bound the simpler linear storage searches.
 | Source tree | CFG, variable plan, bounded structuring search | Every reachable edge represented once, or by an explicit `goto`. Expand the tree back into a graph and compare edges and effects. |
 | Printed text | Source tree, language and display choices | Every expression has a defined evaluation order and a valid width interpretation. Check token ranges, edit slots, and recompilation. |
 
-Use pruned block-argument SSA constructed with sealed blocks as in Braun and colleagues, 2013.
+Use pruned block-argument SSA with sealed blocks, as in "Simple and Efficient Construction of Static Single Assignment Form", 2013.
 The decoder seals a block only when its incoming edges are complete for the current discovery epoch.
-A dominator-frontier implementation based on Cytron and colleagues, 1991, remains the simpler batch fallback for large repaired graphs.
+A dominator-frontier implementation from "Efficiently Computing Static Single Assignment Form and the Control Dependence Graph", 1991, remains the simpler batch fallback for large repaired graphs.
 Check both constructors against one interpreter and require alpha-equivalent results on generated graphs.
 
 Value facts can reveal jump tables, new function fragments, indirect targets, stack aliases, and calls that do not return.
@@ -147,7 +148,8 @@ Call summaries describe read sets, write sets, captured arguments, register clob
 An unknown call may write all escaped memory and globals and clobber every volatile ABI register.
 Purity is a proven or stated summary. It is never inferred from the absence of a prototype attribute.
 The slice promotes a frame only when all stack-derived accesses have fixed offsets and no address escapes.
-Otherwise it keeps ordered byte loads and stores in a bounded executable witness.
+Escaping fixed frames keep ordered byte loads and stores in a bounded executable witness.
+Uncertain stack-derived addresses and oversized frames are refused even when the frame escapes.
 
 ## Calling conventions and whole-program inference
 
@@ -156,6 +158,8 @@ Tables include integer and float banks, resource groups, alignment, extension ru
 A parameter maps to a list of storage pieces with value offsets. Aggregates and two-register results do not need a different IR.
 Reject an unsupported convention construct explicitly. Falling back to a familiar processor convention is unsound.
 The slice accepts only the existing Linux integer x86-64 and AArch64 call layouts supplied by its tool.
+Bind arguments, result channels, clobbers, and ABI stack effects before promoting stack accesses. Later call analysis refines this conservative binding.
+The slice binds register and stack arguments before promotion and handles supplied prototypes and tail calls. Clobber inference remains outside the slice.
 
 Every call initially has conservative effects and separately constrained argument and result channels.
 Collect callee live-ins, caller stores, return uses, and stack deltas as evidence rather than immediately declaring a signature.
@@ -186,7 +190,7 @@ Names prefer stated names, debug names, parameter roles, field roles, and then d
 Keep each name, type, split, join, selected union field, and call override in a separate model slot.
 IR numbers never appear in a saved edit. Resolve anchors from function, storage pieces, defining instruction, operand, and optional use selector.
 If an anchor has several matches after changed bytes, show the conflict instead of applying the edit to an arbitrary value.
-The current model needs new slots for splits, joins, union choices, operand formats, and call overrides. This branch does not modify it.
+The current model needs new slots for splits, joins, union choices, operand formats, and call overrides. It also needs memory qualifiers, call-effect summaries, stack deltas, and explicit parameter-storage pieces. This branch does not modify it.
 
 ## Control flow and readable output
 
@@ -222,7 +226,8 @@ Run selected tests under both optimization levels and sanitizers. A compiler opt
 Use deterministic random inputs, signed extrema, zero lengths, aliasing pointers, branch boundaries, and termination budgets.
 Mutation tests must detect a missing write, wrong branch polarity, lost upper byte, and incorrect call clobber.
 
-The slice's verifier compares emitted C, the existing independent machine emulator, and literal source-derived results.
+The slice's verifier compares emitted C at four boundaries, the existing independent machine emulator, and literal source-derived results.
+The boundaries are lifted operations, frame promotion, reduced values with explicit edges, and structured source.
 It tests the original sample bytes and independently compiled retained functions at O0 and O2 on both selected architectures.
 Original optimized function tables omit several functions whose bytes remain in the binary. The existing emulator fixtures identify those addresses.
 `checksum` is inlined in the shipped optimized sample. Its retained fixture is extracted from the sample source, not a claim about a nonexistent standalone function.
@@ -243,8 +248,11 @@ For 100,000 functions, keep summaries and dependency stamps, not 100,000 live IR
 An LRU of immutable prepared functions serves foreground queries. Worker-local caches avoid locking a shared mutable decompiler.
 Summaries should cost hundreds of bytes per ordinary function. A 64 MiB IR cache and 16 concurrent workers are host policy, not core requirements.
 These are engineering targets, not measurements of this prototype.
-The slice has smaller hard bounds: 64 KiB of input, 4,096 instructions, 65,536 operations, 2,048 storage ranges, 262,144 values, bounded solver work, and 1 MiB of text.
+For planning a 50,000-block, 500,000-operation function on one core, allow 200 ms for lifting, 500 ms for SSA and value facts, 400 ms for effects, 600 ms for rewriting, 300 ms for types and variables, and 300 ms for structuring and text.
+Those unmeasured allowances total 2.3 seconds and exceed the soft foreground deadline. The foreground must therefore be able to return the last checked representation.
+The slice has smaller hard bounds: 64 KiB of input, 4,096 instructions, 4,096 blocks, 65,536 operations, 2,048 lifted storage ranges, 8,192 total ranges, 262,144 values, 1,048,576 origin nodes, bounded solver work, and 1 MiB of text.
 It refuses unsupported effects and missing targets rather than printing incomplete C as a success.
+Its limit diagnostic does not identify the exhausted counter. Stage-specific problems and checked partial results remain production work.
 
 Analysis queries stop at value facts or effects. Jump-table recovery uses bounded values, readonly memory, and target proposals.
 No-return, constant-argument, indirect-call, and prototype analyses consume the same summaries and never run the printer.
@@ -274,7 +282,8 @@ No owner writes another owner's working graph. Compose immutable results and pri
 The best production SSA constructor needs measurement on repaired graphs, not just small compiled functions.
 Memory partitions and type access-path bounds need adversarial workloads before their defaults are credible.
 There is no objective readability score that reliably ranks nested loops with shared exits. Keep the candidate search replaceable.
-The slice still lacks global SSA, inter-block propagation, whole-program inference, general `.cspec` compilation, switch recovery, a complete token map, and durable manual split/join edits.
+The slice has inter-block constants with origin tracking and a proved unsigned reciprocal-division rule. It still lacks global SSA, general reaching-definition propagation, whole-program inference, general `.cspec` compilation, switch recovery, a complete token map, and durable manual split/join edits.
 Its supported executable C uses Clang's 128-bit integer extension and assumes ABI-conforming integer functions with a bounded ordinary frame.
+The witness initializes unspecified incoming registers and untouched frame bytes to zero. Valid source functions must not derive observable results from that unspecified state.
 Its conservative refusal behavior is less capable than returning a checked partial graph, which is the proposed production behavior.
 If starting again, implement global block arguments before polishing C expressions. The remaining flags and compiler variables are largely reaching-definition problems.

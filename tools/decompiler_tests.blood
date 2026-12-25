@@ -1,0 +1,112 @@
+namespace gutted.tools.decompiler
+
+priv fn wide_constant_ir() -> gutted.ir.Function {
+    let register = gutted.pcode.SpaceId { index: 1 }
+    let origin = gutted.pcode.Address { space: .{ index: 2 }, offset: 0x1000 }
+    let f = gutted.ir.Function { entry: 0x1000, instruction_count: 6, storage: [], operations: [], blocks: [] }
+    for i in 0u64..7 { f.storage.push(.{ space: register, offset: i * 16, size: if i == 2 || i == 3 || i == 4 { 16 } else { 8 }, scope: .None }) }
+    let p0 = gutted.ir.Place { variable: .{ index: 2 }, byte: 0, size: 16 }
+    let p1 = gutted.ir.Place { variable: .{ index: 3 }, byte: 0, size: 16 }
+    let p2 = gutted.ir.Place { variable: .{ index: 4 }, byte: 0, size: 16 }
+    let hi0 = gutted.ir.Place { variable: .{ index: 5 }, byte: 0, size: 8 }
+    let hi1 = gutted.ir.Place { variable: .{ index: 6 }, byte: 0, size: 8 }
+    f.operations = [
+        .{ opcode: .Copy, output: .Some(p0), inputs: [.Constant { value: std.u64.MAX, size: 16 }], origins: [origin] },
+        .{ opcode: .IntAdd, output: .Some(p1), inputs: [.Read(p0), .Constant { value: 1, size: 16 }], origins: [origin] },
+        .{ opcode: .IntNot, output: .Some(p2), inputs: [.Read(p0)], origins: [origin] },
+        .{ opcode: .SubPiece, output: .Some(hi0), inputs: [.Read(p1), .Constant { value: 8, size: 4 }], origins: [origin] },
+        .{ opcode: .SubPiece, output: .Some(hi1), inputs: [.Read(p2), .Constant { value: 8, size: 4 }], origins: [origin] },
+        .{ opcode: .IntXor, output: .Some(.{ variable: .{ index: 1 }, byte: 0, size: 8 }), inputs: [.Read(hi0), .Read(hi1)], origins: [origin] },
+    ]
+    f.blocks.push(.{ first: 0, end: 6, exit: .Return, origins: [origin] })
+    f
+}
+
+test "printed wide operations execute at their declared width" {
+    provide { std.sys.Host } {
+        let temporary = std.r#test.TempDir.with_prefix("decompiler-wide")?
+        defer std.r#test.TempDir.close_quiet(move temporary)
+        let source = temporary.join("wide.c")?
+        let executable = temporary.join("wide.exe")?
+        let abi = gutted.decompile.Abi { arguments: [], result: .{ space: .{ index: 1 }, offset: 16, size: 8 },
+            stack_pointer: .{ space: .{ index: 1 }, offset: 0, size: 8 }, link: .None, stack_arguments: 8, memory_code: 1 }
+        let call = gutted.decompile.Callable { address: 0x1000, name: "wide_constants", prototype: .{ result: .Integer { size: 8, signed: false }, parameters: [] } }
+        let stages: Vec<gutted.decompile.View> = [.Lifted, .Frame, .Values, .Source]
+        for stage in stages {
+            let result = gutted.decompile.render(wide_constant_ir(), abi, call, [], stage)?
+            let code = gutted.decompile.c_support()
+            code.push(result.text)
+            code.push("\n#include <stdio.h>\nint main(void) { printf(\"%llu\\n\", (unsigned long long)wide_constants()); return 0; }\n")
+            std.sys.write_text(source, code)?
+            for level in ["-O0", "-O2"] {
+                let _ = std.sys.Process.run(std.sys.Command { args: [level.clone(), source.clone(), "-o", executable.clone()], ..std.sys.command("clang") })?
+                let output = std.sys.Process.run(std.sys.command(executable))?
+                assert output.stdout.trim() == "18446744073709551614"
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn next_noise(mut state: u64) -> u8 {
+    state ^= state << 13
+    state ^= state >> 7
+    state ^= state << 17
+    state.to_u8()
+}
+
+test "bounded damaged inputs either produce checked IR or a refusal" {
+    provide { std.sys.Host } {
+        let attempts: u64 = 0
+        let known: u64 = 0
+        for language in ["x86:LE:64:default", "AARCH64:LE:64:v8A"] {
+            let p = processor(language)?
+            let .Some(convention) = gutted.emulate.Convention.of(p) else { assert false; return }
+            let abi = gutted.decompile.Abi { arguments: convention.arguments.clone(), result: convention.result,
+                stack_pointer: convention.stack_pointer, link: convention.link, stack_arguments: convention.stack_arguments,
+                memory_code: p.spaces()[p.code_space().index].code }
+            let call = gutted.decompile.Callable { address: 0x1000, name: "damaged", prototype: .{ result: .Integer { size: 8, signed: false }, parameters: [] } }
+            let random: u64 = 0x4091_DA8F
+            for trial in 0u64..128 {
+                let bytes: Vec<u8> = [next_noise(mut random) for _ in 0..(trial % 64)]
+                let valid = trial % 16 == 0
+                if valid { bytes = std.text.from_hex(if language.starts_with("x86") { "c3" } else { "c0035fd6" })? }
+                attempts += 1
+                match try gutted.ir.lift(p, bytes, 0x1000, abi.storage(), .{ bytes: 128, instructions: 64, operations: 512, storage: 128 }) {
+                    .Ok(f) => {
+                        assert f.check()
+                        let result = try gutted.decompile.render(f, abi, call, [], .Source)
+                        if valid {
+                            let .Ok(text) = result else { assert false; return }
+                            assert text.text.contains("uint64_t damaged(void)")
+                            known += 1
+                        }
+                    },
+                    .Err(_) => assert !valid,
+                }
+            }
+        }
+        assert attempts == 256
+        assert known == 16
+    }
+}
+
+test "a fifty-thousand-block graph stops at the slice budget" {
+    provide { std.sys.Host } {
+        let address = gutted.pcode.Address { space: .{ index: 2 }, offset: 0x1000 }
+        let f = gutted.ir.Function { entry: 0x1000, instruction_count: 50_000, operations: [], blocks: [], storage: [
+            .{ space: .{ index: 1 }, offset: 0, size: 8, scope: .None }, .{ space: .{ index: 1 }, offset: 16, size: 4, scope: .None },
+        ] }
+        for i in 0u64..50_000 { f.blocks.push(.{ first: 0, end: 0, exit: if i == 49_999 { .Return } else { .Jump(.{ index: i + 1 }) }, origins: [address] }) }
+        assert f.check()
+        let abi = gutted.decompile.Abi { arguments: [], result: .{ space: .{ index: 1 }, offset: 16, size: 4 }, stack_pointer: .{ space: .{ index: 1 }, offset: 0, size: 8 }, link: .None, stack_arguments: 8, memory_code: 1 }
+        let call = gutted.decompile.Callable { address: 0x1000, name: "large", prototype: .{ result: .Integer { size: 4, signed: false }, parameters: [] } }
+        let before = std.perf.now_ns()
+        let allocated = std.perf.heap_bytes()
+        let result = try gutted.decompile.render(f, abi, call, [], .Source)
+        let elapsed = std.perf.now_ns() - before
+        let used = std.perf.heap_bytes() - allocated
+        assert result is .Err(gutted.ir.Failure.Limit)
+        std.sys.Stdio.eprintln("50000 blocks: refused in $elapsed ns, $used allocated bytes")
+    }
+}

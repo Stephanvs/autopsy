@@ -1,43 +1,65 @@
 namespace gutted.decompile
 
 @derive(Copy, Eq)
-priv enum Affine { Other, Stack(i64), Mixed }
+priv enum Affine { Other, Number { value: u64, size: u32 }, Stack(i64), Mixed }
+
+priv fn affine_mask(size: u32) -> u64 { if size >= 8 { std.u64.MAX } else { (1u64 << (size * 8)) - 1 } }
+
+priv fn stack_derived(value: Affine) -> bool { value is .Stack(_) | .Mixed }
 
 priv fn affine_arg(state: [Affine], arg: gutted.ir.Operand) -> Affine {
+    if arg is .Constant { value, size } { return .Number { value: value & affine_mask(size), size } }
     let .Read(p) = arg else { return .Other }
     let value = state[p.variable.index]
-    if p.byte == 0 && p.size == 8 { value } else if value is .Other { .Other } else { .Mixed }
-}
-
-priv fn signed_constant(a: gutted.ir.Operand) -> Option<i64> {
-    let .Constant { value, size } = a else { return .None }
-    .Some(match size { 1 => value.to_i8().to_i64(), 2 => value.to_i16().to_i64(), 4 => value.to_i32().to_i64(), _ => value.to_i64() })
+    if value is .Number { value: bits, size } {
+        return if p.byte < 8 && p.byte + p.size <= size { .Number { value: bits >> (p.byte * 8) & affine_mask(p.size), size: p.size } } else { .Other }
+    }
+    if p.byte == 0 && p.size == 8 { value } else if stack_derived(value) { .Mixed } else { .Other }
 }
 
 priv fn affine_value(op: gutted.ir.Operation, state: [Affine]) -> Affine {
     if op.inputs.is_empty() { return .Other }
     let a = affine_arg(state, op.inputs[0])
+    if op.opcode is .IntSignExtend && a is .Number { value, size } {
+        let bits = size * 8
+        let signed = if bits >= 64 { value.to_i64() } else { (value << (64 - bits)).to_i64() >> (64 - bits).to_i64() }
+        return .Number { value: signed.to_u64(), size: 8 }
+    }
     if op.opcode is .Copy | .Cast | .IntZeroExtend | .IntSignExtend { return a }
     if op.inputs.len() > 1 {
         let b = affine_arg(state, op.inputs[1])
         if op.opcode is .IntAdd | .IntSub {
-            if a is .Stack(base) && signed_constant(op.inputs[1]) is .Some(delta) {
+            if a is .Stack(base) && b is .Number { value, .. } {
+                let delta = value.to_i64()
                 if delta >= -65_536 && delta <= 65_536 && base >= -65_536 && base <= 65_536 {
                     return .Stack(if op.opcode is .IntAdd { base + delta } else { base - delta })
                 }
             }
-            if op.opcode is .IntAdd && b is .Stack(base) && signed_constant(op.inputs[0]) is .Some(delta) {
+            if op.opcode is .IntAdd && b is .Stack(base) && a is .Number { value, .. } {
+                let delta = value.to_i64()
                 if delta >= -65_536 && delta <= 65_536 && base >= -65_536 && base <= 65_536 { return .Stack(base + delta) }
             }
         }
-        if !(a is .Other) || !(b is .Other) { return .Mixed }
+        if a is .Number { value: x, size } && b is .Number { value: y, .. } {
+            let value = match op.opcode {
+                .IntAdd => x.wrapping_add(y), .IntSub => x.wrapping_sub(y),
+                .IntAnd => x & y, .IntOr => x | y, .IntXor => x ^ y,
+                _ => return .Other,
+            }
+            return .Number { value, size }
+        }
+        if stack_derived(a) || stack_derived(b) { return .Mixed }
     }
-    if a is .Other { .Other } else { .Mixed }
+    if stack_derived(a) { .Mixed } else { .Other }
 }
 
 priv fn set_affine(mut state: Vec<Affine>, p: gutted.ir.Place, value: Affine) {
+    if p.byte == 0 && value is .Number { value: bits, .. } && !(p.size < 8 && stack_derived(state[p.variable.index])) {
+        state[p.variable.index] = .Number { value: bits & affine_mask(p.size), size: p.size }
+        return
+    }
     if p.byte == 0 && p.size == 8 { state[p.variable.index] = value } else {
-        state[p.variable.index] = if value is .Other && state[p.variable.index] is .Other { .Other } else { .Mixed }
+        state[p.variable.index] = if stack_derived(value) || stack_derived(state[p.variable.index]) { .Mixed } else { .Other }
     }
 }
 
@@ -57,13 +79,14 @@ priv fn transfer_stack(f: gutted.ir.Function, b: gutted.ir.BlockId, abi: Abi, mu
     }
 }
 
-priv fn join_affine(a: Affine, b: Affine) -> Affine { if a == b { a } else { .Mixed } }
+priv fn join_affine(a: Affine, b: Affine) -> Affine { if a == b { a } else if stack_derived(a) || stack_derived(b) { .Mixed } else { .Other } }
 
 priv fn successors(exit: gutted.ir.Exit) -> Vec<gutted.ir.BlockId> {
     match exit { .Jump(to) => [to], .If { yes, no, .. } => [yes, no], .Return | .TailCall(_) => [] }
 }
 
 priv fn stack_entries(f: gutted.ir.Function, abi: Abi) -> Vec<Vec<Affine>> fails { gutted.ir.Failure } {
+    if f.blocks.len() > 262_144 / std.num.max(f.storage.len(), 1) { fail .Limit }
     let rows = [Vec.filled<Affine>(f.storage.len(), .Other) for _ in f.blocks]
     let seen = Vec.filled(f.blocks.len(), false)
     rows[0][abi_place(f, abi.stack_pointer)?.variable.index] = .Stack(0)
@@ -123,6 +146,7 @@ priv fn include_frame(mut f: gutted.ir.Function, offset: i64, size: u32) fails {
 /// Promotes only a frame whose addresses never escape and whose accesses have fixed offsets.
 /// An uncertain frame keeps all its original memory operations.
 pub fn promote_stack(f: gutted.ir.Function, abi: Abi, own: Callable, calls: [Callable]) -> gutted.ir.Function fails { gutted.ir.Failure } {
+    if !f.check() { fail .Malformed }
     let entries = stack_entries(f, abi)?
     let offsets: Vec<Option<i64>> = Vec.filled(f.operations.len(), .None)
     let escaped = false
@@ -134,17 +158,21 @@ pub fn promote_stack(f: gutted.ir.Function, abi: Abi, own: Callable, calls: [Cal
             if op.opcode is .Load | .Store {
                 if op.inputs.len() < 2 { fail .Malformed }
                 match affine_arg(state, op.inputs[1]) {
-                    .Stack(offset) => offsets[index] = .Some(offset),
-                    .Mixed => escaped = true,
-                    .Other => (),
+                    .Stack(offset) => {
+                        let size = if op.output is .Some(to) { to.size } else { operand_size(op.inputs[2]) }
+                        if offset < -8192 || offset > 8192 - size.to_i64() { fail .Limit }
+                        offsets[index] = .Some(offset)
+                    },
+                    .Mixed => fail gutted.ir.Failure.Unsupported { address: op.origins[0].offset, opcode: op.opcode },
+                    .Other | .Number { .. } => (),
                 }
-                if op.opcode is .Store && op.inputs.len() == 3 && !(affine_arg(state, op.inputs[2]) is .Other) { escaped = true }
+                if op.opcode is .Store && op.inputs.len() == 3 && stack_derived(affine_arg(state, op.inputs[2])) { escaped = true }
             }
             if op.opcode is .Call {
                 let .Constant { value: address, .. } = op.inputs[0] else { fail .Malformed }
                 let call = find_call(own, calls, address)?
                 for at in 0..std.num.min(call.prototype.parameters.len(), abi.arguments.len()) {
-                    if call.prototype.parameters[at].of is .Pointer(_) && !(state[abi_place(f, abi.arguments[at])?.variable.index] is .Other) { escaped = true }
+                    if stack_derived(state[abi_place(f, abi.arguments[at])?.variable.index]) { escaped = true }
                 }
                 set_affine(mut state, abi_place(f, abi.result)?, .Other)
                 if abi.link.is_none() {
@@ -158,6 +186,8 @@ pub fn promote_stack(f: gutted.ir.Function, abi: Abi, own: Callable, calls: [Cal
     }
     if escaped { return f.clone() }
     let result = f.clone()
+    let definitions = storage_definitions(f)
+    let origin_work: u64 = 0
     for i in 0..f.operations.len() {
         if offsets[i] is .Some(offset) {
             let op = f.operations[i]
@@ -167,7 +197,9 @@ pub fn promote_stack(f: gutted.ir.Function, abi: Abi, own: Callable, calls: [Cal
     }
     for i in 0..result.operations.len() {
         if offsets[i] is .Some(offset) {
-            let op = result.operations[i]
+            let op = f.operations[i]
+            let origins = address_origins(f, definitions, op.inputs[1], mut origin_work)?
+            join_addresses(mut result.operations[i].origins, origins, mut origin_work)?
             if op.opcode is .Load {
                 let .Some(to) = op.output else { fail .Malformed }
                 let p = stack_place(result, offset, to.size)?

@@ -18,7 +18,7 @@ pub struct Value { pub kind: ValueKind, pub size: u32, pub origin: OriginId }
 @derive(Eq, Hash)
 priv struct ValueKey { tag: u8, size: u32, inputs: Vec<ValueId> = [], number: u64 = 0, opcode: str = "" }
 
-pub struct Values { pub nodes: Vec<Value>, pub origins: Origins, priv interned: Map<ValueKey, ValueId> }
+pub struct Values { pub nodes: Vec<Value>, pub origins: Origins, pub work: u64 = 0, priv interned: Map<ValueKey, ValueId> }
 
 pub fn Values.new() -> Values { Values { nodes: [], origins: Origins {}, interned: Map.new() } }
 
@@ -37,6 +37,7 @@ priv fn value_key(kind: ValueKind, size: u32) -> ValueKey {
 }
 
 pub fn Values.add(mut values: Values, move kind: ValueKind, size: u32, origin: OriginId) -> ValueId {
+    values.work += 1
     let key = value_key(kind, size)
     if !(kind is .Pinned) && values.interned.get_view(key) is .Some(previous) {
         let id = previous.to_owned()
@@ -75,36 +76,42 @@ pub fn Values.resize(mut values: Values, id: ValueId, size: u32, origin: OriginI
 }
 
 pub fn Values.extract(mut values: Values, id: ValueId, byte: u32, size: u32, origin: OriginId) -> ValueId {
-    let source_size = values.nodes[id.index].size
-    let joined = values.origins.join(origin, values.nodes[id.index].origin)
-    if byte == 0 && size == source_size { return attach(mut values, id, joined) }
-    if values.number(id) is .Some(n) {
-        return values.constant(if byte >= 8 { 0 } else { n >> (byte * 8) }, size, joined)
+    let current = id
+    let offset = byte
+    let joined = origin
+    loop {
+        values.work += 1
+        let source_size = values.nodes[current.index].size
+        joined = values.origins.join(joined, values.nodes[current.index].origin)
+        if offset == 0 && size == source_size { return attach(mut values, current, joined) }
+        if values.number(current) is .Some(n) {
+            return values.constant(if offset >= 8 { 0 } else { n >> (offset * 8) }, size, joined)
+        }
+        match values.nodes[current.index].kind {
+            .Insert { previous, value, byte: start } => {
+                let end = start + values.nodes[value.index].size
+                if offset >= start && offset + size <= end { current = value; offset -= start; continue }
+                if offset >= end || offset + size <= start { current = previous; continue }
+            },
+            .Extract { source, byte: start } => { current = source; offset += start; continue },
+            .Compute { opcode: .IntZeroExtend, inputs } => {
+                let inner = inputs[0]
+                let inner_size = values.nodes[inner.index].size
+                if offset >= inner_size { return values.constant(0, size, joined) }
+                if offset + size <= inner_size { current = inner; continue }
+                if offset == 0 { return values.resize(inner, size, joined) }
+            },
+            .Compute { opcode: .Piece, inputs } => {
+                let high = inputs[0]
+                let low = inputs[1]
+                let low_size = values.nodes[low.index].size
+                if offset >= low_size { current = high; offset -= low_size; continue }
+                if offset + size <= low_size { current = low; continue }
+            },
+            _ => (),
+        }
+        return values.add(.Extract { source: current, byte: offset }, size, joined)
     }
-    match values.nodes[id.index].kind {
-        .Insert { previous, value, byte: start } => {
-            let end = start + values.nodes[value.index].size
-            if byte >= start && byte + size <= end { return values.extract(value, byte - start, size, joined) }
-            if byte >= end || byte + size <= start { return values.extract(previous, byte, size, joined) }
-        },
-        .Extract { source, byte: start } => return values.extract(source, start + byte, size, joined),
-        .Compute { opcode: .IntZeroExtend, inputs } => {
-            let inner = inputs[0]
-            let inner_size = values.nodes[inner.index].size
-            if byte >= inner_size { return values.constant(0, size, joined) }
-            if byte + size <= inner_size { return values.extract(inner, byte, size, joined) }
-            if byte == 0 { return values.resize(inner, size, joined) }
-        },
-        .Compute { opcode: .Piece, inputs } => {
-            let high = inputs[0]
-            let low = inputs[1]
-            let low_size = values.nodes[low.index].size
-            if byte >= low_size { return values.extract(high, byte - low_size, size, joined) }
-            if byte + size <= low_size { return values.extract(low, byte, size, joined) }
-        },
-        _ => (),
-    }
-    values.add(.Extract { source: id, byte }, size, joined)
 }
 
 pub fn Values.insert(mut values: Values, previous: ValueId, value: ValueId, byte: u32, origin: OriginId) -> ValueId {
@@ -122,6 +129,9 @@ priv fn fold(opcode: gutted.pcode.Opcode, a: u64, b: u64, input_size: u32, outpu
     let signed_b = if n == 64 { b.to_i64() } else { (b << (64 - n)).to_i64() >> (64 - n).to_i64() }
     let answer: u64 = match opcode {
         .IntAdd => a + b, .IntSub => a - b, .IntMult => a * b,
+        .IntCarry => truth(((a + b) & bit_mask(input_size)) < a),
+        .IntSignedCarry => ((~(a ^ b) & (a ^ (a + b))) >> (n - 1)) & 1,
+        .IntSignedBorrow => (((a ^ b) & (a ^ (a - b))) >> (n - 1)) & 1,
         .IntAnd => a & b, .IntOr => a | b, .IntXor => a ^ b,
         .IntNot => ~a, .IntNegate => 0 - a,
         .IntEqual => truth(a == b), .IntNotEqual => truth(a != b),
@@ -149,6 +159,28 @@ pub fn Values.compute(mut values: Values, opcode: gutted.pcode.Opcode, inputs: [
     if inputs.is_empty() { return values.add(.Compute { opcode, inputs: [] }, size, joined) }
     let a = inputs[0]
     let b = if inputs.len() > 1 { inputs[1] } else { a }
+    if opcode is .IntRight && size == 8 && inputs.len() == 2 && division_idiom(values, a, b) is .Some((source, divisor)) {
+        let denominator = values.constant(divisor, 8, joined)
+        return values.compute(.IntDiv, [source, denominator], 8, joined)
+    }
+    if inputs.len() == 2 && opcode is .IntEqual | .IntNotEqual && values.number(b) == .Some(0) {
+        if values.nodes[a.index].kind is .Compute { opcode: .IntSub, inputs: difference } && difference.len() == 2 {
+            let left = difference[0]
+            let right = difference[1]
+            if values.nodes[a.index].size == values.nodes[left.index].size && values.nodes[a.index].size == values.nodes[right.index].size {
+                return values.compute(opcode, [left, right], size, joined)
+            }
+        }
+        if boolean_value(values, a) {
+            return if opcode is .IntEqual { values.compute(.BoolNot, [a], size, joined) } else { values.resize(a, size, joined) }
+        }
+    }
+    if inputs.len() == 2 && opcode is .BoolOr {
+        let comparison = comparison_union(values, a, b)
+        if comparison is .Some((less_equal, left, right)) { return values.compute(less_equal, [left, right], size, joined) }
+        let reversed = comparison_union(values, b, a)
+        if reversed is .Some((less_equal, left, right)) { return values.compute(less_equal, [left, right], size, joined) }
+    }
     if inputs.len() == 2 && opcode is .BoolXor | .IntNotEqual | .IntEqual {
         let pair = flag_comparison(values, a, b)
         if pair.is_none() { pair = flag_comparison(values, b, a) }
@@ -183,6 +215,22 @@ pub fn Values.compute(mut values: Values, opcode: gutted.pcode.Opcode, inputs: [
         if values.number(b) == .Some(1) && opcode is .IntMult { return values.resize(a, size, joined) }
     }
     values.add(.Compute { opcode, inputs: inputs.to_vec() }, size, joined)
+}
+
+priv fn boolean_value(values: Values, id: ValueId) -> bool {
+    match values.nodes[id.index].kind {
+        .Constant(n) => n <= 1,
+        .Compute { opcode, .. } => opcode is .IntEqual | .IntNotEqual | .IntLess | .IntLessEqual | .IntSignedLess | .IntSignedLessEqual | .BoolNot | .BoolAnd | .BoolOr | .BoolXor,
+        _ => false,
+    }
+}
+
+priv fn comparison_union(values: Values, less: ValueId, equal: ValueId) -> Option<(gutted.pcode.Opcode, ValueId, ValueId)> {
+    let .Compute { opcode, inputs: a } = values.nodes[less.index].kind else { return .None }
+    if !(opcode is .IntLess | .IntSignedLess) || a.len() != 2 { return .None }
+    let .Compute { opcode: .IntEqual, inputs: b } = values.nodes[equal.index].kind else { return .None }
+    if b.len() != 2 || a[0] != b[0] || a[1] != b[1] { return .None }
+    .Some((if opcode is .IntLess { gutted.pcode.Opcode.IntLessEqual } else { gutted.pcode.Opcode.IntSignedLessEqual }, a[0], a[1]))
 }
 
 priv fn flag_comparison(values: Values, overflow: ValueId, negative: ValueId) -> Option<(ValueId, ValueId)> {
