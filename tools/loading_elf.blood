@@ -3,7 +3,10 @@ namespace gutted.tools.loading_elf
 pub fn reference() -> gutted.tools.loading.Reference {
     gutted.tools.loading.Reference {
         format: .Elf
-        arguments: ["--elf-output-style=JSON", "--file-headers", "--program-headers", "--sections", "--symbols", "--dyn-symbols", "--relocations", "--version-info", "--dynamic-table"]
+        runs: [
+            ["--elf-output-style=JSON", "--file-headers", "--program-headers", "--sections", "--symbols", "--dyn-symbols", "--relocations", "--version-info", "--dynamic-table"]
+            ["--unwind"],
+        ]
         read
     }
 }
@@ -21,8 +24,8 @@ priv struct File {
     sections: Vec<(u64, u64, u64, u64)>
 }
 
-priv fn read(bytes: [u8], text: str, mut account: gutted.tools.loading.Account) {
-    let whole = std.json.Value.parse(without_predecessors(text)) catch { std.json.Bad { at, .. } => {
+priv fn read(bytes: [u8], printed: Vec<str>, mut account: gutted.tools.loading.Account) {
+    let whole = std.json.Value.parse(without_predecessors(printed[0])) catch { std.json.Bad { at, .. } => {
         account.say(.Property, "the reference wrote bad JSON at $at")
         return
     } }
@@ -88,6 +91,78 @@ priv fn read(bytes: [u8], text: str, mut account: gutted.tools.loading.Account) 
         if symbol.section != 0 && !is_mark(file.machine, symbol) { say_symbol(file, symbol, false, mut account) }
     }
     say_properties(root, mut account)
+    say_functions(root, printed[1], file, dynamic, mut account)
+}
+
+/// The functions that symbols, the entry point, the lists of the linker and the unwind tables name.
+priv fn say_functions(root: std.json.Value, unwind: str, file: File, dynamic: Vec<Symbol>, mut account: gutted.tools.loading.Account) {
+    let starts: Vec<u64> = [number(root, ["ElfHeader", "Entry"])]
+    for symbol in dynamic { if symbol.kind == 2 || symbol.kind == 10 { starts.push(symbol.value) } }
+    for symbol in symbols_in(root, "Symbols") { if (symbol.kind == 2 || symbol.kind == 10) && symbol.section != 0 { starts.push(symbol.value) } }
+    let sizes: Map<u64, u64> = Map.new()
+    for_each(root, "DynamicSection", { item => sizes.insert(number(item, ["Tag"]), number(item, ["Value"])) })
+    for tag in [12u64, 13] { starts.push(sizes.get(tag) ?? 0) }
+    let slots: Map<u64, u64> = Map.new()
+    for_each(root, "Relocations", { table => for_each(table, "Relocs", { item =>
+        if item.get_view("Relocation") is .Some(relocation) && relocation.get_view("Type") is .Some(kind) {
+            let name = text_of(kind, "Name")
+            if name.ends_with("RELATIVE") { slots.insert(number(relocation, ["Offset"]), number(relocation, ["Addend"])) }
+            if name.ends_with("IRELATIVE") { starts.push(number(relocation, ["Addend"])) }
+        }
+    }) })
+    for (at_tag, size_tag) in [(25u64, 27u64), (26, 28), (32, 33)] {
+        let at = sizes.get(at_tag) ?? continue
+        for i in 0..(sizes.get(size_tag) ?? 0) / file.word {
+            let slot = at + i * file.word
+            let filled = slots.get(slot) ?? 0
+            starts.push(if filled == 0 { stored(file, slot) } else { filled })
+        }
+    }
+    push_unwound(unwind, mut starts)
+    let has_mode = file.machine == 40 || file.machine == 8
+    for start in starts {
+        let at = if has_mode { start & ~1u64 } else { start }
+        if at != 0 && (rights_at(file, at) ?? 0) & 1 != 0 { account.say(.Function, "${gutted.model.Address.new(at)}") }
+    }
+}
+
+/// Reads entries such as this one, and leaves out those whose program begins with a stack frame:
+///
+///     initial_location: 0x2020
+///     address_range: 0x120 (end : 0x2140)
+///
+///     Program:
+///       DW_CFA_def_cfa_offset: +16
+priv fn push_unwound(text: str, mut starts: Vec<u64>) {
+    let lines = text.lines()
+    let is_signal: Map<str, bool> = Map.new()
+    let rules = ""
+    let entry: Option<u64> = .None
+    let is_open = false
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.contains("] CIE length") {
+            rules = line.split("]")[0]
+            entry = .None
+        } else if line.starts_with("augmentation: ") {
+            is_signal.insert(rules.clone(), line.contains("S"))
+        } else if line.contains("] FDE length") {
+            let parts = line.split("cie=")
+            rules = parts[parts.len() - 1].split("]")[0]
+            is_open = false
+        } else if line.starts_with("initial_location: ") {
+            entry = if is_signal.get(rules) ?? false { .None } else { gutted.model.parse_offset(line.split(" ")[1]) }
+        } else if line.starts_with("FunctionAddress: ") {
+            // The line behind it is empty for the last entry, which only says where the code ends.
+            let is_last = i + 3 < lines.len() && lines[i + 1].contains("CantUnwind") && !lines[i + 3].contains("Entry")
+            if !is_last { starts.push(gutted.model.parse_offset(line.split(" ")[1]) ?? 0) }
+        } else if line == "Program:" {
+            is_open = true
+        } else if is_open && entry is .Some(start) && !line.starts_with("DW_CFA_nop") && !line.starts_with("DW_CFA_undefined") && !line.starts_with("DW_CFA_remember_state") {
+            if line.is_empty() || line.starts_with("DW_CFA_advance_loc") || line.starts_with("DW_CFA_set_loc") { starts.push(start) }
+            entry = .None
+        }
+    }
 }
 
 /// LLVM 23 writes the versions that a version follows as plain text into its JSON.
