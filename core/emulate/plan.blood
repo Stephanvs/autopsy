@@ -30,9 +30,9 @@ priv enum Kind {
     /// Only in blocks. Ends the block when `b` is 0.
     JumpUnless
     /// To the word address in `a`.
-    JumpTo
+    JumpIndirect
     Call
-    CallTo
+    CallIndirect
     /// Runs the model of `c` on the `b` places from `a` on in `arguments`.
     UserOperation
     /// Does the same with entry `c` of `vector_operations`, unless the caller has set a model.
@@ -59,7 +59,7 @@ priv struct Step {
     a_size: u16
     b_size: u16
     out_size: u16
-    operation: u16
+    operation_index: u16
     a: u32
     b: u32
     c: u32
@@ -88,14 +88,14 @@ priv struct Translator {
     steps: Vec<Step>
     arguments: Vec<Place>
     vector_operations: Vec<NamedVector>
-    touched: Vec<Place>
+    used_registers: Vec<Place>
     temporaries: Vec<Temporary>
     scratch: u32
     /// Whether the operations get the program counter in its register first, because one of them uses it.
     sets_program_counter: bool
     /// For each scratch byte, the stretch of straight code that wrote it last.
     written: Vec<u32>
-    starts: Vec<u32>
+    first_steps: Vec<u32>
     /// Steps whose `out` names an operation until `translate` ends, and then a step.
     skips: Vec<u32>
     is_target: Vec<bool>
@@ -114,27 +114,25 @@ priv const SMALL_CONSTANTS: u64 = 256
 
 priv fn new_translator() -> Translator {
     Translator {
-        steps: [], arguments: [], vector_operations: [], touched: [], temporaries: [], scratch: 0, sets_program_counter: false
-        written: Vec.filled(SCRATCH_SIZE.to_u64(), 0), starts: [], skips: [], is_target: [], correction: .None, instruction: "", next: .None
+        steps: [], arguments: [], vector_operations: [], used_registers: [], temporaries: [], scratch: 0, sets_program_counter: false
+        written: Vec.filled(SCRATCH_SIZE.to_u64(), 0), first_steps: [], skips: [], is_target: [], correction: .None, instruction: "", next: .None
     }
 }
 
-priv fn blank_step(kind: Kind, operation: u64) -> Step {
-    Step { kind, opcode: .Copy, a_size: 0, b_size: 0, out_size: 0, operation: operation.to_u16(), a: 0, b: 0, c: 0, out: 0 }
+priv fn blank_step(kind: Kind, operation_index: u64) -> Step {
+    Step { kind, opcode: .Copy, a_size: 0, b_size: 0, out_size: 0, operation_index: operation_index.to_u16(), a: 0, b: 0, c: 0, out: 0 }
 }
 
 priv fn reset_constants(mut s: State) {
     s.file.truncate(s.map.size.to_u64() + SCRATCH_SIZE.to_u64())
     for value in 0..SMALL_CONSTANTS { for at in 0u64..8 { s.file.push(if at == 0 { value.to_u8() } else { 0 }) } }
-    for _ in 0..PADDING { s.file.push(0) }
 }
 
 /// A constant of more than eight bytes is signed.
 priv fn constant_place(mut s: State, value: u64, size: u32) -> u32 {
     if value < SMALL_CONSTANTS && size <= 8 { return s.map.size + SCRATCH_SIZE + value.to_u32() * 8 }
-    let at = s.file.len() - PADDING
-    s.file.truncate(at)
-    for i in 0..std.num.max(size, 8).to_u64() + PADDING {
+    let at = s.file.len()
+    for i in 0..std.num.max(size, 8).to_u64() {
         s.file.push(if i < 8 {
             (value >> (8 * i)).to_u8()
         } else if i < size.to_u64() && value >> 63 == 1 {
@@ -153,7 +151,7 @@ priv fn translate(
 ) -> u32 {
     let first = t.steps.len().to_u32()
     let count = code.ops.len()
-    t.starts.clear()
+    t.first_steps.clear()
     t.skips.clear()
     t.is_target.clear()
     t.sets_program_counter = false
@@ -171,7 +169,7 @@ priv fn translate(
     let stretch = ALWAYS
     let unwritten: u32 = 0
     for at in 0..count {
-        t.starts.push(t.steps.len().to_u32())
+        t.first_steps.push(t.steps.len().to_u32())
         if t.is_target[at] { stretch += 1 }
         let op = code.ops[at]
         for input in code.inputs(op) { if t.reads_unwritten(p, s, input, stretch) { unwritten = t.scratch } }
@@ -179,8 +177,8 @@ priv fn translate(
         if op.output is .Some(output) { t.note_write(p, s, output, stretch) }
         if op.opcode is .Branch | .BranchIf { stretch += 1 }
     }
-    t.starts.push(t.steps.len().to_u32())
-    for skip in t.skips { t.steps[skip].out = t.starts[t.steps[skip].out] }
+    t.first_steps.push(t.steps.len().to_u32())
+    for skip in t.skips { t.steps[skip].out = t.first_steps[t.steps[skip].out] }
     // Most instructions write every temporary before they read it.
     if unwritten == 0 { return first + 1 }
     t.steps[first].out = s.map.size
@@ -336,7 +334,7 @@ priv enum Home {
 priv fn Translator.home_of(mut t: Translator, s: State, v: gutted.pcode.Varnode) -> Home {
     let inside = gutted.pcode.Varnode { offset: wrap_offset(s.memory, v.space.index, v.offset), ..v }
     if position_of(s.map, inside) is .Some(position) {
-        t.touched.push(Place { position, size: v.size })
+        t.used_registers.push(Place { position, size: v.size })
         return .Position(position)
     }
     if starts_in_registers(s.map, inside) { .Both } else { .Pages(inside.offset) }
@@ -382,7 +380,7 @@ priv fn Translator.try_operation(mut t: Translator, mut s: State, p: gutted.proc
     let is_float = is_float_operation(op.opcode)
     let count = input_count(op.opcode)
     if count == 0 || inputs.len() != count || output.size == 0 || output.size > MOST_OPERAND { return false }
-    let first_touched = t.touched.len()
+    let first_used_register = t.used_registers.len()
     let step = blank_step(.Wide, at)
     step.opcode = op.opcode
     step.a_size = inputs[0].size.to_u16()
@@ -395,7 +393,7 @@ priv fn Translator.try_operation(mut t: Translator, mut s: State, p: gutted.proc
     }
     if count == 2 && inputs[0] == inputs[1] && ignores_equal_inputs(op.opcode) {
         // So the register needs no value.
-        t.touched.truncate(first_touched)
+        t.used_registers.truncate(first_used_register)
         step.a = constant_place(mut s, 0, inputs[0].size)
         step.b = step.a
     }
@@ -411,7 +409,7 @@ priv fn Translator.try_operation(mut t: Translator, mut s: State, p: gutted.proc
 priv fn Translator.set_arguments(mut t: Translator, mut s: State, p: gutted.processors.Processor, mut step: Step, operands: [gutted.pcode.Varnode]) -> bool {
     let places: Vec<Place> = []
     for operand in operands {
-        let .Some(position) = t.input_place(mut s, p, operand, step.operation.to_u64()) else { return false }
+        let .Some(position) = t.input_place(mut s, p, operand, step.operation_index.to_u64()) else { return false }
         places.push(Place { position, size: operand.size })
     }
     step.a = t.arguments.len().to_u32()
@@ -473,7 +471,7 @@ priv fn Translator.finish_with_output(mut t: Translator, mut s: State, p: gutted
                 let .Some(place) = t.take_scratch(s, output.size) else { return false }
                 step.out = place
                 t.steps.push(step)
-                let store = access_step(.Store, mut s, output, offset, step.operation.to_u64())
+                let store = access_step(.Store, mut s, output, offset, step.operation_index.to_u64())
                 store.out = place
                 t.steps.push(store)
                 return true
@@ -554,7 +552,7 @@ priv fn Translator.translate_jump(mut t: Translator, mut s: State, p: gutted.pro
         let .Some(target) = t.input_place(mut s, p, inputs[0], at) else { return false }
         step.a = target
         step.a_size = inputs[0].size.to_u16()
-        step.kind = if op.opcode is .CallIndirect { .CallTo } else { .JumpTo }
+        step.kind = if op.opcode is .CallIndirect { .CallIndirect } else { .JumpIndirect }
     }
     t.steps.push(step)
     true
