@@ -17,8 +17,7 @@ priv struct Notes {
     closed: Vec<Area> = []
     /// How many closed areas there have to be before joining them is worth the time.
     crowded: u64 = 1024
-    spent: u64 = 0
-    limit: u64 = std.u64.MAX
+    steps: Steps = Steps {}
     functions: Option<Gap> = .None
     given_functions: Option<Gap> = .None
     modes: Option<Gap> = .None
@@ -34,14 +33,14 @@ pub fn Lens.new(program: Program) -> Lens { Lens { program, unseen: ALL_SEEN, no
 
 /// A lens for one unit of an analysis that writes `layer`. The unit may take `limit` steps.
 pub fn Lens.for_unit(program: Program, layer: LayerId, unit: Unit, limit: u64) -> Lens {
-    Lens { program, unseen: Unseen { own: .OneUnit { layer, unit } }, notes: Notes { limit } }
+    Lens { program, unseen: Unseen { own: .OneUnit { layer, unit } }, notes: Notes { steps: Steps { limit } } }
 }
 
 /// As `Lens.for_unit`, for a unit that looks again whether it would still say its words of these ages. It
 /// sees only what is older than them. What it says then does not come from those words, so the unit and
 /// what it read do not keep each other alive.
 pub fn Lens.for_look(program: Program, layer: LayerId, unit: Unit, limit: u64, ages: Ages) -> Lens {
-    Lens { program, unseen: Unseen { own: .OneUnit { layer, unit }, newest: ages.first.saturating_sub(1) }, notes: Notes { limit } }
+    Lens { program, unseen: Unseen { own: .OneUnit { layer, unit }, newest: ages.first.saturating_sub(1) }, notes: Notes { steps: Steps { limit } } }
 }
 
 /// Whether there is still a reason for the unit to exist: its function, or a slot in `callers`.
@@ -50,7 +49,8 @@ pub fn Lens.is_called(mut lens: Lens, callers: Callers) -> bool {
     if unit is .Function(at) { return lens.function_at(at) }
     let next = next_caller(callers, unit, .None)
     while next is .Some(slot) {
-        note(mut lens.notes, slot.area())
+        // Old calling slots are scheduler state and must not shorten the unit's run.
+        remember_area(mut lens.notes, slot.area())
         if has_answer(lens.program, slot, lens.unseen) { return true }
         next = next_caller(callers, unit, .Some(slot))
     }
@@ -59,15 +59,22 @@ pub fn Lens.is_called(mut lens: Lens, callers: Callers) -> bool {
 
 /// Counts a step. It answers `false` when the work has to stop with what it has, so every loop over
 /// a program starts with `while lens.step()`. Questions count as steps too.
-pub fn Lens.step(mut lens: Lens) -> bool {
-    if lens.is_exhausted() { return false }
-    lens.notes.spent += 1
-    true
+pub fn Lens.step(mut lens: Lens) -> bool { spend(mut lens.notes.steps) }
+
+pub fn Lens.spent(lens: Lens) -> u64 { lens.notes.steps.spent }
+
+pub fn Lens.is_exhausted(lens: Lens) -> bool { lens.notes.steps.spent >= lens.notes.steps.limit }
+
+priv struct Steps {
+    spent: u64 = 0
+    limit: u64 = std.u64.MAX
 }
 
-pub fn Lens.spent(lens: Lens) -> u64 { lens.notes.spent }
-
-pub fn Lens.is_exhausted(lens: Lens) -> bool { lens.notes.spent >= lens.notes.limit }
+priv fn spend(mut steps: Steps) -> bool {
+    if steps.spent >= steps.limit { return false }
+    steps.spent += 1
+    true
+}
 
 pub fn Lens.asked(lens: Lens) -> Vec<Area> {
     let areas = lens.notes.closed.clone()
@@ -76,7 +83,11 @@ pub fn Lens.asked(lens: Lens) -> Vec<Area> {
 }
 
 priv fn note(mut notes: Notes, area: Area) {
-    if notes.spent < notes.limit { notes.spent += 1 }
+    let _ = spend(mut notes.steps)
+    remember_area(mut notes, area)
+}
+
+priv fn remember_area(mut notes: Notes, area: Area) {
     for i in 0..notes.open.len() {
         let open = notes.open[i]
         if open.topic != area.topic { continue }
@@ -166,8 +177,7 @@ pub fn Lens.file_address(mut lens: Lens, at: Address) -> Option<Address> {
 /// The fixups with a byte in `extent`, in order.
 pub fn Lens.fixups_in(mut lens: Lens, extent: Extent) -> Vec<(Address, Fixup)> {
     note(mut lens.notes, Area { topic: .Byte, start: extent.start, last: extent.end })
-    let out = fixups_in(lens.program, lens.unseen, extent)
-    out
+    scan_fixups(lens.program, lens.unseen, extent, mut lens.notes.steps)
 }
 
 /// What the variables of the processor become at `at`.
@@ -232,7 +242,7 @@ priv fn area_of(found: Option<Located>, topic: Topic, at: Address) -> Area {
 
 /// The first function at or after `at` in the same space.
 pub fn Lens.function_from(mut lens: Lens, at: Address) -> Option<Address> {
-    let start = function_from(lens.program, lens.unseen, at) ?? LAST
+    let start = scan_from<Functions, Mark>(lens.program, lens.unseen, at, mut lens.notes.steps) ?? LAST
     let is_here = start.space == at.space
     note(mut lens.notes, Area { topic: .Function, start: at, last: if is_here { start.offset() } else { std.u64.MAX } })
     if !is_here { return .None }
@@ -242,17 +252,21 @@ pub fn Lens.function_from(mut lens: Lens, at: Address) -> Option<Address> {
 /// The functions with a part of their body in `extent`, in order.
 pub fn Lens.functions_in(mut lens: Lens, extent: Extent) -> Vec<Address> {
     note(mut lens.notes, Area { topic: .Body, start: extent.start, last: extent.end })
-    functions_in(lens.program, lens.unseen, extent)
+    functions_in(lens.program, lens.unseen, extent, mut lens.notes.steps)
 }
 
 pub fn Lens.links_to(mut lens: Lens, to: Address) -> Vec<(Link, LinkKind)> {
     note(mut lens.notes, Area.one(.LinkTo, to))
-    let found = links_to(lens.program, lens.unseen, to)
-    found
+    links_to(lens.program, lens.unseen, to, mut lens.notes.steps, false)
+}
+
+/// Stops at the first visible call. All incoming links remain dependencies.
+pub fn Lens.has_call_to(mut lens: Lens, to: Address) -> bool {
+    note(mut lens.notes, Area.one(.LinkTo, to))
+    !links_to(lens.program, lens.unseen, to, mut lens.notes.steps, true).is_empty()
 }
 
 pub fn Lens.links_from(mut lens: Lens, from: Address) -> Vec<(Link, LinkKind)> {
     note(mut lens.notes, Area.one(.LinkFrom, from))
-    let found = links_from(lens.program, lens.unseen, from)
-    found
+    links_from(lens.program, lens.unseen, from, mut lens.notes.steps)
 }
