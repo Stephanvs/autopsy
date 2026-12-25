@@ -1,5 +1,20 @@
-/// Compares the loader for PE files with other programs that read them.
+/// Compares the loader for PE files with `llvm-readobj`, and measures it.
 namespace gutted.tools.loading_pe
+
+/// What one of the two sides says about a file. Everything is sorted, and says a thing once.
+pub struct Reading {
+    regions: Vec<str> = []
+    entry: Vec<u64> = []
+    imports: Vec<str> = []
+    exports: Vec<str> = []
+    /// The address and the size in the lowest four bits.
+    relocations: Vec<u64> = []
+    functions: Vec<u64> = []
+    /// Where a part of a function begins, and the function.
+    parts: Vec<(u64, u64)> = []
+    resources: Vec<u64> = []
+    debug: Vec<str> = []
+}
 
 pub fn load(file: [u8]) -> gutted.load.Loaded fails { NotFound } {
     let format = gutted.load.Format.identify(file) ?? fail NotFound {}
@@ -10,6 +25,386 @@ pub fn load(file: [u8]) -> gutted.load.Loaded fails { NotFound } {
     loaded
 }
 
+priv fn hex(value: u64) -> str {
+    let out: Vec<u8> = []
+    out.push_hex(value, 1, .Lower)
+    out.to_str() ?? ""
+}
+
+priv fn region_text(at: u64, size: u64, access: gutted.model.Access, offset: u64) -> str {
+    let (r, w, x) = (if access.read { "r" } else { "-" }, if access.write { "w" } else { "-" }, if access.execute { "x" } else { "-" })
+    "${hex(at)} ${hex(size)} $r$w$x ${hex(offset)}"
+}
+
+/// What a place in the external space stands for.
+priv struct Wanted { library: str = "", name: str = "", ordinal: Option<u32> = .None }
+
+priv fn Wanted.text(wanted: Wanted) -> str {
+    let symbol = if wanted.ordinal is .Some(ordinal) { "#$ordinal" } else { wanted.name.clone() }
+    "${wanted.library}!$symbol"
+}
+
+pub fn reading_of(loaded: gutted.load.Loaded) -> Reading {
+    let out = Reading {}
+    let wanted: Vec<Wanted> = []
+    let external = gutted.model.Space.external()
+    let forwards: Map<gutted.model.Address, u64> = Map.new()
+    for fact in loaded.draft.facts() {
+        match fact {
+            .Import { at, import } => wanted.push(Wanted { library: import.library.clone(), ordinal: import.ordinal }),
+            .Link { link, .. } => { if link.to.space == external { forwards.insert(link.from, link.to.offset()) } }
+            .Name { at, name } => { if at.space == external && at.offset() <= wanted.len() && at.offset() > 0 { wanted[at.offset() - 1].name = name.text.clone() } }
+            _ => (),
+        }
+    }
+    for fact in loaded.draft.facts() {
+        match fact {
+            .Region { at, mapped } => out.regions.push(region_text(at.offset(), mapped.size, mapped.access, if mapped.file_size == 0 { 0 } else { mapped.file_offset })),
+            .Function(at) => { if at.space == gutted.model.Space.main() { out.functions.push(at.offset()) } }
+            .Body { part, .. } => out.parts.push((part.at.offset(), part.function.offset())),
+            .Name { at, name } | .Alias { at, name } => {
+                if name.role is .Export {
+                    if name.text == "entry" { out.entry.push(at.offset()) } else if forwards.lookup(at) is .Some(to) {
+                        let target = wanted[to - 1]
+                        let symbol = if target.ordinal is .Some(ordinal) { "#$ordinal" } else { target.name.clone() }
+                        out.exports.push("${name.text} -> ${target.library}.$symbol")
+                    } else { out.exports.push("${name.text} ${hex(at.offset())}") }
+                } else if name.text.starts_with("Rsrc_") { out.resources.push(at.offset()) }
+            }
+            .Property(property) => { if property.name == "pdb" || property.name == "pdb age" || property.name == "build id" { out.debug.push("${property.name} ${property.value}") } }
+            _ => (),
+        }
+    }
+    for (at, fixup) in loaded.draft.fixups() {
+        if fixup.to() is .Some(to) && to.space == external { out.imports.push("${hex(at.offset())} ${wanted[to.offset() - 1].text()}") } else {
+            out.relocations.push(at.offset() << 4 | fixup.size())
+        }
+    }
+    out.sort()
+    out
+}
+
+priv fn Reading.sort(mut reading: Reading) {
+    sort_texts(mut reading.regions)
+    sort_texts(mut reading.imports)
+    sort_texts(mut reading.exports)
+    sort_texts(mut reading.debug)
+    sort_numbers(mut reading.relocations)
+    sort_numbers(mut reading.functions)
+    sort_numbers(mut reading.resources)
+    reading.parts.sort()
+    reading.parts.dedup()
+}
+
+priv fn sort_texts(mut texts: Vec<str>) {
+    texts.sort()
+    texts.dedup()
+}
+
+priv fn sort_numbers(mut numbers: Vec<u64>) {
+    numbers.sort()
+    numbers.dedup()
+}
+
+/// Goes through what `llvm-readobj` printed about one file.
+priv struct Printed {
+    base: u64 = 0
+    pointer: u64 = 8
+    is_thumb: bool = false
+    entry: u64 = 0
+    header_size: u64 = 0
+    section_alignment: u64 = 0
+    subsystem: u64 = 0
+    sections: Vec<PrintedSection> = []
+    library: str = ""
+    slot: u64 = 0
+    export_name: str = ""
+    ordinal: u64 = 0
+    relocation_size: u64 = 0
+    begin: u64 = 0
+    is_part: bool = false
+    opens_prolog: bool = false
+    chains: Map<u64, u64> = Map.new()
+    pdb: Vec<str> = []
+}
+
+priv struct PrintedSection { at: u64 = 0, size: u64 = 0, file_size: u64 = 0, file_offset: u64 = 0, flags: u64 = 0 }
+
+@derive(Copy, Eq)
+priv enum Block { Other, Hybrid, Section, Import, Delay, Export, Relocation, Unwind, Chained, Table, Header }
+
+priv fn number_after(line: [u8], start: u64) -> u64 {
+    let at = start
+    while at < line.len() && (line[at] == ' ' || line[at] == '(' || line[at] == '-') { at += 1 }
+    let is_hex = at + 1 < line.len() && line[at] == '0' && line[at + 1] == 'x'
+    if is_hex { at += 2 }
+    std.bytes.parse_u64(line, if is_hex { 16 } else { 10 }, mut at) catch { _ => 0 }
+}
+
+/// The number in brackets at the end of a line, such as the flags of a section.
+priv fn number_in_brackets(line: [u8]) -> u64 {
+    let at = line.len()
+    while at > 0 && line[at - 1] != '(' { at -= 1 }
+    if at == 0 { 0 } else { number_after(line, at) }
+}
+
+priv fn text_after(line: [u8], start: u64) -> str { std.text.from_utf8_lossy(if start < line.len() { line[start..] } else { line[line.len()..] }) }
+
+pub fn parse_printed(printed: [u8]) -> Reading {
+    let out = Reading {}
+    let p = Printed {}
+    let block: Block = .Other
+    let at: u64 = 0
+    while at < printed.len() {
+        let from = at
+        let end = std.bytes.next_line(printed, mut at)
+        let whole = printed[from..end]
+        let line = std.bytes.trim_ascii_start(whole)
+        if line.is_empty() { continue }
+        if whole.len() == line.len() {
+            // A new part of the output.
+            block = if line.starts_with(b"Import {") { .Import } else if line.starts_with(b"DelayImport {") { .Delay } else if line.starts_with(b"Export {") { .Export } else if line.starts_with(b"BaseReloc [") {
+                .Relocation
+            } else if line.starts_with(b"UnwindInformation [") { .Unwind } else if line.starts_with(b"GuardFidTable [") || line.starts_with(b"SEHTable [") { .Table } else if line.starts_with(b"ImageFileHeader") || line.starts_with(b"ImageOptionalHeader") { .Header } else if line.starts_with(b"HybridObject") { .Hybrid } else { .Other }
+            if block is .Export {
+                p.export_name = ""
+                p.ordinal = 0
+            }
+            continue
+        }
+        match block {
+            .Relocation => {
+                if line.starts_with(b"Type: ") { p.relocation_size = if line.starts_with(b"Type: DIR64") { 8 } else if line.starts_with(b"Type: HIGHLOW") { 4 } else if line.starts_with(b"Type: ABSOLUTE") { 0 } else { 8 } }
+                if line.starts_with(b"Address: ") && p.relocation_size > 0 { out.relocations.push((p.base + number_after(line, 9)) << 4 | p.relocation_size) }
+            }
+            .Unwind | .Chained => read_unwind_line(line, mut p, mut out, mut block),
+            .Table => out.functions.push(p.code(number_after(line, 0) - p.base)),
+            .Import => {
+                if line.starts_with(b"Name: ") { p.library = text_after(line, 6) }
+                if line.starts_with(b"ImportAddressTableRVA: ") { p.slot = p.base + number_after(line, 23) }
+                if line.starts_with(b"Symbol: ") { say_printed_import(line, mut p, mut out) }
+            }
+            .Delay => {
+                if line.starts_with(b"Name: ") { p.library = text_after(line, 6) }
+                if line.starts_with(b"ImportAddressTable: ") { p.slot = p.base + number_after(line, 20) }
+                if line.starts_with(b"Symbol: ") { say_printed_import(line, mut p, mut out) }
+                if line.starts_with(b"Address: ") && p.holds_code(number_after(line, 9).saturating_sub(p.base)) { out.functions.push(p.code(number_after(line, 9) - p.base)) }
+            }
+            .Export => {
+                if line.starts_with(b"Ordinal: ") { p.ordinal = number_after(line, 9) }
+                if line.starts_with(b"Name: ") { p.export_name = text_after(line, 6) }
+                let name = if p.export_name.is_empty() { "Ordinal_${p.ordinal}" } else { p.export_name.clone() }
+                if line.starts_with(b"ForwardedTo: ") { out.exports.push("$name -> ${text_after(line, 13)}") }
+                if line.starts_with(b"RVA: ") {
+                    let to = number_after(line, 5)
+                    if to == 0 { continue }
+                    let is_function = p.holds_code(to) && !is_variable(name)
+                    if is_function { out.functions.push(p.code(to)) }
+                    out.exports.push("$name ${hex(if is_function { p.code(to) } else { p.base + to })}")
+                }
+            }
+            // The same file, as a program for the other processor sees it.
+            .Hybrid => (),
+            .Header | .Section | .Other => read_header_line(line, mut p, mut out),
+        }
+    }
+    finish_printed(mut p, mut out)
+    out.sort()
+    out
+}
+
+priv fn is_variable(name: str) -> bool {
+    if !name.starts_with("?") { return false }
+    let end = name.find("@@") catch { _ => return false }
+    if end + 2 >= name.len() { return false }
+    let code = name.byte(end + 2)
+    code >= '0' && code <= '8' && code != '5'
+}
+
+priv fn Printed.code(p: Printed, relative: u64) -> u64 { p.base + (if p.is_thumb { relative & ~1u64 } else { relative }) }
+
+priv fn Printed.holds_code(p: Printed, relative: u64) -> bool {
+    for section in p.sections {
+        let size = if section.size == 0 { section.file_size } else { section.size }
+        if relative >= section.at && relative < section.at + (size + 4095) / 4096 * 4096 { return section.flags & 0x2000_0020 != 0 }
+    }
+    false
+}
+
+priv fn say_printed_import(line: [u8], mut p: Printed, mut out: Reading) {
+    let open = line.len()
+    while open > 0 && line[open - 1] != '(' { open -= 1 }
+    let name = std.text.from_utf8_lossy(std.bytes.trim_ascii(line[7..std.num.max(open, 8) - 1]))
+    let symbol = if name.is_empty() { "#${number_after(line, open)}" } else { name }
+    out.imports.push("${hex(p.slot)} ${p.library}!$symbol")
+    p.slot += p.pointer
+}
+
+priv fn read_unwind_line(line: [u8], mut p: Printed, mut out: Reading, mut block: Block) {
+    if line.starts_with(b"RuntimeFunction {") {
+        p.flush_function(mut out)
+        block = .Unwind
+    }
+    if line.starts_with(b"Chained {") { block = .Chained }
+    if line.starts_with(b"StartAddress: ") {
+        let begin = number_in_brackets(line)
+        if block is .Chained { p.chains.insert(p.begin, begin) } else { p.begin = begin }
+        p.is_part = block is .Chained
+    }
+    // ARM
+    if line.starts_with(b"Function: ") { p.begin = p.code(std.num.max(number_after(line, 10), number_in_brackets(line)).saturating_sub(p.base)) }
+    // The first unwind code of a part without a prolog is `end_c`.
+    if line.starts_with(b"Fragment: Yes") || p.opens_prolog && line.starts_with(b"0xe5") { p.is_part = true }
+    p.opens_prolog = line.starts_with(b"Prologue [")
+}
+
+/// It reads the whole section, also behind the directory. What it finds there has no base.
+priv fn Printed.flush_function(mut p: Printed, mut out: Reading) {
+    if p.begin > p.base && !p.is_part { out.functions.push(p.begin) }
+    p.begin = 0
+    p.is_part = false
+}
+
+priv fn read_header_line(line: [u8], mut p: Printed, mut out: Reading) {
+    if line.starts_with(b"Machine: ") {
+        let machine = number_in_brackets(line)
+        p.is_thumb = machine >= 0x1C0 && machine <= 0x1C4
+    }
+    if line.starts_with(b"Magic: 0x10B") { p.pointer = 4 }
+    if line.starts_with(b"ImageBase: ") { p.base = number_after(line, 11) }
+    if line.starts_with(b"AddressOfEntryPoint: ") { p.entry = number_after(line, 21) }
+    if line.starts_with(b"SizeOfHeaders: ") { p.header_size = number_after(line, 15) }
+    if line.starts_with(b"SectionAlignment: ") { p.section_alignment = number_after(line, 18) }
+    if line.starts_with(b"Subsystem: ") { p.subsystem = number_in_brackets(line) }
+    if line.starts_with(b"Section {") { p.sections.push(PrintedSection {}) }
+    if line.starts_with(b"DataRVA: ") { out.resources.push(p.base + number_after(line, 9)) }
+    if line.starts_with(b"PDBGUID: {") { p.pdb.push("build id ${std.text.ascii_lower_str(text_after(line, 10).replace("}", ""))}") }
+    if line.starts_with(b"PDBAge: ") { p.pdb.push("pdb age ${number_after(line, 8)}") }
+    if line.starts_with(b"PDBFileName: ") && line.len() > 13 { p.pdb.push("pdb ${text_after(line, 13)}") }
+    let count = p.sections.len()
+    if count == 0 { return }
+    if line.starts_with(b"VirtualSize: ") { p.sections[count - 1].size = number_after(line, 13) }
+    if line.starts_with(b"VirtualAddress: ") { p.sections[count - 1].at = number_after(line, 16) }
+    if line.starts_with(b"RawDataSize: ") { p.sections[count - 1].file_size = number_after(line, 13) }
+    if line.starts_with(b"PointerToRawData: ") && p.sections[count - 1].file_offset == 0 { p.sections[count - 1].file_offset = number_after(line, 18) }
+    if line.starts_with(b"Characteristics [ (") && p.sections[count - 1].flags == 0 { p.sections[count - 1].flags = number_in_brackets(line) }
+}
+
+priv fn finish_printed(mut p: Printed, mut out: Reading) {
+    p.flush_function(mut out)
+    if p.entry != 0 {
+        out.entry.push(p.code(p.entry))
+        out.functions.push(p.code(p.entry))
+    }
+    for i in 0..p.chains.len() {
+        let (begin, function) = (p.chains.keys_view()[i], p.chains.values_view()[i])
+        for _ in 0..32 { function = p.chains.lookup(function) ?? break }
+        out.parts.push((begin, function))
+    }
+    let is_firmware = p.subsystem >= 10 && p.subsystem <= 13
+    let page: u64 = if p.section_alignment < 4096 { 1 } else { 4096 }
+    for section in p.sections {
+        let size = if section.size == 0 { section.file_size } else { section.size }
+        let access = gutted.model.Access { read: section.flags & 0xC000_0000 != 0, write: section.flags & 0x8000_0000 != 0, execute: section.flags & 0x2000_0000 != 0 }
+        let offset = if section.file_size == 0 { 0 } else if is_firmware || page == 1 { section.file_offset } else { section.file_offset / 512 * 512 }
+        out.regions.push(region_text(p.base + section.at, (size + page - 1) / page * page, access, offset))
+    }
+    if page == 4096 || is_firmware { out.regions.push(region_text(p.base, (p.header_size + 4095) / 4096 * 4096, .{}, 0)) }
+    out.debug = std.mem.take(mut p.pdb)
+}
+
+/// How many files agree in one kind of facts, and the differences of the others.
+priv struct Tally { name: str, files: u64 = 0, equal: u64 = 0, facts: u64 = 0, more: u64 = 0, most_more: u64 = 0, example: str = "", differences: Vec<str> = [] }
+
+priv fn Tally.compare<T: Ord + Eq + std.Show + std.Clone>(mut tally: Tally, file: str, ours: Vec<T>, theirs: Vec<T>, only_missing: bool, show: u64) {
+    if ours.is_empty() && theirs.is_empty() { return }
+    tally.files += 1
+    tally.facts += theirs.len()
+    let (i, j, missing, extra): (u64, u64, u64, u64) = (0, 0, 0, 0)
+    let first = ""
+    while i < ours.len() || j < theirs.len() {
+        if i < ours.len() && j < theirs.len() && ours[i] == theirs[j] {
+            i += 1
+            j += 1
+        } else if j == theirs.len() || i < ours.len() && ours[i] < theirs[j] {
+            if !only_missing && missing + extra < 3 { first.push(" +${ours[i]}") }
+            extra += 1
+            i += 1
+        } else {
+            if missing + extra < 3 || only_missing && missing < 3 { first.push(" -${theirs[j]}") }
+            missing += 1
+            j += 1
+        }
+    }
+    if only_missing && extra > 0 {
+        tally.more += extra
+        if extra > tally.most_more {
+            tally.most_more = extra
+            tally.example = file.clone()
+        }
+    }
+    if missing == 0 && (extra == 0 || only_missing) {
+        tally.equal += 1
+        return
+    }
+    if tally.differences.len() < show { tally.differences.push("$file: $missing missing, $extra extra:$first") }
+}
+
+priv const KINDS: [str; 9] = ["memory", "entry points", "imports", "exports", "relocations", "functions", "function parts", "resources", "debug records"]
+
+priv fn has(parts: [str], part: str) -> bool {
+    for other in parts { if other == part { return true } }
+    false
+}
+
+/// `stopped` are the options of `llvm-readobj` where it did not come to the end.
+priv fn compare_file(mut tallies: Vec<Tally>, file: str, ours: Reading, theirs: Reading, stopped: [str], show: u64) {
+    tallies[0].compare(file, ours.regions, theirs.regions, false, show)
+    tallies[1].compare(file, ours.entry, theirs.entry, false, show)
+    tallies[2].compare(file, ours.imports, theirs.imports, has(stopped, "--coff-imports"), show)
+    tallies[3].compare(file, ours.exports, theirs.exports, has(stopped, "--coff-exports"), show)
+    tallies[4].compare(file, ours.relocations, theirs.relocations, has(stopped, "--coff-basereloc"), show)
+    tallies[5].compare(file, ours.functions, theirs.functions, true, show)
+    tallies[6].compare(file, [part.0 for part in ours.parts], [part.0 for part in theirs.parts], true, show)
+    tallies[7].compare(file, ours.resources, theirs.resources, true, show)
+    tallies[8].compare(file, ours.debug, theirs.debug, has(stopped, "--coff-debug-directory"), show)
+}
+
+priv const PRINTED_PARTS: [str; 10] = [
+    "--file-headers", "--sections", "--coff-imports", "--coff-exports", "--coff-basereloc", "--coff-debug-directory", "--coff-load-config", "--coff-tls-directory", "--coff-resources", "--unwind",
+]
+priv const FILES_AT_ONCE: u64 = 12
+priv const BYTES_AT_ONCE: u64 = 8 << 20
+
+/// Compare the PE loader with llvm-readobj
+@derive(cli.Command)
+@cli.Command(name: "loading_pe")
+priv struct Args {
+    @cli.Command(help: "Print what the loader says about the files")
+    facts: bool
+    @cli.Command(help: "Measure how long the files take to load")
+    speed: bool
+    @cli.Command(default: "llvm-readobj", help: "The program to compare with")
+    readobj: str
+    @cli.Command(default: "3", help: "Programs to run at the same time")
+    width: u64
+    @cli.Command(default: "5", help: "Differences to print for each kind of facts")
+    show: u64
+    @cli.Command(positional: true, help: "A PE file, a folder, or @ and a file with one path on each line")
+    path: str
+}
+
+priv fn collect(path: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if path.starts_with("@") {
+        let list = std.sys.Fs.read_text(path[1..].clone())?
+        return [line.clone() for line in list.lines() if !line.is_empty()]
+    }
+    let listed = std.sys.Fs.list(path) catch { _ => return [path.clone()] }
+    let files = ["$path/${entry.name}" for entry in listed if entry.kind is .File]
+    files.sort()
+    files
+}
+
 priv fn describe(loaded: gutted.load.Loaded) -> str {
     let out = "language ${loaded.language}\n"
     for fact in loaded.draft.facts() { out.push("${std.json.encode(fact)}\n") }
@@ -17,34 +412,162 @@ priv fn describe(loaded: gutted.load.Loaded) -> str {
     out
 }
 
-/// Compare the PE loader with other programs
-@derive(cli.Command)
-@cli.Command(name: "loading_pe")
-priv struct Args {
-    @cli.Command(help: "Print what the loader says about FILE")
-    facts: bool
-    @cli.Command(positional: true, help: "A PE file")
-    file: str
+/// Splits the output for several files into the parts for each one.
+priv fn printed_files(printed: [u8]) -> Vec<(str, u64, u64)> {
+    let out: Vec<(str, u64, u64)> = []
+    let at: u64 = 0
+    while at < printed.len() {
+        let from = at
+        let end = std.bytes.next_line(printed, mut at)
+        if !printed[from..end].starts_with(b"File: ") { continue }
+        let count = out.len()
+        if count > 0 { out[count - 1].2 = from }
+        out.push((text_after(printed[from..end], 6), at, printed.len()))
+    }
+    out
 }
 
-priv fn run(args: Args) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    let file = std.sys.Fs.read(args.file)?
-    let loaded = load(file) catch {
-        _ => {
-            std.sys.Stdio.eprintln("loading_pe: ${args.file} is no PE file")
-            return 1
+/// What the comparison has seen so far.
+priv struct Comparison { tallies: Vec<Tally>, compared: u64 = 0, refused: u64 = 0, stopped: Vec<str> = [] }
+
+priv fn command_for(args: Args, parts: [str], files: [str]) -> std.sys.Command {
+    let command = std.sys.command(args.readobj)
+    for part in parts { command.args.push(part.clone()) }
+    for file in files { command.args.push(file.clone()) }
+    command
+}
+
+/// Large programs print hundreds of megabytes, so the output goes through files.
+priv fn run_commands(move commands: Vec<std.sys.Command>, width: u64, folder: str) -> Vec<Printout> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    for i in 0..commands.len() {
+        commands[i].stdout = .File { path: std.path.join(folder, "$i"), append: false }
+        commands[i].stderr = .Null
+    }
+    let outputs = std.sys.run_batch(commands, width)?
+    let out: Vec<Printout> = []
+    for i in 0..outputs.len() { out.push(Printout { text: std.sys.Fs.read(std.path.join(folder, "$i"))?, is_complete: outputs[i].status == .Code(0) }) }
+    out
+}
+
+priv struct Printout { text: Vec<u8>, is_complete: bool }
+
+/// Where the batch that begins at `from` ends.
+priv fn end_of_batch(files: [str], from: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let size: u64 = 0
+    let end = from
+    while end < files.len() && end - from < FILES_AT_ONCE && size < BYTES_AT_ONCE {
+        size += std.sys.Fs.stat(files[end])?.len
+        end += 1
+    }
+    end
+}
+
+priv fn compare_all(args: Args, files: Vec<str>, folder: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let comparison = Comparison { tallies: [Tally { name: name.clone() } for name in KINDS] }
+    let again: Vec<str> = []
+    let next: u64 = 0
+    while next < files.len() {
+        let commands: Vec<std.sys.Command> = []
+        let batches: Vec<(u64, u64)> = []
+        while batches.len() < args.width && next < files.len() {
+            let end = end_of_batch(files, next)?
+            commands.push(command_for(args, PRINTED_PARTS, files[next..end]))
+            batches.push((next, end))
+            next = end
+        }
+        let printouts = run_commands(move commands, args.width, folder)?
+        for i in 0..printouts.len() {
+            let batch = files[batches[i].0..batches[i].1]
+            let printed = printed_files(printouts[i].text)
+            // The program stops at the first damage that it finds, and forgets the files behind it.
+            let whole = if printouts[i].is_complete { printed.len() } else { printed.len().saturating_sub(1) }
+            for k in 0..whole {
+                let (name, from, to) = printed[k]
+                compare_one(mut comparison, args, name, printouts[i].text[from..to], [])?
+            }
+            for file in batch[whole..] { again.push(file.clone()) }
         }
     }
-    std.sys.Stdio.write_out(describe(loaded))?
+    for file in again { compare_by_part(mut comparison, args, file, folder)? }
+    comparison.report(files.len())?
+}
+
+priv fn compare_by_part(mut comparison: Comparison, args: Args, file: str, folder: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let printouts = run_commands([command_for(args, [part.clone()], [file.clone()]) for part in PRINTED_PARTS], args.width, folder)?
+    let printed = std.bytes.Bytes.new()
+    let stopped: Vec<str> = []
+    for i in 0..printouts.len() {
+        printed.push_bytes(printouts[i].text)
+        printed.push_byte('\n')
+        if !printouts[i].is_complete { stopped.push(PRINTED_PARTS[i].clone()) }
+    }
+    for part in stopped { comparison.stopped.push("$file $part") }
+    compare_one(mut comparison, args, file, printed, stopped)?
+}
+
+priv fn compare_one(mut comparison: Comparison, args: Args, path: str, printed: [u8], stopped: [str]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.read(path)?
+    let loaded = load(file) catch {
+        _ => {
+            comparison.refused += 1
+            return
+        }
+    }
+    comparison.compared += 1
+    compare_file(mut comparison.tallies, path, reading_of(loaded), parse_printed(printed), stopped, args.show)
+}
+
+priv fn Comparison.report(comparison: Comparison, count: u64) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let is_equal = true
+    std.sys.Stdio.write_out("${comparison.compared} of $count files compared, ${comparison.refused} are no PE files, llvm-readobj stopped in ${comparison.stopped.len()} tables\n")?
+    for tally in comparison.tallies {
+        std.sys.Stdio.write_out("${tally.name}: ${tally.equal} of ${tally.files} files agree, ${tally.facts} facts\n")?
+        if tally.more > 0 { std.sys.Stdio.write_out("  ${tally.more} more that llvm-readobj does not print, ${tally.most_more} of them in ${tally.example}\n")? }
+        for difference in tally.differences { std.sys.Stdio.write_out("  $difference\n")? }
+        is_equal = is_equal && tally.equal == tally.files
+    }
+    for stop in comparison.stopped { std.sys.Stdio.write_out("stopped: $stop\n")? }
+    if is_equal { 0 } else { 1 }
+}
+
+priv fn measure(files: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    for path in files {
+        let file = std.sys.Fs.read(path)?
+        let (start, before) = (std.perf.now_ns(), std.perf.heap_bytes())
+        let loaded = load(file) catch { _ => continue }
+        let (time, bytes) = ((std.perf.now_ns() - start) / 1000, std.perf.heap_bytes() - before)
+        let count = loaded.draft.len()
+        let program = gutted.model.Program.new(move file, [("pe", .Loaded)])
+        let again = std.perf.now_ns()
+        if program.layer_of("pe") is .Some(layer) { let _ = program.absorb(layer, .Whole, move loaded.draft) }
+        std.sys.Stdio.write_out("$path: ${program.file.len()} bytes, $count facts, $time us to load, $bytes bytes allocated, ${(std.perf.now_ns() - again) / 1000} us to absorb\n")?
+    }
     0
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+priv fn run(args: Args) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let files = collect(args.path)?
+    if args.facts {
+        for path in files { std.sys.Stdio.write_out(describe(load(std.sys.Fs.read(path)?) catch { _ => continue }))? }
+        return 0
+    }
+    if args.speed { return measure(files)? }
+    let folder = std.r#test.TempDir.with_prefix("loading-pe")?
+    let status = try compare_all(args, files, folder.path())
+    std.r#test.TempDir.close(move folder)?
+    status?
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     try {
         run(cli.parse<Args>(std.os.args())?)?
     } catch {
         std.sys.IoError { path, kind } => {
             std.sys.Stdio.eprintln("loading_pe: $path: $kind")
+            2
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("loading_pe: the list of files is not valid UTF-8")
             2
         },
         usage => cli.report(usage),
