@@ -1,0 +1,108 @@
+namespace gutted.load.elf
+
+/// Follows the program headers and the dynamic table, as the system does. Section headers, which the
+/// system ignores, add names and the symbols for debuggers.
+pub fn load(file: [u8], mut loaded: gutted.load.Loaded) {
+    let header = read_header(file)
+    loaded.machine = .Some(.{ container: .Elf, number: header.machine, detail: header.flags.to_u32(), bits: (8 * header.word).to_u32(), big_endian: header.is_big })
+    say_header_problems(file, header, mut loaded)
+    if header.kind == OBJECT_FILE {
+        loaded.problem(.Unsupported, "an object file, whose sections have no addresses yet", 16)
+        return
+    }
+    let segments = read_segments(header)
+    let sections = read_sections(header)
+    map_memory(header, segments, sections, mut loaded)
+    let image = image_of(sections, loaded)
+    let dynamic = read_dynamic(header, segments, image, mut loaded)
+    say_properties(header, segments, dynamic, image, mut loaded)
+
+    let names = Names { left: 4 * header.fields.len() }
+    if dynamic is .Some(table) {
+        say_dynamic(header, segments, sections, table, image, mut names, mut loaded)
+    } else {
+        for i in 0..sections.len() {
+            if sections[i].kind != DYNAMIC_SYMBOLS { continue }
+            let .Some(symbols) = symbols_of_section(header, sections, i, mut loaded) else { continue }
+            say_dynamic_symbols(header, image, symbols, symbols.entries.size / symbol_size(header.is_wide), Versions {}, [], mut names, mut loaded)
+            break
+        }
+        let nowhere = FileRange { start: 0, size: 0 }
+        let with = Linking { header, image, symbols: SymbolTable { entries: nowhere, strings: nowhere }, thread_pointer: 0, starters: [] }
+        let links = Links { left: most_relocations(header) }
+        relocate_static(with, mut links, sections, mut loaded)
+    }
+    say_static_symbols(header, image, sections, mut names, mut loaded)
+    say_entry(header, segments, image, mut names, mut loaded)
+    say_names(move names.places, mut loaded)
+}
+
+/// Every relocation changes at least one word that is in the file or has an entry of its own.
+priv fn most_relocations(header: Header) -> u64 { header.fields.len() / header.word }
+
+priv fn say_dynamic(
+    header: Header, segments: [Segment], sections: [Section], dynamic: Dynamic, image: Image, mut names: Names, mut loaded: gutted.load.Loaded,
+) {
+    let nowhere = FileRange { start: 0, size: 0 }
+    let symbols = if entry_of(dynamic, SYMBOL_TABLE) is .Some(at) { range_at(image, at) ?? nowhere } else { nowhere }
+    let strings = if entry_of(dynamic, STRINGS) is .Some(at) { range_at(image, at) ?? nowhere } else { nowhere }
+    let starters: Vec<gutted.model.Extent> = []
+    for (at_tag, size_tag) in [(EARLY_INITIALIZERS, EARLY_INITIALIZERS_SIZE), (INITIALIZERS, INITIALIZERS_SIZE), (FINALIZERS, FINALIZERS_SIZE)] {
+        let at = entry_of(dynamic, at_tag) ?? continue
+        let size = entry_of(dynamic, size_tag) ?? 0
+        if size == 0 { continue }
+        let there = range_at(image, at) ?? nowhere
+        if there.size < size { say_missing("functions that run at the start or the end", there, size, mut loaded) }
+        if gutted.model.Extent.new(gutted.model.Address.new(at), std.num.min(there.size, size)) is .Some(extent) { starters.push(extent) }
+    }
+    let table = SymbolTable { entries: symbols, strings }
+    let with = Linking { header, image, symbols: table, thread_pointer: thread_pointer_distance(header, segments), starters: move starters }
+    let links = Links { left: most_relocations(header) }
+    relocate(with, mut links, dynamic, mut loaded)
+    say_starters(with, links, dynamic, mut loaded)
+
+    let most = symbols.size / symbol_size(header.is_wide)
+    let count = count_dynamic_symbols(header, dynamic, image, sections, links.highest_symbol)
+    if count > most && (symbols.size > 0 || count > 1) { loaded.problem(.OutOfRange, "dynamic symbols, $most of $count are there", symbols.start) }
+    links.copied.sort_u64()
+    say_dynamic_symbols(header, image, table, std.num.min(count, most), read_versions(header, dynamic, image, mut loaded), links.copied, mut names, mut loaded)
+}
+
+/// Functions that the dynamic linker calls before and after the program.
+priv fn say_starters(with: Linking, links: Links, dynamic: Dynamic, mut loaded: gutted.load.Loaded) {
+    for tag in [INITIALIZER, FINALIZER] {
+        let value = entry_of(dynamic, tag) ?? continue
+        if value != 0 && is_code(with.image, value) { let _ = say_function(with.header, with.image, value, false, mut loaded) }
+    }
+    let filled = links.filled.clone()
+    filled.sort_by { a, b => a.0.cmp(b.0) }
+    for extent in with.starters {
+        let word = with.header.word
+        let start = extent.start.offset()
+        for i in 0..(extent.last().offset() - start + 1) / word {
+            let at = start + i * word
+            let (low, high): (u64, u64) = (0, filled.len())
+            while low < high {
+                let middle = low + (high - low) / 2
+                if filled[middle].0 < at { low = middle + 1 } else { high = middle }
+            }
+            let value = if low < filled.len() && filled[low].0 == at { filled[low].1 } else { number_at(with.image, with.header.fields, at, word) }
+            if value != 0 && is_code(with.image, value) { let _ = say_function(with.header, with.image, value, false, mut loaded) }
+        }
+    }
+}
+
+priv fn say_entry(header: Header, segments: [Segment], image: Image, mut names: Names, mut loaded: gutted.load.Loaded) {
+    // A program that asks for an interpreter can begin at address 0, and a library without an entry has 0 there.
+    let has_interpreter = false
+    for segment in segments { has_interpreter = has_interpreter || segment.kind == INTERPRETER }
+    if header.entry == 0 && !has_interpreter { return }
+    let at = gutted.model.Address.new(header.entry)
+    if say_function(header, image, header.entry, false, mut loaded) is .Some(start) {
+        at = start
+    } else {
+        loaded.problem(.OutOfRange, "entry point, which is not in memory", 24)
+        loaded.draft.say(.Function(at))
+    }
+    add_name(mut names, at, ENTRY_RANK, "entry", .Export)
+}
