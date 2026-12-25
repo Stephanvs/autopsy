@@ -288,6 +288,24 @@ priv fn Writer.simple(mut w: Writer, id: StatementId) {
             }
         },
         .Assign { to, value } => {
+            if w.tree.wide_place(to) {
+                let zero = w.tree.expressions[value.index].form is .Number(0)
+                w.text.write(if zero { "__builtin_memset" } else { "__builtin_memcpy" }, .Name, w.at(w.tree.expressions[to.index].origin), .None)
+                w.text.plain("(")
+                w.wide_address(to)
+                if zero {
+                    w.text.plain(", ")
+                    w.text.write("0", .Number, w.at(w.tree.expressions[value.index].origin), .None)
+                    w.text.plain(", 16)")
+                } else {
+                    w.text.plain(", &(")
+                    w.type_name(w.tree.type_of(to))
+                    w.text.plain("){")
+                    w.expression(value, 1)
+                    w.text.plain("}, 16)")
+                }
+                return
+            }
             // `x = x + 1` becomes `x++`, and `x = x + y` becomes `x += y`.
             if w.tree.expressions[value.index].form is .Binary { operator, left, right } && w.tree.same(to, left) && operator.strength() >= 6 && !(operator.strength() is 9 | 10) {
                 let is_step = w.tree.expressions[right.index].form is .Number(1) && operator is .Add | .Subtract
@@ -319,6 +337,46 @@ priv fn Writer.at(w: Writer, origin: gutted.ir.OriginId) -> Option<gutted.model.
     if w.f.first_address(origin) is .Some(first) { .Some(gutted.model.Address.new(first)) } else { .None }
 }
 
+priv fn Tree.wide_place(tree: Tree, id: ExpressionId) -> bool {
+    tree.type_of(id).size() == 16 && tree.expressions[id.index].form is .Follow(_) | .Index { .. } | .Field { .. }
+}
+
+/// Clang assumes the alignment of the pointed-to type even in a call to memcpy or memmove.
+priv fn Writer.byte_pointer(mut w: Writer, id: ExpressionId) {
+    let of = w.tree.type_of(id)
+    if w.tree.expressions[id.index].form is .AddressOf(place) && w.tree.wide_place(place) {
+        w.wide_address(place)
+    } else if of.is_pointer() && of.target().size() == 1 {
+        w.expression(id, 1)
+    } else {
+        w.text.plain("(uint8_t *)")
+        w.expression(id, PREFIX)
+    }
+}
+
+/// A 16-byte instruction can use any byte address. Avoid creating a pointer that promises alignment.
+priv fn Writer.wide_address(mut w: Writer, id: ExpressionId) {
+    let form = w.tree.expressions[id.index].form.clone()
+    let base = match form {
+        .Follow(pointer) => pointer,
+        .Index { base, .. } | .Field { base, .. } => base,
+        _ => return,
+    }
+    let pointer = if w.tree.expressions[base.index].form is .Cast(inner) && w.tree.type_of(base).target().size() == 16 { inner } else { base }
+    if form is .Follow(_) {
+        w.byte_pointer(pointer)
+        return
+    }
+    w.text.plain("(uint8_t *)")
+    w.expression(pointer, PREFIX)
+    if form is .Index { index, .. } {
+        w.text.plain(" + 16ll * ")
+        w.expression(index, PREFIX)
+    } else if form is .Field { offset, .. } {
+        w.text.plain(" + $offset")
+    }
+}
+
 /// Prints a condition. `if (x & 1)` needs no `!= 0`.
 priv fn Writer.condition(mut w: Writer, id: ExpressionId, least: u8) {
     if w.tree.expressions[id.index].form is .Binary { operator: .NotEqual, left, right } && w.tree.expressions[right.index].form is .Number(0) && w.tree.expressions[left.index].form is .Binary { operator: .BitAnd, .. } {
@@ -332,6 +390,21 @@ priv fn Writer.condition(mut w: Writer, id: ExpressionId, least: u8) {
 priv fn Writer.expression(mut w: Writer, id: ExpressionId, least: u8) {
     let form = w.tree.expressions[id.index].form.clone()
     let of = w.tree.expressions[id.index].of
+    if w.tree.wide_place(id) {
+        // Only the fresh compound literal has the alignment needed to read the result.
+        if least > PREFIX { w.text.plain("(") }
+        w.text.plain("*(")
+        w.type_name(of.pointer())
+        w.text.plain(")")
+        w.text.write("__builtin_memcpy", .Name, w.at(w.tree.expressions[id.index].origin), .None)
+        w.text.plain("(&(")
+        w.type_name(of)
+        w.text.plain("){0}, ")
+        w.wide_address(id)
+        w.text.plain(", 16)")
+        if least > PREFIX { w.text.plain(")") }
+        return
+    }
     // A condition is an `int` in C without a cast.
     if form is .Cast(inner) && of == CType.integer(4, true) && w.tree.type_of(inner) == BOOL {
         w.expression(inner, least)
@@ -373,7 +446,17 @@ priv fn Writer.expression(mut w: Writer, id: ExpressionId, least: u8) {
             if w.tree.expressions[inner.index].form is .Number(bits) && of.size() == 8 && bits > 0x7FFF_FFFF { w.text.plain(if of.is_signed() { "ll" } else { "ull" }) }
         },
         .Follow(inner) => w.prefixed("*", inner),
-        .AddressOf(inner) => w.prefixed("&", inner),
+        .AddressOf(inner) => {
+            if w.tree.wide_place(inner) {
+                w.text.plain("(")
+                w.type_name(of)
+                w.text.plain(")(")
+                w.wide_address(inner)
+                w.text.plain(")")
+            } else {
+                w.prefixed("&", inner)
+            }
+        },
         .Cast(inner) => {
             if of.is_pointer() && w.tree.expressions[inner.index].form is .Number(0) {
                 w.word("NULL")
@@ -404,7 +487,7 @@ priv fn Writer.expression(mut w: Writer, id: ExpressionId, least: u8) {
         .Call { name, at: target, arguments } => {
             let about: Option<gutted.model.Slot> = if target is .Some(to) { .Some(.Name(gutted.model.Address.new(to))) } else { .None }
             w.text.write(name, .Name, at, about)
-            w.arguments(arguments)
+            w.arguments(arguments, name == "memmove" && target.is_none())
         },
         .CallPointer { pointer, arguments } => {
             // The type of the function is made up from the arguments.
@@ -419,7 +502,7 @@ priv fn Writer.expression(mut w: Writer, id: ExpressionId, least: u8) {
             w.text.plain("))")
             w.expression(pointer, PREFIX)
             w.text.plain(")")
-            w.arguments(arguments)
+            w.arguments(arguments, false)
         },
     }
     if open { w.text.plain(")") }
@@ -447,11 +530,12 @@ priv fn Writer.prefixed(mut w: Writer, sign: str, inner: ExpressionId) {
     w.expression(inner, if is_same { POSTFIX + 1 } else { PREFIX })
 }
 
-priv fn Writer.arguments(mut w: Writer, arguments: [ExpressionId]) {
+priv fn Writer.arguments(mut w: Writer, arguments: [ExpressionId], is_copy: bool) {
     w.text.plain("(")
     for at in 0..arguments.len() {
         if at > 0 { w.text.plain(", ") }
-        w.expression(arguments[at], 1)
+        let id = arguments[at]
+        if is_copy && at < 2 { w.byte_pointer(id) } else { w.expression(id, 1) }
     }
     w.text.plain(")")
 }
