@@ -22,6 +22,8 @@ A patch starts with one line that says what it does. Then come the reason and th
 | `Instructions:` | The first words of the instructions that may change. A `*` at the end stands for any ending. The line can come more than once. |
 | `Test:` | Five cells with `\|` between them: language, bytes, text, values before, values after |
 
+Leave both value cells empty to check only the text of an instruction.
+
 Values are hexadecimal, as in `EAX=11`. Memory is `[2000]=0100`, with the bytes in the order of their addresses, and `@TMode=1` sets a variable of the decoder's context. Where p-code only names an operation, the run stops there, and `VectorTest:2=4` checks its input number 2.
 
 ## What p-code cannot say
