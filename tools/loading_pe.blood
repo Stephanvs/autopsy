@@ -96,6 +96,158 @@ priv fn Reading.sort(mut reading: Reading) {
     reading.parts.dedup()
 }
 
+/// What one of the two sides says about an object file. Places are the name of a section and an offset in it.
+pub struct ObjectReading { sections: Vec<str> = [], symbols: Vec<str> = [], wanted: Vec<str> = [], relocations: Vec<str> = [] }
+
+priv fn ObjectReading.sort(mut reading: ObjectReading) {
+    sort_texts(mut reading.sections)
+    sort_texts(mut reading.symbols)
+    sort_texts(mut reading.wanted)
+    sort_texts(mut reading.relocations)
+}
+
+priv struct ObjectRegion { at: gutted.model.Address, size: u64, name: str }
+
+/// The place as an offset in a section. A symbol can stand behind the last byte of one.
+priv fn place_in(regions: Vec<ObjectRegion>, at: gutted.model.Address) -> str {
+    for region_index in 0..regions.len() {
+        let start = regions[region_index].at
+        if at.since(start) is .Some(offset) && offset < regions[region_index].size { return "${regions[region_index].name}+${hex(offset)}" }
+    }
+    "nowhere"
+}
+
+pub fn object_reading_of(loaded: gutted.load.Loaded) -> ObjectReading {
+    let out = ObjectReading {}
+    let regions: Vec<ObjectRegion> = []
+    let external = gutted.model.Space.external()
+    let wanted: Map<u64, str> = Map.new()
+    for fact in loaded.draft.facts() {
+        if fact is .Region { at, mapped } {
+            if mapped.name != ".common" { out.sections.push("${mapped.name} ${hex(mapped.size)} ${hex(mapped.file_offset)}") }
+            regions.push(ObjectRegion { at, size: mapped.size, name: mapped.name.clone() })
+        }
+    }
+    for fact in loaded.draft.facts() {
+        match fact {
+            .Name { at, name } | .Alias { at, name } => if at.space == external {
+                out.wanted.push(name.text.clone())
+                if fact is .Name { .. } { wanted.insert(at.offset(), name.text.clone()) }
+            } else { out.symbols.push("${name.text} ${place_in(regions, at)}") },
+            _ => (),
+        }
+    }
+    for (at, fixup) in loaded.draft.fixups() {
+        let target = if fixup.to() is .Some(to) && to.space == external { " ${wanted.lookup(to.offset()) ?? ""}" } else { "" }
+        out.relocations.push("${place_in(regions, at)}$target")
+    }
+    out.sort()
+    out
+}
+
+priv struct PrintedSymbol { name: str = "", value: u64 = 0, section: u64 = 0, class: u64 = 0, extra: u64 = 0, is_function: bool = false, index: u64 = 0, linked: u64 = 0 }
+priv struct PrintedObjectSection { name: str = "", size: u64 = 0, offset: u64 = 0, flags: u64 = 0, relocations: Vec<(u64, str, u64)> = [] }
+
+/// The text in front of the last space, and the number in brackets behind it.
+priv fn text_and_index(line: [u8], start: u64) -> (str, u64) {
+    let at = line.len()
+    while at > start && line[at - 1] != '(' { at -= 1 }
+    if at <= start + 1 { return (text_after(line, start), 0) }
+    let sign: u64 = if at < line.len() && line[at] == '-' { 0x1_0000_0000 } else { 0 }
+    (std.text.from_utf8_lossy(line[start..at - 2]), sign + number_after(line, at))
+}
+
+pub fn parse_printed_object(printed: [u8]) -> ObjectReading {
+    let sections: Vec<PrintedObjectSection> = []
+    let symbols: Vec<PrintedSymbol> = []
+    let (in_symbols, next, at): (bool, u64, u64) = (false, 0, 0)
+    while at < printed.len() {
+        let from = at
+        let end = std.bytes.next_line(printed, mut at)
+        let line = std.bytes.trim_ascii_start(printed[from..end])
+        if line.starts_with(b"Symbols [") { in_symbols = true }
+        if line.starts_with(b"Section {") && !in_symbols { sections.push(PrintedObjectSection {}) }
+        if line.starts_with(b"Symbol {") && in_symbols {
+            symbols.push(PrintedSymbol { index: next })
+            next += 1
+        }
+        if in_symbols && !symbols.is_empty() { read_symbol_line(line, mut symbols[symbols.len() - 1], mut next) } else if !in_symbols && !sections.is_empty() { read_section_line(line, mut sections[sections.len() - 1]) }
+    }
+    object_reading_from(sections, symbols)
+}
+
+priv fn read_section_line(line: [u8], mut section: PrintedObjectSection) {
+    if line.starts_with(b"Name: ") { section.name = text_before_bytes(line) }
+    if line.starts_with(b"RawDataSize: ") { section.size = number_after(line, 13) }
+    if line.starts_with(b"PointerToRawData: ") { section.offset = number_after(line, 18) }
+    if line.starts_with(b"Characteristics [ (") { section.flags = number_in_brackets(line) }
+    // 0x10 IMAGE_REL_AMD64_REL32 name (7)
+    if !line.starts_with(b"0x") { return }
+    let words = text_after(line, 0).split(" ")
+    if words.len() < 3 { return }
+    let start = words[0].len() + words[1].len() + 2
+    let (_, index) = text_and_index(line, start)
+    section.relocations.push((number_after(line, 0), words[1].clone(), index))
+}
+
+/// The name of a section stands in front of its bytes in brackets.
+priv fn text_before_bytes(line: [u8]) -> str {
+    let text = text_after(line, 6)
+    let end = text.rfind(" (") catch { _ => text.len() }
+    text[..end].clone()
+}
+
+priv fn read_symbol_line(line: [u8], mut symbol: PrintedSymbol, mut next: u64) {
+    if line.starts_with(b"Name: ") && symbol.name.is_empty() { symbol.name = text_after(line, 6) }
+    if line.starts_with(b"Value: ") { symbol.value = number_after(line, 7) }
+    if line.starts_with(b"Section: ") { symbol.section = text_and_index(line, 9).1 }
+    if line.starts_with(b"ComplexType: Function") { symbol.is_function = true }
+    if line.starts_with(b"StorageClass: ") { symbol.class = number_in_brackets(line) }
+    if line.starts_with(b"Linked: ") { symbol.linked = number_in_brackets(line) }
+    if line.starts_with(b"AuxSymbolCount: ") {
+        symbol.extra = number_after(line, 16)
+        next += symbol.extra
+    }
+}
+
+/// Relocations that change nothing.
+priv const IGNORED: [str; 14] = [
+    "IMAGE_REL_AMD64_ABSOLUTE", "IMAGE_REL_AMD64_TOKEN", "IMAGE_REL_AMD64_PAIR", "IMAGE_REL_I386_ABSOLUTE", "IMAGE_REL_I386_TOKEN", "IMAGE_REL_ARM_ABSOLUTE", "IMAGE_REL_ARM_TOKEN"
+    "IMAGE_REL_ARM_PAIR", "IMAGE_REL_ARM64_ABSOLUTE", "IMAGE_REL_ARM64_TOKEN", "IMAGE_REL_AMD64_SREL32", "IMAGE_REL_AMD64_SSPAN32", "IMAGE_REL_I386_SEG12", "Unknown",
+]
+
+priv fn object_reading_from(sections: Vec<PrintedObjectSection>, symbols: Vec<PrintedSymbol>) -> ObjectReading {
+    let out = ObjectReading {}
+    for section in sections { if section.size > 0 { out.sections.push("${section.name} ${hex(section.size)} ${hex(if section.flags & 0x80 != 0 { 0 } else { section.offset })}") } }
+    let by_index: Map<u64, u64> = Map.new()
+    for i in 0..symbols.len() { by_index.insert(symbols[i].index, i) }
+    let tokens: Set<u64> = Set.new()
+    for symbol in symbols { if symbol.class == 107 { let _ = tokens.insert(symbol.index) } }
+    // The names of symbols from other files, by the index of the symbol.
+    let elsewhere: Map<u64, str> = Map.new()
+    for symbol in symbols {
+        let is_defined = symbol.section > 0 && symbol.section <= sections.len()
+        let linked = if by_index.lookup(symbol.linked) is .Some(i) { symbols[i].section } else { 0 }
+        let is_wanted = symbol.section == 0 && (symbol.class == 2 && symbol.value == 0 || symbol.class == 104 || symbol.class == 105 && (linked == 0 || linked > sections.len()))
+        if is_wanted {
+            out.wanted.push(symbol.name.clone())
+            elsewhere.insert(symbol.index, symbol.name.clone())
+        }
+        let is_section = symbol.class == 3 && symbol.extra > 0 && !symbol.is_function
+        if !is_defined || is_section || symbol.class != 2 && symbol.class != 3 && symbol.class != 6 && symbol.class != 105 || symbol.name.is_empty() { continue }
+        let section = sections[symbol.section - 1]
+        if symbol.value < section.size { out.symbols.push("${symbol.name} ${section.name}+${hex(symbol.value)}") }
+    }
+    for section in sections {
+        for (offset, kind, index) in section.relocations {
+            if has(IGNORED, kind) || offset >= section.size || tokens.contains(index) { continue }
+            out.relocations.push("${section.name}+${hex(offset)}${if elsewhere.lookup(index) is .Some(name) { " $name" } else { "" }}")
+        }
+    }
+    out.sort()
+    out
+}
+
 priv fn sort_texts(mut texts: Vec<str>) {
     texts.sort()
     texts.dedup()
@@ -124,6 +276,10 @@ priv struct Printed {
     begin: u64 = 0
     is_part: bool = false
     opens_prolog: bool = false
+    /// Counts the entries of the exception directory, and one before the first.
+    unwind_entries: u64 = 0
+    unwind_size: u64 = 0
+    is_packed: bool = false
     chains: Map<u64, u64> = Map.new()
     pdb: Vec<str> = []
 }
@@ -258,9 +414,12 @@ priv fn read_unwind_line(line: [u8], mut p: Printed, mut out: Reading, mut block
     p.opens_prolog = line.starts_with(b"Prologue [")
 }
 
-/// It reads the whole section, also behind the directory. What it finds there has no base.
+/// It reads the whole section, also behind the directory, where a hybrid program has the table for its
+/// other processor.
 priv fn Printed.flush_function(mut p: Printed, mut out: Reading) {
-    if p.begin > p.base && !p.is_part { out.functions.push(p.begin) }
+    let is_in_directory = p.unwind_entries <= p.unwind_size / (if p.is_packed { 8 } else { 12 })
+    if p.begin > p.base && !p.is_part && is_in_directory { out.functions.push(p.begin) }
+    p.unwind_entries += 1
     p.begin = 0
     p.is_part = false
 }
@@ -269,9 +428,11 @@ priv fn read_header_line(line: [u8], mut p: Printed, mut out: Reading) {
     if line.starts_with(b"Machine: ") {
         let machine = number_in_brackets(line)
         p.is_thumb = machine >= 0x1C0 && machine <= 0x1C4
+        p.is_packed = p.is_thumb || machine == 0xAA64
     }
     if line.starts_with(b"Magic: 0x10B") { p.pointer = 4 }
     if line.starts_with(b"ImageBase: ") { p.base = number_after(line, 11) }
+    if line.starts_with(b"ExceptionTableSize: ") { p.unwind_size = number_after(line, 20) }
     if line.starts_with(b"AddressOfEntryPoint: ") { p.entry = number_after(line, 21) }
     if line.starts_with(b"SizeOfHeaders: ") { p.header_size = number_after(line, 15) }
     if line.starts_with(b"SectionAlignment: ") { p.section_alignment = number_after(line, 18) }
@@ -350,6 +511,77 @@ priv fn Tally.compare<T: Ord + Eq + std.Show + std.Clone>(mut tally: Tally, file
     if tally.differences.len() < show { tally.differences.push("$file: $missing missing, $extra extra:$first") }
 }
 
+priv const OBJECT_KINDS: [str; 4] = ["sections", "symbols", "symbols from other files", "relocations"]
+priv const PRINTED_OBJECT_PARTS: [str; 4] = ["--file-headers", "--sections", "--section-relocations", "--symbols"]
+
+priv fn compare_object(mut tallies: Vec<Tally>, file: str, ours: ObjectReading, theirs: ObjectReading, show: u64) {
+    tallies[0].compare(file, ours.sections, theirs.sections, false, show)
+    tallies[1].compare(file, ours.symbols, theirs.symbols, true, show)
+    tallies[2].compare(file, ours.wanted, theirs.wanted, false, show)
+    tallies[3].compare(file, ours.relocations, theirs.relocations, false, show)
+}
+
+/// An object file, or one member of a library.
+priv struct ObjectPart { name: str, offset: u64, size: u64 }
+
+priv fn object_parts(path: str, file: [u8]) -> Vec<ObjectPart> {
+    if !(gutted.load.Format.identify(file) is .Some(.Ar)) { return [ObjectPart { name: path.clone(), offset: 0, size: file.len() }] }
+    [ObjectPart { name: "$path(${member.name})", offset: member.offset, size: member.size } for member in gutted.load.pe.members_of(file)]
+}
+
+priv fn compare_objects(args: Args, files: Vec<str>, folder: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let comparison = Comparison { tallies: [Tally { name: name.clone() } for name in OBJECT_KINDS] }
+    let (count, imports, next): (u64, u64, u64) = (0, 0, 0)
+    while next < files.len() {
+        let batch = files[next..std.num.min(next + args.width, files.len())]
+        next += batch.len()
+        let printouts = run_commands([command_for(args, PRINTED_OBJECT_PARTS, [file.clone()]) for file in batch], args.width, folder)?
+        for i in 0..batch.len() {
+            let file = std.sys.Fs.read(batch[i])?
+            let parts = object_parts(batch[i], file)
+            let printed = printed_files(printouts[i].text)
+            count += parts.len()
+            if !printouts[i].is_complete || printed.len() != parts.len() { comparison.stopped.push("${batch[i]}: ${printed.len()} of ${parts.len()} files") }
+            for k in 0..std.num.min(printed.len(), parts.len()) {
+                let ObjectPart { name, offset, size } = parts[k]
+                let text = printouts[i].text[printed[k].1..printed[k].2]
+                let loaded = load(file[offset..offset + size]) catch {
+                    _ => {
+                        comparison.refused += 1
+                        if comparison.refused <= args.show { std.sys.Stdio.write_out("no object file: $name\n")? }
+                        continue
+                    }
+                }
+                comparison.compared += 1
+                if text.starts_with(b"Format: COFF-import-file") {
+                    imports += 1
+                    let symbol = printed_import(text)
+                    let ours = object_reading_of(loaded)
+                    if !ours.wanted.contains(symbol) && comparison.tallies[2].differences.len() < args.show { comparison.tallies[2].differences.push("$name: import $symbol is ${std.text.join(ours.wanted, " ")}") }
+                } else { compare_object(mut comparison.tallies, name, object_reading_of(loaded), parse_printed_object(text), args.show) }
+            }
+        }
+    }
+    std.sys.Stdio.write_out("$imports imports\n")?
+    comparison.report(count)?
+}
+
+/// The name that the linker writes into a program for an import.
+priv fn printed_import(printed: [u8]) -> str {
+    let text = std.text.from_utf8_lossy(printed)
+    let (symbol, naming, export) = ("", "", "")
+    for line in text.lines() {
+        if line.starts_with("Name type: ") { naming = line[11..].clone() }
+        if line.starts_with("Export name: ") { export = line[13..].clone() }
+        if line.starts_with("Symbol: ") && !line.starts_with("Symbol: __imp_") || symbol.is_empty() && line.starts_with("Symbol: __imp_") { symbol = line[8..].clone().replace("__imp_", "") }
+    }
+    if !export.is_empty() { return export }
+    if naming != "noprefix" && naming != "undecorate" { return symbol }
+    let from: u64 = if symbol.starts_with("_") || symbol.starts_with("@") || symbol.starts_with("?") { 1 } else { 0 }
+    let end = if naming == "undecorate" { symbol[from..].find("@") catch { _ => symbol.len() - from } } else { symbol.len() - from }
+    symbol[from..from + end].clone()
+}
+
 priv const KINDS: [str; 9] = ["memory", "entry points", "imports", "exports", "relocations", "functions", "function parts", "resources", "debug records"]
 
 priv fn has(parts: [str], part: str) -> bool {
@@ -382,6 +614,8 @@ priv const BYTES_AT_ONCE: u64 = 8 << 20
 priv struct Args {
     @cli.Command(help: "Print what the loader says about the files")
     facts: bool
+    @cli.Command(help: "The files are object files and libraries")
+    objects: bool
     @cli.Command(help: "Measure how long the files take to load")
     speed: bool
     @cli.Command(default: "llvm-readobj", help: "The program to compare with")
@@ -553,7 +787,7 @@ priv fn run(args: Args) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, 
     }
     if args.speed { return measure(files)? }
     let folder = std.r#test.TempDir.with_prefix("loading-pe")?
-    let status = try compare_all(args, files, folder.path())
+    let status = try { if args.objects { compare_objects(args, files, folder.path())? } else { compare_all(args, files, folder.path())? } }
     std.r#test.TempDir.close(move folder)?
     status?
 }

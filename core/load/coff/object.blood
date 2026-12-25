@@ -44,20 +44,25 @@ priv enum Meaning {
     Here { target: Target }
     /// The index of a symbol from another file in `Found.externals`.
     Elsewhere { external: u64 }
+    /// A number, and no place.
+    Constant { value: u64 }
+    /// Something in the metadata of managed code.
+    Token
 }
 
 /// Whether the bytes can be an object file. The format has no signature, so everything in the header has to
 /// make sense.
 pub fn is_object(file: [u8]) -> bool {
     let fields = gutted.load.Fields.new(file, false)
-    if fields.number(0, 4) == .Some(0xFFFF_0000) { return known_object_machine(fields.number(6, 2) ?? 0) && fields.len() >= FILE_HEADER_SIZE }
+    if fields.number(0, 4) == .Some(0xFFFF_0000) { return machine_of(fields.number(6, 2) ?? 0).is_some() && fields.len() >= FILE_HEADER_SIZE }
     let (machine, count) = (fields.number(0, 2) ?? 0, fields.number(2, 2) ?? 0)
     let (symbols, symbol_count) = (fields.number(8, 4) ?? 0, fields.number(12, 4) ?? 0)
-    if !known_object_machine(machine) || fields.number(16, 2) != .Some(0) { return false }
-    count + symbol_count > 0 && FILE_HEADER_SIZE + count * SECTION_HEADER_SIZE <= fields.len() && symbols + symbol_count * SYMBOL_SIZE <= fields.len()
+    if fields.number(16, 2) != .Some(0) || count + symbol_count == 0 { return false }
+    let behind = FILE_HEADER_SIZE + count * SECTION_HEADER_SIZE
+    if behind > fields.len() || symbols + symbol_count * SYMBOL_SIZE > fields.len() { return false }
+    // Files without code can be for any machine, but then they have symbols behind the sections.
+    machine_of(machine).is_some() || machine == 0 && symbol_count > 0 && symbols >= behind
 }
-
-priv fn known_object_machine(number: u64) -> bool { machine_of(number).is_some() }
 
 pub fn load_object(file: [u8], mut loaded: gutted.load.Loaded) {
     let found = found_in(std.mem.replace(mut loaded, gutted.load.Loaded.new()), file.len())
@@ -165,9 +170,13 @@ priv fn read_symbols(object: Object, free: u64, mut found: Found) -> Vec<Meaning
         let own = index
         index += 1 + symbol.extra
         if !pays(mut found, symbol.name.len(), "symbol names", object.symbols.start) { break }
-        if symbol.section == ABSOLUTE { read_constant(symbol, mut found) }
+        if symbol.section == ABSOLUTE {
+            read_constant(symbol, mut found)
+            meanings[own] = .Constant(symbol.value)
+        }
+        if symbol.class == TOKEN_CLASS { meanings[own] = .Token }
         if symbol.class == FILE_CLASS { read_source_name(object, own, symbol.extra, mut found) }
-        if symbol.section >= DEBUG_ONLY || symbol.class == FILE_CLASS { continue }
+        if symbol.section >= DEBUG_ONLY || symbol.class == FILE_CLASS || symbol.class == TOKEN_CLASS { continue }
         if symbol.section > object.sections.len() {
             bad += 1
         } else if symbol.section > 0 {
@@ -195,11 +204,13 @@ priv fn want(symbol: Symbol, mut found: Found) -> Meaning {
     .Elsewhere(found.externals.len() - 1)
 }
 
-/// A weak symbol names another one that takes its place when no file defines it.
+/// A weak symbol names another one that takes its place when no file defines it. When that one is weak
+/// too, it does not count: a stub of ARM64EC code would call itself then.
 priv fn settle_weak(object: Object, own: u64, meanings: Vec<Meaning>, mut found: Found) -> Meaning {
     let .Some(symbol) = symbol_at(object.fields, object.symbols, own) else { return .Unknown }
     let other = object.fields.number(object.symbols.start + (own + 1) * object.symbols.entry_size, 4) ?? 0
-    if symbol.extra > 0 && other < meanings.len() && meanings[other] is .Here(target) {
+    let is_defined = if symbol_at(object.fields, object.symbols, other) is .Some(default) { default.section > 0 } else { false }
+    if symbol.extra > 0 && is_defined && meanings[other] is .Here(target) {
         say_name(mut found, target.at, .Local, symbol.name.clone(), if symbol.is_function { .Function } else { .Label })
         return .Here(target)
     }
@@ -262,6 +273,11 @@ priv fn apply_relocations(object: Object, section: ObjectSection, meanings: Vec<
         let at = section.at.space.at(section.at.offset() + offset)
         match meanings[symbol] {
             .Unknown => bad += 1,
+            .Token => (),
+            .Constant(number) => {
+                let target = Target { at: gutted.model.Address.new(number), section_at: 0, section: 0, is_thumb: false }
+                if gutted.model.Fixup.number(relocate(rule, bytes, at.offset(), target).0, size, false, .None) is .Some(fixup) { found.loaded.draft.say(.Fixup { at, fixup }) }
+            }
             .Elsewhere(external) => found.slots.push(Slot { at, bytes, size, external }),
             .Here(target) => {
                 let (value, to) = relocate(rule, bytes, at.offset(), target)
