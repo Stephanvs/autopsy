@@ -1,0 +1,91 @@
+/// From the repository root, with Clang and LLD on PATH:
+///     blood run gutted.tools.roundtrip.main
+namespace gutted.tools.roundtrip
+
+priv const SOURCE: str = "tools/roundtrip/functions.c"
+priv const RUNNER: str = "tools/roundtrip/compare.c"
+
+priv struct Failure { message: str }
+
+priv fn run(program: str, move args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { Failure, std.sys.IoError } {
+    let command = std.sys.Command { args: move args, timeout_ns: 120_000_000_000, ..std.sys.command(program) }
+    std.sys.Process.run(command) catch {
+        std.sys.Nonzero { output } => fail Failure { message: "$program exited with ${output.status}\n${output.stderr}${output.stdout}" },
+        _ => ?,
+    }
+}
+
+/// Each EXAMPLE declaration is one line. Give the recovered function a different name so that
+/// the same native test can call both definitions, including the call from drive to step.
+priv fn recover(tool: str, folder: str, image: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails {
+    Failure, std.sys.IoError, std.Malformed, gutted.tools.decompile.Failure,
+} {
+    let opened = gutted.tools.decompile.open_program(image, "")?
+    let addresses: Vec<str> = []
+    let declarations = ""
+    for line in std.sys.Fs.read_text(SOURCE)?.lines() {
+        let signature = (try line.strip_prefix("EXAMPLE ")).ok() ?? continue
+        let bad = Failure { message: "Invalid example signature: $line" }
+        let open = signature.find("(") catch { _ => fail bad }
+        let start = (signature[..open].rfind(" ") catch { _ => fail bad }) + 1
+        let at = gutted.model.Address.new(opened.find_function(signature[start..open])?)
+        addresses.push("$at")
+        declarations.push("$at ${signature[..start]}recovered_${signature[start..]}\n")
+    }
+    if addresses.len() != 15 { fail Failure { message: "Expected 15 example functions, found ${addresses.len()}." } }
+    let fill = gutted.model.Address.new(opened.find_function("memset")?)
+    declarations.push("$fill void *memset(void *to, int value, size_t count)\n")
+    let prototypes = std.path.join(folder, "prototypes")
+    std.sys.write_text(prototypes, declarations)?
+    let code = run(tool, [image.clone(), std.text.join(addresses, ","), "--prototypes", move prototypes])?
+    if !code.stderr.is_empty() || code.stdout.is_empty() {
+        fail Failure { message: "The decompiler did not recover every function cleanly.\n${code.stderr}" }
+    }
+    std.sys.write_text(std.path.join(folder, "recovered.h"), code.stdout)?
+}
+
+priv fn compare(folder: str) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } fails {
+    Failure, std.sys.IoError, std.Malformed, gutted.tools.decompile.Failure,
+} {
+    let tool = std.path.join(folder, "decompile${std.os.EXE_SUFFIX}")
+    let _ = run("blood", ["build", "gutted.tools.decompile.main", "--dev", "-o", tool.clone()])?
+    let image = std.path.join(folder, "sample.elf")
+    let runner = std.path.join(folder, "compare${std.os.EXE_SUFFIX}")
+    for machine in ["x86_64", "aarch64"] {
+        for level in ["-O0", "-O2"] {
+            std.sys.Stdio.write_out("$machine $level\n")?
+            let _ = run("clang", [
+                "--target=$machine-linux-gnu", level.clone(), "-ffreestanding", "-fwrapv", "-fno-stack-protector",
+                "-nostdlib", "-static", "-fuse-ld=lld", "-Wl,-e,clamp_sum", SOURCE, "-o", image.clone()
+            ])?
+            recover(tool, folder, image)?
+            for native in ["-O0", "-O2"] {
+                let _ = run("clang", ["-std=c17", native.clone(), "-fwrapv", "-fno-strict-aliasing", "-Werror", "-I", folder.clone(), RUNNER, "-o", runner.clone()])?
+                let result = run(runner, [])?
+                if result.stdout.trim() != "15000 comparisons passed" || !result.stderr.is_empty() {
+                    fail Failure { message: "Unexpected result: ${result.stdout}${result.stderr}" }
+                }
+                std.sys.Stdio.write_out("  native $native  ${result.stdout}")?
+            }
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    try {
+        let folder = std.r#test.TempDir.with_prefix("gutted-roundtrip")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        compare(folder.path())?
+        0
+    } catch {
+        Failure { message } => complain(message),
+        gutted.tools.decompile.Failure { text } => complain(text),
+        std.sys.IoError { path, kind } => complain("$path: $kind"),
+        std.Malformed => complain("$SOURCE is not UTF-8."),
+    }
+}
+
+priv fn complain(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("roundtrip: $message")
+    1
+}
