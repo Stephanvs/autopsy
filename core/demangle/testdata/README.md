@@ -8,7 +8,7 @@ Each row has an encoded name, a tab, and the declaration that `gutted.demangle` 
 | `d.tsv` | `c++filt` 2.42 from GNU Binutils, with `-s dlang` | It leaves out the type of the result |
 | `gnu_v2.tsv` | The GNU demangler 2.24 that comes with Ghidra 12.2, with `-s gnu` | It writes `A virtual table` for `vtable for A`, and type information in the same way |
 | `itanium.tsv` | `llvm-cxxfilt` 23.1.7 | |
-| `microsoft.tsv` | `undname` from MSVC 14.52 | It cannot read names in angle brackets, such as `<lambda_1>`, so letters stood in for the brackets. Where an anonymous namespace comes a second time, it writes `A0x1234abcd` |
+| `microsoft.tsv` | `undname` from MSVC 14.52 | It cannot read names in angle brackets, such as `<lambda_1>`, so letters stood in for the brackets. Where an anonymous namespace comes a second time, it writes `A0x1234abcd`. It leaves out that a pointer itself is constant, as `x` is in `?x@@3QEAHEA` |
 | `rust.tsv` | The crate `rustc-demangle` 0.1.28, without hashes | It writes what a compiler adds without brackets, as in `f.cold` |
 
 The names come from a C++ file that uses many features, from the standard libraries of C++ and Rust, and from rare productions put together by hand.
