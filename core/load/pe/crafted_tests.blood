@@ -1,0 +1,103 @@
+namespace gutted.load.pe
+
+priv fn put(mut file: Vec<u8>, at: u64, size: u64, value: u64) { for i in 0..size { file[at + i] = (value >> 8 * i).to_u8() } }
+
+priv fn put_all(mut file: Vec<u8>, at: u64, size: u64, values: [u64]) { for i in 0..values.len() { put(mut file, at + i * size, size, values[i]) } }
+
+priv fn put_text(mut file: Vec<u8>, at: u64, text: str) { for i in 0..text.len() { file[at + i] = text.byte(i) } }
+
+priv fn put_wide(mut file: Vec<u8>, at: u64, text: str) { for i in 0..text.len() { put(mut file, at + 2 * i, 2, text.byte(i).to_u64()) } }
+
+priv const READS_AND_EXECUTES: u64 = 0x6000_0020
+priv const READS_AND_WRITES: u64 = 0xC000_0040
+
+/// A section header: name, address, size in memory, offset, size in the file, and flags.
+priv struct Made { name: str = ".text", at: u64 = 0x1000, size: u64 = 0x1000, offset: u64 = 0x400, file_size: u64 = 0xC00, flags: u64 = READS_AND_EXECUTES }
+
+/// Offsets in the file from `program`.
+priv const PE_HEADER: u64 = 0x80
+priv const OPTIONAL: u64 = 0x98
+priv const ALIGNMENT: u64 = OPTIONAL + 32
+priv const IMAGE_SIZE: u64 = OPTIONAL + 56
+priv const HEADERS_SIZE: u64 = OPTIONAL + 60
+
+/// A program for x64 at 0x140000000 with a file of 0x1000 bytes, and 1024 bytes of headers.
+priv fn program(sections: [Made]) -> Vec<u8> {
+    let file: Vec<u8> = Vec.filled(0x1000, 0)
+    put_text(mut file, 0, "MZ")
+    put(mut file, 0x3C, 4, PE_HEADER)
+    put_text(mut file, PE_HEADER, "PE")
+    put_all(mut file, PE_HEADER + 4, 2, [X64, sections.len()])
+    put_all(mut file, PE_HEADER + 20, 2, [240, 0x22])
+    put(mut file, OPTIONAL, 2, MAGIC_64)
+    put(mut file, OPTIONAL + 24, 8, 0x1_4000_0000)
+    put_all(mut file, ALIGNMENT, 4, [0x1000, 0x200])
+    put_all(mut file, IMAGE_SIZE, 4, [0x1_0000, 0x400])
+    put(mut file, OPTIONAL + 68, 2, 3)
+    put(mut file, OPTIONAL + 108, 4, 16)
+    for i in 0..sections.len() {
+        let at = OPTIONAL + 240 + 40 * i
+        put_text(mut file, at, sections[i].name)
+        put_all(mut file, at + 8, 4, [sections[i].size, sections[i].at, sections[i].file_size, sections[i].offset])
+        put(mut file, at + 36, 4, sections[i].flags)
+    }
+    file
+}
+
+/// As `program`, with one section that holds code and tables. Offset 0x400 of the file is 0x140001000 in memory.
+priv fn one_section() -> Vec<u8> { program([Made {}]) }
+
+priv fn set_directory(mut file: Vec<u8>, index: u64, at: u64, size: u64) { put_all(mut file, OPTIONAL + 112 + 8 * index, 4, [at, size]) }
+
+priv fn loaded_from(file: [u8]) -> gutted.load.Loaded {
+    let loaded = gutted.load.Loaded.new()
+    load(file, mut loaded)
+    loaded
+}
+
+priv fn rights(access: gutted.model.Access) -> str { "${if access.read { "r" } else { "-" }}${if access.write { "w" } else { "-" }}${if access.execute { "x" } else { "-" }}" }
+
+priv fn type_text(of: gutted.model.Type, names: Map<gutted.model.TypeId, str>) -> str {
+    match of {
+        .Named(id) => names.lookup(id) ?? "?",
+        .Array { of: one, count } => "${type_text(one, names)}*$count",
+        .Integer { size, .. } => "u${8 * size.to_u64()}",
+        .Character(size) => "char${8 * size.to_u64()}",
+        .Pointer(_) => "pointer",
+        .Unknown(size) => "byte*$size",
+        _ => "?",
+    }
+}
+
+/// What a loader said, one line for each fact that begins with `kind`, in the order in which it said them.
+priv fn lines(loaded: gutted.load.Loaded, kind: str) -> Vec<str> {
+    let names: Map<gutted.model.TypeId, str> = Map.new()
+    for fact in loaded.draft.facts() { if fact is .Type(declaration) { names.insert(gutted.model.TypeId.of(declaration.name), declaration.name.clone()) } }
+    let out: Vec<str> = []
+    for fact in loaded.draft.facts() {
+        let line = match fact {
+            .Region { at, mapped } => "region ${mapped.name} $at+0x${hex(mapped.size, 1)} ${rights(mapped.access)} from 0x${hex(mapped.file_offset, 1)}+0x${hex(mapped.file_size, 1)}",
+            .Cover { at, cover: .Data { of, .. } } => "cover $at ${type_text(of, names)}",
+            .Function(at) => "function $at",
+            .Name { at, name } => "name $at ${name.text}",
+            .Alias { at, name } => "alias $at ${name.text}",
+            .Import { at, import } => "import $at ${import.library}${if import.ordinal is .Some(ordinal) { " #$ordinal" } else { "" }}",
+            .Property(property) => "property ${property.name}: ${property.value}",
+            .Problem { at, problem } => "problem $at ${problem.cause.name()} ${problem.subject}",
+            .Body { part, size } => "body ${part.at}+$size of ${part.function}",
+            .Link { link, .. } => "link ${link.from} to ${link.to}",
+            .Mode { at, mode } => "mode $at ${mode.variable}=${mode.value}",
+            .Comment { remark, text } => "comment ${remark.at} $text",
+            .Space(memory) => "space ${memory.name}",
+            _ => "other",
+        }
+        if line.starts_with("$kind ") { out.push(move line) }
+    }
+    if kind == "fixup" { for (at, fixup) in loaded.draft.fixups() { out.push("fixup $at $fixup") } }
+    out
+}
+
+priv fn property_of(loaded: gutted.load.Loaded, name: str) -> str {
+    for fact in loaded.draft.facts() { if fact is .Property(property) && property.name == name { return property.value.clone() } }
+    ""
+}
