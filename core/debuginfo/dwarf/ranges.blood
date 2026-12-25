@@ -1,0 +1,111 @@
+namespace gutted.debuginfo
+
+/// The code of a unit, a function or a block, without empty ranges and without code that the linker
+/// threw away.
+pub fn Dwarf.ranges_of(d: Dwarf, unit: DwarfUnit, entry: Entry, mut work: Work) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    if entry.find(AT_RANGES) is .Some(value) {
+        // The range lists of a split unit from before DWARF 5 are in the file with its skeleton.
+        match value.held {
+            .RangeIndex => {
+                let size = unit.offset_size.to_u64()
+                let c = d.sections.cursor(unit.file, .RangeLists, unit.range_lists.saturating_add(std.num.min(value.number, LARGEST_OFFSET) * size))
+                let distance = c.number(size)
+                if !c.broken { d.read_range_list(unit, unit.range_lists.saturating_add(distance), mut out, mut work) }
+            }
+            .SectionOffset | .Unsigned => {
+                if unit.version >= 5 { d.read_range_list(unit, value.number, mut out, mut work) } else {
+                    d.read_old_ranges(unit, unit.old_ranges.saturating_add(value.number), mut out, mut work)
+                }
+            }
+            _ => (),
+        }
+        return out
+    }
+    let .Some(low) = entry.find(AT_LOW_PC) else { return out }
+    let .Some(start) = d.address_of(unit, low) else { return out }
+    let .Some(high) = entry.find(AT_HIGH_PC) else { return out }
+    let end = d.address_of(unit, high) ?? start.saturating_add(high.number)
+    d.keep_range(unit, start, end, mut out)
+    out
+}
+
+pub fn Dwarf.keep_range(d: Dwarf, unit: DwarfUnit, start: u64, end: u64, mut out: Vec<(u64, u64)>) {
+    if start < end && !d.is_discarded(unit, start) { out.push((start, end)) }
+}
+
+/// Whether a linker wrote this address for code that it threw away.
+pub fn Dwarf.is_discarded(d: Dwarf, unit: DwarfUnit, start: u64) -> bool {
+    start == 0 && !d.sections.files[0].has_code_at_zero || start >= largest_address(unit) - 1
+}
+
+priv fn largest_address(unit: DwarfUnit) -> u64 { if unit.address_size >= 8 { std.u64.MAX } else { (1u64 << unit.address_size.to_u64() * 8) - 1 } }
+
+/// A list of `.debug_ranges`, as in DWARF 2 to 4.
+pub fn Dwarf.read_old_ranges(d: Dwarf, unit: DwarfUnit, at: u64, mut out: Vec<(u64, u64)>, mut work: Work) {
+    let file = if unit.kind == UNIT_SPLIT_COMPILE && unit.partner != NO_UNIT { d.units[unit.partner].file } else { unit.file }
+    let c = d.sections.cursor(file, .Ranges, at)
+    let size = unit.address_size.to_u64()
+    let largest = largest_address(unit)
+    let base = unit.low_pc
+    while work.spend(STEPS_FOR_A_RANGE) {
+        let start = c.number(size)
+        let end = c.number(size)
+        if c.broken { return work.problem(.Truncated, "address ranges at $at") }
+        if start == 0 && end == 0 { return }
+        if start == largest { base = end } else if start < end { d.keep_range(unit, base.wrapping_add(start) & largest, base.wrapping_add(end) & largest, mut out) }
+    }
+}
+
+/// A list of `.debug_rnglists`.
+pub fn Dwarf.read_range_list(d: Dwarf, unit: DwarfUnit, at: u64, mut out: Vec<(u64, u64)>, mut work: Work) {
+    let c = d.sections.cursor(unit.file, .RangeLists, at)
+    let base = unit.low_pc
+    let is_dead = false
+    while work.spend(STEPS_FOR_A_RANGE) {
+        let kind = c.u8()
+        match d.read_list_step(unit, mut c, kind) {
+            .End => return if c.broken { work.problem(.Truncated, "address ranges at $at") },
+            .Base(address) => {
+                base = address
+                is_dead = d.is_discarded(unit, address)
+            }
+            .Offsets { start, end } => if !is_dead { d.keep_range(unit, base.wrapping_add(start), base.wrapping_add(end), mut out) },
+            .Addresses { start, end } => d.keep_range(unit, start, end, mut out),
+            .Everywhere => (),
+        }
+    }
+}
+
+@derive(Copy)
+priv enum RangeStep { End, Base { address: u64 }, Offsets { start: u64, end: u64 }, Addresses { start: u64, end: u64 }, Everywhere }
+
+/// One step of a list in DWARF 5, after its number.
+pub fn Dwarf.read_list_step(d: Dwarf, unit: DwarfUnit, mut c: Cursor, kind: u8) -> RangeStep {
+    let size = unit.address_size.to_u64()
+    match kind {
+        1 => .Base(d.indexed_address(unit, c.leb()) ?? 0),
+        2 => {
+            let start = d.indexed_address(unit, c.leb()) ?? 0
+            .Addresses { start, end: d.indexed_address(unit, c.leb()) ?? 0 }
+        }
+        3 => {
+            let start = d.indexed_address(unit, c.leb()) ?? 0
+            .Addresses { start, end: start.saturating_add(c.leb()) }
+        }
+        4 => {
+            let start = c.leb()
+            .Offsets { start, end: c.leb() }
+        }
+        5 => .Base(c.number(size)),
+        6 => {
+            let start = c.number(size)
+            .Addresses { start, end: c.number(size) }
+        }
+        7 => {
+            let start = c.number(size)
+            .Addresses { start, end: start.saturating_add(c.leb()) }
+        }
+        _ => .End,
+    }
+}

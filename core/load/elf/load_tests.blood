@@ -97,7 +97,7 @@ test "many symbols with the same long name do not fill the memory" {
     assert problems_of(program).len() == 1
 }
 
-test "the functions of a real program are where its symbols say" {
+test "the functions of a real program are where Ghidra 12.2 puts them" {
     let file = provide { std.sys.SystemFs } { std.sys.Fs.read("samples/bin/linux-x86_64/data_types-O0")? }
     let program = program_of(file)
     let found: Vec<str> = []
@@ -185,12 +185,50 @@ test "a segment inside another one hides only what it covers" {
     assert problems_of(program).contains("0x402000 contradiction segment 0 is under another one")
 }
 
-test "an object file is not supported and gives no functions" {
-    let file = small()
-    put(mut file, 16, 2, 1)
+/// Where some addresses are in the file, the entry and the first imports of a sample, to compare with
+/// `llvm-objdump -f -p -T`.
+priv fn outline(file: Vec<u8>, places: Vec<u64>) -> str {
     let program = program_of(file)
-    assert program.function_from(gutted.model.Address.new(0)).is_none() && program.name_from(gutted.model.Address.new(0)).is_none()
-    assert problems_of(program) == ["file:0x10 not supported an object file, whose sections have no addresses yet"]
+    let bytes: Vec<str> = []
+    for offset in places {
+        let there = if program.file_address(gutted.model.Address.new(offset)) is .Some(at) { at.offset_text() } else { "nowhere" }
+        bytes.push("${gutted.model.Address.new(offset)} at $there")
+    }
+    let imports: Vec<str> = []
+    let next = program.name_from(gutted.model.Space.external().at(0))
+    while next is .Some(at) && at.space == gutted.model.Space.external() && imports.len() < 3 {
+        if program.name_at(at) is .Some(known) { imports.push(known.value.text.clone()) }
+        next = program.name_from(gutted.model.next_address(at) ?? break)
+    }
+    let entries = ["${known.at}" for known in program.find_names("entry")]
+    "${std.text.join(bytes, ", ")}; entry ${std.text.join(entries, " ")}; ${std.text.join(imports, " ")}"
+}
+
+test "32-bit files of both byte orders give the same as LLVM" {
+    let (big, little) = provide { std.sys.SystemFs } {
+        (std.sys.Fs.read("samples/bin/linux-mips/control_flow-O2")?, std.sys.Fs.read("samples/bin/linux-arm/control_flow-O2")?)
+    }
+    // The first and the last byte of each segment.
+    assert outline(big, [0x10000, 0x1071f, 0x20720, 0x21137, 0x31138, 0x31177]) == "0x10000 at 0x0, 0x1071f at 0x71f, 0x20720 at 0x720, 0x21137 at 0x1137, 0x31138 at 0x1138, 0x31177 at 0x1177; entry 0x20720; __libc_start_main puts malloc"
+    assert outline(little, [0x10000, 0x1056b, 0x2056c, 0x20e9f, 0x30ea0, 0x30f5f]) == "0x10000 at 0x0, 0x1056b at 0x56b, 0x2056c at 0x56c, 0x20e9f at 0xe9f, 0x30ea0 at 0xea0, 0x30f5f at 0xf5f; entry 0x2056c; __libc_start_main abort puts"
+}
+
+test "the lowest bit of an ARM address means Thumb code and is no part of it" {
+    let file = small()
+    put(mut file, 18, 2, 40)
+    put(mut file, 24, 8, 0x401041)
+    put(mut file, 416, 8, 0x401021)
+    put(mut file, 440, 8, 0x401021)
+    let program = program_of(file)
+    let found = [program.function_at(gutted.model.Address.new(at)).is_some() for at in [0x401040u64, 0x401041, 0x401020, 0x401021]]
+    assert found == [true, false, true, false]
+}
+
+test "a symbol without a section is an import only in the table for the system" {
+    let file = small()
+    put(mut file, 196, 4, 2)
+    let program = program_of(file)
+    assert program.find_names("h").is_empty() && program.find_names("f").len() == 1
 }
 
 test "many sections with the same long name do not fill the memory" {
@@ -210,4 +248,44 @@ test "many sections with the same long name do not fill the memory" {
     let named: u64 = 0
     for fact in load_elf(file).draft.facts() { if fact is .Region { mapped, .. } { named += mapped.name.len() } }
     assert named > file.len() / 2 && named < 2 * file.len()
+}
+
+/// A program without a dynamic linker: a text, relocations that choose a function, strings and symbols.
+priv fn static_program() -> Vec<u8> {
+    let file = small()
+    file.resize_u8(1024, 0)
+    put(mut file, 32, 8, 64)
+    put(mut file, 40, 8, 640)
+    put(mut file, 60, 2, 5)
+    put(mut file, 104, 8, 4096)
+    // The function at 0x401080 chooses, and 0x401090 gets what it returns.
+    for (at, value) in [(520u64, 0x401090u64), (528, 37), (536, 0x401080)] { put(mut file, at, 8, value) }
+    let sections: Vec<(u64, u64, u64, u64, u64)> = [(1, 2, 384, 16, 0), (4, 2, 520, 24, 0), (3, 0, 480, 7, 0), (2, 0, 560, 72, 3)]
+    for i in 0..sections.len() {
+        let header = 640 + 64 * (i + 1)
+        for (at, size, value) in [(4u64, 4u64, sections[i].0), (8, 8, sections[i].1), (24, 8, sections[i].2), (32, 8, sections[i].3), (40, 4, sections[i].4)] { put(mut file, header + at, size, value) }
+    }
+    // `f` is a number, and `g` is a number that is also an address in memory.
+    for (n, name, value) in [(1u64, 1u64, 0u64), (2, 3, 0x401020)] {
+        for (at, size, number) in [(0u64, 4u64, name), (4, 1, 0x10), (6, 2, 0xFFF1), (8, 8, value)] { put(mut file, 560 + 24 * n + at, size, number) }
+    }
+    file
+}
+
+test "a static program chooses functions at its start, and has symbols that are only numbers" {
+    let said = told(load_elf(static_program()))
+    said.retain { line => !line.contains(" contradiction ") }
+    assert said == ["0x401080 function", "0x401000 function", "0x401000 export entry", "0x401020 label g", "0x401090 = 8010400000000000 to 0x401080"]
+}
+
+test "a file without program headers has the memory of its sections, with their rights" {
+    let file = small()
+    put(mut file, 56, 2, 0)
+    // The first section gets a place, and a name from the table of strings with `f` at 1.
+    for (at, size, value) in [(192u64, 4u64, 1u64), (200, 8, 7), (208, 8, 0x402000)] { put(mut file, at, size, value) }
+    put(mut file, 62, 2, 2)
+    let loaded = load_elf(file)
+    let regions: Vec<str> = []
+    for fact in loaded.draft.facts() { if fact is .Region { at, mapped } { regions.push("$at ${mapped.name} ${mapped.size} ${mapped.access.write} ${mapped.access.execute}") } }
+    assert regions == ["0x402000 f 96 true true"]
 }

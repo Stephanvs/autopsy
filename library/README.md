@@ -34,7 +34,7 @@ A folder with a `.slaspec` file is a processor that Ghidra does not have, such a
 
 ## Add a function
 
-`functions.tsv` is written by hand, from the documentation of the libraries, and sorted by name. `returns` is `no` for a function that never comes back to its caller. `functions` lists the arguments that are functions, counted from 0. A name behind the number is the name that such a function always has, as `main` is the first argument of `__libc_start_main`.
+`functions.tsv` is written by hand, from the documentation of the libraries, and sorted by name. `returns` is `no` for a function that never comes back to its caller. `functions` lists the arguments that are functions, counted from 0. A name behind the number is the name that such a function always has, as `main` is the first argument of `__libc_start_main`. That function counts as one that returns, although it ends the program: the start code of every system has real instructions behind the call.
 
 ## Update the library
 

@@ -1,0 +1,158 @@
+namespace gutted.debuginfo
+
+priv const OP_ADDRESS: u8 = 0x03
+priv const OP_FRAME_BASE: u8 = 0x91
+priv const OP_CANONICAL_FRAME: u8 = 0x9c
+priv const OP_STACK_VALUE: u8 = 0x9f
+
+/// What the expression has worked out: a number, or a number that is added to something that only
+/// exists while the program runs.
+@derive(Eq)
+priv enum Term {
+    Number { value: u64 }
+    Register { name: str, offset: i64 }
+    Frame { offset: i64 }
+    Thread { offset: u64 }
+    Behind { pointer: Location, offset: i64 }
+}
+
+/// A place behind more pointers than this counts as too hard to say.
+priv const MOST_POINTERS: u64 = 4
+
+/// An expression can put this many values on its stack before it counts as too hard to say.
+priv const MOST_TERMS: u64 = 64
+
+priv fn uses_frame_base(expression: [u8]) -> bool { !expression.is_empty() && expression[0] == OP_FRAME_BASE }
+
+/// The place that an expression describes. `base` is where `DW_OP_fbreg` counts from. Expressions
+/// without loops, jumps and reads of memory have a case of their own, and others stay as they are.
+pub fn Dwarf.evaluate(d: Dwarf, unit: DwarfUnit, expression: [u8], base: Location, mut work: Work) -> Location {
+    if expression.is_empty() { return .Gone }
+    let c = Cursor { data: expression, at: 0, big: d.sections.files[unit.file].is_big }
+    let machine = d.sections.files[0].machine
+    let pieces: Vec<Piece> = []
+    let terms: Vec<Term> = []
+    // What the present piece is, when it is not simply the memory at the last term.
+    let place = Option<Location>.None
+    let pointers: u64 = 0
+    // DWARF 2 and 3 cannot say that a number is the value, so compilers write only the number.
+    let has_address = unit.version >= 4
+    while c.at < c.data.len() {
+        let op = c.u8()
+        // A register or a value ends a description, so only a piece can follow.
+        if place.is_some() && !(op is 0x93 | 0x9d) { return .Computed(expression.to_vec()) }
+        match op {
+            _ if op >= 0x50 && op <= 0x6f => place = .Some(.Register(d.registers.name((op - 0x50).to_u64()))),
+            0x90 => place = .Some(.Register(d.registers.name(c.leb()))),
+            _ if op >= 0x70 && op <= 0x8f => {
+                let offset = c.signed_leb()
+                terms.push(.Register { name: d.registers.name((op - 0x70).to_u64()), offset })
+            }
+            0x92 => {
+                let name = d.registers.name(c.leb())
+                terms.push(.Register { name: move name, offset: c.signed_leb() })
+            }
+            OP_FRAME_BASE => {
+                let offset = c.signed_leb()
+                match base {
+                    .Register(name) => terms.push(.Register { name: name.clone(), offset }),
+                    .Near { register, offset: start } => terms.push(.Register { name: register.clone(), offset: start.wrapping_add(offset) }),
+                    .Stack(start) => terms.push(.Frame(start.wrapping_add(offset))),
+                    .Sum { register, offset: start } => terms.push(.Register { name: register.clone(), offset: start.wrapping_add(offset) }),
+                    _ => return .Computed(expression.to_vec()),
+                }
+            }
+            OP_CANONICAL_FRAME => terms.push(.Frame(machine.frame_above_stack())),
+            OP_ADDRESS => {
+                has_address = true
+                terms.push(.Number(c.number(unit.address_size.to_u64())))
+            }
+            0xa1 | 0xfb => terms.push(.Number(d.indexed_address(unit, c.leb()) ?? 0)),
+            0xa2 | 0xfc => terms.push(.Number(d.indexed_address(unit, c.leb()) ?? 0)),
+            _ if op >= 0x30 && op <= 0x4f => terms.push(.Number((op - 0x30).to_u64())),
+            0x08 => terms.push(.Number(c.u8().to_u64())),
+            0x09 => terms.push(.Number(sign_extend(c.u8().to_u64(), 1).to_u64())),
+            0x0a => terms.push(.Number(c.u16().to_u64())),
+            0x0b => terms.push(.Number(sign_extend(c.u16().to_u64(), 2).to_u64())),
+            0x0c => terms.push(.Number(c.u32().to_u64())),
+            0x0d => terms.push(.Number(sign_extend(c.u32().to_u64(), 4).to_u64())),
+            0x0e | 0x0f => terms.push(.Number(c.u64())),
+            0x10 => terms.push(.Number(c.leb())),
+            0x11 => terms.push(.Number(c.signed_leb().to_u64())),
+            0x06 => {
+                pointers += 1
+                if terms.is_empty() || pointers > MOST_POINTERS { return .Computed(expression.to_vec()) }
+                terms.push(.Behind { pointer: place_of(mut terms, true), offset: 0 })
+            }
+            0x23 => {
+                let count = c.leb()
+                if !add_to_last(mut terms, count) { return .Computed(expression.to_vec()) }
+            }
+            // DW_OP_plus of a known number.
+            0x22 => {
+                let count = match terms.pop() ?? Term.Frame(0) { .Number(value) => value, _ => return .Computed(expression.to_vec()) }
+                if !add_to_last(mut terms, count) { return .Computed(expression.to_vec()) }
+            }
+            0x96 => (),
+            // A local variable, a global variable or a place on the stack of WebAssembly.
+            0xed => {
+                let kind = match c.u8() { 0 => "local", 2 => "operand", _ => "global" }
+                terms.push(.Register { name: "$kind ${c.leb()}", offset: 0 })
+            }
+            // The address of a variable that each thread has.
+            0x9b | 0xe0 => {
+                match terms.pop() ?? Term.Frame(0) { .Number(value) => terms.push(.Thread(value)), _ => return .Computed(expression.to_vec()) }
+            }
+            OP_STACK_VALUE => {
+                match terms.pop() ?? Term.Thread(0) {
+                    .Number(value) => place = .Some(.Constant(value)),
+                    .Register { name, offset } => place = .Some(.Sum { register: name.clone(), offset }),
+                    .Frame(offset) => place = .Some(.StackAddress(offset)),
+                    _ => return .Computed(expression.to_vec()),
+                }
+            }
+            // A value that is written into the expression.
+            0x9e => {
+                let length = c.leb()
+                place = .Some(if length > 8 { .Bytes(c.take(length).to_vec()) } else { .Constant(c.number(length)) })
+            }
+            0x93 | 0x9d => {
+                let size = c.leb()
+                let bits = if op == 0x9d { size } else { size.saturating_mul(8) }
+                if op == 0x9d && c.leb() != 0 || !work.spend(STEPS_FOR_AN_OBJECT) { return .Computed(expression.to_vec()) }
+                let location = place ?? place_of(mut terms, has_address)
+                pieces.push(Piece { bits, location: move location })
+                place = .None
+                terms.clear()
+            }
+            _ => return .Computed(expression.to_vec()),
+        }
+        if c.broken { return .Computed(expression.to_vec()) }
+        if terms.len() > MOST_TERMS { return .Computed(expression.to_vec()) }
+    }
+    if !pieces.is_empty() { return .Split(move pieces) }
+    place ?? place_of(mut terms, has_address)
+}
+
+priv fn add_to_last(mut terms: Vec<Term>, count: u64) -> bool {
+    let sum: Term = match terms.pop() ?? return false {
+        .Number(value) => .Number(value.wrapping_add(count)),
+        .Register { name, offset } => .Register { name: name.clone(), offset: offset.wrapping_add(count.to_i64()) },
+        .Frame(offset) => .Frame(offset.wrapping_add(count.to_i64())),
+        .Thread(offset) => .Thread(offset.wrapping_add(count)),
+        .Behind { pointer, offset } => .Behind { pointer: pointer.clone(), offset: offset.wrapping_add(count.to_i64()) },
+    }
+    terms.push(move sum)
+    true
+}
+
+/// The memory at the last term. A number is only an address with `has_address`.
+priv fn place_of(mut terms: Vec<Term>, has_address: bool) -> Location {
+    match terms.pop() ?? return .Gone {
+        .Number(value) => if has_address { .Memory(gutted.model.Address.new(value)) } else { .Constant(value) },
+        .Register { name, offset } => .Near { register: name.clone(), offset },
+        .Frame(offset) => .Stack(offset),
+        .Thread(offset) => .Thread(offset),
+        .Behind { pointer, offset } => .Behind { pointer: pointer.clone(), offset },
+    }
+}

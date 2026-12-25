@@ -1,0 +1,151 @@
+namespace gutted.debuginfo
+
+/// Where an entry of the tree is: in a block of a function, or in no function.
+@derive(Copy)
+priv struct Level { function: u32, block: u32 }
+
+priv const OUTSIDE: Level = Level { function: NOTHING, block: 0 }
+
+pub fn Dwarf.read_contents(d: Dwarf, id: UnitId, mut session: Session) -> Contents {
+    let out = Contents {}
+    let .Some(unit) = d.body_of(id) else { return out }
+    let levels: Vec<Level> = []
+    // One for each function.
+    let bases: Vec<FrameBase> = []
+    let entry = Entry {}
+    let at = unit.first
+    while d.read_entry(unit, at, mut entry, mut session.work) {
+        at = entry.next
+        if entry.tag == 0 {
+            levels.truncate(std.num.max(levels.len(), 1) - 1)
+            if levels.is_empty() { break }
+            continue
+        }
+        let has_children = entry.has_children
+        let level = if levels.is_empty() { OUTSIDE } else { levels[levels.len() - 1] }
+        let inner = OUTSIDE
+        match entry.tag {
+            TAG_SUBPROGRAM => {
+                let ranges = d.ranges_of(unit, entry, mut session.work)
+                if !ranges.is_empty() && session.work.spend(4 * STEPS_FOR_AN_OBJECT) {
+                    inner = Level { function: out.functions.len().to_u32(), block: 0 }
+                    d.add_function(unit, mut entry, ranges, mut session, mut out, mut bases)
+                }
+            }
+            TAG_INLINED_SUBROUTINE | TAG_LEXICAL_BLOCK | TAG_TRY_BLOCK | TAG_CATCH_BLOCK => {
+                if level.function != NOTHING && session.work.spend(STEPS_FOR_AN_OBJECT) {
+                    let block = Block { parent: level.block, extents: extents_of(d.ranges_of(unit, entry, mut session.work)) }
+                    if entry.tag == TAG_INLINED_SUBROUTINE {
+                        let called_at = position_in(entry, AT_CALL_FILE, AT_CALL_LINE, AT_CALL_COLUMN)
+                        let identity = d.identify(unit, mut entry, mut session.work)
+                        let scope = d.scope_of(mut session, identity.home, 0)
+                        block.inlined = .Some(Inlined { name: identity.name, encoded: identity.encoded, scope: move scope, called_at })
+                    }
+                    inner = Level { function: level.function, block: out.functions[level.function].blocks.len().to_u32() }
+                    out.functions[level.function].blocks.push(move block)
+                }
+            }
+            TAG_FORMAL_PARAMETER | TAG_VARIABLE | TAG_CONSTANT => d.add_variable(unit, mut entry, level, mut session, mut out, bases),
+            TAG_UNSPECIFIED_PARAMETERS => if level.function != NOTHING && level.block == 0 { out.functions[level.function].is_variadic = true },
+            TAG_COMPILE_UNIT | TAG_SKELETON_UNIT => (),
+            _ => (),
+        }
+        if has_children { levels.push(inner) } else if levels.is_empty() { break }
+    }
+    out
+}
+
+priv fn extents_of(ranges: [(u64, u64)]) -> Vec<gutted.model.Extent> {
+    let out: Vec<gutted.model.Extent> = []
+    for (start, end) in ranges { if extent_of(start, end) is .Some(extent) { out.push(extent) } }
+    out
+}
+
+pub fn Dwarf.add_function(
+    d: Dwarf, unit: DwarfUnit, mut entry: Entry, ranges: [(u64, u64)], mut session: Session, mut out: Contents, mut bases: Vec<FrameBase>,
+) {
+    let low: Option<u64> = if entry.find(AT_LOW_PC) is .Some(value) { d.address_of(unit, value) } else { .None }
+    let start = low ?? ranges[0].0
+    if entry.find(AT_ENTRY_PC) is .Some(value) { start = d.address_of(unit, value) ?? start.saturating_add(value.number) }
+    let base = FrameBase { lives: [] }
+    if entry.find(AT_FRAME_BASE) is .Some(value) { base.lives = d.lives_of(unit, value, base, mut session.work) }
+    let extents = extents_of(ranges)
+    let identity = d.identify(unit, mut entry, mut session.work)
+    out.functions.push(Function {
+        name: identity.name
+        encoded: identity.encoded
+        scope: d.scope_of(mut session, identity.home, 0)
+        entry: gutted.model.Address.new(start)
+        blocks: [Block { parent: 0, extents: extents.clone() }]
+        extents: move extents
+        result: identity.of ?? VOID
+        returns: identity.returns
+        is_exported: identity.is_exported
+        convention: dwarf_convention(identity.convention)
+        declared: identity.declared
+        stack: d.stack_rule(start, ranges[0].1, base)
+    })
+    bases.push(move base)
+}
+
+/// The names are those of the compiler specifications of Ghidra.
+priv fn dwarf_convention(code: u64) -> str {
+    match code {
+        0x41 | 0xb2 => "__stdcall",
+        0x42 | 0xb5 => "__fastcall",
+        0x43 | 0xb6 => "__thiscall",
+        0xb4 => "__pascal",
+        0xc0 => "__vectorcall",
+        0xc1 => "__fastcall",
+        _ => "",
+    }
+}
+
+pub fn Dwarf.add_variable(d: Dwarf, unit: DwarfUnit, mut entry: Entry, level: Level, mut session: Session, mut out: Contents, bases: [FrameBase]) {
+    let role: Role = if entry.tag == TAG_FORMAL_PARAMETER { .Parameter } else { .Local }
+    let is_inside = level.function != NOTHING
+    if !is_inside && role == .Parameter || !session.work.spend(STEPS_FOR_AN_OBJECT) { return }
+    let lives: Vec<Life> = []
+    if entry.find(AT_LOCATION) is .Some(value) {
+        lives = if is_inside { d.lives_of(unit, value, bases[level.function], mut session.work) } else { d.lives_of(unit, value, FrameBase { lives: [] }, mut session.work) }
+    } else if entry.find(AT_CONSTANT_VALUE) is .Some(value) {
+        if d.constant_in(unit, value) is .Some(number) { lives.push(Life { during: .None, location: .Constant(number) }) } else {
+            let c = d.unit_cursor(unit, value.at)
+            let bytes = if value.held == .Block { c.take(value.number).to_vec() } else { std.bytes.of_str(d.text_of(unit, value, mut session.work)) }
+            if !bytes.is_empty() && session.work.spend(bytes.len() * STEPS_FOR_EACH_LETTER) { lives.push(Life { during: .None, location: .Bytes(move bytes) }) }
+        }
+    }
+    let fixed = lives.len() == 1 && (lives[0].location is .Memory(_) | .Thread(_))
+    if !is_inside && lives.is_empty() || is_inside && lives.is_empty() && entry.flag(AT_DECLARATION) { return }
+    let identity = d.identify(unit, mut entry, mut session.work)
+    if fixed && lives[0].location is .Memory(at) && d.is_discarded(unit, at.offset()) { return }
+    if !is_inside || fixed {
+        out.globals.push(Global {
+            name: identity.name.clone()
+            encoded: identity.encoded
+            scope: d.scope_of(mut session, identity.home, 0)
+            of: identity.of ?? VOID
+            location: lives[0].location.clone()
+            is_exported: identity.is_exported
+            declared: identity.declared
+        })
+    }
+    if is_inside {
+        out.functions[level.function].variables.push(Variable {
+            name: identity.name, of: identity.of ?? VOID, role, block: level.block, lives: move lives, is_artificial: identity.is_artificial
+        })
+    }
+}
+
+/// The number that an attribute holds, when it has at most eight bytes.
+pub fn Dwarf.constant_in(d: Dwarf, unit: DwarfUnit, value: Value) -> Option<u64> {
+    match value.held {
+        .Unsigned | .Signed | .Flag => .Some(value.number),
+        .Block => {
+            if value.number == 0 || value.number > 8 { return .None }
+            let c = d.unit_cursor(unit, value.at)
+            .Some(c.number(value.number))
+        }
+        _ => .None,
+    }
+}

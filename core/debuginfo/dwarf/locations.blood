@@ -1,0 +1,124 @@
+namespace gutted.debuginfo
+
+/// What the places of the variables of a function refer to.
+priv struct FrameBase { lives: Vec<Life> }
+
+/// Where a variable lives, from its attribute.
+pub fn Dwarf.lives_of(d: Dwarf, unit: DwarfUnit, value: Value, base: FrameBase, mut work: Work) -> Vec<Life> {
+    let out: Vec<Life> = []
+    let data = d.unit_cursor(unit, value.at).data
+    match value.held {
+        // An empty expression says that the compiler removed the variable.
+        .Block => if value.number > 0 { d.add_lives(unit, .None, part_of(data, value.at, value.at.saturating_add(value.number)), base, mut out, mut work) },
+        .LocationIndex => {
+            let size = unit.offset_size.to_u64()
+            let c = d.sections.cursor(unit.file, .LocationLists, unit.location_lists.saturating_add(std.num.min(value.number, LARGEST_OFFSET) * size))
+            let distance = c.number(size)
+            if !c.broken { d.read_location_list(unit, unit.location_lists.saturating_add(distance), base, mut out, mut work) }
+        }
+        .SectionOffset | .Unsigned => {
+            if unit.version >= 5 { d.read_location_list(unit, value.number, base, mut out, mut work) } else if d.sections.files[unit.file].is_split {
+                d.read_split_locations(unit, unit.old_locations.saturating_add(value.number), base, mut out, mut work)
+            } else { d.read_old_locations(unit, value.number, base, mut out, mut work) }
+        }
+        _ => (),
+    }
+    out
+}
+
+pub fn Dwarf.add_lives(
+    d: Dwarf, unit: DwarfUnit, during: Option<gutted.model.Extent>, expression: [u8], base: FrameBase, mut out: Vec<Life>, mut work: Work,
+) {
+    if !work.spend(STEPS_FOR_AN_OBJECT + expression.len()) { return }
+    if base.lives.len() > 1 && uses_frame_base(expression) {
+        // The base moves, so the variable has a place for each of the places of the base.
+        for life in base.lives {
+            if !work.spend(STEPS_FOR_AN_OBJECT) { return }
+            let limits = if life.during.is_some() { life.during } else { during }
+            out.push(Life { during: limits, location: d.evaluate(unit, expression, life.location, mut work) })
+        }
+        return
+    }
+    let place = if base.lives.is_empty() { Location.Gone } else { base.lives[0].location.clone() }
+    out.push(Life { during, location: d.evaluate(unit, expression, place, mut work) })
+}
+
+pub fn Dwarf.read_location_list(d: Dwarf, unit: DwarfUnit, at: u64, base: FrameBase, mut out: Vec<Life>, mut work: Work) {
+    let c = d.sections.cursor(unit.file, .LocationLists, at)
+    let start_of_unit = unit.low_pc
+    while work.spend(4) {
+        let kind = c.u8()
+        // The numbers are those of range lists, with the default location in between.
+        let step = if kind == 5 { RangeStep.Everywhere } else { d.read_list_step(unit, mut c, if kind > 5 { kind - 1 } else { kind }) }
+        let during: Option<gutted.model.Extent> = match step {
+            .End => return if c.broken { work.problem(.Truncated, "locations at $at") },
+            .Base(address) => {
+                start_of_unit = address
+                continue
+            }
+            .Offsets { start, end } => extent_of(start_of_unit.wrapping_add(start), start_of_unit.wrapping_add(end)),
+            .Addresses { start, end } => extent_of(start, end),
+            .Everywhere => .None,
+        }
+        let length = c.leb()
+        let expression = c.take(length)
+        if c.broken { return work.problem(.Truncated, "locations at $at") }
+        // An empty range says nothing.
+        if during.is_none() && kind != 5 { continue }
+        d.add_lives(unit, during, expression, base, mut out, mut work)
+    }
+}
+
+/// A list of `.debug_loc`, as in DWARF 2 to 4.
+pub fn Dwarf.read_old_locations(d: Dwarf, unit: DwarfUnit, at: u64, base: FrameBase, mut out: Vec<Life>, mut work: Work) {
+    let c = d.sections.cursor(unit.file, .Locations, at)
+    let size = unit.address_size.to_u64()
+    let largest = largest_address(unit)
+    let start_of_unit = unit.low_pc
+    while work.spend(4) {
+        let start = c.number(size)
+        let end = c.number(size)
+        if c.broken { return work.problem(.Truncated, "locations at $at") }
+        if start == 0 && end == 0 { return }
+        if start == largest {
+            start_of_unit = end
+            continue
+        }
+        let length = c.u16().to_u64()
+        let expression = c.take(length)
+        if c.broken { return work.problem(.Truncated, "locations at $at") }
+        if start >= end { continue }
+        d.add_lives(unit, extent_of(start_of_unit.wrapping_add(start) & largest, start_of_unit.wrapping_add(end) & largest), expression, base, mut out, mut work)
+    }
+}
+
+/// A list of `.debug_loc.dwo`, which GCC and Clang wrote before DWARF 5.
+pub fn Dwarf.read_split_locations(d: Dwarf, unit: DwarfUnit, at: u64, base: FrameBase, mut out: Vec<Life>, mut work: Work) {
+    let c = d.sections.cursor(unit.file, .Locations, at)
+    let start_of_unit = unit.low_pc
+    while work.spend(4) {
+        let during: Option<gutted.model.Extent> = match c.u8() {
+            1 => {
+                start_of_unit = d.indexed_address(unit, c.leb()) ?? 0
+                continue
+            }
+            2 => {
+                let start = d.indexed_address(unit, c.leb()) ?? 0
+                extent_of(start, d.indexed_address(unit, c.leb()) ?? 0)
+            }
+            3 => {
+                let start = d.indexed_address(unit, c.leb()) ?? 0
+                extent_of(start, start.saturating_add(c.u32().to_u64()))
+            }
+            4 => {
+                let start = c.u32().to_u64()
+                extent_of(start_of_unit.wrapping_add(start), start_of_unit.wrapping_add(c.u32().to_u64()))
+            }
+            _ => return if c.broken { work.problem(.Truncated, "locations at $at") },
+        }
+        let length = c.u16().to_u64()
+        let expression = c.take(length)
+        if c.broken { return work.problem(.Truncated, "locations at $at") }
+        if during.is_some() { d.add_lives(unit, during, expression, base, mut out, mut work) }
+    }
+}

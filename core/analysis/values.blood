@@ -68,15 +68,16 @@ priv fn set_held(mut state: State, space: u32, offset: u64, size: u32, value: Op
     if value is .Some(known) { let _ = try state.held.insert(at, Held { space, offset, size, known }) }
 }
 
-/// Keeps in `state` what is also in `known`. It answers whether that is less than `known`.
-priv fn meet(mut state: State, known: Vec<Held>) -> bool {
+/// Keeps in `held` what is also in `others`, and answers whether that is less than before.
+priv fn keep_common(mut held: Vec<Held>, others: Vec<Held>) -> bool {
+    let before = held.len()
     let next: u64 = 0
-    state.held.retain { mine =>
-        while next < known.len() && (known[next].space < mine.space || known[next].space == mine.space && known[next].offset < mine.offset) { next += 1 }
-        next < known.len() && known[next].space == mine.space && known[next].offset == mine.offset
-            && known[next].size == mine.size && known[next].known.value == mine.known.value
+    held.retain { mine =>
+        while next < others.len() && (others[next].space < mine.space || others[next].space == mine.space && others[next].offset < mine.offset) { next += 1 }
+        next < others.len() && others[next].space == mine.space && others[next].offset == mine.offset
+            && others[next].size == mine.size && others[next].known.value == mine.known.value
     }
-    state.held.len() < known.len()
+    held.len() < before
 }
 
 /// A place that an instruction uses, and how.
@@ -93,9 +94,9 @@ priv struct Effects {
     callee: Option<gutted.model.Address>
     returns: bool
     writes_memory: bool
-    /// The functions that a call hands over, with the names that they always have.
-    callbacks: Vec<(gutted.model.Address, str)>
-    /// The numbers that could be addresses and that this instruction left in registers.
+    /// The functions that a call hands over.
+    callbacks: Vec<Callback>
+    /// The numbers that could be addresses and that this instruction made and left in a register or in memory.
     made: Vec<u64>
     /// The instructions whose numbers this one only counts on from, as when it adds the lower half of an
     /// address.
@@ -136,7 +137,10 @@ priv fn run_code(
                 effects.writes_memory = true
                 let pointer = read_value(processor, mut lens, state, at, inputs[1], mut effects)
                 let value = read_value(processor, mut lens, state, at, inputs[2], mut effects)
-                if value is .Some(stored) { note_maker(stored, at, mut effects.taken) }
+                if value is .Some(stored) {
+                    note_maker(stored, at, mut effects.taken)
+                    if inputs[2].size == pointer_size(processor) && is_made_address(stored, at) { effects.made.push(stored.value.number) }
+                }
                 let target = pointer ?? continue
                 if target.value.base is .Stack {
                     set_held(mut state, STACK, target.value.number, inputs[2].size, if is_certain { value } else { .None })
@@ -178,6 +182,10 @@ priv fn forget_temporaries(processor: gutted.processors.Processor, mut state: St
         }
     }
 }
+
+priv fn pointer_size(processor: gutted.processors.Processor) -> u32 { processor.spaces()[processor.code_space().index].pointer_size }
+
+priv fn is_made_address(known: Known, at: gutted.model.Address) -> bool { could_be_address(known.value) && known.made_at == .Some(at) }
 
 priv fn could_be_address(value: Value) -> bool { value.base is .Nothing && value.number >= LOWEST_ADDRESS }
 
@@ -222,13 +230,19 @@ priv fn place_in(
     }
 }
 
-/// The number that memory holds, when nothing can change it while the program runs.
+/// The number that memory holds, when nothing changes it while the program runs. That is so in memory that
+/// cannot be written. And a pointer that the system fills in when it loads the program is there to stay.
 priv fn read_constant(
     processor: gutted.processors.Processor, mut lens: gutted.model.Lens, by: gutted.model.Address, at: gutted.model.Address, size: u32,
 ) -> Option<Known> {
     if size == 0 || size > LARGEST_NUMBER { return .None }
-    let mapped = lens.region_at(at)?
-    if mapped.value.access.write { return .None }
+    if lens.fixup_at(at) is .Some(fixup) && fixup.size() == size.to_u64() {
+        if fixup.to() is .Some(to) && to.space != gutted.model.Space.main() {
+            return .Some(Known { value: Value { base: .Space(to.space), number: to.offset() }, made_at: .Some(by) })
+        }
+    } else if lens.region_at(at)?.value.access.write {
+        return .None
+    }
     let bytes: Vec<u8> = Vec.filled(size.to_u64(), 0)
     if lens.read(at, mut bytes) < size.to_u64() { return .None }
     let number: u64 = 0
@@ -274,11 +288,11 @@ priv fn write_value(
         .Unique => set_held(mut state, out.space.index, out.offset, out.size, if out.size > LARGEST_NUMBER { .None } else { value }),
         .Register => {
             set_held(mut state, out.space.index, out.offset, out.size, if out.size > LARGEST_NUMBER { .None } else { value })
-            if value is .Some(known) && out.size == processor.spaces()[processor.code_space().index].pointer_size && could_be_address(known.value) && known.made_at == .Some(at) {
-                effects.made.push(known.value.number)
-            }
         }
-        .Constant => (),
+        .Constant => return,
+    }
+    if !(space.kind is .Unique) && value is .Some(known) && out.size == pointer_size(processor) && is_made_address(known, at) {
+        effects.made.push(known.value.number)
     }
 }
 
@@ -300,7 +314,7 @@ priv fn result_of(
         let only = left?
         if opcode is .Copy { return .Some(only) }
         if !(only.value.base is .Nothing) { return .None }
-        let number = evaluate(opcode, [(only.value.number, inputs[0].size)], size)?
+        let number = gutted.emulate.evaluate(opcode, [(only.value.number, inputs[0].size)], size)?
         return .Some(Known { value: plain(number), made_at: if number == only.value.number { only.made_at } else { .Some(at) } })
     }
     let right = read_value(processor, mut lens, state, at, inputs[1], mut effects)
@@ -318,13 +332,17 @@ priv fn result_of(
 
 priv fn combined(opcode: gutted.pcode.Opcode, first: Value, second: Value, sizes: (u32, u32), size: u32) -> Option<Value> {
     if first.base is .Nothing && second.base is .Nothing {
-        return .Some(plain(evaluate(opcode, [(first.number, sizes.0), (second.number, sizes.1)], size)?))
+        return .Some(plain(gutted.emulate.evaluate(opcode, [(first.number, sizes.0), (second.number, sizes.1)], size)?))
     }
     match opcode {
         .IntAdd if second.base is .Nothing => .Some(Value { base: first.base, number: first.number.wrapping_add(second.number) & ones(size) }),
         .IntAdd if first.base is .Nothing => .Some(Value { base: second.base, number: first.number.wrapping_add(second.number) & ones(size) }),
         .IntSub if second.base is .Nothing => .Some(Value { base: first.base, number: first.number.wrapping_sub(second.number) & ones(size) }),
         .IntSub if first.base == second.base => .Some(plain(first.number.wrapping_sub(second.number) & ones(size))),
+        // Some processors choose a mode with the lowest bits of a pointer and clear them. The number of a
+        // function in another file has no such bits.
+        .IntAnd if first.base is .Space && second.base is .Nothing && second.number | 3 == ones(size) => .Some(first),
+        .IntAnd if second.base is .Space && first.base is .Nothing && first.number | 3 == ones(size) => .Some(second),
         // This is how functions align the stack.
         .IntAnd if first.base is .Stack && second.base is .Nothing => .Some(Value { base: .Stack, number: first.number & second.number }),
         _ => .None,

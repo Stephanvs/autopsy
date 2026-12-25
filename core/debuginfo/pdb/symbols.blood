@@ -1,0 +1,566 @@
+namespace gutted.debuginfo
+
+priv const S_END: u16 = 0x0006
+priv const S_FRAME: u16 = 0x1012
+priv const S_THUNK: u16 = 0x1102
+priv const S_BLOCK: u16 = 0x1103
+priv const S_REGISTER: u16 = 0x1106
+priv const S_FRAME_RELATIVE: u16 = 0x110b
+priv const S_LOCAL_DATA: u16 = 0x110c
+priv const S_GLOBAL_DATA: u16 = 0x110d
+priv const S_PUBLIC: u16 = 0x110e
+priv const S_LOCAL_FUNCTION: u16 = 0x110f
+priv const S_GLOBAL_FUNCTION: u16 = 0x1110
+priv const S_REGISTER_RELATIVE: u16 = 0x1111
+priv const S_LOCAL_THREAD: u16 = 0x1112
+priv const S_GLOBAL_THREAD: u16 = 0x1113
+priv const S_SEPARATE_CODE: u16 = 0x1132
+priv const S_COMPILER: u16 = 0x113c
+priv const S_LOCAL: u16 = 0x113e
+priv const S_LOCAL_FUNCTION_ID: u16 = 0x1146
+priv const S_GLOBAL_FUNCTION_ID: u16 = 0x1147
+priv const S_BUILD: u16 = 0x114c
+priv const S_INLINED: u16 = 0x114d
+priv const S_INLINED_END: u16 = 0x114e
+priv const S_FUNCTION_END: u16 = 0x114f
+priv const S_INLINED_2: u16 = 0x115d
+/// LLVM writes this one since version 22, and Microsoft does not document it.
+priv const S_PLACE_BEHIND: u16 = 0x1177
+
+/// A function, a block or an inlined call that is not complete.
+priv struct OpenScope { level: Level, rows: Vec<SiteRow> = [] }
+
+/// What `S_FRAMEPROC` says about the frame of a function.
+@derive(Copy)
+priv struct FrameFacts { size: u64 = 0, saved: u64 = 0, local_base: u32 = 0, parameter_base: u32 = 0 }
+
+/// Reads the symbols of a module one after another.
+pub struct SymbolReader { data: [u8], next: u64 }
+
+/// The kind of the next symbol, and where its fields start and end.
+pub fn SymbolReader.step(mut r: SymbolReader) -> Option<(u16, u64, u64)> {
+    let c = Cursor { data: r.data, at: r.next }
+    let size = c.u16().to_u64()
+    let kind = c.u16()
+    if c.broken || size < 2 || size - 2 > r.data.len() - c.at { return .None }
+    r.next = c.at + size - 2
+    .Some((kind, c.at, r.next))
+}
+
+pub fn Pdb.symbols_of(p: Pdb, module: PdbModule) -> Chunk { p.container.read(module.stream, 4, module.symbols_size.saturating_sub(4)) }
+
+pub fn Pdb.read_contents(p: Pdb, id: UnitId, mut session: Session) -> Contents {
+    let out = Contents {}
+    if id.index >= p.modules.len() { return out }
+    let module = p.modules[id.index]
+    let chunk = p.symbols_of(module)
+    let lines = p.read_module_lines(module, mut session.work)
+    let reader = SymbolReader { data: chunk.bytes(), next: 0 }
+    let open: Vec<OpenScope> = []
+    let frame = FrameFacts {}
+    // How many variables of the present function are parameters, for records that do not say it.
+    let parameters: u64 = 0
+    // Optimized functions have precise records, and less precise ones of the same variables behind
+    // them for old debuggers.
+    let has_precise_places = false
+    // Records about places belong to the variable directly in front of them.
+    let is_placing = false
+    while reader.step() is .Some((kind, from, to)) {
+        let makes_object = says_place(kind) || kind is S_LOCAL | S_BLOCK | S_INLINED | S_INLINED_2 | S_REGISTER_RELATIVE | S_FRAME_RELATIVE | S_REGISTER
+        if !session.work.spend((if makes_object { STEPS_FOR_AN_OBJECT } else { 4 }) + (to - from) / 4) { break }
+        let c = Cursor { data: chunk.bytes()[..to], at: from }
+        let level = if open.is_empty() { OUTSIDE } else { open[open.len() - 1].level }
+        is_placing = is_placing && says_place(kind)
+        match kind {
+            S_LOCAL_FUNCTION | S_GLOBAL_FUNCTION | S_LOCAL_FUNCTION_ID | S_GLOBAL_FUNCTION_ID | 0x1155 | 0x1156 => {
+                frame = find_frame(reader, mut session.work)
+                let is_id = kind is S_LOCAL_FUNCTION_ID | S_GLOBAL_FUNCTION_ID | 0x1156
+                let added = p.add_function(mut c, is_id, kind is S_GLOBAL_FUNCTION | S_GLOBAL_FUNCTION_ID, lines, mut out, mut session.work)
+                parameters = added ?? 0
+                has_precise_places = false
+                if added.is_some() { out.functions[out.functions.len() - 1].stack = p.stack_rule_of(frame) }
+                open.push(OpenScope { level: if added.is_some() { Level { function: (out.functions.len() - 1).to_u32(), block: 0 } } else { OUTSIDE } })
+            }
+            S_THUNK | S_SEPARATE_CODE | 0x1104 => open.push(OpenScope { level: OUTSIDE }),
+            S_BLOCK => {
+                let inner = OUTSIDE
+                c.skip(8)
+                let size = c.u32().to_u64()
+                let offset = c.u32()
+                if level.function != NOTHING {
+                    let start = p.address(c.u16(), offset)
+                    let extents: Vec<gutted.model.Extent> = []
+                    if start is .Some(at) { if extent_of(at, at.saturating_add(size)) is .Some(extent) { extents.push(extent) } }
+                    inner = add_block(mut out, level, Block { parent: level.block, extents: move extents })
+                }
+                open.push(OpenScope { level: inner })
+            }
+            S_INLINED | S_INLINED_2 => {
+                if level.function == NOTHING {
+                    open.push(OpenScope { level: OUTSIDE })
+                    continue
+                }
+                c.skip(8)
+                let function = c.u32()
+                if kind == S_INLINED_2 { c.skip(4) }
+                let start = out.functions[level.function].entry.offset()
+                let rows = lines.rows_of_site(function, start, c.data[std.num.min(c.at, to)..to], mut session.work)
+                let called_at = Option<Position>.None
+                if !rows.is_empty() {
+                    called_at = row_at(open[open.len() - 1].rows, rows[0].start)
+                    // Blocks have no lines of their own.
+                    if called_at.is_none() { called_at = lines.position_at(rows[0].start) }
+                }
+                let (scope, name) = p.name_of_function(function, mut session.work)
+                let inlined = Inlined { name: move name, encoded: "", scope: move scope, called_at }
+                let inner = add_block(mut out, level, Block { parent: level.block, extents: extents_of_rows(rows), inlined: .Some(move inlined) })
+                open.push(OpenScope { level: inner, rows: move rows })
+            }
+            S_END | S_INLINED_END | S_FUNCTION_END => open.truncate(std.num.max(open.len(), 1) - 1),
+            S_LOCAL => {
+                is_placing = level.function != NOTHING
+                if !is_placing { continue }
+                has_precise_places = true
+                let of = type_number(mut c)
+                let flags = c.u16()
+                out.functions[level.function].variables.push(Variable {
+                    name: session.work.text(c.text()), of, role: if flags & 1 != 0 { .Parameter } else { .Local }, block: level.block, lives: [], is_artificial: flags & 4 != 0
+                })
+            }
+            S_REGISTER_RELATIVE | S_FRAME_RELATIVE | S_REGISTER => {
+                if level.function == NOTHING { continue }
+                let offset = if kind == S_REGISTER { 0 } else { c.u32().to_i32().to_i64() }
+                let of = type_number(mut c)
+                let register = if kind == S_FRAME_RELATIVE { "EBP" } else { p.registers.name(c.u16().to_u64()) }
+                let location = if kind == S_REGISTER { Location.Register(move register) } else { Location.Near { register: move register, offset } }
+                let name = session.work.text(c.text())
+                let known = out.functions[level.function].variables.len()
+                if has_precise_places && session.work.spend(known) && has_variable(out.functions[level.function], name, of) { continue }
+                out.functions[level.function].variables.push(Variable {
+                    name: move name, of, role: if level.block == 0 && known < parameters { .Parameter } else { .Local }, block: level.block
+                    lives: [Life { during: .None, location: move location }]
+                })
+            }
+            S_LOCAL_DATA | S_GLOBAL_DATA | S_LOCAL_THREAD | S_GLOBAL_THREAD => {
+                let is_exported = kind == S_GLOBAL_DATA || kind == S_GLOBAL_THREAD
+                if p.read_global(mut c, kind, mut session.work) is .Some(global) {
+                    if level.function != NOTHING {
+                        out.functions[level.function].variables.push(Variable {
+                            name: global.name.clone(), of: global.of, role: .Local, block: level.block, lives: [Life { during: .None, location: global.location.clone() }]
+                        })
+                    }
+                    let own = global.clone()
+                    own.is_exported = is_exported
+                    if level.function != NOTHING { own.scope = out.functions[level.function].full_name() }
+                    out.globals.push(move own)
+                }
+            }
+            _ => if is_placing {
+                let last = out.functions[level.function].variables.len() - 1
+                let variable = std.mem.take(mut out.functions[level.function].variables[last].lives)
+                let is_parameter = out.functions[level.function].variables[last].role == .Parameter
+                p.add_places(kind, mut c, to, frame, is_parameter, mut variable, mut session.work)
+                out.functions[level.function].variables[last].lives = move variable
+            },
+        }
+    }
+    for f in mut out.functions { for v in mut f.variables { join_pieces(mut v.lives) } }
+    out
+}
+
+priv fn says_place(kind: u16) -> bool { kind >= 0x113f && kind <= 0x1145 || kind == S_PLACE_BEHIND }
+
+priv fn has_variable(f: Function, name: str, of: TypeRef) -> bool {
+    for v in f.variables { if v.of == of && v.name == name { return true } }
+    false
+}
+
+/// Reads ahead to the record about the frame, which can be behind the variables that need it.
+priv fn find_frame(from: SymbolReader, mut work: Work) -> FrameFacts {
+    let reader = SymbolReader { data: from.data, next: from.next }
+    while reader.step() is .Some((kind, at, end)) {
+        if !work.spend(1) { break }
+        if kind == S_FRAME {
+            let c = Cursor { data: from.data[..end], at }
+            return read_frame(mut c)
+        }
+        if kind is S_LOCAL_FUNCTION | S_GLOBAL_FUNCTION | S_LOCAL_FUNCTION_ID | S_GLOBAL_FUNCTION_ID | S_FUNCTION_END { break }
+    }
+    FrameFacts {}
+}
+
+/// Adds a block and answers its level.
+priv fn add_block(mut out: Contents, level: Level, move block: Block) -> Level {
+    let index = out.functions[level.function].blocks.len().to_u32()
+    out.functions[level.function].blocks.push(move block)
+    Level { function: level.function, block: index }
+}
+
+priv fn extents_of_rows(rows: [SiteRow]) -> Vec<gutted.model.Extent> { joined_extents([Span { start: row.start, end: row.end, value: 0 } for row in rows]) }
+
+pub fn ModuleLines.position_at(lines: ModuleLines, at: u64) -> Option<Position> { row_at(lines.rows, at) }
+
+/// Adds a function, and answers how many parameters its type has.
+pub fn Pdb.add_function(p: Pdb, mut c: Cursor, is_id: bool, is_exported: bool, lines: ModuleLines, mut out: Contents, mut work: Work) -> Option<u64> {
+    c.skip(12)
+    let size = c.u32().to_u64()
+    c.skip(8)
+    let of = type_number(mut c)
+    let offset = c.u32()
+    let section = c.u16()
+    let flags = c.u8()
+    let (scope, name) = split_name(work.text(c.text()))
+    if c.broken { return .None }
+    let start = p.address(section, offset)?
+    let extents: Vec<gutted.model.Extent> = []
+    if extent_of(start, start.saturating_add(size)) is .Some(extent) { extents.push(extent) }
+    if is_id {
+        let _ = work.spend(STEPS_FOR_A_RECORD)
+        let chunk = p.ids.record(p.container, of.key.to_u32())
+        let id = Cursor { data: chunk.bytes(), at: 0 }
+        // Both kinds of records have the type behind the scope.
+        if id.u16() is 0x1601 | 0x1602 {
+            id.skip(4)
+            of = type_number(mut id)
+        } else { of = VOID }
+    }
+    let f = Function {
+        name: name.clone(), encoded: p.public_at(section, offset, name, mut work), scope: move scope, entry: gutted.model.Address.new(start)
+        blocks: [Block { parent: 0, extents: extents.clone() }], extents: move extents, returns: flags & 8 == 0, is_exported, declared: lines.position_at(start)
+    }
+    let parameters: u64 = 0
+    match p.describe(mut work, of, false) {
+        .Function { result, parameters: list, is_variadic, convention } => {
+            f.result = result
+            f.is_variadic = is_variadic
+            f.convention = convention.clone()
+            parameters = list.len()
+        }
+        _ => (),
+    }
+    out.functions.push(move f)
+    .Some(parameters)
+}
+
+/// The scope and the name of a function that other units have too.
+pub fn Pdb.name_of_function(p: Pdb, number: u32, mut work: Work) -> (str, str) {
+    let _ = work.spend(STEPS_FOR_A_RECORD)
+    let chunk = p.ids.record(p.container, number)
+    let c = Cursor { data: chunk.bytes(), at: 0 }
+    let kind = c.u16()
+    let home = c.u32()
+    c.skip(4)
+    if kind == 0x1601 {
+        let name = work.text(c.text())
+        // The scope is a text of its own, and Rust and LLVM write the whole name instead.
+        let scope = if home == 0 { "" } else { p.text_with_number(home, 0, mut work) }
+        if !scope.is_empty() { return (move scope, move name) }
+        return split_name(name)
+    }
+    if kind == 0x1602 {
+        let class = match p.describe(mut work, TypeRef { key: home.to_u64() }, false) {
+            .Composite(composite) => qualified(composite.scope, composite.name),
+            .Enumeration(enumeration) => qualified(enumeration.scope, enumeration.name),
+            _ => "",
+        }
+        return (move class, work.text(c.text()))
+    }
+    ("", "")
+}
+
+/// A text among the ids. Long ones are lists of texts.
+pub fn Pdb.text_with_number(p: Pdb, number: u32, depth: u32, mut work: Work) -> str {
+    let _ = work.spend(STEPS_FOR_A_RECORD)
+    let chunk = p.ids.record(p.container, number)
+    let c = Cursor { data: chunk.bytes(), at: 0 }
+    let kind = c.u16()
+    if kind == 0x1604 && depth < 8 {
+        let out = ""
+        let _ = c.u32()
+        while c.has(4) && work.spend(8) && out.len() < LONGEST_NAME { out.push(p.text_with_number(c.u32(), depth + 1, mut work)) }
+        return out
+    }
+    if kind != 0x1605 { return "" }
+    let list = c.u32()
+    let own = work.text(c.text())
+    if list == 0 || depth >= 8 { return own }
+    let out = p.text_with_number(list, depth + 1, mut work)
+    out.push(own)
+    out
+}
+
+pub fn Pdb.read_global(p: Pdb, mut c: Cursor, kind: u16, mut work: Work) -> Option<Global> {
+    let of = type_number(mut c)
+    let offset = c.u32()
+    let section = c.u16()
+    let (scope, name) = split_name(work.text(c.text()))
+    if c.broken { return .None }
+    let is_thread = kind == S_LOCAL_THREAD || kind == S_GLOBAL_THREAD
+    let location: Location = if is_thread { .Thread(offset.to_u64()) } else { .Memory(gutted.model.Address.new(p.address(section, offset)?)) }
+    .Some(Global { name: name.clone(), encoded: if is_thread { "" } else { p.public_at(section, offset, name, mut work) }, scope: move scope, of, location: move location })
+}
+
+priv fn read_frame(mut c: Cursor) -> FrameFacts {
+    let size = c.u32().to_u64()
+    c.skip(8)
+    let saved = c.u32().to_u64()
+    c.skip(6)
+    let flags = c.u32()
+    FrameFacts { size, saved, local_base: flags >> 14 & 3, parameter_base: flags >> 16 & 3 }
+}
+
+/// The register that a frame counts from.
+pub fn Pdb.frame_register(p: Pdb, code: u32) -> str {
+    match (p.machine, code) {
+        (.X86_64, 1) => "RSP", (.X86_64, 2) => "RBP", (.X86_64, 3) => "R13", (.X86, 2) => "EBP", (.X86, 3) => "EBX", (.Aarch64, 1) | (.Arm, 1) => "sp", (.Aarch64, 2) => "x29", (.Aarch64, 3) => "x19",
+        // MASM calls the frame without a register `VFRAME`.
+        (.X86, 1) => "VFRAME", _ => "",
+    }
+}
+
+pub fn Pdb.stack_rule_of(p: Pdb, frame: FrameFacts) -> Option<StackRule> {
+    let register = p.frame_register(frame.local_base)
+    match p.machine {
+        // The frame starts below the return address.
+        .X86_64 => if register == "RSP" { .Some(StackRule { register: move register, distance: (frame.size + frame.saved).to_i64() }) } else { .None },
+        // The function pushes EBP right below the return address.
+        .X86 => .Some(StackRule { register: "EBP", distance: 4 }),
+        _ => .None,
+    }
+}
+
+/// Reads one of the records that say where the last variable is.
+pub fn Pdb.add_places(p: Pdb, kind: u16, mut c: Cursor, end: u64, frame: FrameFacts, is_parameter: bool, mut lives: Vec<Life>, mut work: Work) {
+    let base = p.frame_register(if is_parameter { frame.parameter_base } else { frame.local_base })
+    // A part of a variable, in bytes from its start.
+    let part = Option<u64>.None
+    let location: Location = match kind {
+        0x1141 => {
+            let register = c.u16()
+            c.skip(2)
+            .Register(p.registers.name(register.to_u64()))
+        }
+        0x1142 | 0x1144 => .Near { register: move base, offset: c.u32().to_i32().to_i64() },
+        0x1143 => {
+            let register = c.u16()
+            c.skip(2)
+            part = .Some((c.u32() & 0xFFF).to_u64())
+            .Register(p.registers.name(register.to_u64()))
+        }
+        0x1145 => {
+            let register = p.registers.name(c.u16().to_u64())
+            let flags = c.u16()
+            if flags & 1 != 0 { part = .Some((flags >> 4).to_u64()) }
+            .Near { register: move register, offset: c.u32().to_i32().to_i64() }
+        }
+        S_PLACE_BEHIND => {
+            let register = p.registers.name(c.u16().to_u64())
+            let flags = c.u16()
+            if flags & 1 != 0 { part = .Some((flags >> 4).to_u64()) }
+            let offset = c.u32().to_i32().to_i64()
+            .Behind { pointer: .Near { register: move register, offset }, offset: c.u32().to_i32().to_i64() }
+        }
+        _ => return,
+    }
+    if part is .Some(at) {
+        let last = Piece { bits: 0, location: move location }
+        location = .Split(if at == 0 { [move last] } else { [Piece { bits: at * 8, location: .Gone }, move last] })
+    }
+    // This one is true for the whole function.
+    if kind == 0x1144 { return lives.push(Life { during: .None, location: move location }) }
+    let offset = c.u32()
+    let section = c.u16()
+    let length = c.u16().to_u64()
+    let .Some(start) = p.address(section, offset) else { return }
+    if c.broken { return }
+    // The rest of the record lists the holes in the range.
+    let from: u64 = 0
+    while c.at + 4 <= end && work.spend(STEPS_FOR_AN_OBJECT) {
+        let hole = c.u16().to_u64()
+        let size = c.u16().to_u64()
+        if extent_of(start + from, start + std.num.max(hole, from)) is .Some(extent) { lives.push(Life { during: .Some(extent), location: location.clone() }) }
+        from = std.num.max(from, hole + size)
+    }
+    if extent_of(start + from, start + std.num.max(length, from)) is .Some(extent) { lives.push(Life { during: .Some(extent), location: move location }) }
+}
+
+/// Joins the records about parts of a variable that are true for the same code.
+priv fn join_pieces(mut lives: Vec<Life>) {
+    let has_parts = false
+    for life in lives { if life.location is .Split(_) { has_parts = true } }
+    if !has_parts { return }
+    let out: Vec<Life> = []
+    for life in std.mem.take(mut lives) {
+        let is_joined = false
+        if life.location is .Split(parts) && !out.is_empty() {
+            let last = out.len() - 1
+            if out[last].during == life.during {
+                let joined = match out[last].location { .Split(before) => join_two(before, parts), _ => [] }
+                if !joined.is_empty() {
+                    out[last].location = .Split(move joined)
+                    is_joined = true
+                }
+            }
+        }
+        if !is_joined { out.push(life.clone()) }
+    }
+    lives.append_move(move out)
+}
+
+/// Puts a part behind the parts before it. A size of 0 stands for the rest of the variable.
+priv fn join_two(before: [Piece], after: [Piece]) -> Vec<Piece> {
+    let last_start: u64 = 0
+    for piece in before { last_start += piece.bits }
+    let start = if after.len() == 2 { after[0].bits } else { 0 }
+    // Two places for the same part are two answers and not one that is split.
+    if start <= last_start { return [] }
+    let out = before.to_vec()
+    out[out.len() - 1].bits = start - last_start
+    out.push(after[after.len() - 1].clone())
+    out
+}
+
+/// Adds the lines of all inlined calls. Inner calls come after the ones around them.
+pub fn Pdb.collect_site_rows(p: Pdb, module: PdbModule, lines: ModuleLines, mut rows: Vec<SiteRow>, mut work: Work) {
+    let chunk = p.symbols_of(module)
+    let reader = SymbolReader { data: chunk.bytes(), next: 0 }
+    let function = Option<u64>.None
+    while reader.step() is .Some((kind, from, to)) {
+        if !work.spend(2) { return }
+        let c = Cursor { data: chunk.bytes()[..to], at: from }
+        match kind {
+            S_LOCAL_FUNCTION | S_GLOBAL_FUNCTION | S_LOCAL_FUNCTION_ID | S_GLOBAL_FUNCTION_ID | 0x1155 | 0x1156 => {
+                c.skip(28)
+                let offset = c.u32()
+                function = p.address(c.u16(), offset)
+            }
+            S_INLINED | S_INLINED_2 => {
+                let .Some(start) = function else { continue }
+                c.skip(8)
+                let callee = c.u32()
+                if kind == S_INLINED_2 { c.skip(4) }
+                rows.append_move(lines.rows_of_site(callee, start, c.data[std.num.min(c.at, to)..to], mut work))
+            }
+            _ => (),
+        }
+    }
+}
+
+pub fn Pdb.describe_unit(p: Pdb, id: UnitId, mut work: Work) -> Unit {
+    let out: Unit = .{ name: "", folder: "", language: .Unknown, compiler: "", options: "", extents: [] }
+    if id.index >= p.modules.len() { return out }
+    let module = p.modules[id.index]
+    let (name, _) = p.module_names(module, mut work)
+    out.name = move name
+    let first = std.slice.partition_point(p.parts) { part => part.value < id.index }
+    for part in p.parts.view_of()[first..] {
+        if part.value != id.index { break }
+        if extent_of(part.start, part.end) is .Some(extent) { out.extents.push(extent) }
+    }
+    // The records about the compiler come before all functions.
+    let chunk = p.symbols_of(module)
+    let reader = SymbolReader { data: chunk.bytes(), next: 0 }
+    while reader.step() is .Some((kind, from, to)) {
+        if !work.spend(1) { break }
+        let c = Cursor { data: chunk.bytes()[..to], at: from }
+        match kind {
+            S_COMPILER => {
+                out.language = codeview_language(c.u32() & 0xFF)
+                c.skip(18)
+                out.compiler = work.text(c.text())
+            }
+            S_BUILD => p.read_build(c.u32(), mut out, mut work),
+            _ => (),
+        }
+    }
+    out
+}
+
+/// The build record names the folder, the compiler, the source, the PDB and the command line.
+pub fn Pdb.read_build(p: Pdb, number: u32, mut out: Unit, mut work: Work) {
+    let _ = work.spend(STEPS_FOR_A_RECORD)
+    let chunk = p.ids.record(p.container, number)
+    let c = Cursor { data: chunk.bytes(), at: 0 }
+    if c.u16() != 0x1603 { return }
+    let count = c.u16()
+    let texts = [p.text_with_number(c.u32(), 0, mut work) for _ in 0..std.num.min(count, 5)]
+    if texts.len() < 5 { return }
+    out.folder = texts[0].clone()
+    if !texts[2].is_empty() { out.name = texts[2].clone() }
+    out.options = texts[4].clone()
+}
+
+priv fn codeview_language(code: u32) -> Language {
+    match code {
+        0x00 => .C, 0x01 => .Cpp, 0x02 => .Fortran, 0x03 => .Assembler, 0x04 => .Pascal, 0x06 => .Cobol, 0x0a => .CSharp, 0x0d => .Java, 0x11 => .ObjectiveC, 0x12 => .ObjectiveCpp,
+        0x13 | 0x53 => .Swift, 0x15 => .Rust, 0x16 => .Go, 0x44 => .D, _ => .Unknown,
+    }
+}
+
+/// The types with a name of the whole program. Records that only name a type that has a definition
+/// are left out.
+pub fn Pdb.list_types(p: Pdb, mut work: Work) -> Vec<TypeRef> {
+    let out: Vec<TypeRef> = []
+    let at = p.types.from
+    if p.types.count == 0 { return out }
+    let stream = p.container.streams[p.types.stream]
+    for i in 0..p.types.count {
+        let size = p.container.u16_at(stream, at)
+        let kind = p.container.u16_at(stream, at + 2).to_u16()
+        if !work.spend(1) || size < 2 { break }
+        if kind is LF_CLASS | LF_STRUCTURE | LF_INTERFACE | LF_UNION | LF_ENUM {
+            let number = p.types.lowest + i
+            let flags = p.container.u16_at(stream, at + 6)
+            let is_named = flags.to_u16() & IS_FORWARD != 0
+            let chunk = p.types.record(p.container, number)
+            let _ = work.spend(STEPS_FOR_A_RECORD)
+            let has_name = if read_named_record(chunk.bytes()) is .Some(record) {
+                !is_no_name(split_name(work.text(chunk.bytes()[record.name.0..record.name.1])).1)
+            } else { false }
+            if has_name && (!is_named || p.definition_of(number, chunk.bytes(), mut work).is_none()) { out.push(TypeRef { key: number.to_u64() }) }
+        }
+        at += 2 + size
+    }
+    out
+}
+
+/// The global variables that the program shares between its modules.
+pub fn Pdb.read_shared_globals(p: Pdb, mut work: Work) -> Vec<Global> {
+    let out: Vec<Global> = []
+    let at: u64 = 0
+    let size = p.container.size(p.symbols)
+    while at + 4 <= size && work.spend(4) {
+        let head = p.container.read(p.symbols, at, 4)
+        let h = Cursor { data: head.bytes(), at: 0 }
+        let length = h.u16().to_u64()
+        let kind = h.u16()
+        if length < 2 { break }
+        if kind is S_LOCAL_DATA | S_GLOBAL_DATA | S_LOCAL_THREAD | S_GLOBAL_THREAD {
+            if !work.spend(STEPS_FOR_AN_OBJECT) { break }
+            let chunk = p.container.read(p.symbols, at + 4, length - 2)
+            let c = Cursor { data: chunk.bytes(), at: 0 }
+            if p.read_global(mut c, kind, mut work) is .Some(global) {
+                let own = global.clone()
+                own.is_exported = kind == S_GLOBAL_DATA || kind == S_GLOBAL_THREAD
+                out.push(move own)
+            }
+        }
+        at += 2 + length
+    }
+    out
+}
+
+/// A name that the linker knew. A program without private symbols has only these.
+@derive(Eq)
+pub struct PublicName { pub at: gutted.model.Address, pub name: str, pub is_function: bool }
+
+pub fn Pdb.read_public_names(p: Pdb, mut work: Work) -> Vec<PublicName> {
+    let out: Vec<PublicName> = []
+    for i in 0..p.publics_size / 4 {
+        if !work.spend(STEPS_FOR_AN_OBJECT) { break }
+        let .Some(symbol) = p.public_number(i, mut work) else { continue }
+        let .Some(at) = p.address(symbol.section, symbol.offset) else { continue }
+        out.push(PublicName { at: gutted.model.Address.new(at), name: p.public_name(symbol, mut work), is_function: symbol.flags & 3 != 0 })
+    }
+    out
+}
