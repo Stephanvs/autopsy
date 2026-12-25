@@ -36,6 +36,7 @@ pub struct Engine<R: Roster> {
     /// of their phase are done, and by then another one often says it instead.
     priv in_doubt_later: std.BTreeSet<Job>
     priv waiting: std.BTreeSet<Job>
+    priv regions: std.BTreeSet<gutted.model.Address> = std.BTreeSet.new()
     /// How often each unit took back something that it had said, without being in doubt.
     priv turns_since_news: std.BTreeMap<Job, u32>
     priv cost_since_news: u64
@@ -111,8 +112,34 @@ pub fn Engine.authors<R: Roster>(engine: Engine<R>) -> Vec<(str, gutted.model.St
 pub fn Engine.notice<R: Roster>(mut engine: Engine<R>, changes: Vec<gutted.model.Change>) {
     engine.turns_since_news.clear()
     engine.cost_since_news = 0
+    for change in changes { if change.slot is .Region(at) { let _ = engine.regions.insert(at) } }
     let news = [(0u32, change) for change in changes]
     for i in 0..(news.len() + CHANGES_PER_SHARE - 1) / CHANGES_PER_SHARE { hear(mut engine, echo_of(engine.passes, engine.reads, news, [Origin.News], i * CHANGES_PER_SHARE)) }
+}
+
+/// Only the program knows how many of the mapped bytes are in the file. The first unit already
+/// waits because of `each_region`. A file can map the same bytes more than once.
+priv fn queue_pieces<R: Roster>(mut engine: Engine<R>, program: gutted.model.Program) -> bool {
+    let left = 1024 + 8 * (program.file.len() / PIECE)
+    while engine.regions.first_cloned() is .Some(at) {
+        let _ = engine.regions.remove(at)
+        let .Some(mapped) = program.region_at(at) else { continue }
+        if mapped.begins != at { continue }
+        let size = std.num.min(mapped.value.file_size, program.file.len().saturating_sub(mapped.value.file_offset))
+        let skipped = PIECE - at.offset() % PIECE
+        while skipped < size && at.plus(skipped) is .Some(start) && mapped.extent.contains(start) {
+            if left == 0 { return false }
+            left -= 1
+            for i in 0..engine.passes.len() {
+                if !engine.passes[i].scans_regions { continue }
+                let unit = gutted.model.Unit.Place(start)
+                engine.callers[i].add(unit, .Region(at))
+                let _ = engine.waiting.insert(Job { phase: engine.passes[i].phase, pass: i.to_u32(), unit })
+            }
+            skipped += PIECE
+        }
+    }
+    true
 }
 
 /// Where changes come from.
@@ -223,6 +250,7 @@ pub fn Engine.run<R: Roster>(
     mut program: gutted.model.Program,
     knowledge: Knowledge,
 ) -> Outcome needs { Monitor, std.tasks.Tasks } {
+    if !queue_pieces(mut engine, program) { return .GaveUp }
     let layers: Vec<gutted.model.LayerId> = []
     for pass in engine.passes { layers.push(program.layer_of(pass.name) ?? return .GaveUp) }
     while !(engine.in_doubt.is_empty() && engine.in_doubt_later.is_empty() && engine.waiting.is_empty()) {
@@ -297,10 +325,11 @@ priv fn run_round<R: Roster>(
     round: Round,
 ) -> Vec<Result> needs { std.tasks.Tasks } {
     // Starting threads takes longer than a few units, and most rounds after an edit are that small.
-    if round.jobs.len() <= JOBS_PER_SHARE { return run_share<R>(program, knowledge, layers, reads, callers, round, 0) }
-    let starts = [i * JOBS_PER_SHARE for i in 0..(round.jobs.len() + JOBS_PER_SHARE - 1) / JOBS_PER_SHARE]
+    let stride = if Roster.passes<R>()[round.jobs[0].pass].scans_regions { 1u64 } else { JOBS_PER_SHARE }
+    if round.jobs.len() <= stride { return run_share<R>(program, knowledge, layers, reads, callers, round, 0, stride) }
+    let starts = [i * stride for i in 0..(round.jobs.len() + stride - 1) / stride]
     let shares = std.tasks.par_map_dynamic(starts, 1, { start =>
-        run_share<R>(program, knowledge, layers, reads, callers, round, start)
+        run_share<R>(program, knowledge, layers, reads, callers, round, start, stride)
     })
     let results: Vec<Result> = Vec.with_capacity(round.jobs.len())
     for share in move shares { results.append_move(move share) }
@@ -315,11 +344,12 @@ priv fn run_share<R: Roster>(
     callers: Vec<gutted.model.Callers>,
     round: Round,
     start: u64,
+    stride: u64,
 ) -> Vec<Result> {
     let passes = Roster.passes<R>()
-    let results: Vec<Result> = Vec.with_capacity(JOBS_PER_SHARE)
+    let results: Vec<Result> = Vec.with_capacity(stride)
     let scratch = new_scratch()
-    for i in start..std.num.min(start + JOBS_PER_SHARE, round.jobs.len()) {
+    for i in start..std.num.min(start + stride, round.jobs.len()) {
         let job = round.jobs[i]
         let ages: Vec<Option<gutted.model.Ages>> = if round.is_doubt { [.Some(range) for range in program.ages_of(layers[job.pass], job.unit)] } else { [.None] }
         let looks: Vec<(gutted.model.Ages, gutted.model.Draft)> = []
