@@ -1,0 +1,133 @@
+namespace gutted.sleigh
+
+// Numbers and temporaries may leave their size open. It then follows from the other varnodes of the
+// operations that use them, which may again have sizes that follow from others.
+
+/// How the sizes in an operation depend on each other.
+@derive(Copy, Eq)
+priv enum SizeRule {
+    /// The output and all inputs have the same size.
+    Same
+    /// The output is a truth value, and all inputs have the same size.
+    Test
+    /// The output has the size of the first input. The second input counts bits.
+    Shift
+    /// The second input is a number of bytes.
+    Cut
+    Pool
+    Open
+}
+
+priv fn rule_of(opcode: gutted.pcode.Opcode) -> SizeRule {
+    match opcode {
+        .Copy | .IntAdd | .IntSub | .IntNegate | .IntNot | .IntXor | .IntAnd | .IntOr | .IntMult => .Same,
+        .IntDiv | .IntSignedDiv | .IntRem | .IntSignedRem => .Same,
+        .FloatAdd | .FloatDiv | .FloatMult | .FloatSub | .FloatNegate | .FloatAbs | .FloatSqrt => .Same,
+        .FloatCeil | .FloatFloor | .FloatRound => .Same,
+        .IntEqual | .IntNotEqual | .IntSignedLess | .IntSignedLessEqual | .IntLess | .IntLessEqual => .Test,
+        .IntCarry | .IntSignedCarry | .IntSignedBorrow => .Test,
+        .FloatEqual | .FloatNotEqual | .FloatLess | .FloatLessEqual | .FloatIsNan => .Test,
+        .BoolNot | .BoolXor | .BoolAnd | .BoolOr => .Test,
+        .IntLeft | .IntRight | .IntSignedRight => .Shift,
+        .SubPiece => .Cut,
+        .ConstantPool => .Pool,
+        _ => .Open,
+    }
+}
+
+priv fn has_open_size(step: Step) -> bool {
+    if step.output is .Some(output) && lacks_size(output) { return true }
+    step.inputs.any({ input => lacks_size(input) })
+}
+
+/// Fills in the sizes that follow from others. It returns whether every size is known now.
+priv fn settle_sizes(mut c: Compiler, mut template: Template) -> bool fails { Stopped } {
+    let open = [at for at in 0..template.steps.len() if has_open_size(template.steps[at])]
+    loop {
+        spend(mut c, template.cost)?
+        let left: Vec<u64> = []
+        for at in open {
+            if !has_open_size(template.steps[at]) { continue }
+            settle_step(mut c, mut template, at)?
+            if has_open_size(template.steps[at]) { left.push(at) }
+        }
+        if left.len() == open.len() { break }
+        open = move left
+    }
+    open.is_empty()
+}
+
+/// The output of a step or one of its inputs.
+priv const OUTPUT: u64 = 0xFFFF_FFFF
+
+priv fn slot_of(step: Step, slot: u64) -> Option<Varnode> {
+    if slot == OUTPUT { step.output } else if slot < step.inputs.len() { .Some(step.inputs[slot]) } else { .None }
+}
+
+priv fn give_size(mut c: Compiler, mut template: Template, at: u64, slot: u64, size: Part) fails { Stopped } {
+    let .Some(v) = slot_of(template.steps[at], slot) else { return }
+    if !lacks_size(v) { return }
+    spend(mut c, if is_temporary(v) { template.cost } else { 1 })?
+    if !set_size(mut v, size, mut template.steps) { error_at(mut c, template.steps[at].place, SIZES_DISAGREE.clone()) }
+    if slot == OUTPUT { template.steps[at].output = .Some(v) } else { template.steps[at].inputs[slot] = v }
+}
+
+/// The first known size among the inputs, and the output if `with_output`.
+priv fn known_size(step: Step, with_output: bool) -> Option<Part> {
+    if with_output && step.output is .Some(output) && !lacks_size(output) { return .Some(output.size) }
+    for input in step.inputs { if !lacks_size(input) { return .Some(input.size) } }
+    .None
+}
+
+priv fn size_of_slot(step: Step, slot: u64) -> Option<Part> {
+    if slot_of(step, slot) is .Some(v) && !lacks_size(v) { .Some(v.size) } else { .None }
+}
+
+priv fn settle_step(mut c: Compiler, mut template: Template, at: u64) fails { Stopped } {
+    let .Operation(opcode) = template.steps[at].action else { return }
+    let rule = rule_of(opcode)
+    match rule {
+        .Same | .Test => {
+            if rule is .Test { give_size(mut c, mut template, at, OUTPUT, .Real(1))? }
+            if rule is .Same && known_size(template.steps[at], true) is .Some(size) { give_size(mut c, mut template, at, OUTPUT, size)? }
+            for slot in 0..template.steps[at].inputs.len() {
+                if known_size(template.steps[at], rule is .Same) is .Some(size) { give_size(mut c, mut template, at, slot, size)? }
+            }
+        },
+        .Shift | .Cut => {
+            if rule is .Shift {
+                if size_of_slot(template.steps[at], 0) is .Some(size) { give_size(mut c, mut template, at, OUTPUT, size)? }
+                if size_of_slot(template.steps[at], OUTPUT) is .Some(size) { give_size(mut c, mut template, at, 0, size)? }
+            }
+            give_size(mut c, mut template, at, 1, .Real(4))?
+        },
+        .Pool => {
+            if size_of_slot(template.steps[at], 0) is .Some(size) { give_size(mut c, mut template, at, OUTPUT, size)? }
+            if size_of_slot(template.steps[at], OUTPUT) is .Some(size) { give_size(mut c, mut template, at, 0, size)? }
+            for slot in 1..template.steps[at].inputs.len() { give_size(mut c, mut template, at, slot, .Real(8))? }
+        },
+        .Open => {},
+    }
+}
+
+/// Finds the size of an exported temporary. It returns whether the size is known.
+priv fn settle_export(mut template: Template) -> bool {
+    let .Some(result) = template.result else { return true }
+    let unique = Part.Space(UNIQUE_SPACE)
+    let is_pointer_open = result.pointer_space == unique && result.pointer_size == ZERO
+    let is_value_open = result.space == unique && result.size == ZERO
+    if !is_pointer_open && !is_value_open { return true }
+    let .Some(size) = temporary_size(template.steps, result.pointer_offset) else { return false }
+    if is_pointer_open { result.pointer_size = size } else { result.size = size }
+    template.result = .Some(result)
+    true
+}
+
+/// The size of the first use of a temporary, or `None` when there is none.
+priv fn temporary_size(steps: Vec<Step>, offset: Part) -> Option<Part> {
+    for step in steps {
+        if step.output is .Some(output) && is_temporary(output) && output.offset == offset { return .Some(output.size) }
+        for input in step.inputs { if is_temporary(input) && input.offset == offset { return .Some(input.size) } }
+    }
+    .None
+}

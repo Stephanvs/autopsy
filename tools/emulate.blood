@@ -1,6 +1,7 @@
 /// `execute/<language>.tsv` in the oracle folder has a row for each instruction of `random/<language>.tsv` and
 /// each filling: the row in that file, the number of the filling, `ok` or why Ghidra stopped, the next address,
-/// the context variables that differ from the default there, and the bytes that changed.
+/// the context variables that differ from the default there, and the bytes that changed. Rows with an instruction that one
+/// of our corrections names can differ. The tool counts them.
 namespace gutted.tools.emulate
 
 /// Where the oracle has the instruction.
@@ -14,6 +15,8 @@ pub struct Score {
     pub ghidra_stopped: u64 = 0
     pub scaled: u64 = 0
     pub explained: u64 = 0
+    /// Rows that differ because a correction changed the instruction.
+    pub corrected: u64 = 0
 }
 
 priv struct Sample { code: Vec<u8>, length: u64, text: str, pcode: str }
@@ -352,9 +355,27 @@ priv fn expected_text(p: gutted.processors.Processor, row: Row) -> str {
     "ok\t${row.next}\t${expected_context(p, row.context)}\t${row.changes}"
 }
 
+priv fn sample_correction(
+    p: gutted.processors.Processor, corrections: Vec<gutted.tools.sleigh.Correction>, sample: Sample, next: str, actual: str,
+) -> Option<str> {
+    if corrections.is_empty() { return .None }
+    if gutted.tools.oracle.correction_of(corrections, sample.text) is .Some(name) { return .Some(name.clone()) }
+    // A corrected memory operand in a delay slot can change the state, but not the jump itself.
+    if sample.length == 0 || sample.length >= sample.code.len() || !actual.starts_with("ok\t$next\t") { return .None }
+    let instruction = gutted.processors.Instruction.new()
+    if !(try p.decode(sample.code, START, p.default_context(START), mut instruction)).is_ok() { return .None }
+    if instruction.length() != sample.length { return .None }
+    let text = std.bytes.Bytes.new()
+    p.write_text(mut instruction, mut text)
+    if !text.view_of().eq(std.bytes.of_str(sample.text)) { return .None }
+    let slot = gutted.tools.sleigh.delay_slot_text(mut instruction, p, sample.code, START)
+    gutted.tools.oracle.correction_of(corrections, slot)
+}
+
 /// Appends up to `show` differences without an explanation to `report`, and counts the others in `reasons`.
 pub fn compare(
-    mut b: Bench, p: gutted.processors.Processor, random: str, execute: str, show: u64, mut report: str, mut reasons: std.OrderedMap<str, u64>,
+    mut b: Bench, p: gutted.processors.Processor, corrections: Vec<gutted.tools.sleigh.Correction>, random: str, execute: str, show: u64
+    mut report: str, mut reasons: std.OrderedMap<str, u64>,
 ) -> Score fails { std.Malformed, gutted.emulate.MemoryFull } {
     let samples = read_samples(random)?
     let score = Score {}
@@ -377,6 +398,10 @@ pub fn compare(
         let operands = misplaced_operands(p, sample.pcode)?
         if !operands.is_empty() && b.execute(p, sample, row.sample, row.filling, move operands)? == expected {
             score.scaled += 1
+            continue
+        }
+        if sample_correction(p, corrections, sample, row.next, actual).is_some() {
+            score.corrected += 1
             continue
         }
         if b.explanation(p, sample, expected, actual)? is .Some(reason) {
@@ -402,7 +427,7 @@ priv const SAMPLE_CODE: u64 = 8
 /// Picks rows until each filling has every operation with every size of its operands. A row has the code, its
 /// number, the filling, and what Ghidra did.
 pub fn sample_rows(
-    mut b: Bench, p: gutted.processors.Processor, random: str, execute: str,
+    mut b: Bench, p: gutted.processors.Processor, corrections: Vec<gutted.tools.sleigh.Correction>, random: str, execute: str,
 ) -> Vec<str> fails { std.Malformed, gutted.emulate.MemoryFull } {
     let samples = read_samples(random)?
     let covered: Set<str> = Set.new()
@@ -419,8 +444,15 @@ pub fn sample_rows(
         let code = sample.code.slice(0, std.num.min(kept, sample.code.len()))
         let changes = "${row.next}\t${expected_context(p, row.context)}\t${row.changes}"
         let text = "${std.text.to_hex(code)}\t${row.sample}\t${row.filling}\t$changes"
+        if check_sample(mut b, p, text)? != "" {
+            if corrections.is_empty() { continue }
+            let short = Sample { code: move code, ..sample.clone() }
+            let actual = b.execute(p, short, row.sample, row.filling, [])?
+            if !actual.starts_with("ok\t") { continue }
+            let .Some(name) = sample_correction(p, corrections, short, row.next, actual) else { continue }
+            text = "${std.text.to_hex(short.code)}\t${row.sample}\t${row.filling}\t${actual["ok\t".len()..]}\tcorrected by $name"
+        }
         if text.len() > 600 || size + text.len() > SAMPLE_BYTES { continue }
-        if check_sample(mut b, p, text)? != "" { continue }
         for form in fresh { let _ = covered.insert("$form ${row.filling}") }
         size += text.len() + 1
         picked.push(text)
@@ -445,7 +477,7 @@ priv fn operation_forms(pcode: str) -> Vec<str> {
 /// The difference from Ghidra's result, or an empty text.
 pub fn check_sample(mut b: Bench, p: gutted.processors.Processor, line: str) -> str fails { std.Malformed, gutted.emulate.MemoryFull } {
     let cells = line.split("\t")
-    if cells.len() != 6 { fail std.Malformed { at: 0 } }
+    if cells.len() != 6 && cells.len() != 7 { fail std.Malformed { at: 0 } }
     let code: Vec<u8> = []
     let _ = code.push_hex_decoded(cells[0])?
     let sample = Sample { code: move code, length: 0, text: "", pcode: "" }
@@ -601,7 +633,10 @@ pub enum Command {
 
 priv fn run_compare(
     only: Option<str>, show: u64, parts: u64, part: u64, sample: Option<str>, definitions: str, oracle: str,
-) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, gutted.processors.LoadError, gutted.emulate.MemoryFull } {
+) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails {
+    std.sys.IoError, std.Malformed, gutted.processors.LoadError, gutted.emulate.MemoryFull, gutted.tools.sleigh.BadCorrection,
+} {
+    let corrections = gutted.tools.oracle.find_corrections(definitions)?
     let total = Score {}
     let number: u64 = 0
     for language in gutted.tools.oracle.find_languages(definitions)? {
@@ -613,6 +648,7 @@ priv fn run_compare(
         number += 1
         if number % std.num.max(parts, 1) != part { continue }
         let p = gutted.tools.oracle.load(language)?
+        let own = gutted.tools.oracle.corrections_of(corrections, language)
         let b = Bench.new(p, language.variant.big_endian, program_counter(p, language)?)?
         let report = ""
         let reasons: std.OrderedMap<str, u64> = std.OrderedMap.new()
@@ -620,9 +656,9 @@ priv fn run_compare(
         let results = std.sys.Fs.read_text(execute)?
         if sample is .Some(folder) && SAMPLED.any({ name => name == id }) {
             std.sys.Fs.make_dir_all(folder)?
-            std.sys.write_text(std.path.join(folder, file), "${std.text.join(sample_rows(mut b, p, random, results)?, "\n")}\n")?
+            std.sys.write_text(std.path.join(folder, file), "${std.text.join(sample_rows(mut b, p, own, random, results)?, "\n")}\n")?
         }
-        let score = compare(mut b, p, random, results, show, mut report, mut reasons)?
+        let score = compare(mut b, p, own, random, results, show, mut report, mut reasons)?
         std.sys.Stdio.write_out("$id ${summary(score)}\n")?
         for at in 0..reasons.len() { std.sys.Stdio.write_out("  ${reasons.value_at(at) ?? 0} times: ${reasons.key_at(at) ?? ""}\n")? }
         std.sys.Stdio.write_out(report)?
@@ -631,17 +667,19 @@ priv fn run_compare(
         total.ghidra_stopped += score.ghidra_stopped
         total.scaled += score.scaled
         total.explained += score.explained
+        total.corrected += score.corrected
     }
     std.sys.Stdio.write_out("all: ${summary(total)}\n")?
     if unexplained(total) == 0 { 0 } else { 1 }
 }
 
-priv fn unexplained(score: Score) -> u64 { score.rows - score.ghidra_stopped - score.matched - score.scaled - score.explained }
+priv fn unexplained(score: Score) -> u64 { score.rows - score.ghidra_stopped - score.matched - score.scaled - score.explained - score.corrected }
 
 priv fn summary(score: Score) -> str {
     let text = "${score.matched} of ${score.rows - score.ghidra_stopped}"
     if score.scaled > 0 { text.push(", ${score.scaled} with the offsets that Ghidra scales twice") }
     if score.explained > 0 { text.push(", ${score.explained} explained") }
+    if score.corrected > 0 { text.push(", ${score.corrected} corrected") }
     if unexplained(score) > 0 { text.push(", ${unexplained(score)} WRONG") }
     text.push(", Ghidra stopped at ${score.ghidra_stopped}")
     text
@@ -768,6 +806,10 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
         },
         gutted.emulate.MemoryFull {} => {
             std.sys.Stdio.eprintln("emulate: this needs too much memory")
+            1
+        },
+        gutted.tools.sleigh.BadCorrection { name, line, reason } => {
+            std.sys.Stdio.eprintln("emulate: $name.patch:$line: $reason")
             1
         },
         usage => cli.report(usage),
