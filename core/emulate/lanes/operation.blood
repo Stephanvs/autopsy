@@ -88,6 +88,8 @@ pub enum Fit {
 @derive(Copy, Eq, Show)
 pub enum Destination {
     Replaced
+    /// It is an operand, but nothing of it stays.
+    Unused
     /// The result is added to it, or subtracted from it.
     Accumulates, Reduces
     /// It keeps the bits that the shift leaves empty.
@@ -157,8 +159,8 @@ pub enum Mask {
 
 @derive(Copy, Eq, Show)
 pub enum Rounding {
-    /// To the nearest, and to the even one of two.
-    Nearest
+    /// The way that the control register of the processor says, or for vectors of 32-bit Arm always to the nearest.
+    Current
     TowardZero
     /// The mode is in the last operand, as on the processor.
     Given
@@ -184,10 +186,17 @@ pub enum VectorOperation {
     Copy
     /// Takes lanes of the first and the second operand in turn, from one half of each 16 bytes.
     Interleave { lane: u32, upper: bool }
+    /// Every second lane of the first operand and then of the second one, from lane 0 or 1 on.
+    Unzip { lane: u32, odd: bool }
+    /// Lane 0 of both operands, then lane 2 of both, and so on, or the same from lane 1 on.
+    Transpose { lane: u32, odd: bool }
     /// The last operand has the number of a source lane for each lane, in one or two bits.
     Shuffle { lane: u32, selection: Selection }
     /// Each byte of the last operand is the number of a byte in the first one, or gives 0 if its highest bit is set.
     LookUp
+    /// The operands are the numbers of the bytes, a table, and how many times eight bytes the table has. Outside of it,
+    /// the result is 0, or with `extends` the byte of an operand before them.
+    LookUpTable { extends: bool }
     /// 16 bytes from a row of both operands. The last operand says where they start.
     ExtractBytes { second_is_lower: bool }
     /// Moves the bytes of each 16 by the last operand.
@@ -253,19 +262,64 @@ pub fn LaneOperation.with_other(o: LaneOperation, number: Number) -> LaneOperati
 
 pub fn LaneOperation.fused(o: LaneOperation) -> LaneOperation { LaneOperation { is_fused: true, ..o } }
 
-pub struct Found {
-    pub operation: VectorOperation
-    /// The inputs that the operation uses, by their numbers. The others are widths and signs.
-    pub operands: Vec<u64>
+/// How many operands the rule has.
+pub fn Rule.operand_count(rule: Rule) -> u64 {
+    if rule is .Same | .Absolute | .Negate | .SquareRoot | .CountOnes | .CountLeadingZeros | .CountSignBits | .ReverseBits { 1 } else { 2 }
 }
 
-/// What the operation `name` does in the instruction with this text, or `None` when the tables do not have it.
-/// `inputs` are those of the `CALLOTHER` after the number of the operation.
-pub fn find_operation(processor: str, name: str, instruction: str, inputs: [gutted.pcode.Varnode]) -> Option<Found> {
-    if inputs.is_empty() { return .None }
-    if processor.starts_with("AARCH64:") { return find_aarch64(name, instruction, inputs) }
-    if processor.starts_with("ARM:") { return find_arm(name, instruction, inputs) }
-    if !processor.starts_with("x86:") { return .None }
-    let .Some(operation) = find_x86(name, instruction) else { return .None }
-    .Some(Found { operation, operands: [index for index in 0..inputs.len()] })
+@derive(Copy)
+pub struct Found {
+    pub operation: VectorOperation
+    /// How many inputs the operation uses. The others behind them are widths and signs.
+    pub operands: u64
 }
+
+/// What the operation `name` does, or `None` when the tables do not have it or an input is missing. `inputs` are those
+/// of the `CALLOTHER` after the number of the operation, and `result` is the size of its output. `instruction` is the
+/// text of the instruction, or empty. A few definitions leave out what only the text says.
+pub fn find_operation(processor: str, name: str, instruction: str, inputs: [gutted.pcode.Varnode], result: u32) -> Option<Found> {
+    if inputs.is_empty() { return .None }
+    let found = if processor.starts_with("AARCH64:") {
+        find_aarch64(name, instruction, inputs, result)?
+    } else if processor.starts_with("ARM:") {
+        find_arm(name, instruction, inputs, result)?
+    } else if processor.starts_with("x86:") {
+        Found { operation: find_x86(name, instruction)?, operands: inputs.len() }
+    } else {
+        return .None
+    }
+    if has_possible_lanes(found.operation) { .Some(found) } else { .None }
+}
+
+priv fn has_possible_lanes(operation: VectorOperation) -> bool {
+    match operation {
+        .Lanes(o) => is_lane(o.lane),
+        .Convert(c) => is_lane(c.from_lane) && is_lane(c.to_lane),
+        .Reverse { group, lane } => is_lane(lane) && lane < group,
+        .Interleave { lane, .. } | .Unzip { lane, .. } | .Transpose { lane, .. } | .Element { lane } | .Duplicate { lane } => is_lane(lane),
+        _ => true,
+    }
+}
+
+/// How many of the inputs are operands. They come first.
+priv fn count_operands(operation: VectorOperation, inputs: [gutted.pcode.Varnode]) -> u64 {
+    match operation {
+        .Lanes(o) => {
+            let old = if o.destination is .Replaced { 0u64 } else { 1 }
+            let sources = match o.arrangement {
+                .Pairs => std.num.max(inputs.find_index({ input => is_constant(input) }) ?? inputs.len(), old) - old,
+                .Across => 1,
+                _ => o.rule.operand_count(),
+            }
+            old + sources + if o.shift is .Left(_) | .Right(_) { 1 } else { 0 }
+        },
+        .Reverse { .. } | .Duplicate { .. } => 1,
+        .SelectBits(_) | .ExtractBytes { .. } => 3,
+        .LookUpTable { extends } => if extends { 4 } else { 3 },
+        _ => 2,
+    }
+}
+
+priv fn is_lane(size: u32) -> bool { size is 1 | 2 | 4 | 8 }
+
+priv fn is_constant(v: gutted.pcode.Varnode) -> bool { v.space == gutted.pcode.CONSTANT }

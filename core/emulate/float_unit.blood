@@ -8,7 +8,7 @@ priv const QUIET_SINGLE: u64 = 0x7FC0_0000
 priv struct FloatRules { limits: Limits, nans: Option<NanRule> }
 
 /// Without `rules`, the result is that of Ghidra's emulator.
-priv fn run_float(mut file: Vec<u8>, step: Step, rules: Option<FloatRules>) -> Verdict {
+priv fn run_float(mut file: Vec<u8>, step: Step, rules: Option<FloatRules>, manner: Manner) -> Verdict {
     let size = step.a_size.to_u32()
     let out_size = step.out_size.to_u32()
     if size > 16 || out_size > 16 || (step.b_size != 0 && step.b_size != step.a_size) { return .Unsupported }
@@ -19,7 +19,7 @@ priv fn run_float(mut file: Vec<u8>, step: Step, rules: Option<FloatRules>) -> V
         return .Done
     }
     let b = if step.b_size == 0 { ZERO } else { load_u128(file, step.b, size) }
-    let .Some(result) = compute_float(step.opcode, a, b, size, out_size) else { return .Unsupported }
+    let .Some(result) = compute_float(step.opcode, a, b, size, out_size, manner) else { return .Unsupported }
     if rules is .Some(own) { result = with_rules(result, step, a, b, own) }
     store_u128(mut file, step.out, out_size, result)
     .Done
@@ -59,27 +59,15 @@ priv fn truncate_within(format: FloatFormat, bits: U128, size: u32, is_unsigned:
     convert_to_whole(decode_float(format, bits), size, is_unsigned, limits)
 }
 
-priv fn run_rounding(mut file: Vec<u8>, step: Step, arguments: [Place], limits: Limits) -> Verdict {
-    let size = step.a_size.to_u32()
-    let .Some(format) = float_format(size) else { return .Unsupported }
-    let mode = load_number(file, arguments[1].position.to_u64(), std.num.min(arguments[1].size, 8)) >> step.c
-    let value = round_to_whole(decode_float(format, load_u128(file, arguments[0].position, size)), rounding_of(mode))
-    let out_size = step.out_size.to_u32()
-    if out_size > 16 { return .Unsupported }
-    let result = if step.opcode is .FloatTruncate { convert_to_whole(value, out_size, false, limits) } else { encode_float(format, value) }
-    store_u128(mut file, step.out, out_size, result)
-    .Done
-}
-
 /// The sum of the third argument and the product of the first two. The numbers have up to ten bytes, so that the
 /// product is exact.
-priv fn run_fused(mut file: Vec<u8>, step: Step, arguments: [Place], nans: Option<NanRule>) -> Verdict {
+priv fn run_fused(mut file: Vec<u8>, step: Step, arguments: [Place], nans: Option<NanRule>, direction: Rounding) -> Verdict {
     let size = step.a_size.to_u32()
     let .Some(format) = float_format(size) else { return .Unsupported }
     if size > 10 { return .Unsupported }
     let numbers = [decode_float(format, load_u128(file, argument.position, size)) for argument in arguments]
-    let sum = fuse(numbers[0], numbers[1], numbers[2], step.c & NEGATES_PRODUCT != 0, step.c & NEGATES_ADDEND != 0)
-    let result = encode_float(format, sum)
+    let sum = fuse(numbers[0], numbers[1], numbers[2], step.c & NEGATES_PRODUCT != 0, step.c & NEGATES_ADDEND != 0, direction)
+    let result = encode_rounded(format, sum, Manner { direction, precision: 64 })
     if sum is .Nan(_) && size <= 8 && nans is .Some(rule) {
         let bits = [load_number(file, argument.position.to_u64(), size) for argument in arguments]
         // Arm looks at the number that is added first.
@@ -91,15 +79,16 @@ priv fn run_fused(mut file: Vec<u8>, step: Step, arguments: [Place], nans: Optio
 }
 
 /// a * b + c, or with the other sign for the product or for `c`.
-priv fn fuse(a: Real, b: Real, c: Real, negates_product: bool, negates_addend: bool) -> Real {
+priv fn fuse(a: Real, b: Real, c: Real, negates_product: bool, negates_addend: bool, direction: Rounding) -> Real {
     let product = multiply_floats(a, b)
-    add_floats(if negates_product { negate_float(product) } else { product }, if negates_addend { negate_float(c) } else { c })
+    add_in(if negates_product { negate_float(product) } else { product }, if negates_addend { negate_float(c) } else { c }, direction)
 }
 
 /// `None` means that no format has this size. Bits above the size of the output can be set. The host computes
-/// the two formats that it has, and it rounds the same way.
-priv fn compute_float(opcode: gutted.pcode.Opcode, a: U128, b: U128, size: u32, out_size: u32) -> Option<U128> {
+/// the two formats that it has, unless another manner than its own counts.
+priv fn compute_float(opcode: gutted.pcode.Opcode, a: U128, b: U128, size: u32, out_size: u32, manner: Manner) -> Option<U128> {
     if size != out_size && gives_same_format(opcode) { return .None }
+    if manner != USUAL { return compute_in_software(opcode, a, b, size, out_size, manner) }
     let is_small = size <= 8 && out_size <= 8
     match opcode {
         .FloatFromInt => if is_small && out_size >= 4 {
@@ -119,7 +108,7 @@ priv fn compute_float(opcode: gutted.pcode.Opcode, a: U128, b: U128, size: u32, 
             if is_small && size == 4 { return .Some(low_u128(run_single(opcode, a.low, b.low))) }
         },
     }
-    compute_in_software(opcode, a, b, size, out_size)
+    compute_in_software(opcode, a, b, size, out_size, manner)
 }
 
 priv fn gives_same_format(opcode: gutted.pcode.Opcode) -> bool {
@@ -208,10 +197,10 @@ priv fn run_single(opcode: gutted.pcode.Opcode, left: u64, right: u64) -> u64 {
     }
 }
 
-priv fn compute_in_software(opcode: gutted.pcode.Opcode, a: U128, b: U128, size: u32, out_size: u32) -> Option<U128> {
+priv fn compute_in_software(opcode: gutted.pcode.Opcode, a: U128, b: U128, size: u32, out_size: u32, manner: Manner) -> Option<U128> {
     if opcode is .FloatFromInt {
         let negative = is_negative_u128(sign_extend_u128(a, size))
-        return encode_as(out_size, float_from_whole(negative, clip(if negative { negate_u128(a) } else { a }, size)))
+        return encode_as(out_size, float_from_whole(negative, clip(if negative { negate_u128(a) } else { a }, size)), Manner { precision: 64, ..manner })
     }
     let .Some(format) = float_format(size) else { return .None }
     let left = decode_float(format, a)
@@ -226,23 +215,23 @@ priv fn compute_in_software(opcode: gutted.pcode.Opcode, a: U128, b: U128, size:
             let limbs = whole_limbs(left, limbs_for(out_size))
             .Some(U128 { low: limbs[0], high: if limbs.len() > 1 { limbs[1] } else { 0 } })
         },
-        .FloatAdd => encode_as(out_size, add_floats(left, right)),
-        .FloatSub => encode_as(out_size, subtract_floats(left, right)),
-        .FloatMult => encode_as(out_size, multiply_floats(left, right)),
-        .FloatDiv => encode_as(out_size, divide_floats(left, right)),
-        .FloatNegate => encode_as(out_size, negate_float(left)),
-        .FloatAbs => encode_as(out_size, absolute_float(left)),
-        .FloatSqrt => encode_as(out_size, root_float(left)),
-        .FloatCeil => encode_as(out_size, round_to_whole(left, .Up)),
-        .FloatFloor => encode_as(out_size, round_to_whole(left, .Down)),
-        .FloatRound => encode_as(out_size, round_float(left)),
-        .FloatFromFloat => encode_as(out_size, left),
+        .FloatAdd => encode_as(out_size, add_in(left, right, manner.direction), manner),
+        .FloatSub => encode_as(out_size, if left is .Nan(_) || right is .Nan(_) { subtract_floats(left, right) } else { add_in(left, negate_float(right), manner.direction) }, manner),
+        .FloatMult => encode_as(out_size, multiply_floats(left, right), manner),
+        .FloatDiv => encode_as(out_size, divide_floats(left, right), manner),
+        .FloatNegate => encode_as(out_size, negate_float(left), USUAL),
+        .FloatAbs => encode_as(out_size, absolute_float(left), USUAL),
+        .FloatSqrt => encode_as(out_size, root_float(left), manner),
+        .FloatCeil => encode_as(out_size, round_to_whole(left, .Up), USUAL),
+        .FloatFloor => encode_as(out_size, round_to_whole(left, .Down), USUAL),
+        .FloatRound => encode_as(out_size, round_float(left), USUAL),
+        .FloatFromFloat => encode_as(out_size, left, Manner { precision: 64, ..manner }),
         _ => .None,
     }
 }
 
-priv fn encode_as(size: u32, value: Real) -> Option<U128> {
+priv fn encode_as(size: u32, value: Real, manner: Manner) -> Option<U128> {
     let .Some(format) = float_format(size) else { return .None }
-    .Some(encode_float(format, value))
+    .Some(encode_rounded(format, value, manner))
 }
 

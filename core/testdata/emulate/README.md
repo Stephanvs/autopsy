@@ -24,13 +24,17 @@ blood run gutted.tools.emulate.main -- compare <Ghidra's Processors folder> <fol
 
 ## Rows for vector operations
 
-These rows test each entry of the tables in `core/emulate/lanes`, and which NaN an operation gives. A row has the name of the operation in p-code, or of the instruction where p-code computes the result, and then:
+These rows test each entry of the tables in `core/emulate/lanes`, and which NaN an operation gives. A row starts with the name of the operation in p-code, or of the instruction where p-code computes the result.
 
-| File | Columns | Where the results come from |
+| File | Columns after the name | Where the results come from |
 |---|---|---|
 | `x86-vectors.tsv` | the kind of the inputs, the bytes, three results | an x86-64 processor with AVX2 and FMA |
-| `aarch64-vectors.tsv`, `arm-vectors.tsv` | the instruction, the register with its result, the kind of the inputs, the bytes, three results | a second implementation from the pseudocode in the Arm Architecture Reference Manual |
+| `aarch64-operations.tsv`, `arm-operations.tsv` | the instruction, the kind of the inputs, the inputs, three results | a second implementation from the pseudocode in the Arm Architecture Reference Manual |
 
-`vector_input` in `core/emulate/vectors_tests.blood` computes the inputs from the number of the result, the number of the register and the kind. Kind 16 of x86 means a result in `EAX`.
+`vector_input` in `core/emulate/vectors_tests.blood` computes the values of registers from the number of the result, the number of the register and the kind. Kind 16 of x86 means a result in `EAX`.
 
-The files leave out instructions that Ghidra's definitions give to the wrong operation. In AArch64, these are `smaxp` on 16 bytes, `sqrshrn` to 8 bytes, `uqrshrn2` to 4 words and `urhadd` on 2 words. The rows for `srhadd` have the first source as the register of the result, because the definition writes it there.
+The rows of Arm have the inputs that Ghidra's definitions give an operation after the patches in `core/sleigh/corrections`. `r1:8` stands for the first eight bytes of register 1, `#5:4` for a constant with four bytes, and the bytes after `=` are those for each of the three results.
+
+## Rows for rounding
+
+`x86-rounding.tsv` has arithmetic in all rounding directions, and for the x87 also with a shorter precision. The results come from an x86-64 processor. The columns are the instruction, `sse` or `x87`, the bytes, the control register, three inputs, and the result.

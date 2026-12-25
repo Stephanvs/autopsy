@@ -78,7 +78,21 @@ priv fn assemble(layout: FloatLayout, negative: bool, exponent: u32, mantissa: U
 }
 
 /// Rounds to the nearest number, and a tie to the even one.
-priv fn encode_float(format: FloatFormat, value: Real) -> U128 {
+priv fn encode_float(format: FloatFormat, value: Real) -> U128 { encode_rounded(format, value, USUAL) }
+
+/// Whether a number becomes the next one away from 0 instead of losing `rest`, which is not 0. It counts in units of
+/// 2^-128.
+priv fn rounds_away(direction: Rounding, negative: bool, rest: U128, is_odd: bool) -> bool {
+    let half = U128 { high: TOP_BIT, low: 0 }
+    match direction {
+        .Down => negative,
+        .Up => !negative,
+        .TowardZero => false,
+        .NearestEven => less_u128(half, rest) || (half == rest && is_odd),
+    }
+}
+
+priv fn encode_rounded(format: FloatFormat, value: Real, manner: Manner) -> U128 {
     let layout = layout_of(format)
     let highest = (1u32 << layout.exponent_bits) - 1
     let leading_one = if layout.stores_leading_one { U128 { high: 0, low: TOP_BIT } } else { ZERO }
@@ -94,13 +108,14 @@ priv fn encode_float(format: FloatFormat, value: Real) -> U128 {
             let bias = (highest / 2).to_i32()
             let biased = exponent + bias
             let denormal_shift: u32 = if biased < 1 { std.num.min(1 - biased, 200).to_u32() } else { 0 }
-            let drop = 127 - layout.fraction_bits
+            // Like the x87, this counts the bits from the highest place, also when they start with zeros.
+            let unused = if format is .Extended { 64 - manner.precision } else { 0 }
+            let drop = 127 - layout.fraction_bits + unused
             let kept = shift_right_sticky(significand, denormal_shift.to_u64())
             let mantissa = shift_right_u128(kept, drop.to_u64())
             let rest = shift_left_u128(kept, (128 - drop).to_u64())
-            let half = U128 { high: TOP_BIT, low: 0 }
-            let up = less_u128(half, rest) || (rest == half && mantissa.low & 1 == 1)
-            if up { mantissa = add_with_carry(mantissa, U128 { high: 0, low: 1 }).0 }
+            if rest != ZERO && rounds_away(manner.direction, negative, rest, mantissa.low & 1 == 1) { mantissa = add_with_carry(mantissa, U128 { high: 0, low: 1 }).0 }
+            mantissa = shift_left_u128(mantissa, unused.to_u64())
             let field: i32 = if denormal_shift > 0 { 0 } else { biased }
             let one = shift_left_u128(U128 { high: 0, low: 1 }, layout.fraction_bits.to_u64())
             if !less_u128(mantissa, shift_left_u128(one, 1)) {
@@ -108,7 +123,11 @@ priv fn encode_float(format: FloatFormat, value: Real) -> U128 {
                 field += 1
             }
             if field == 0 && !less_u128(mantissa, one) { field = 1 }
-            if field >= highest.to_i32() { return assemble(layout, negative, highest, leading_one) }
+            if field >= highest.to_i32() {
+                if rounds_away(manner.direction, negative, U128 { high: std.u64.MAX, low: 0 }, true) { return assemble(layout, negative, highest, leading_one) }
+                let end = if layout.stores_leading_one { shift_left_u128(one, 1) } else { one }
+                return assemble(layout, negative, highest - 1, subtract_u128(end, U128 { high: 0, low: 1u64 << unused }))
+            }
             if !layout.stores_leading_one {
                 mantissa = U128 { high: mantissa.high & ~one.high, low: mantissa.low & ~one.low }
             }
@@ -248,15 +267,16 @@ priv fn round_to_whole(a: Real, direction: Rounding) -> Real {
     // The bits below one, with the half as the highest.
     let rest = if exponent < -1 { U128 { high: 0, low: 1 } } else { shift_left_u128(significand, ((exponent + 1).to_u32()).to_u64()) }
     let is_odd = exponent >= 0 && shift_right_u128(significand, drop.to_u64()).low & 1 == 1
-    let away = match direction {
-        .Down => negative,
-        .Up => !negative,
-        .TowardZero => false,
-        .NearestEven => less_u128(half, rest) || (half == rest && is_odd),
-    }
+    let away = rest != ZERO && rounds_away(direction, negative, rest, is_odd)
     if exponent < 0 { return if away { one } else { .Zero(negative) } }
     let truncated = Real.Finite { negative, exponent, significand: whole }
-    if away && rest != ZERO { add_floats(truncated, one) } else { truncated }
+    if away { add_floats(truncated, one) } else { truncated }
+}
+
+/// The sum with the sign that a 0 has in this direction.
+priv fn add_in(a: Real, b: Real, direction: Rounding) -> Real {
+    let sum = add_floats(a, b)
+    if sum is .Zero(_) && a.is_negative() != b.is_negative() { .Zero(direction is .Down) } else { sum }
 }
 
 priv fn compare_floats(a: Real, b: Real) -> Option<Ordering> {
