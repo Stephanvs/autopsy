@@ -1,0 +1,162 @@
+namespace gutted.debuginfo
+
+/// Entries do not say what they lie in, so this lists the entries of a unit that give a name to what
+/// is in them, in the order of the unit. Offsets count from the start of the unit.
+@derive(Copy)
+pub struct Container { start: u32, end: u32, parent: u32 }
+
+priv const NOTHING: u32 = 0xFFFF_FFFF
+
+/// Definitions can say more about a declaration that says more about another one, this many times.
+priv const MOST_ORIGINS: u64 = 8
+priv const MOST_SCOPES: u32 = 64
+
+priv fn gives_scope(tag: u16) -> bool {
+    tag is TAG_NAMESPACE | TAG_CLASS | TAG_STRUCTURE | TAG_UNION | TAG_INTERFACE | TAG_MODULE | TAG_SUBPROGRAM | TAG_ENUMERATION
+}
+
+pub fn Dwarf.list_containers(d: Dwarf, unit: DwarfUnit, mut work: Work) -> Vec<Container> {
+    let out: Vec<Container> = []
+    let open: Vec<u32> = []
+    let parent = NOTHING
+    let entry = Entry {}
+    let at = unit.first
+    while d.skim_entry(unit, at, mut entry, mut work) {
+        at = entry.next
+        if entry.tag == 0 {
+            let .Some(last) = (try open.pop()).ok() else { break }
+            if last != NOTHING {
+                out[last].end = (at - unit.start).to_u32()
+                parent = out[last].parent
+            }
+            if open.is_empty() { break }
+            continue
+        }
+        if !entry.has_children {
+            // A unit with one entry has nothing to list.
+            if open.is_empty() { break }
+            continue
+        }
+        if gives_scope(entry.tag) {
+            open.push(out.len().to_u32())
+            out.push(Container { start: (entry.at - unit.start).to_u32(), end: (unit.end - unit.start).to_u32(), parent })
+            parent = (out.len() - 1).to_u32()
+        } else { open.push(NOTHING) }
+    }
+    out
+}
+
+/// What the origins of an entry say about it together.
+priv struct Identity {
+    name: str = ""
+    encoded: str = ""
+    /// The entry that says where it belongs.
+    home: TypeRef
+    of: Option<TypeRef> = .None
+    returns: bool = true
+    is_exported: bool = false
+    is_artificial: bool = false
+    convention: u64 = 0
+    declared: Option<Position> = .None
+}
+
+/// Follows the specification and the abstract origin of an entry. `entry` is another one afterwards.
+pub fn Dwarf.identify(d: Dwarf, unit: DwarfUnit, mut entry: Entry, mut work: Work) -> Identity {
+    let own_file = unit.file
+    let own_start = unit.start
+    let out = Identity { home: TypeRef { key: reference_to(unit.file, unit.in_types, entry.at) } }
+    let at = unit
+    for _ in 0..MOST_ORIGINS {
+        if out.name.is_empty() { out.name = d.text_in(at, entry, AT_NAME, mut work) }
+        if out.encoded.is_empty() {
+            out.encoded = d.text_in(at, entry, AT_LINKAGE_NAME, mut work)
+            if out.encoded.is_empty() { out.encoded = d.text_in(at, entry, AT_MIPS_LINKAGE_NAME, mut work) }
+        }
+        if out.of.is_none() { out.of = d.type_in(at, entry, AT_TYPE) }
+        if entry.flag(AT_NO_RETURN) { out.returns = false }
+        if entry.flag(AT_EXTERNAL) { out.is_exported = true }
+        if entry.flag(AT_ARTIFICIAL) { out.is_artificial = true }
+        if out.convention == 0 { out.convention = entry.number(AT_CALLING_CONVENTION) ?? 0 }
+        // The numbers of files are those of the unit.
+        if out.declared.is_none() && at.file == own_file && at.start == own_start {
+            out.declared = position_in(entry, AT_DECLARED_FILE, AT_DECLARED_LINE, AT_DECLARED_COLUMN)
+        }
+        let more = d.type_in(at, entry, AT_ABSTRACT_ORIGIN)
+        if more.is_none() { more = d.type_in(at, entry, AT_SPECIFICATION) }
+        // A class in a type unit has an entry without a name in every unit that uses it.
+        if more.is_none() { more = d.type_in(at, entry, AT_SIGNATURE) }
+        let .Some(origin) = more else { break }
+        let .Some(index) = d.unit_with(origin) else { break }
+        at = d.units[index]
+        if !d.read_entry(at, origin.key & LARGEST_OFFSET, mut entry, mut work) { break }
+        out.home = origin
+    }
+    out
+}
+
+priv fn position_in(entry: Entry, file: u16, line: u16, column: u16) -> Option<Position> {
+    let number = entry.number(line)?
+    .Some(Position { file: FileId { index: (entry.number(file) ?? 0).to_u32() }, line: number.to_u32(), column: (entry.number(column) ?? 0).to_u32() })
+}
+
+/// The entry that an attribute refers to, also when it is the type of a type unit.
+pub fn Dwarf.type_in(d: Dwarf, unit: DwarfUnit, entry: Entry, attribute: u16) -> Option<TypeRef> {
+    let value = entry.find(attribute)?
+    match value.held {
+        .Reference => if value.number == 0 { .None } else { .Some(TypeRef { key: value.number }) },
+        .Signature => d.type_with_signature(value.number),
+        _ => .None,
+    }
+}
+
+pub fn Dwarf.type_with_signature(d: Dwarf, signature: u64) -> Option<TypeRef> {
+    let index = std.slice.partition_point(d.signatures) { pair => pair.0 < signature }
+    if index == d.signatures.len() || d.signatures[index].0 != signature { return .None }
+    let unit = d.units[d.signatures[index].1]
+    .Some(TypeRef { key: reference_to(unit.file, unit.in_types, unit.type_at) })
+}
+
+/// The names of what an entry lies in, joined.
+pub fn Dwarf.scope_of(d: Dwarf, mut session: Session, of: TypeRef, depth: u32) -> str {
+    let .Some(index) = d.unit_with(of) else { return "" }
+    let unit = d.units[index]
+    let slot = match session.outline_of.get_cloned(index) {
+        .Some(slot) => slot,
+        .None => {
+            let slot = session.outlines.len()
+            session.outlines.push(d.list_containers(unit, mut session.work))
+            session.outline_of.insert(index, slot)
+            slot
+        }
+    }
+    let at = ((of.key & LARGEST_OFFSET) - unit.start).to_u32()
+    let found = std.slice.partition_point(session.outlines[slot]) { container => container.start < at }
+    if found == 0 { return "" }
+    let inner = (found - 1).to_u32()
+    while session.outlines[slot][inner].end <= at {
+        inner = session.outlines[slot][inner].parent
+        if inner == NOTHING || !session.work.spend(1) { return "" }
+    }
+    let start = unit.start + session.outlines[slot][inner].start.to_u64()
+    d.name_as_scope(mut session, unit, start, depth)
+}
+
+/// The full name of a namespace, a class or a function.
+pub fn Dwarf.name_as_scope(d: Dwarf, mut session: Session, unit: DwarfUnit, at: u64, depth: u32) -> str {
+    let key = reference_to(unit.file, unit.in_types, at)
+    if session.scopes.get_view(key) is .Some(known) {
+        let copy = known.to_owned()
+        return if session.work.spend(1 + copy.len()) { copy } else { "" }
+    }
+    if depth >= MOST_SCOPES { return "" }
+    let entry = Entry {}
+    if !d.read_entry(unit, at, mut entry, mut session.work) { return "" }
+    let tag = entry.tag
+    let identity = d.identify(unit, mut entry, mut session.work)
+    if identity.name.is_empty() {
+        identity.name = match tag { TAG_NAMESPACE => "(anonymous namespace)", TAG_UNION => "(anonymous union)", TAG_ENUMERATION => "(anonymous enum)", _ => "(anonymous struct)" }
+    }
+    let full = qualified(d.scope_of(mut session, identity.home, depth + 1), identity.name)
+    if session.work.spend(full.len() * STEPS_FOR_EACH_LETTER) { session.scopes.insert(key, full.clone()) }
+    full
+}

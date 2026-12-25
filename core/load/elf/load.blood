@@ -6,16 +6,27 @@ pub fn load(file: [u8], mut loaded: gutted.load.Loaded) {
     let header = read_header(file)
     loaded.machine = .Some(.{ container: .Elf, number: header.machine, detail: header.flags.to_u32(), bits: (8 * header.word).to_u32(), big_endian: header.is_big })
     say_header_problems(file, header, mut loaded)
+    let sections = read_sections(header)
     if header.kind == OBJECT_FILE {
-        loaded.problem(.Unsupported, "an object file, whose sections have no addresses yet", 16)
+        load_object(header, move sections, mut loaded)
         return
     }
     let segments = read_segments(header)
-    let sections = read_sections(header)
+    if header.kind == CORE_DUMP {
+        say_details(header, sections, false, mut loaded)
+        load_core(header, segments, mut loaded)
+        return
+    }
     map_memory(header, segments, sections, mut loaded)
     let image = image_of(sections, loaded)
     let dynamic = read_dynamic(header, segments, image, mut loaded)
+    say_details(header, sections, has_interpreter(segments), mut loaded)
+    say_notes(header, segments, sections, mut loaded)
     say_properties(header, segments, dynamic, image, mut loaded)
+    say_global_pointer(header, segments, dynamic, mut loaded)
+    say_layouts(header, segments, image, mut loaded)
+    // Symbols know more about a function than these tables, so they speak later.
+    say_unwound(header, segments, sections, image, mut loaded)
 
     let names = Names { left: 4 * header.fields.len() }
     if dynamic is .Some(table) {
@@ -28,8 +39,9 @@ pub fn load(file: [u8], mut loaded: gutted.load.Loaded) {
             break
         }
         let nowhere = FileRange { start: 0, size: 0 }
-        let with = Linking { header, image, symbols: SymbolTable { entries: nowhere, strings: nowhere }, thread_pointer: 0, starters: [] }
-        let links = Links { left: most_relocations(header) }
+        let layout = Layout {}
+        let with = Linking { header, image, symbols: SymbolTable { entries: nowhere, strings: nowhere }, layout, thread_pointer: 0 }
+        let links = no_links(header)
         relocate_static(with, mut links, sections, mut loaded)
     }
     say_static_symbols(header, image, sections, mut names, mut loaded)
@@ -37,8 +49,9 @@ pub fn load(file: [u8], mut loaded: gutted.load.Loaded) {
     say_names(move names.places, mut loaded)
 }
 
-/// Every relocation changes at least one word that is in the file or has an entry of its own.
-priv fn most_relocations(header: Header) -> u64 { header.fields.len() / header.word }
+/// Every relocation changes at least one word that is in the file or has an entry of its own. A linker can
+/// count the relocations of the linkage table among the others too, so an entry can come twice.
+priv fn no_links(header: Header) -> Links { Links { left: header.fields.len() / header.word, entries_left: header.fields.len() / header.word } }
 
 priv fn say_dynamic(
     header: Header, segments: [Segment], sections: [Section], dynamic: Dynamic, image: Image, mut names: Names, mut loaded: gutted.load.Loaded,
@@ -56,14 +69,22 @@ priv fn say_dynamic(
         if gutted.model.Extent.new(gutted.model.Address.new(at), std.num.min(there.size, size)) is .Some(extent) { starters.push(extent) }
     }
     let table = SymbolTable { entries: symbols, strings }
-    let with = Linking { header, image, symbols: table, thread_pointer: thread_pointer_distance(header, segments), starters: move starters }
-    let links = Links { left: most_relocations(header) }
+    let layout = Layout {}
+    let (thread_size, thread_alignment): (u64, u64) = (0, 1)
+    for segment in segments {
+        if segment.kind != THREAD_DATA { continue }
+        thread_size = segment.size
+        thread_alignment = segment.alignment
+    }
+    let with = Linking { header, image, symbols: table, layout, thread_pointer: thread_pointer_distance(header, thread_size, thread_alignment), starters: move starters }
+    let links = no_links(header)
     relocate(with, mut links, dynamic, mut loaded)
     say_starters(with, links, dynamic, mut loaded)
 
     let most = symbols.size / symbol_size(header.is_wide)
     let count = count_dynamic_symbols(header, dynamic, image, sections, links.highest_symbol)
     if count > most && (symbols.size > 0 || count > 1) { loaded.problem(.OutOfRange, "dynamic symbols, $most of $count are there", symbols.start) }
+    say_dynamic_layouts(header, segments, dynamic, image, std.num.min(count, most), mut loaded)
     links.copied.sort_u64()
     say_dynamic_symbols(header, image, table, std.num.min(count, most), read_versions(header, dynamic, image, mut loaded), links.copied, mut names, mut loaded)
 }
@@ -92,11 +113,14 @@ priv fn say_starters(with: Linking, links: Links, dynamic: Dynamic, mut loaded: 
     }
 }
 
+priv fn has_interpreter(segments: [Segment]) -> bool {
+    for segment in segments { if segment.kind == INTERPRETER { return true } }
+    false
+}
+
 priv fn say_entry(header: Header, segments: [Segment], image: Image, mut names: Names, mut loaded: gutted.load.Loaded) {
     // A program that asks for an interpreter can begin at address 0, and a library without an entry has 0 there.
-    let has_interpreter = false
-    for segment in segments { has_interpreter = has_interpreter || segment.kind == INTERPRETER }
-    if header.entry == 0 && !has_interpreter { return }
+    if header.entry == 0 && !has_interpreter(segments) { return }
     let at = gutted.model.Address.new(header.entry)
     if say_function(header, image, header.entry, false, mut loaded) is .Some(start) {
         at = start

@@ -1,0 +1,113 @@
+/// PDBs that are built to cost much.
+namespace gutted.debuginfo
+
+/// Adds a record of types or symbols: its length, its kind and its fields.
+priv fn put_record(mut w: Writer, kind: u16, fields: [u8]) {
+    put(mut w, 2, fields.len() + 2)
+    put(mut w, 2, kind.to_u64())
+    put_all(mut w, fields)
+}
+
+priv fn numbers(values: [(u64, u64)]) -> Vec<u8> {
+    let w = Writer {}
+    for (size, value) in values { put(mut w, size, value) }
+    w.out
+}
+
+priv fn start_types() -> Writer {
+    let w = Writer {}
+    put(mut w, 4, 4)
+    w
+}
+
+/// The bytes of a PDB with these types, and no symbols.
+priv fn pack_types(types: [u8]) -> Vec<u8> { pack_object(CodeViewObject { machine: .X86_64, symbols: [], types, sections: [] }) }
+
+test "a list of fields that goes on in itself ends" {
+    let w = start_types()
+    // 0x1000: a list with the continuation 0x1000. 0x1001: a structure with that list.
+    put_record(mut w, LF_FIELD_LIST, numbers([(2, 0x1404), (2, 0), (4, 0x1000)]))
+    let fields = numbers([(2, 1), (2, 0), (4, 0x1000), (4, 0), (4, 0), (2, 8)])
+    for byte in b"loop\0" { fields.push(byte) }
+    put_record(mut w, LF_STRUCTURE, fields)
+    let file = pack_types(w.out)
+    let .Some(info) = open_pdb(file, 0) else { fail NotFound {} }
+    let session = info.new_session()
+    let .Composite(composite) = info.describe(mut session, TypeRef { key: 0x1001 }, true) else { fail NotFound {} }
+    assert composite.name == "loop" && composite.size == 8 && composite.members.is_empty()
+    assert has_cause(session.take_problems(), .GaveUp)
+}
+
+test "types of a PDB in a circle end" {
+    let w = start_types()
+    // 0x1000: a pointer to itself. 0x1001: a constant of the array 0x1002 of 0x1001.
+    put_record(mut w, 0x1002, numbers([(4, 0x1000), (4, 0x1_000C)]))
+    put_record(mut w, 0x1001, numbers([(4, 0x1002), (2, 1)]))
+    put_record(mut w, 0x1503, numbers([(4, 0x1001), (4, 0x23), (2, 64), (1, 0)]))
+    let file = pack_types(w.out)
+    let .Some(info) = open_pdb(file, 0) else { fail NotFound {} }
+    let types = info.new_types()
+    for number in [0x1000u64, 0x1001, 0x1002] { let _ = info.type_of(mut types, TypeRef { key: number }) }
+    assert has_cause(types.take_problems(), .TooMany)
+}
+
+test "an enumeration of itself ends" {
+    let w = start_types()
+    let fields = numbers([(2, 0), (2, 0), (4, 0x1000), (4, 0)])
+    for byte in b"loop\0" { fields.push(byte) }
+    put_record(mut w, LF_ENUM, fields)
+    let file = pack_types(w.out)
+    let .Some(info) = open_pdb(file, 0) else { fail NotFound {} }
+    let session = info.new_session()
+    let .Enumeration(found) = info.describe(mut session, TypeRef { key: 0x1000 }, true) else { fail NotFound {} }
+    assert found.name == "loop" && found.size == 4 && !found.is_signed
+}
+
+test "many types with one name are not compared again and again" {
+    let w = start_types()
+    for i in 0..20_000u64 {
+        // Definitions and forward references take turns, and each name differs only in its unique part.
+        let fields = numbers([(2, 0), (2, if i % 2 == 0 { 0x200 } else { 0x280 }), (4, 0), (4, 0), (4, 0), (2, 1)])
+        for byte in std.bytes.of_str("same\0${i}\0") { fields.push(byte) }
+        put_record(mut w, LF_STRUCTURE, fields)
+    }
+    let file = pack_types(w.out)
+    let .Some(info) = open_pdb(file, 0) else { fail NotFound {} }
+    let _ = check_costs(info, file.len())
+    let session = info.new_session()
+    let _ = info.shared_types(mut session)
+    assert has_cause(session.take_problems(), .GaveUp)
+}
+
+test "texts that are lists of lists do not multiply" {
+    let w = start_types()
+    // Each of these lists names the one before it a thousand times.
+    put_record(mut w, 0x1605, numbers([(4, 0), (4, 0x61616161), (1, 0)]))
+    for i in 0..6u64 {
+        let fields = numbers([(4, 1000)])
+        for _ in 0..1000u64 { for byte in numbers([(4, 0x1000 + i)]) { fields.push(byte) } }
+        put_record(mut w, 0x1604, fields)
+    }
+    let file = pack_types(w.out)
+    let .Some(info) = open_pdb(file, 0) else { fail NotFound {} }
+    let session = info.new_session()
+    let .Pdb(pdb) = info.source else { fail NotFound {} }
+    let before = std.perf.heap_bytes()
+    assert pdb.text_with_number(0x1006, 0, mut session.work).len() <= LONGEST_NAME + 4
+    assert std.perf.heap_bytes() - before < 64 << 20
+}
+
+test "a page belongs to one stream" {
+    let file = pack_types(start_types().out)
+    let .Some(whole) = open_container(file) else { fail NotFound {} }
+    assert !whole.is_cut && whole.streams.len() == 8
+    // The list of streams is on the page in front of the last one. All streams claim 4 GB.
+    let last = file.len() - PAGE
+    let c = Cursor { data: file, at: last }
+    let list = c.u32().to_u64() * PAGE
+    for i in 0..8u64 { for k in 0..4u64 { file[list + 4 + i * 4 + k] = if k == 3 { 0x7F } else { 0xFF } } }
+    let .Some(cut) = open_container(file) else { fail NotFound {} }
+    assert cut.is_cut && cut.pages.len() <= file.len() / PAGE
+    let .Some(info) = open_pdb(file, 0) else { fail NotFound {} }
+    assert has_cause(info.problems(), .Truncated)
+}

@@ -1,0 +1,363 @@
+namespace gutted.debuginfo
+
+test "numbers in records take as many bytes as they need" {
+    let c = Cursor { data: b"\xFF\x7F\0\x80\xFF\x01\x80\xFE\xFF\x02\x80\xFE\xFF\x03\x80\xFF\xFF\xFF\xFF\x04\x80\xFF\xFF\xFF\xFF\x0a\x80\x01\0\0\0\0\0\0\x80\x99\x80", at: 0 }
+    assert c.codeview_number() == 0x7FFF && c.codeview_number().to_i64() == -1 && c.codeview_number().to_i64() == -2 && c.codeview_number() == 0xFFFE
+    assert c.codeview_number().to_i64() == -1 && c.codeview_number() == 0xFFFF_FFFF && c.codeview_number() == 0x8000_0000_0000_0001 && !c.broken
+    assert c.codeview_number() == 0 && c.broken
+}
+
+test "the notes of inlined calls pack numbers" {
+    let c = Cursor { data: b"\x7F\x80\x80\xBF\xFF\xC0\0\x40\0\xDF\xFF\xFF\xFF", at: 0 }
+    assert c.packed_number() == 0x7F && c.packed_number() == 0x80 && c.packed_number() == 0x3FFF && c.packed_number() == 0x4000 && c.packed_number() == 0x1FFF_FFFF
+    assert signed_note(0) == 0 && signed_note(2) == 1 && signed_note(3) == -1 && signed_note(9) == -4
+}
+
+test "notes become rows of code and lines" {
+    let lines = ModuleLines { files: [SourceFile { path: "a" }, SourceFile { path: "b" }], file_places: [0, 24], inlinees: [(0x1001, 24, 10), (0x1005, 0, 50)] }
+    let work = Work.new(0)
+    // line +1; offset 0x21 and length 13; offset 20; line -2 and offset 3; length 5; offset 9; file 0; offset 1; length 2
+    let rows = lines.rows_of_site(0x1001, 0x1000, b"\x06\x02\x0c\x0d\x21\x03\x14\x0b\x53\x04\x05\x03\x09\x05\0\x03\x01\x04\x02\0\0", mut work)
+    assert [(r.start, r.end, r.file, r.line) for r in rows] == [
+        (0x1021, 0x102E, 1, 11), (0x1035, 0x1038, 1, 11), (0x1038, 0x103D, 1, 9), (0x1046, 0x1047, 1, 9), (0x1047, 0x1049, 0, 9),
+    ]
+    for row in rows { assert row.column == 0 && row.is_statement }
+    // Nobody says where this function is in the source.
+    assert [(r.file, r.line) for r in lines.rows_of_site(0x1002, 0, b"\x03\x01\x04\x02", mut work)] == [(NOTHING, 0)]
+    // A last row without a length has no code.
+    assert [(r.start, r.end) for r in lines.rows_of_site(0x1005, 0, b"\x03\x01", mut work)] == [(1, 1)]
+}
+
+
+test "names have the numbers of the linker" {
+    // The linker of Microsoft has 0x3FFFF lists, and wrote these numbers for these names.
+    for (name, number) in [("point", 0xE806u32), ("organ", 0x357FE), ("specimen", 0x1BF61)] { assert name_number(name) % 0x3FFFF == number }
+}
+
+/// An old PDB with pages of 1 KB: the magic, the size of a page, and a directory with two streams.
+priv fn old_container() -> Vec<u8> {
+    let w = Writer {}
+    put_all(mut w, MAGIC_2)
+    put_all(mut w, b"JG\0\0")
+    put(mut w, 4, 1024)
+    put(mut w, 4, 0)
+    let list = Writer {}
+    put(mut list, 4, 2)
+    for size in [3u64, 1500] {
+        put(mut list, 4, size)
+        put(mut list, 4, 0)
+    }
+    for page in [2u64, 4, 3] { put(mut list, 2, page) }
+    put(mut w, 4, list.out.len())
+    put(mut w, 4, 0)
+    put(mut w, 2, 1)
+    while w.out.len() < 1024 { w.out.push(0) }
+    put_all(mut w, list.out)
+    while w.out.len() < 5 * 1024 { w.out.push((w.out.len() / 1024).to_u8()) }
+    w.out
+}
+
+test "the container of PDB 2.0 has pages in any order" {
+    let file = old_container()
+    let .Some(container) = open_container(file) else { fail NotFound {} }
+    assert container.streams.len() == 2 && container.size(0) == 3 && container.size(1) == 1500 && !container.is_cut && container.size(9) == 0
+    let first = container.stream(0)
+    assert first.bytes().eq(b"\x02\x02\x02") && first.copied.is_empty()
+    // The second stream is on page 4 and then on page 3, so it has to be copied.
+    let second = container.stream(1)
+    assert second.bytes().len() == 1500 && second.bytes()[1023] == 4 && second.bytes()[1024] == 3 && !second.copied.is_empty()
+    assert container.read(1, 1020, 8).bytes().eq(b"\x04\x04\x04\x04\x03\x03\x03\x03") && container.read(1, 1499, 8).bytes().len() == 1 && container.read(1, 1500, 1).bytes().is_empty()
+    assert container.u16_at(container.streams[1], 1023) == 0x0304 && container.u16_at(container.streams[1], 1499) == 0
+}
+
+test "files that are no PDB are refused" {
+    assert open_container(b"").is_none() && open_container(b"Microsoft C/C++ MSF 7.00").is_none() && open_pdb(b"\x7FELF", 0).is_none()
+    let file = old_container()
+    // A page size that is no power of two.
+    file[44] = 1
+    assert open_container(file).is_none()
+    // A page that does not exist cuts its stream.
+    let gap = old_container()
+    gap[1024 + 20 + 2] = 99
+    let .Some(cut) = open_container(gap) else { fail NotFound {} }
+    assert cut.is_cut && cut.size(0) == 3 && cut.size(1) == 0
+}
+
+test "an object file has the same functions and types as the PDB of its program" {
+    let types = start_types()
+    // 0x1000: int (char *, ...). 0x1001: that function as an id.
+    put_record(mut types, 0x1201, numbers([(4, 2), (4, 0x670), (4, 0)]))
+    put_record(mut types, 0x1008, numbers([(4, 0x74), (1, 0), (1, 0), (2, 2), (4, 0x1000)]))
+    let id = numbers([(4, 0), (4, 0x1001)])
+    for byte in b"say\0" { id.push(byte) }
+    put_record(mut types, 0x1601, id)
+    let symbols = Writer {}
+    let compiler = numbers([(4, 0x01), (2, 0xD0), (8, 0), (8, 0)])
+    for byte in b"cc 9\0" { compiler.push(byte) }
+    put_record(mut symbols, S_COMPILER, compiler)
+    let function = numbers([(4, 0), (4, 0), (4, 0), (4, 0x20), (4, 0), (4, 0), (4, 0x1002), (4, 0x10), (2, 2), (1, 8)])
+    for byte in b"say\0" { function.push(byte) }
+    put_record(mut symbols, S_GLOBAL_FUNCTION_ID, function)
+    // A frame of 0x28 bytes with RSP as its base.
+    put_record(mut symbols, S_FRAME, numbers([(4, 0x28), (4, 0), (4, 0), (4, 0), (4, 0), (2, 0), (4, 0x1_4000)]))
+    let text = numbers([(4, 0x30), (4, 0x670), (2, 335)])
+    for byte in b"text\0" { text.push(byte) }
+    put_record(mut symbols, S_REGISTER_RELATIVE, text)
+    let count = numbers([(4, 0x74), (2, 0)])
+    for byte in b"n\0" { count.push(byte) }
+    put_record(mut symbols, S_LOCAL, count)
+    // In ECX for 0x20 bytes, except for four bytes at 8; and 8 bytes above the frame for the rest.
+    put_record(mut symbols, 0x1141, numbers([(2, 18), (2, 0), (4, 0x10), (2, 2), (2, 0x20), (2, 8), (2, 4)]))
+    put_record(mut symbols, 0x1142, numbers([(4, 8), (4, 0x18), (2, 2), (2, 4)]))
+    put_record(mut symbols, S_FUNCTION_END, [])
+    let section = Writer {}
+    put(mut section, 4, 4)
+    put(mut section, 4, 0xF1)
+    put(mut section, 4, symbols.out.len())
+    put_all(mut section, symbols.out)
+    let file = pack_object(CodeViewObject { machine: .X86_64, symbols: [section.out], types: types.out, sections: [(0x1000, 0x100), (0x2000, 0x100)] })
+    let .Some(info) = open_pdb(file, 0) else { fail NotFound {} }
+    let session = info.new_session()
+    assert info.problems().is_empty() && info.unit_count() == 1
+    let unit = info.unit(mut session, UnitId { index: 0 })
+    assert unit.compiler == "cc 9" && unit.language == .Cpp && info.unit_at(gutted.model.Address.new(0x2010)) == .Some(UnitId { index: 0 })
+    let contents = info.contents(mut session, UnitId { index: 0 })
+    let say = contents.functions[0].clone()
+    assert say.name == "say" && say.entry == gutted.model.Address.new(0x2010) && say.extents[0].last() == gutted.model.Address.new(0x202F) && !say.returns && say.is_variadic && say.is_exported
+    assert [(v.name.clone(), v.role) for v in say.variables] == [("text", .Parameter), ("n", .Local)]
+    assert say.on_stack(say.variables[0].lives[0].location) == .Some(8)
+    let places = ["${show_place(life.location)} ${some(life.during)?.start}-${some(life.during)?.last()}" for life in say.variables[1].lives]
+    assert places == ["ECX 0x2010-0x2017", "ECX 0x201c-0x202f", "[RSP 8] 0x2018-0x201b"]
+    let of = info.new_types()
+    assert info.prototype(mut of, say) == .{ result: int_type(), parameters: [.{ name: "text", of: .Pointer(.Character(1)) }], variadic: true }
+}
+
+test "parts of a variable in several registers are one place" {
+    let gone: Location = .Gone
+    let lives: Vec<Life> = [
+        Life { during: extent_of(0, 8), location: .Split([Piece { bits: 0, location: .Register("RAX") }]) }
+        Life { during: extent_of(0, 8), location: .Split([Piece { bits: 64, location: gone.clone() }, Piece { bits: 0, location: .Register("RDX") }]) }
+        // The same part again is another answer, and so is other code.
+        Life { during: extent_of(0, 8), location: .Split([Piece { bits: 64, location: gone.clone() }, Piece { bits: 0, location: .Register("RCX") }]) }
+        Life { during: extent_of(8, 9), location: .Split([Piece { bits: 96, location: gone.clone() }, Piece { bits: 0, location: .Register("RBX") }]) },
+    ]
+    join_pieces(mut lives)
+    assert [show_place(life.location) for life in lives] == ["RAX:64 RDX:0", "gone:64 RCX:0", "gone:96 RBX:0"]
+}
+
+test "moved code has its new address" {
+    let file = pack_types(start_types().out)
+    let .Some(info) = open_pdb(file, 0x40_0000) else { fail NotFound {} }
+    let .Pdb(opened) = info.source else { fail NotFound {} }
+    let p = Pdb { sections: [(0x1000, 0x1000)], moves: [(0x1000, 0x5000), (0x1100, 0), (0x1200, 0x1000)], ..opened }
+    assert p.address(1, 0x10) == .Some(0x40_5010) && p.address(1, 0x110).is_none() && p.address(1, 0x210) == .Some(0x40_1010)
+    assert p.address(0, 0).is_none() && p.address(2, 0).is_none()
+}
+
+test "the stream with the names can have any place in the table of names" {
+    let w = Writer {}
+    for number in [20_000_404u64, 1, 7] { put(mut w, 4, number) }
+    put_all(mut w, b"0123456789abcdef")
+    let texts = b"/other\0/names\0"
+    put(mut w, 4, texts.len())
+    put_all(mut w, texts)
+    // Three names in 40 slots: the slots 3, 34 and 35. One word says which slots are deleted.
+    for number in [3u64, 40, 2, 1 << 3, 3 << 2, 1, 0xFF] { put(mut w, 4, number) }
+    for number in [0u64, 21, 0, 23, 7, 22] { put(mut w, 4, number) }
+    let work = Work.new(0)
+    let (identity, stream) = read_pdb_head(w.out, mut work)
+    assert identity.guid == b"0123456789abcdef".to_vec() && identity.age == 7 && stream == 22
+}
+
+priv fn with_name(values: [(u64, u64)], name: str) -> Vec<u8> {
+    let out = numbers(values)
+    for byte in std.bytes.of_str(name) { out.push(byte) }
+    out.push(0)
+    out
+}
+
+test "old records add the variables that the new ones do not have" {
+    let symbols = Writer {}
+    put_record(mut symbols, 0x1110, with_name([(4, 0), (4, 0), (4, 0), (4, 0x20), (4, 0), (4, 0), (4, 0), (4, 0), (2, 1), (1, 0)], "f"))
+    put_record(mut symbols, S_REGISTER_RELATIVE, with_name([(4, 8), (4, 0x74), (2, 335)], "early"))
+    put_record(mut symbols, S_LOCAL, with_name([(4, 0x74), (2, 0)], "n"))
+    put_record(mut symbols, 0x1141, numbers([(2, 18), (2, 0), (4, 0), (2, 1), (2, 0x20)]))
+    put_record(mut symbols, S_REGISTER_RELATIVE, with_name([(4, 8), (4, 0x74), (2, 335)], "n"))
+    put_record(mut symbols, S_REGISTER_RELATIVE, with_name([(4, 16), (4, 0x74), (2, 335)], "late"))
+    // Four bytes of this one, from the fifth on, are in EAX. The upper bits of that number mean nothing.
+    put_record(mut symbols, S_LOCAL, with_name([(4, 0x76), (2, 0)], "pair"))
+    put_record(mut symbols, 0x1143, numbers([(2, 17), (2, 0), (4, 0xFFFF_F004), (4, 0), (2, 1), (2, 0x20)]))
+    put_record(mut symbols, S_FUNCTION_END, [])
+    let section = Writer {}
+    put(mut section, 4, 4)
+    put(mut section, 4, 0xF1)
+    put(mut section, 4, symbols.out.len())
+    put_all(mut section, symbols.out)
+    while section.out.len() % 4 != 0 { put(mut section, 1, 0) }
+    // Three rows, of which only the first starts a statement and the last has no line.
+    put(mut section, 4, 0xF2)
+    put(mut section, 4, 48)
+    for (size, value) in [(4u64, 0u64), (2, 1), (2, 0), (4, 0x20), (4, 0), (4, 3), (4, 36), (4, 0), (4, 1 << 31 | 10), (4, 8), (4, 11), (4, 16), (4, 0xFEEFEE)] { put(mut section, size, value) }
+    let file = pack_object(CodeViewObject { machine: .X86_64, symbols: [section.out], types: [], sections: [(0x1000, 0x100)] })
+    let .Some(info) = open_pdb(file, 0) else { fail NotFound {} }
+    assert show_variables(info, "f") == "local early @ [RSP 8], local n @ ECX, local late @ [RSP 16], local pair @ gone:32 EAX:0"
+    let session = info.new_session()
+    let rows: Vec<str> = []
+    info.lines(mut session, UnitId { index: 0 }).each { row => rows.push("${row.start}-${row.end} ${row.position.line} ${row.is_statement}") }
+    assert rows == ["4096-4104 10 true", "4104-4112 11 false", "4112-4128 0 false"]
+}
+
+test "pointers to simple types have the size of their kind" {
+    let file = pack_types(start_types().out)
+    let .Some(info) = open_pdb(file, 0) else { fail NotFound {} }
+    let session = info.new_session()
+    for (number, size) in [(0x0174u64, 2u64), (0x0474, 4), (0x0574, 6), (0x0674, 8), (0x0774, 16), (0x0074, 4)] {
+        assert info.size_of(mut session, TypeRef { key: number }) == .Some(size)
+    }
+}
+
+test "functions and unknown types have no size" {
+    let types = start_types()
+    put_record(mut types, 0x1008, numbers([(4, 0x74), (1, 0), (1, 0), (2, 0), (4, 0)]))
+    let file = pack_types(types.out)
+    let .Some(info) = open_pdb(file, 0) else { fail NotFound {} }
+    let session = info.new_session()
+    for number in [0u64, 0x1000, 0x1001] { assert info.size_of(mut session, TypeRef { key: number }).is_none() }
+}
+
+/// The type of the variable in `f`, a function of this object file, and the files that are missing.
+priv fn type_in_object(object: CodeViewObject) -> (gutted.model.Type, str) fails { NotFound } {
+    let file = pack_object(object)
+    let .Some(info) = open_pdb(file, 0) else { fail NotFound {} }
+    let session = info.new_session()
+    let missing: Vec<str> = []
+    for companion in info.missing_files(mut session) {
+        missing.push(match companion {
+            .Pdb { path, identity } => "$path ${identity.guid.len()} ${identity.age}",
+            .Precompiled { path, id } => "$path $id ${companion.fits(b"", b"", info) == .Same} ${companion.fits(b"", numbers([(2, 6), (2, 0x14), (4, id.to_u64())]), info) == .Same}",
+            _ => "",
+        })
+    }
+    let f = find_function(info, "f")?
+    let types = info.new_types()
+    (info.type_of(mut types, f.variables[0].of), std.text.join(missing, ", "))
+}
+
+priv fn put_structure(mut w: Writer, name: str) { put_record(mut w, LF_STRUCTURE, with_name([(2, 0), (2, 0), (4, 0), (4, 0), (4, 0), (2, 4)], name)) }
+
+test "an object file can take its types from other files" {
+    let symbols = Writer {}
+    put_record(mut symbols, 0x1110, with_name([(4, 0), (4, 0), (4, 0), (4, 0x20), (4, 0), (4, 0), (4, 0), (4, 0), (2, 1), (1, 0)], "f"))
+    put_record(mut symbols, S_REGISTER_RELATIVE, with_name([(4, 8), (4, 0x1002), (2, 335)], "v"))
+    put_record(mut symbols, S_FUNCTION_END, [])
+    let section = Writer {}
+    for number in [4u64, 0xF1, symbols.out.len()] { put(mut section, 4, number) }
+    put_all(mut section, symbols.out)
+    let object = CodeViewObject { machine: .X86_64, symbols: [section.out], types: [], sections: [(0x1000, 0x100)] }
+
+    let all = start_types()
+    for name in ["zero", "one", "two"] { put_structure(mut all, name) }
+    let library = pack_types(all.out)
+    let named = start_types()
+    put_record(mut named, 0x1515, with_name([(8, 1), (8, 2), (4, 3)], "types.pdb"))
+    assert type_in_object(CodeViewObject { types: named.out, ..object })? == (.Void, "types.pdb 16 3")
+    assert type_in_object(CodeViewObject { types: named.out, type_file: .Some(library), ..object })? == (named_type("two"), "")
+
+    // Two types come from the header, and the third one is the first of the object itself.
+    let shared = start_types()
+    for name in ["zero", "one"] { put_structure(mut shared, name) }
+    put_record(mut shared, 0x14, numbers([(4, 77)]))
+    let own = start_types()
+    put_record(mut own, 0x1509, with_name([(4, 0x1000), (4, 2), (4, 77)], "all.obj"))
+    put_structure(mut own, "third")
+    assert type_in_object(CodeViewObject { types: own.out, ..object })? == (named_type("third"), "all.obj 77 false true")
+    assert type_in_object(CodeViewObject { types: own.out, precompiled: .Some(shared.out), ..object })? == (named_type("third"), "")
+}
+
+test "a PDB of a program that a tool rearranged has the new addresses" {
+    let symbols = Writer {}
+    put(mut symbols, 4, 4)
+    put_record(mut symbols, 0x1110, with_name([(4, 0), (4, 0), (4, 0), (4, 0x20), (4, 0), (4, 0), (4, 0), (4, 0x10), (2, 1), (1, 0)], "f"))
+    put_record(mut symbols, S_FUNCTION_END, [])
+    let list = module_list(CodeViewObject { machine: .X86_64, symbols: [], types: [], sections: [(0x1000, 0x1000)] }, symbols.out.len(), 0)
+    // The last eleven numbers are those of special streams: 4 has the moves, and 10 the old sections.
+    let special = list.len() - 22
+    for (slot, stream) in [(4u64, 8u8), (10, 9)] {
+        list[special + slot * 2] = stream
+        list[special + slot * 2 + 1] = 0
+    }
+    let file = write_pages([
+        [], identity_stream(), pack_types_stream(), move list, [], symbols.out.clone(), section_stream([(0x9000, 0x1000)]), name_stream([]), numbers([(4, 0x1000), (4, 0x9100)]), section_stream([(0x1000, 0x1000)]),
+    ])
+    let .Some(info) = open_pdb(file, 0) else { fail NotFound {} }
+    assert find_function(info, "f")?.entry == gutted.model.Address.new(0x9110)
+}
+
+priv fn pack_types_stream() -> Vec<u8> { type_stream(CodeViewObject { machine: .X86_64, symbols: [], types: [], sections: [] }) }
+
+test "frames count from the register that each processor uses" {
+    let file = pack_types(start_types().out)
+    for (machine, names) in [(Machine.X86, " VFRAME EBP EBX"), (.X86_64, " RSP RBP R13"), (.Aarch64, " sp x29 x19"), (.Arm, " sp  ")] {
+        let .Some(info) = open_pdb(file, 0) else { fail NotFound {} }
+        let .Pdb(opened) = info.source else { fail NotFound {} }
+        let p = Pdb { machine, ..opened }
+        assert std.text.join([p.frame_register(code) for code in 0..4u32], " ") == names
+    }
+}
+
+test "a record that only names a type leads to its members" {
+    let types = start_types()
+    // 0x1000: `struct s;`. 0x1001: its functions f(int) and f(), the second one static. 0x1002: its fields.
+    put_record(mut types, LF_STRUCTURE, with_name([(2, 0), (2, 0x80), (4, 0), (4, 0), (4, 0), (2, 0)], "s"))
+    put_record(mut types, 0x1206, numbers([(2, 3), (2, 0), (4, 0x1005), (2, 2 << 2 | 3), (2, 0), (4, 0x1006)]))
+    let fields = numbers([(2, 0x150d), (2, 3), (4, 0x74), (2, 4)])
+    for byte in b"x\0\x0f\x15\x02\0\x01\x10\0\0f\0" { fields.push(byte) }
+    put_record(mut types, LF_FIELD_LIST, fields)
+    put_record(mut types, LF_STRUCTURE, with_name([(2, 1), (2, 0), (4, 0x1002), (4, 0), (4, 0), (2, 8)], "s"))
+    let file = pack_types(types.out)
+    let .Some(info) = open_pdb(file, 0) else { fail NotFound {} }
+    let session = info.new_session()
+    for number in [0x1000u64, 0x1003] {
+        let .Composite(composite) = info.describe(mut session, TypeRef { key: number }, true) else { fail NotFound {} }
+        assert !composite.is_declaration && composite.size == 8 && info.size_of(mut session, TypeRef { key: number }) == .Some(8)
+        assert [(m.name.clone(), m.offset) for m in composite.members] == [("x", 4)]
+        assert [(m.name.clone(), m.of.key, m.is_static) for m in composite.methods] == [("f", 0x1005, false), ("f", 0x1006, true)]
+    }
+}
+
+test "functions of a class have its name as their scope" {
+    let types = start_types()
+    put_structure(mut types, "zoo::Duck")
+    // The function of a namespace, and the text with the name of that namespace.
+    put_record(mut types, 0x1605, with_name([(4, 0)], "zoo"))
+    put_record(mut types, 0x1601, with_name([(4, 0x1001), (4, 0)], "open"))
+    put_record(mut types, 0x1601, with_name([(4, 0), (4, 0)], "main"))
+    put_record(mut types, 0x1602, with_name([(4, 0x1000), (4, 0)], "legs"))
+    let file = pack_types(types.out)
+    let .Some(info) = open_pdb(file, 0) else { fail NotFound {} }
+    let .Pdb(p) = info.source else { fail NotFound {} }
+    let work = Work.new(1 << 16)
+    assert [p.name_of_function(number, mut work) for number in 0x1002..0x1006u32] == [("zoo", "open"), ("", "main"), ("zoo::Duck", "legs"), ("", "")]
+}
+
+test "places of types count only when they rise in small steps" {
+    let file = pack_types(start_types().out)
+    let .Some(container) = open_container(file) else { fail NotFound {} }
+    let work = Work.new(1 << 16)
+    for (pairs, kept) in [
+        ([(0x1000u64, 0u64), (0x1400, 9000), (0x1800, 18000)], 3u64), ([(0x1000, 0), (0x1400, 9000), (0x1300, 18000)], 0), ([(0x1000, 0), (0x1400, 9000), (0x1500, 9000)], 0),
+        ([(0x1000, 0), (0x1900, 9000), (0x1A00, 18000)], 0), ([(0x1001, 0), (0x1400, 9000), (0x1800, 18000)], 0), ([(0x1000, 0), (0x1400, 9000), (0x1800, 99000)], 0),
+    ] {
+        let table = read_record_table(container, TYPE_STREAM, mut work)
+        table.marks = []
+        table.count = 0xC00
+        table.to = table.from + 40000
+        let bytes = Writer {}
+        for (number, at) in pairs {
+            put(mut bytes, 4, number)
+            put(mut bytes, 4, at)
+        }
+        table.read_marks(Chunk { given: bytes.out }, mut work)
+        assert table.marks.len() == kept
+    }
+}

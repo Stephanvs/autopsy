@@ -1,0 +1,161 @@
+namespace gutted.tools.debuginfo
+
+/// Compare debug information with what other tools say about it
+@derive(cli.Command)
+@cli.Command(name: "debuginfo")
+priv struct Args {
+    @cli.Command(help: "How many differences of each kind to print", default: "3")
+    show: u64
+    @cli.Command(help: "The file that dwz made for several programs")
+    supplement: Option<str>
+    @cli.Command(help: "A .dwo or .dwp file")
+    split: Option<str>
+    @cli.Command(help: "Instead of comparing, read this many damaged copies of the file")
+    fuzz: Option<u64>
+    @cli.Command(help: "Instead of comparing, print the source line of each address in this file, one on each line")
+    addresses: Option<str>
+    @cli.Command(help: "Instead of comparing, measure how long the questions take")
+    measure: bool
+    @cli.Command(help: "Where the random numbers of --fuzz start", default: "1")
+    seed: u64
+    @cli.Command(positional: true, help: "A program, an object file or a PDB")
+    file: str
+    @cli.Command(positional: true, help: "What another tool printed about it. Without it, print what Gutted finds")
+    reference: Option<str>
+}
+
+priv fn run(args: Args) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let file = relocated(std.sys.Fs.read(args.file)?)
+    let supplement = if args.supplement is .Some(path) { std.sys.Fs.read(path)? } else { [] }
+    let object = if is_coff(file) { Option<Coff>.Some(read_coff(file, supplement)) } else { Option<Coff>.None }
+    if object is .Some(coff) { file = coff.pack() }
+    let split = if args.split is .Some(path) { std.sys.Fs.read(path)? } else { [] }
+    let own = sections_of(file)
+    let shared = sections_of(supplement)
+    let apart = sections_of(split)
+    if args.measure {
+        let own = sections_of(file)
+        let shared = sections_of(supplement)
+        return measure(file, [image_of(file, .Program, own), image_of(supplement, .Supplement, shared)])?
+    }
+    if args.fuzz is .Some(count) {
+        let damage = fuzz(file, split, object, count, args.seed)
+        std.sys.Stdio.write_out(
+            "${damage.runs} damaged files, slowest ${damage.slowest_ns / 1000} us (seed ${damage.slowest_run}), most allocated ${damage.most_bytes / 1024} KB (seed ${damage.most_run}), file ${file.len() / 1024} KB, together ${damage.total_ns / 1_000_000} ms, peak of the process ${(std.perf.peak_rss_bytes() ?? 0) / 1024} KB\n",
+        )?
+        for cost in damage.costs.rows { std.sys.Stdio.write_out("  ${cost.question}: ${cost.ns / 1000} us, ${cost.bytes / 1024} KB\n")? }
+        return 0
+    }
+    if file.view_of().starts_with(b"Microsoft C/C++") {
+        let .Some(info) = gutted.debuginfo.open_pdb(file, 0) else {
+            std.sys.Stdio.eprintln("debuginfo: ${args.file} is no PDB that this program can read")
+            return 2
+        }
+        if args.addresses is .Some(path) { return print_places(info, std.sys.Fs.read_text(path) ?? "")? }
+        let theirs: Vec<Said> = []
+        if args.reference is .Some(path) { theirs.push(tell_pdbutil(std.text.from_utf8_lossy(std.sys.Fs.read(path)?))) }
+        return report(args, tell(info), theirs)?
+    }
+    let info = gutted.debuginfo.open_dwarf([image_of(file, .Program, own), image_of(supplement, .Supplement, shared), image_of(split, .Split, apart)])
+    let image = image_of(file, .Program, own)
+    if args.addresses is .Some(path) { return print_places(info, std.sys.Fs.read_text(path) ?? "")? }
+    let theirs: Vec<Said> = []
+    if args.reference is .Some(path) {
+        theirs.push(tell_readelf(std.sys.Fs.read(path)?, .{ machine: image.machine, is_big_endian: image.is_big_endian, has_code_at_zero: image.has_code_at_zero }))
+    }
+    report(args, tell(info), theirs)?
+}
+
+priv fn print_places(info: gutted.debuginfo.Info, addresses: str) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let sources = info.new_sources()
+    let out = std.bytes.Bytes.new()
+    for line in addresses.split("\n") {
+        let Some(at) = gutted.model.Address.parse(line.trim()) else { continue }
+        let place = info.source_of(mut sources, at)
+        out.push_str(if place is .Some(found) { "$at ${found.path}:${found.line}:${found.column}\n" } else { "$at ?\n" })
+    }
+    std.sys.Stdio.write_out(out)?
+    0
+}
+
+/// Prints the time and the peak of the memory after each step.
+priv fn measure(file: [u8], images: [gutted.debuginfo.Image]) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let start = std.perf.now_ns()
+    let before = std.perf.peak_rss_bytes() ?? 0
+    let info = if file.starts_with(b"Microsoft C/C++") { gutted.debuginfo.open_pdb(file, 0) ?? return 2 } else { gutted.debuginfo.open_dwarf(images) }
+    say_cost("open ${file.len() >> 20} MB with ${info.unit_count()} units", start, before)?
+    let session = info.new_session()
+    // An address in the middle of the program, in a unit that has code.
+    let at = gutted.model.Address.new(0)
+    for i in 0..info.unit_count() {
+        let index = (info.unit_count() / 2 + i) % info.unit_count()
+        let unit = info.unit(mut session, .{ index })
+        if !unit.extents.is_empty() && !info.lines(mut session, .{ index }).files.is_empty() {
+            at = unit.extents[0].start
+            break
+        }
+    }
+    start = std.perf.now_ns()
+    let sources = info.new_sources()
+    let place = info.source_of(mut sources, at)
+    say_cost("look up $at, ${if place is .Some(line) { "${base_name(line.path)}:${line.line}" } else { "nothing" }}", start, before)?
+    start = std.perf.now_ns()
+    let found: u64 = 0
+    for _ in 0..1000u64 { if info.source_of(mut sources, at).is_some() { found += 1 } }
+    say_cost("look it up $found times more", start, before)?
+    start = std.perf.now_ns()
+    let functions: u64 = 0
+    let variables: u64 = 0
+    let rows: u64 = 0
+    let problems = info.problems().len()
+    for index in 0..info.unit_count() {
+        let contents = info.contents(mut session, .{ index })
+        functions += contents.functions.len()
+        for f in contents.functions { variables += f.variables.len() }
+        problems += contents.problems.len()
+    }
+    say_cost("read $functions functions and $variables variables, with $problems problems", start, before)?
+    start = std.perf.now_ns()
+    for index in 0..info.unit_count() { info.lines(mut session, .{ index }).each { _ => rows += 1 } }
+    say_cost("read $rows lines", start, before)?
+    start = std.perf.now_ns()
+    let facts = info.facts(.{ types: .All }, [])
+    let refused: u64 = 0
+    for fact in facts.facts() { if fact is .Problem { .. } { refused += 1 } }
+    say_cost("say ${facts.facts().len()} facts with all types, and $refused problems", start, before)?
+    0
+}
+
+priv fn say_cost(what: str, start: u64, before: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let ns = std.perf.now_ns() - start
+    let time = if ns < 10_000_000 { "${ns / 1000} us" } else { "${ns / 1_000_000} ms" }
+    std.sys.Stdio.write_out("$what: $time, ${((std.perf.peak_rss_bytes() ?? 0) - before) >> 20} MB more memory at the peak\n")?
+}
+
+/// Prints everything, or how it compares with what another tool says.
+priv fn report(args: Args, said: Said, theirs: [Said]) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    let agrees = true
+    if theirs.is_empty() { for topic in said.topics { for line in topic.lines { out.push_str("${topic.name} $line\n") } } } else {
+        for score in compare(said, theirs[0]) {
+            out.push_str("${score.name}: ${score.same} same, ${score.missing.len()} missing, ${score.extra.len()} extra\n")
+            for i in 0..std.num.min(args.show, score.missing.len()) { out.push_str("  missing ${score.missing[i]}\n") }
+            for i in 0..std.num.min(args.show, score.extra.len()) { out.push_str("  extra   ${score.extra[i]}\n") }
+            agrees = agrees && score.missing.is_empty() && score.extra.is_empty()
+        }
+    }
+    std.sys.Stdio.write_out(out)?
+    if agrees { 0 } else { 1 }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    try {
+        run(cli.parse<Args>(std.os.args())?)?
+    } catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("debuginfo: $path: $kind")
+            2
+        },
+        usage => cli.report(usage),
+    }
+}

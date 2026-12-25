@@ -1,0 +1,241 @@
+/// Facts, lookups of source lines, and files that belong together.
+namespace gutted.debuginfo
+
+/// The facts as a program with one layer.
+priv fn program_of(info: Info, choice: Choice, registers: [RegisterPlace]) -> gutted.model.Program {
+    let program = gutted.model.Program.new([], [("debug", .Loaded)])
+    if program.layer_of("debug") is .Some(layer) { let _ = program.absorb(layer, .Whole, info.facts(choice, registers)) }
+    program
+}
+
+priv fn local_at(function: u64, space: gutted.model.Space, offset: u64, size: u32, set_at: u64) -> gutted.model.Local {
+    .{ function: gutted.model.Address.new(function), storage: .{ at: space.at(offset), size }, set_at: gutted.model.Address.new(set_at) }
+}
+
+test "facts name functions, their parts, their variables and their types" {
+    let file = provide { std.sys.Host } { read_sample("samples.pdb")? }
+    let .Some(info) = open_pdb(file, 0x1_4000_0000) else { fail NotFound {} }
+    let program = program_of(info, Choice {}, [])
+    let push = gutted.model.Address.new(0x1_4000_1000)
+    let .Some(name) = program.name_at(push) else { fail NotFound {} }
+    assert name.value.text == "push" && name.value.role == .Function && program.function_at(push).is_some()
+    let sum = find_function(info, "zoo::Duck::sum")?
+    let .Some(readable) = program.name_at(sum.entry) else { fail NotFound {} }
+    assert readable.value.text == "zoo::Duck::sum"
+    let others = [n.text.clone() for n in program.names_at(sum.entry)]
+    assert others.contains("?sum@Duck@zoo@@QEGBAHHHZZ")
+    let .Some(prototype) = program.prototype_at(sum.entry) else { fail NotFound {} }
+    assert prototype.value.variadic && [p.name.clone() for p in prototype.value.parameters] == ["this", "a", "b"]
+    // The frame has 72 bytes, and `mov [rsp + 40], rcx` puts `head` there. The next instruction is 18 bytes into the function.
+    let head = local_at(push.offset(), stack_space(), 0u64.wrapping_sub(32), 8, push.offset() + 18)
+    let .Some(local) = program.local_name(head) else { fail NotFound {} }
+    assert local.value.to_owned() == "head"
+    let .Some(of) = program.local_type(head) else { fail NotFound {} }
+    assert of.value.to_owned() == .Pointer(named_type("specimen"))
+    assert program.declaration(gutted.model.TypeId.of("specimen")).is_some()
+}
+
+test "a caller chooses what the facts say" {
+    let file = provide { std.sys.Host } { read_sample("data_types-x86_64-v4-O2")? }
+    let sections = elf_sections(file)
+    let info = open_dwarf([image_with(file, .X86_64, .Program, sections)])
+    let find = find_function(info, "find")?
+    let registers: Vec<RegisterPlace> = [RegisterPlace { name: "RDI", at: gutted.model.Space.of("register").at(0x38), size: 8 }]
+    let all = program_of(info, Choice { types: .All }, registers)
+    // The loop variable `s` starts in the same register.
+    let head = local_at(find.entry.offset(), gutted.model.Space.of("register"), 0x38, 8, find.entry.offset())
+    let .Some(name) = all.local_name(head) else { fail NotFound {} }
+    assert name.value.to_owned() == "head"
+    // Nobody uses this type in a prototype, but it is in the file.
+    assert all.declaration(gutted.model.TypeId.of("organ")).is_some()
+    let names = program_of(info, Choice { locals: false, globals: false, types: .None }, registers)
+    assert names.function_at(find.entry).is_some() && names.prototype_at(find.entry).is_none() && names.local_name(head).is_none()
+    assert names.declaration(gutted.model.TypeId.of("specimen")).is_none()
+}
+
+test "global variables become names and data" {
+    let file = provide { std.sys.Host } { read_sample("data_types-x86_64-v5-O0")? }
+    let sections = elf_sections(file)
+    let info = open_dwarf([image_with(file, .X86_64, .Program, sections)])
+    let session = info.new_session()
+    let weights = Option<gutted.model.Address>.None
+    for g in info.contents(mut session, UnitId { index: 0 }).globals { if g.name == "WEIGHTS" && g.location is .Memory(at) { weights = .Some(at) } }
+    let at = some(weights)?
+    let facts = info.facts(Choice {}, [])
+    let found: u64 = 0
+    for fact in facts.facts() {
+        match fact {
+            .Cover { at: place, cover } => if place == at {
+                // static const int WEIGHTS[3][4]
+                assert cover == .Data { size: 48, of: .Array { of: .Array { of: .Const(int_type()), count: 4 }, count: 3 } }
+                found += 1
+            },
+            .Name { at: place, name } => if place == at {
+                assert name.text == "WEIGHTS" && name.role == .Label
+                found += 1
+            },
+            _ => (),
+        }
+    }
+    assert found == 2
+}
+
+test "variables that overlap, and functions that are too large, are left out" {
+    let draft = gutted.model.Draft.new()
+    say_data([DataFact { at: 0x10, size: 8, of: .Bool }, DataFact { at: 0x14, size: 4, of: .Void }, DataFact { at: 0x18, size: 4, of: .Bool }, DataFact { at: 0x10, size: 4, of: .Void }, DataFact { at: std.u64.MAX, size: 2, of: .Bool }], mut draft)
+    let kept: Vec<str> = []
+    for fact in draft.facts() { if fact is .Cover { at, cover } { kept.push("$at+${cover.size()}") } }
+    assert kept == ["0x10+8", "0x18+4"]
+    let shapes = Writer {}
+    put_shape(mut shapes, 1, TAG_COMPILE_UNIT, true, [])
+    put_shape(mut shapes, 2, TAG_SUBPROGRAM, false, [(AT_NAME, 0x08), (AT_LOW_PC, 0x01), (AT_HIGH_PC, 0x07), (AT_NO_RETURN, 0x19)])
+    put(mut shapes, 1, 0)
+    let entries = Writer {}
+    put_all(mut entries, b"\x01\x02huge\0\0\x10\0\0\0\0\0\0\0\0\0\0\0\x01\0\0\0")
+    let info = Writer {}
+    put_unit(mut info, 0, entries.out)
+    let opened = open_dwarf([Image { machine: .X86_64, sections: [Section { name: b".debug_abbrev", data: shapes.out }, Section { name: b".debug_info", data: info.out }] }])
+    let causes: Vec<str> = []
+    let bodies: u64 = 0
+    let returns = true
+    for fact in opened.facts(Choice {}, []).facts() {
+        match fact {
+            .Problem { problem, .. } => causes.push("${problem.cause.name()}: ${problem.subject}"),
+            .Body { .. } => bodies += 1,
+            .Returns { returns: own, .. } => returns = own,
+            _ => (),
+        }
+    }
+    assert causes == ["out of range: size of the function huge"] && bodies == 0 && !returns
+}
+
+test "types with the same name and another layout get a number" {
+    let shapes = Writer {}
+    put_shape(mut shapes, 1, TAG_COMPILE_UNIT, true, [])
+    put_shape(mut shapes, 2, TAG_STRUCTURE, true, [(AT_NAME, 0x08), (AT_BYTE_SIZE, 0x0b)])
+    put_shape(mut shapes, 3, TAG_MEMBER, false, [(AT_NAME, 0x08), (AT_TYPE, 0x13), (AT_MEMBER_LOCATION, 0x0b)])
+    put_shape(mut shapes, 4, TAG_BASE_TYPE, false, [(AT_NAME, 0x08), (AT_ENCODING, 0x0b), (AT_BYTE_SIZE, 0x0b)])
+    put_shape(mut shapes, 5, TAG_STRUCTURE, false, [(AT_NAME, 0x08), (AT_DECLARATION, 0x19)])
+    put(mut shapes, 1, 0)
+    // 12: int. 19: float. Then `node` with an int, with a float, with an int again, and by name only.
+    let entries = Writer {}
+    put_all(mut entries, b"\x01\x04int\0\x05\x04\x04float\0\x04\x04")
+    for of in [12u8, 12, 19] {
+        put_all(mut entries, b"\x02node\0\x04\x03x\0")
+        put_all(mut entries, [of, 0, 0, 0])
+        put_all(mut entries, b"\0\0")
+    }
+    put_all(mut entries, b"\x05node\0\0")
+    let info = Writer {}
+    put_unit(mut info, 0, entries.out)
+    let opened = open_dwarf([Image { machine: .X86_64, sections: [Section { name: b".debug_abbrev", data: shapes.out }, Section { name: b".debug_info", data: info.out }] }])
+    let session = opened.new_session()
+    let refs = opened.types_in(mut session, UnitId { index: 0 })
+    let types = opened.new_types()
+    assert [opened.type_of(mut types, of) for of in refs] == [named_type("node"), named_type("node"), named_type("node (2)"), named_type("node")]
+    let declared = opened.finish_types(mut types)
+    assert [d.name.clone() for d in declared].len() == 2
+    assert find_declaration(declared, "node (2)") == .Some(.Struct { size: 4, fields: [field("x", 0, .Float(4))] })
+    assert find_declaration(declared, "node") == .Some(.Struct { size: 4, fields: [field("x", 0, int_type())] })
+}
+
+test "source lines lead to code, and code to source lines" {
+    let file = provide { std.sys.Host } { read_sample("samples.pdb")? }
+    let .Some(info) = open_pdb(file, 0) else { fail NotFound {} }
+    let sources = info.new_sources()
+    let push = some(info.source_of(mut sources, gutted.model.Address.new(0x1000)))?
+    // struct specimen *push(struct specimen *head, uint32_t id, const char *label) {
+    assert push.path.ends_with("data_types.c") && push.line == 49 && push.start == 0x1000 && push.end > push.start
+    for path in ["data_types.c", push.path.clone(), "DATA_TYPES.C", push.path.replace("/", "\\")] {
+        let code = info.code_of(mut sources, path, 49)
+        assert !code.is_empty() && code[0].start == gutted.model.Address.new(0x1000)
+    }
+    let session = info.new_session()
+    let lines = info.lines(mut session, UnitId { index: 0 })
+    let file = some(lines.at(gutted.model.Address.new(0x1000)))?.position.file
+    for line in 40..80u32 { assert info.code_of(mut sources, "data_types.c", line) == lines.code_of(file, line) }
+    // Only whole parts of a path count.
+    assert info.code_of(mut sources, "types.c", 49).is_empty() && info.code_of(mut sources, "other.c", 49).is_empty() && info.code_of(mut sources, "", 49).is_empty()
+    assert info.code_of(mut sources, "data_types.c", 1).is_empty()
+    assert info.source_of(mut sources, gutted.model.Address.new(0x10)).is_none()
+    let files = info.source_files(mut sources)
+    for base in ["data_types.c", "plain.cpp"] { assert [f.clone() for f in files if f.ends_with(base)].len() == 1 }
+}
+
+test "both formats give the same lines for the same source" {
+    let pdb = provide { std.sys.Host } { read_sample("samples.pdb")? }
+    let elf = provide { std.sys.Host } { read_sample("data_types-x86_64-v5-O0")? }
+    let sections = elf_sections(elf)
+    let .Some(first) = open_pdb(pdb, 0) else { fail NotFound {} }
+    let second = open_dwarf([image_with(elf, .X86_64, .Program, sections)])
+    for name in ["find", "matrix_sum", "release"] {
+        let lines: Vec<u32> = []
+        for info in [0u64, 1] {
+            let own = if info == 0 { find_function(first, name)? } else { find_function(second, name)? }
+            let sources = if info == 0 { first.new_sources() } else { second.new_sources() }
+            let line = if info == 0 { first.source_of(mut sources, own.entry) } else { second.source_of(mut sources, own.entry) }
+            lines.push(some(line)?.line)
+        }
+        assert lines[0] == lines[1] && lines[0] > 0
+    }
+}
+
+test "programs name their debug files" {
+    let entry = Writer {}
+    put_all(mut entry, b"RSDS0123456789abcdef\x02\0\0\0C:\\out\\a.pdb\0rest")
+    let wanted = some(read_codeview_entry(entry.out))?
+    assert wanted == .Pdb { path: "C:\\out\\a.pdb", identity: PdbIdentity { guid: b"0123456789abcdef".to_vec(), age: 2 } }
+    assert read_codeview_entry(b"NB10\0\0\0\0\x01\x02\x03\x04\x05\0\0\0old.pdb\0") == .Some(.Pdb { path: "old.pdb", identity: PdbIdentity { guid: [1, 2, 3, 4], age: 5 } })
+    assert read_codeview_entry(b"RSDS0123").is_none() && read_codeview_entry(b"XXXX").is_none() && read_codeview_entry(b"").is_none()
+    assert read_debug_link(b"a.debug\0\x78\x56\x34\x12", false) == .Some(.Linked { name: "a.debug", checksum: 0x1234_5678 })
+    // The name takes six bytes with its zero, so two more fill it up.
+    assert read_debug_link(b"a.dbg\0\0\0\x12\x34\x56\x78", true) == .Some(.Linked { name: "a.dbg", checksum: 0x1234_5678 })
+    assert read_debug_link(b"a.debug\0\x78", false).is_none() && read_debug_link(b"", false).is_none()
+    assert read_supplement_link(b"x.dwz\0\x01\x02") == .Some(.Supplement { name: "x.dwz", id: [1, 2] }) && read_supplement_link(b"x.dwz").is_none()
+    let notes = Writer {}
+    put_all(mut notes, b"\x04\0\0\0\x05\0\0\0\x01\0\0\0GNU\0abcde\0\0\0\x04\0\0\0\x03\0\0\0\x03\0\0\0GNU\0\x0a\x0b\x0c\0")
+    assert read_build_id(notes.out, false) == .Some(.BuildId([10, 11, 12])) && read_build_id(notes.out[..24], false).is_none()
+    let endless = Writer {}
+    put_all(mut endless, b"\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\x03\0\0\0")
+    assert read_build_id(endless.out, false).is_none()
+}
+
+test "a file fits only when its identity does" {
+    let file = provide { std.sys.Host } { read_sample("samples.pdb")? }
+    let .Some(info) = open_pdb(file, 0) else { fail NotFound {} }
+    let own = some(pdb_identity(file))?
+    assert own.guid.len() == 16 && info.pdb_identity() == .Some(own.clone())
+    let right: Companion = .Pdb { path: "", identity: own.clone() }
+    assert right.fits(file, [], info) == .Same
+    assert Companion.fits(.Pdb { path: "", identity: PdbIdentity { guid: own.guid.clone(), age: own.age + 1 } }, file, [], info) == .OtherAge
+    let other = own.guid.clone()
+    other[15] ^= 1
+    assert Companion.fits(.Pdb { path: "", identity: PdbIdentity { guid: move other, age: own.age } }, file, [], info) == .Other
+    assert Companion.fits(.Pdb { path: "", identity: PdbIdentity { guid: [], age: 1 } }, file, [], info) == .Other
+    // The well-known check value of CRC-32.
+    assert Companion.fits(.Linked { name: "", checksum: 0xCBF4_3926 }, b"123456789", [], info) == .Same
+    assert Companion.fits(.Linked { name: "", checksum: 0xCBF4_3926 }, b"12345678", [], info) == .Other
+    assert Companion.fits(.BuildId([1, 2]), [], [1, 2], info) == .Same && Companion.fits(.BuildId([1, 2]), [], [1, 3], info) == .Other
+    assert Companion.fits(.Uuid([]), [], [], info) == .Other && Companion.fits(.Supplement { name: "", id: [7] }, [], [7], info) == .Same
+    assert Companion.fits(.Split { name: "", folder: "", id: 1 }, [], [], info) == .Other && pdb_identity(b"no PDB").is_none()
+}
+
+test "a unit that does not exist has no answers" {
+    let pdb = provide { std.sys.Host } { read_sample("samples.pdb")? }
+    let elf = provide { std.sys.Host } { read_sample("plain-x86_64-v5-O2")? }
+    let sections = elf_sections(elf)
+    let .Some(first) = open_pdb(pdb, 0) else { fail NotFound {} }
+    let second = open_dwarf([image_with(elf, .X86_64, .Program, sections)])
+    check_missing_unit(first)
+    check_missing_unit(second)
+}
+
+priv fn check_missing_unit(info: Info) {
+    let session = info.new_session()
+    for index in [info.unit_count(), std.u32.MAX] {
+        let id = UnitId { index }
+        let contents = info.contents(mut session, id)
+        assert contents.functions.is_empty() && contents.globals.is_empty() && info.unit(mut session, id).name == ""
+        assert info.lines(mut session, id).ranges().is_empty() && info.files(mut session, id).is_empty() && info.types_in(mut session, id).is_empty()
+    }
+}

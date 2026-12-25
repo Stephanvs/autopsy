@@ -1,0 +1,213 @@
+namespace gutted.debuginfo
+
+priv const FORM_IMPLICIT_CONST: u16 = 0x21
+priv const FORM_INDIRECT: u16 = 0x16
+
+@derive(Copy)
+priv enum FormSize { Bytes { count: u32 }, Address, Offset, Varies }
+
+priv fn size_of_form(form: u16) -> FormSize {
+    match form {
+        0x19 | 0x21 => .Bytes(0),
+        0x0b | 0x0c | 0x11 | 0x25 | 0x29 => .Bytes(1),
+        0x05 | 0x12 | 0x26 | 0x2a => .Bytes(2),
+        0x27 | 0x2b => .Bytes(3),
+        0x06 | 0x13 | 0x1c | 0x28 | 0x2c => .Bytes(4),
+        0x07 | 0x14 | 0x20 | 0x24 => .Bytes(8),
+        0x1e => .Bytes(16),
+        0x01 => .Address,
+        0x0e | 0x17 | 0x1d | 0x1f | 0x1f20 | 0x1f21 => .Offset,
+        _ => .Varies,
+    }
+}
+
+/// What an attribute holds, whatever form it was written in.
+@derive(Copy, Eq)
+priv enum Held {
+    Nothing
+    /// `number` is the value.
+    Address, AddressIndex, Unsigned, Signed, Flag, Signature, SectionOffset, LocationIndex, RangeIndex, TextIndex
+    /// `number` bytes at `at` in the section of the entry.
+    Block
+    /// `number` is the offset of the text.
+    TextHere, TextInStrings, TextInLines, TextInSupplement
+    /// `number` is the key of a `TypeRef`.
+    Reference
+}
+
+@derive(Copy)
+priv struct Value { attribute: u16, held: Held, size: u8 = 0, number: u64 = 0, at: u64 = 0 }
+
+/// One entry of the tree of a unit. It is filled again for each entry, so that a walk allocates once.
+pub struct Entry {
+    at: u64 = 0
+    /// Where the next entry starts.
+    next: u64 = 0
+    /// 0 for the end of a list of children.
+    tag: u16 = 0
+    has_children: bool = false
+    values: Vec<Value> = []
+}
+
+pub fn Entry.find(entry: Entry, attribute: u16) -> Option<Value> {
+    for value in entry.values { if value.attribute == attribute { return .Some(value) } }
+    .None
+}
+
+/// The number of an attribute that holds one.
+pub fn Entry.number(entry: Entry, attribute: u16) -> Option<u64> {
+    let value = entry.find(attribute)?
+    match value.held { .Unsigned | .Signed | .Flag | .SectionOffset => .Some(value.number), _ => .None }
+}
+
+pub fn Entry.flag(entry: Entry, attribute: u16) -> bool { (entry.number(attribute) ?? 0) != 0 }
+
+pub fn Entry.reference(entry: Entry, attribute: u16) -> Option<TypeRef> {
+    let value = entry.find(attribute)?
+    if value.held == .Reference { .Some(TypeRef { key: value.number }) } else { .None }
+}
+
+// The key of a `TypeRef` into DWARF: the file, whether the entry is in `.debug_types`, and its offset.
+priv const OFFSET_BITS: u64 = 48
+priv const LARGEST_OFFSET: u64 = (1 << 48) - 1
+
+priv fn reference_to(file: u32, in_types: bool, at: u64) -> u64 {
+    if at > LARGEST_OFFSET { return 0 }
+    file.to_u64() << OFFSET_BITS + 1 | (if in_types { 1u64 } else { 0 }) << OFFSET_BITS | at
+}
+
+/// Reads the entry at `at`. It answers false when there is none, because the unit ends or is damaged.
+pub fn Dwarf.read_entry(d: Dwarf, unit: DwarfUnit, at: u64, mut entry: Entry, mut work: Work) -> bool {
+    entry.values.clear()
+    entry.at = at
+    entry.tag = 0
+    entry.has_children = false
+    if at < unit.first || at >= unit.end { return false }
+    let c = d.unit_cursor(unit, at)
+    let code = c.leb()
+    if c.broken { return false }
+    entry.next = c.at
+    if code == 0 { return work.spend(1) }
+    let .Some(shape) = d.abbreviations.find(d.abbreviations.tables[unit.table], code) else {
+        work.problem(.Unreadable, "entry at $at with the abbreviation $code")
+        return false
+    }
+    if !work.spend(2 + shape.count.to_u64()) { return false }
+    entry.tag = shape.tag
+    entry.has_children = shape.has_children
+    for i in shape.first.to_u64()..shape.first.to_u64() + shape.count.to_u64() {
+        let field = d.abbreviations.fields[i]
+        let value = d.read_value(unit, mut c, field)
+        if c.broken {
+            work.problem(.Unreadable, "entry at $at, attribute ${field.attribute} in the form ${field.form}")
+            return false
+        }
+        entry.values.push(value)
+    }
+    entry.next = c.at
+    true
+}
+
+/// Reads only the tag of the entry at `at` and finds the next one.
+pub fn Dwarf.skim_entry(d: Dwarf, unit: DwarfUnit, at: u64, mut entry: Entry, mut work: Work) -> bool {
+    if at >= unit.end { return false }
+    let c = d.unit_cursor(unit, at)
+    let code = c.leb()
+    if code == 0 || c.broken { return d.read_entry(unit, at, mut entry, mut work) }
+    let .Some(shape) = d.abbreviations.find(d.abbreviations.tables[unit.table], code) else { return d.read_entry(unit, at, mut entry, mut work) }
+    if !shape.is_fixed { return d.read_entry(unit, at, mut entry, mut work) }
+    let size = shape.bytes.to_u64() + shape.addresses.to_u64() * unit.address_size.to_u64() + shape.offsets.to_u64() * unit.offset_size.to_u64()
+    if !c.has(size) || !work.spend(2) { return false }
+    entry.values.clear()
+    entry.at = at
+    entry.next = c.at + size
+    entry.tag = shape.tag
+    entry.has_children = shape.has_children
+    true
+}
+
+/// A form that this does not know breaks the cursor, because nobody knows where the next value is.
+pub fn Dwarf.read_value(d: Dwarf, unit: DwarfUnit, mut c: Cursor, field: FieldShape) -> Value {
+    let form = field.form
+    // Each step reads at least a byte, so a form that names itself ends with the unit.
+    while form == FORM_INDIRECT && !c.broken { form = narrow(c.leb()) }
+    let a = field.attribute
+    let offset = unit.offset_size.to_u64()
+    let here = Value { attribute: a, held: .Nothing }
+    match form {
+        0x01 => Value { held: .Address, number: c.number(unit.address_size.to_u64()), ..here },
+        0x0b => Value { held: .Unsigned, size: 1, number: c.u8().to_u64(), ..here },
+        0x05 => Value { held: .Unsigned, size: 2, number: c.u16().to_u64(), ..here },
+        0x06 => Value { held: .Unsigned, size: 4, number: c.u32().to_u64(), ..here },
+        0x07 => Value { held: .Unsigned, size: 8, number: c.u64(), ..here },
+        0x0d => Value { held: .Signed, size: 8, number: c.signed_leb().to_u64(), ..here },
+        0x0f => Value { held: .Unsigned, number: c.leb(), ..here },
+        FORM_IMPLICIT_CONST => Value { held: .Signed, size: 8, number: field.constant.to_u64(), ..here },
+        0x0c => Value { held: .Flag, number: c.u8().to_u64(), ..here },
+        0x19 => Value { held: .Flag, number: 1, ..here },
+        0x17 => Value { held: .SectionOffset, number: c.number(offset), ..here },
+        0x08 => {
+            let at = c.at
+            let _ = c.text()
+            Value { held: .TextHere, number: at, ..here }
+        }
+        0x0e => Value { held: .TextInStrings, number: c.number(offset), ..here },
+        0x1f => Value { held: .TextInLines, number: c.number(offset), ..here },
+        0x1d | 0x1f21 => Value { held: .TextInSupplement, number: c.number(offset), ..here },
+        0x1a | 0x1f02 => Value { held: .TextIndex, number: c.leb(), ..here },
+        0x25 => Value { held: .TextIndex, number: c.number(1), ..here },
+        0x26 => Value { held: .TextIndex, number: c.number(2), ..here },
+        0x27 => Value { held: .TextIndex, number: c.number(3), ..here },
+        0x28 => Value { held: .TextIndex, number: c.number(4), ..here },
+        0x1b | 0x1f01 => Value { held: .AddressIndex, number: c.leb(), ..here },
+        0x29 => Value { held: .AddressIndex, number: c.number(1), ..here },
+        0x2a => Value { held: .AddressIndex, number: c.number(2), ..here },
+        0x2b => Value { held: .AddressIndex, number: c.number(3), ..here },
+        0x2c => Value { held: .AddressIndex, number: c.number(4), ..here },
+        0x22 => Value { held: .LocationIndex, number: c.leb(), ..here },
+        0x23 => Value { held: .RangeIndex, number: c.leb(), ..here },
+        0x11 => unit.own_reference(a, c.number(1)),
+        0x12 => unit.own_reference(a, c.number(2)),
+        0x13 => unit.own_reference(a, c.number(4)),
+        0x14 => unit.own_reference(a, c.number(8)),
+        0x15 => unit.own_reference(a, c.leb()),
+        // In DWARF 2, a reference to another unit has the size of an address.
+        0x10 => Value { held: .Reference, number: reference_to(unit.file, unit.in_types, c.number(if unit.version <= 2 { unit.address_size.to_u64() } else { offset })), ..here },
+        0x20 => Value { held: .Signature, number: c.u64(), ..here },
+        0x1c => d.supplement_reference(a, c.number(4)),
+        0x24 => d.supplement_reference(a, c.number(8)),
+        0x1f20 => d.supplement_reference(a, c.number(offset)),
+        0x0a => read_block(a, mut c, 1),
+        0x03 => read_block(a, mut c, 2),
+        0x04 => read_block(a, mut c, 4),
+        0x09 | 0x18 => read_block(a, mut c, 0),
+        0x1e => {
+            c.skip(16)
+            Value { held: .Block, number: 16, at: c.at - std.num.min(c.at, 16), ..here }
+        }
+        _ => {
+            c.fail_read()
+            here
+        }
+    }
+}
+
+/// A block whose length has `size` bytes, or is a LEB128 number when `size` is 0.
+priv fn read_block(attribute: u16, mut c: Cursor, size: u64) -> Value {
+    let length = if size == 0 { c.leb() } else { c.number(size) }
+    let at = c.at
+    c.skip(length)
+    Value { attribute, held: .Block, number: length, at }
+}
+
+pub fn DwarfUnit.own_reference(unit: DwarfUnit, attribute: u16, distance: u64) -> Value {
+    if distance >= unit.end - unit.start { return Value { attribute, held: .Nothing } }
+    Value { attribute, held: .Reference, number: reference_to(unit.file, unit.in_types, unit.start + distance) }
+}
+
+pub fn Dwarf.supplement_reference(d: Dwarf, attribute: u16, at: u64) -> Value {
+    match d.supplement {
+        .Some(file) => Value { attribute, held: .Reference, number: reference_to(file, false, at) },
+        .None => Value { attribute, held: .Nothing },
+    }
+}

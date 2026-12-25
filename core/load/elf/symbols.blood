@@ -5,9 +5,10 @@ namespace gutted.load.elf
 priv struct SymbolTable { entries: FileRange, strings: FileRange }
 
 @derive(Copy)
-priv struct Symbol { name: u64, value: u64, section: u64, kind: u64, binding: u64, other: u64 }
+priv struct Symbol { name: u64, value: u64, size: u64, section: u64, kind: u64, binding: u64, other: u64 }
 
 priv const LABEL: u64 = 0
+priv const VARIABLE: u64 = 1
 priv const FUNCTION: u64 = 2
 priv const SECTION_START: u64 = 3
 priv const SOURCE_FILE: u64 = 4
@@ -18,7 +19,9 @@ priv const LOCAL: u64 = 0
 priv const WEAK: u64 = 2
 
 priv const UNDEFINED: u64 = 0
-priv const FIRST_RESERVED: u64 = 0xFF00
+/// Numbers that stand for something else than a section have this bit here, because a file with very many
+/// sections uses the same numbers for sections.
+priv const RESERVED: u64 = 1 << 32
 priv const NUMBER_ELSEWHERE: u64 = 0xFFFF
 
 /// The two visibilities that other files can see.
@@ -57,15 +60,24 @@ priv fn symbol_in(header: Header, table: SymbolTable, n: u64) -> Option<Symbol> 
     let at = table.entries.start + n * size
     let (info_at, value_at): (u64, u64) = if header.is_wide { (4, 8) } else { (12, 4) }
     let info = header.fields.number(at + info_at, 1)?
+    let section = header.fields.number(at + info_at + 2, 2)?
     .Some(Symbol {
         name: header.fields.number(at, 4)?
         value: header.fields.number(at + value_at, header.word)?
-        section: header.fields.number(at + info_at + 2, 2)?
+        size: header.fields.number(at + (if header.is_wide { 16 } else { 8 }), header.word)?
+        section: if section >= 0xFF00 && section != NUMBER_ELSEWHERE { section | RESERVED } else { section }
         kind: info & 15
         binding: info >> 4
         other: header.fields.number(at + info_at + 1, 1)?
     })
 }
+
+/// Whether other files can use the symbol.
+priv fn is_visible(symbol: Symbol) -> bool { symbol.binding != LOCAL && (symbol.other & 3 == DEFAULT || symbol.other & 3 == PROTECTED) }
+
+/// The program runs without a weak symbol too, and gets the address 0 for it. The model has no place for
+/// that, so it stands where the version would be.
+priv fn weakness(symbol: Symbol) -> Option<str> { if symbol.binding == WEAK { .Some("weak") } else { .None } }
 
 priv fn is_function(symbol: Symbol) -> bool { symbol.kind == FUNCTION || symbol.kind == CHOSEN_FUNCTION }
 
@@ -74,13 +86,23 @@ priv fn rank_of(symbol: Symbol) -> u8 { match symbol.binding { LOCAL => 2, WEAK 
 /// Where a symbol with a section is, or `None` when it is only a number.
 priv fn place_of(header: Header, image: Image, symbol: Symbol) -> Option<gutted.model.Address> {
     if symbol.kind == THREAD_VARIABLE { return .Some(thread_space().at(symbol.value)) }
-    if symbol.section >= FIRST_RESERVED && symbol.section != NUMBER_ELSEWHERE && (symbol.value == 0 || !holds(image, symbol.value, 1)) { return .None }
+    if symbol.section >= RESERVED && (symbol.value == 0 || !holds(image, symbol.value, 1)) { return .None }
     let is_marked = is_function(symbol) && mode_variable(header.machine).is_some()
-    .Some(gutted.model.Address.new(if is_marked { symbol.value & ~1u64 } else { symbol.value }))
+    let value = if is_function(symbol) { code_behind(header, image, symbol.value) } else { symbol.value }
+    .Some(gutted.model.Address.new(if is_marked { value & ~1u64 } else { value }))
 }
 
-/// Says that a function begins at `value`, whose lowest bit chooses the mode on some processors.
-priv fn say_function(header: Header, image: Image, value: u64, is_compressed: bool, mut loaded: gutted.load.Loaded) -> Option<gutted.model.Address> {
+/// Old programs for 64-bit PowerPC have a descriptor for each function, which begins with the address of
+/// its code. Their symbols and their entry point lead to descriptors.
+priv fn code_behind(header: Header, image: Image, value: u64) -> u64 {
+    if header.machine != MACHINE_POWERPC64 || !header.is_big || is_code(image, value) { return value }
+    let code = number_at(image, header.fields, value, 8)
+    if is_code(image, code) { code } else { value }
+}
+
+/// Says that a function begins at `given`, whose lowest bit chooses the mode on some processors.
+priv fn say_function(header: Header, image: Image, given: u64, is_compressed: bool, mut loaded: gutted.load.Loaded) -> Option<gutted.model.Address> {
+    let value = code_behind(header, image, given)
     let variable = mode_variable(header.machine)
     let at = gutted.model.Address.new(if variable.is_some() { value & ~1u64 } else { value })
     if stretch_at(image, at.offset()).is_none() { return .None }
@@ -101,6 +123,9 @@ priv fn say_defined(header: Header, image: Image, symbol: Symbol, move text: str
     if symbol.kind == SECTION_START || symbol.kind == SOURCE_FILE { return }
     let at = place_of(header, image, symbol) ?? return
     if is_function(symbol) { let _ = say_function(header, image, symbol.value, is_compressed(header, symbol), mut loaded) }
+    if symbol.kind == VARIABLE && symbol.size > 0 && symbol.size <= std.u32.MAX.to_u64() && holds(image, at.offset(), symbol.size) {
+        loaded.draft.say(.Cover { at, cover: .Data { size: symbol.size, of: .Unknown(symbol.size.to_u32()) } })
+    }
     add_name(mut names, at, rank_of(symbol), move text, role)
 }
 
@@ -117,12 +142,12 @@ priv fn say_dynamic_symbols(
         if text.is_empty() && symbol.name != 0 { loaded.problem(.OutOfRange, "name of dynamic symbol $n", at) }
         let is_copied = (try copied.binary_search(symbol.value)).is_ok()
         if symbol.section != UNDEFINED && !is_copied {
-            let is_visible = symbol.binding != LOCAL && (symbol.other & 3 == DEFAULT || symbol.other & 3 == PROTECTED)
-            let role: gutted.model.Role = if is_visible { .Export } else if is_function(symbol) { .Function } else { .Label }
+            let role: gutted.model.Role = if is_visible(symbol) { .Export } else if is_function(symbol) { .Function } else { .Label }
             say_defined(header, image, symbol, move text, role, mut names, mut loaded)
             continue
         }
         let (library, version) = version_of(header, versions, table.strings, n)
+        if version.is_none() { version = weakness(symbol) }
         names.left = names.left.saturating_sub(library.len() + (if version is .Some(known) { known.len() } else { 0 }))
         let place = if is_copied { gutted.model.Address.new(symbol.value) } else { gutted.model.Space.external().at(n) }
         loaded.draft.say(.Import { at: place, import: .{ library: move library, version: move version } })
