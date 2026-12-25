@@ -1,0 +1,99 @@
+namespace gutted.decompile
+
+priv fn type_named(name: str) -> gutted.model.Type { .Named(gutted.model.TypeId.of(name)) }
+
+priv fn alias_of(name: str, move of: gutted.model.Type) -> gutted.model.Fact {
+    .Type(.{ name: name.clone(), shape: .Alias(move of) })
+}
+
+test "a thunk exposes a qualified pointer alias and a signed enumeration without losing the convention" {
+    let program = gutted.model.Program.new([], [("debug", .Debug)])
+    says(mut program, "debug", 0, [
+        .Thunk { at: at(32), to: at(64) }
+        .Type(.{ name: "status", shape: .Enum { size: 2, signed: true, members: [] } })
+        alias_of("result", type_named("status"))
+        alias_of("handle", .Pointer(.Const(type_named("result"))))
+        .Prototype { at: at(64), prototype: .{
+            result: type_named("result"), parameters: [.{ name: "p", of: .Volatile(type_named("handle")) }]
+            variadic: true, convention: "custom"
+        } }
+    ])
+    let known = prototype_at(mut gutted.model.Lens.new(program), at(32)) ?? fail NotFound {}
+    let number = gutted.model.Type.Integer { size: 2, signed: true }
+    assert known == gutted.model.Prototype {
+        result: number.clone(), parameters: [.{ name: "p", of: .Volatile(.Pointer(.Const(move number))) }]
+        variadic: true, convention: "custom"
+    }
+    assert prototype_problem(known).is_none() && from_model(known.parameters[0].of) == CType.integer(2, true).pointer()
+}
+
+test "records, cycles and missing declarations stay opaque and cannot pass by value" {
+    let program = gutted.model.Program.new([], [("debug", .Debug), ("person", .Stated)])
+    says(mut program, "debug", 0, [
+        .Type(.{ name: "pair", shape: .Struct { size: 8, fields: [] } })
+        .Type(.{ name: "word", shape: .Union { size: 4, fields: [] } })
+        alias_of("left", type_named("right")), alias_of("right", type_named("left"))
+        alias_of("pair_alias", type_named("pair")), alias_of("opaque", .Unknown(4))
+        alias_of("pair_pointer", .Pointer(type_named("pair")))
+    ])
+    for name in ["pair", "word", "left", "pair_alias", "opaque", "missing"] {
+        let original = gutted.model.Prototype {
+            result: .Pointer(type_named(name)), parameters: [.{ name: "x", of: type_named(name) }]
+        }
+        says(mut program, "person", 1, [.Prototype { at: at(16), prototype: original.clone() }])
+        let known = prototype_at(mut gutted.model.Lens.new(program), at(16)) ?? fail NotFound {}
+        assert from_model(known.result) == ANY_POINTER
+        assert known.parameters == original.parameters
+        assert prototype_problem(known) == .Some("parameter 1 has an unsupported type (named type by value)")
+    }
+    says(mut program, "person", 1, [.Prototype { at: at(16), prototype: .{ result: type_named("pair_pointer"), parameters: [] } }])
+    let pointer = prototype_at(mut gutted.model.Lens.new(program), at(16)) ?? fail NotFound {}
+    assert pointer.result == .Pointer(type_named("pair")) && prototype_problem(pointer).is_none()
+}
+
+test "aliases and enum representations cannot bypass the integer width checks" {
+    let program = gutted.model.Program.new([], [("debug", .Debug)])
+    for size in [0u8, 3, 16, 255] {
+        for shape in [gutted.model.Shape.Enum { size, members: [] }, .Alias(.Integer { size, signed: false })] {
+            says(mut program, "debug", 0, [
+                .Type(.{ name: "scalar", shape: shape.clone() })
+                .Prototype { at: at(16), prototype: .{ result: type_named("scalar"), parameters: [] } }
+            ])
+            let known = prototype_at(mut gutted.model.Lens.new(program), at(16)) ?? fail NotFound {}
+            assert prototype_problem(known) == .Some("the result has an unsupported type ($size-byte integer)")
+            assert size_of(known.result) == 0
+        }
+    }
+}
+
+test "each declaration is read once per signature and cached aliases still count toward nesting" {
+    let program = gutted.model.Program.new([], [("debug", .Debug)])
+    let facts: Vec<gutted.model.Fact> = [alias_of("t0", .Bool)]
+    for n in 1u64..64 { facts.push(alias_of("t$n", type_named("t${n - 1}"))) }
+    let known = gutted.model.Prototype {
+        result: type_named("t62"), parameters: [gutted.model.Parameter { name: "p", of: type_named("t62") } for _ in 0..64]
+    }
+    known.parameters[62].of = .Const(type_named("t62"))
+    known.parameters[63].of = type_named("t63")
+    facts.push(.Prototype { at: at(16), prototype: move known })
+    says(mut program, "debug", 0, move facts)
+    let lens = gutted.model.Lens.new(program)
+    let resolved = prototype_at(mut lens, at(16)) ?? fail NotFound {}
+    assert resolved.result == .Bool && resolved.parameters[..62].all({ p => p.of == .Bool })
+    assert resolved.parameters[62].of == .Const(type_named("t62")) && resolved.parameters[63].of == type_named("t63")
+    assert lens.spent() == 65
+}
+
+test "a missing typedef and later replacements invalidate a retained signature" {
+    let program = gutted.model.Program.new([], [("debug", .Debug), ("person", .Stated)])
+    says(mut program, "debug", 0, [.Prototype { at: at(16), prototype: .{ result: type_named("counter"), parameters: [] } }])
+    let kept: Option<Kept<Option<gutted.model.Prototype>>> = .None
+    assert refresh(mut kept, program, at(16), false, prototype_at)
+    assert !refresh(mut kept, program, at(16), false, prototype_at)
+    for size in [2u8, 4] {
+        says(mut program, "person", 1, [alias_of("counter", .Integer { size, signed: false })])
+        assert refresh(mut kept, program, at(16), false, prototype_at)
+        let result = (kept ?? fail NotFound {}).result ?? fail NotFound {}
+        assert result.result == .Integer { size, signed: false }
+    }
+}
