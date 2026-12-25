@@ -158,14 +158,13 @@ priv const COMDAT_CHOICES: [str; 8] = ["", "there must be no other", "any copy",
 /// One `Meaning` for each entry of the table. Shared variables get memory from `free` on.
 priv fn read_symbols(object: Object, free: u64, mut found: Found) -> Vec<Meaning> {
     let meanings: Vec<Meaning> = Vec.filled(object.symbols.count, .Unknown)
-    let weak: Vec<u64> = []
+    let weak: Vec<(u64, Symbol)> = []
     let next = free
     let bad: u64 = 0
     let index: u64 = 0
-    while symbol_at(object.fields, object.symbols, index) is .Some(symbol) {
+    while symbol_at(object.fields, object.symbols, index, mut found) is .Some(symbol) {
         let own = index
         index += 1 + symbol.extra
-        if !pays(mut found, symbol.name.len(), "symbol names", object.symbols.start) { break }
         if symbol.section == ABSOLUTE {
             read_constant(symbol, mut found)
             meanings[own] = .Constant(symbol.value)
@@ -178,20 +177,24 @@ priv fn read_symbols(object: Object, free: u64, mut found: Found) -> Vec<Meaning
         } else if symbol.section > 0 {
             meanings[own] = define(object, own, symbol, mut found)
         } else if symbol.class == WEAK_CLASS {
-            weak.push(own)
+            weak.push((own, move symbol))
         } else if symbol.class == EXTERNAL_CLASS && symbol.value > 0 {
             // A common symbol: the value is its size, and the linker makes room for it once.
             let at = gutted.model.Address.new(round_up(next, 16))
+            if object.machine.bits == 32 && at.offset() + symbol.value > 0x1_0000_0000 {
+                found.loaded.problem(.TooMany, "common symbols, which need more than 4 GB together", object.symbols.start + own * object.symbols.entry_size)
+                continue
+            }
             found.loaded.map(at, .{ name: ".common", size: symbol.value, access: .{ write: true }, file_offset: 0, file_size: 0 })
             say_name(mut found, at, .Symbol, symbol.name.clone(), .Label)
             next = at.offset() + symbol.value
-            meanings[own] = .Here(Target { at, section_at: at.offset(), section: 0, is_thumb: false })
+            meanings[own] = .Here(Target { at, narrow: object.machine.bits == 32, section_at: at.offset(), section: 0, is_thumb: false })
         } else if symbol.class == EXTERNAL_CLASS || symbol.class == SECTION_CLASS {
             meanings[own] = want(symbol, mut found)
         }
     }
     if bad > 0 { found.loaded.problem(.OutOfRange, "sections of $bad symbols", object.symbols.start) }
-    for own in weak { meanings[own] = settle_weak(object, own, meanings, mut found) }
+    for (own, symbol) in weak { meanings[own] = settle_weak(object, own, symbol, meanings, mut found) }
     meanings
 }
 
@@ -202,10 +205,10 @@ priv fn want(symbol: Symbol, mut found: Found) -> Meaning {
 
 /// A weak symbol names another one for when no file defines it. That one only counts when this file defines it:
 /// through a weak one, a stub of ARM64EC code would call itself.
-priv fn settle_weak(object: Object, own: u64, meanings: Vec<Meaning>, mut found: Found) -> Meaning {
-    let .Some(symbol) = symbol_at(object.fields, object.symbols, own) else { return .Unknown }
+priv fn settle_weak(object: Object, own: u64, symbol: Symbol, meanings: Vec<Meaning>, mut found: Found) -> Meaning {
     let other = object.fields.number(object.symbols.start + (own + 1) * object.symbols.entry_size, 4) ?? 0
-    let is_defined = if symbol_at(object.fields, object.symbols, other) is .Some(default) { default.section > 0 } else { false }
+    let width = if object.symbols.entry_size == SYMBOL_SIZE { 2u64 } else { 4u64 }
+    let is_defined = other < meanings.len() && object.fields.number(object.symbols.start + other * object.symbols.entry_size + 12, width) != .Some(0)
     if symbol.extra > 0 && is_defined && meanings[other] is .Here(target) {
         say_name(mut found, target.at, .Local, symbol.name.clone(), if symbol.is_function { .Function } else { .Label })
         return .Here(target)
@@ -216,14 +219,16 @@ priv fn settle_weak(object: Object, own: u64, meanings: Vec<Meaning>, mut found:
 priv fn define(object: Object, own: u64, symbol: Symbol, mut found: Found) -> Meaning {
     let section = object.sections[symbol.section - 1]
     let is_code = holds_code(section.section)
-    let at = section.at.space.at(section.at.offset() + symbol.value)
-    if symbol.value > section.section.file_size { found.loaded.problem(.OutOfRange, "place of the symbol ${symbol.name}", object.symbols.start + own * object.symbols.entry_size) }
+    // For IMAGE_SYM_CLASS_SECTION the value holds the flags.
+    let offset = if symbol.class == SECTION_CLASS { 0u64 } else { symbol.value }
+    let at = section.at.space.at(section.at.offset() + offset)
+    if offset > section.section.file_size { found.loaded.problem(.OutOfRange, "place of the symbol ${symbol.name}", object.symbols.start + own * object.symbols.entry_size) }
     if symbol.class == STATIC_CLASS && symbol.extra > 0 && !symbol.is_function { describe_section(object, own, section, mut found) } else if names_a_place(symbol) {
         let is_function = symbol.is_function && is_code
         if is_function { found.functions.push(FunctionStart { at: at.offset(), is_thumb: is_thumb(object.machine, 0) }) }
         say_name(mut found, at, if symbol.class == EXTERNAL_CLASS { .Symbol } else { .Local }, symbol.name.clone(), if is_function { .Function } else { .Label })
     }
-    .Here(Target { at, section_at: section.at.offset(), section: symbol.section, is_thumb: is_code && is_thumb(object.machine, 0) })
+    .Here(Target { at, narrow: object.machine.bits == 32, section_at: section.at.offset(), section: symbol.section, is_thumb: is_code && is_thumb(object.machine, 0) })
 }
 
 /// `Selection` in the entry behind the symbol of a section says what the linker does with copies of it.
@@ -239,7 +244,7 @@ priv fn read_constant(symbol: Symbol, mut found: Found) {
 }
 
 priv fn read_source_name(object: Object, own: u64, extra: u64, mut found: Found) {
-    let size = std.num.min(extra * object.symbols.entry_size, LONGEST_NAME)
+    let size = extra * object.symbols.entry_size
     if size == 0 || !pays(mut found, size, "names of source files", object.symbols.start) { return }
     say_property(mut found, "source file", object.fields.text(object.symbols.start + (own + 1) * object.symbols.entry_size, size) ?? "")
 }
@@ -287,7 +292,7 @@ priv fn apply_relocations(object: Object, section: ObjectSection, meanings: Vec<
 priv fn read_directives(object: Object, mut found: Found) {
     for section in object.sections {
         if section.section.name != ".drectve" { continue }
-        let size = std.num.min(section.section.file_size, LONGEST_NAME)
+        let size = section.section.file_size
         if !pays(mut found, size, "linker directives", section.section.file_offset) { return }
         say_property(mut found, "linker directives", (object.fields.text(section.section.file_offset, size) ?? "").trim())
         return
@@ -304,9 +309,9 @@ priv const EXPORTED_AS: u64 = 4
 priv fn read_import_object(fields: gutted.load.Fields, start: u64, end: u64, mut found: Found) {
     let (number, kind) = (fields.number(start + 16, 2) ?? 0, fields.number(start + 18, 2) ?? 0)
     let names = start + 20
-    let symbol = fields.text(names, std.num.min(LONGEST_NAME, end.saturating_sub(names))) ?? ""
+    let symbol = fields.text(names, end.saturating_sub(names)) ?? ""
     let after = names + symbol.len() + 1
-    let library = fields.text(after, std.num.min(LONGEST_NAME, end.saturating_sub(after))) ?? ""
+    let library = fields.text(after, end.saturating_sub(after)) ?? ""
     if symbol.is_empty() || library.is_empty() {
         found.loaded.problem(.Truncated, "import of ${if symbol.is_empty() { "an unnamed symbol" } else { symbol }}", start)
         return
@@ -316,7 +321,7 @@ priv fn read_import_object(fields: gutted.load.Fields, start: u64, end: u64, mut
     let behind = after + library.len() + 1
     let name = match naming {
         WITHOUT_PREFIX | UNDECORATED => plain_name(symbol, naming == UNDECORATED),
-        EXPORTED_AS => fields.text(behind, std.num.min(LONGEST_NAME, end.saturating_sub(behind))) ?? symbol.clone(),
+        EXPORTED_AS => fields.text(behind, end.saturating_sub(behind)) ?? symbol.clone(),
         _ => symbol.clone(),
     }
     found.externals.push(External {
