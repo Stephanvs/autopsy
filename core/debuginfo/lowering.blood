@@ -3,15 +3,22 @@ namespace gutted.debuginfo
 /// The model finds a type by its name. When different types have the same name, the second one that
 /// somebody asks for gets a number, as in `node (2)`.
 pub struct Types {
-    priv known: std.SecureMap<u64, gutted.model.Type>
-    priv nicknames: std.SecureMap<u64, str>
-    /// What `look_of` says about each type with a name, in the order of their numbers. 0 is a type
-    /// that is only declared.
-    priv looks: std.Map<gutted.model.TypeId, Vec<u64>>
-    priv waiting: Vec<(TypeRef, str)>
+    priv known: std.SecureMap<u64, KnownType>
+    priv looks: Map<gutted.model.TypeId, Vec<Layout>>
+    priv waiting: Vec<str>
+    priv pending: Map<gutted.model.TypeId, TypeRef>
+    priv fingerprints: std.SecureMap<u64, u64>
     priv declared: Vec<gutted.model.Declaration>
     priv session: Session
 }
+
+priv struct KnownType { value: gutted.model.Type, parts: u32 = 1 }
+
+@derive(Copy, Eq)
+priv enum DeclarationKind { Struct, Union, Class, Enum, Alias, Opaque }
+
+@derive(Copy)
+priv struct Layout { kind: DeclarationKind, definition: Option<u64> }
 
 /// A type inside a type can be this deep, and one type can have this many parts without a name.
 priv const MOST_DEPTH: u32 = 24
@@ -23,7 +30,8 @@ pub fn Info.new_types(info: Info) -> Types {
     session.work.allow(info.input)
     Types {
         known: std.SecureMap.with_key(info.key)
-        nicknames: std.SecureMap.with_key(info.key)
+        fingerprints: std.SecureMap.with_key(info.key)
+        pending: Map.new()
         looks: Map.new()
         waiting: []
         declared: []
@@ -33,25 +41,32 @@ pub fn Info.new_types(info: Info) -> Types {
 
 /// The types that it names are in `Info.finish_types`.
 pub fn Info.type_of(info: Info, mut types: Types, of: TypeRef) -> gutted.model.Type {
-    let parts: u32 = 0
     types.session.work.allow(0)
+    lower_one(info, mut types, of)
+}
+
+priv fn lower_one(info: Info, mut types: Types, of: TypeRef) -> gutted.model.Type {
+    let parts: u32 = 0
     lower(info, mut types, of, 0, mut parts, "")
 }
 
 pub fn Info.prototype(info: Info, mut types: Types, f: Function) -> gutted.model.Prototype {
+    types.session.work.allow(0)
     let parameters: Vec<gutted.model.Parameter> = []
     for v in f.variables {
-        if v.role == .Parameter && v.block == 0 { parameters.push(.{ name: v.name.clone(), of: info.type_of(mut types, v.of) }) }
+        if v.role == .Parameter && v.block == 0 { parameters.push(.{ name: v.name.clone(), of: lower_one(info, mut types, v.of) }) }
     }
-    .{ result: info.type_of(mut types, f.result), parameters: move parameters, variadic: f.is_variadic, convention: f.convention.clone() }
+    .{ result: lower_one(info, mut types, f.result), parameters: move parameters, variadic: f.is_variadic, convention: f.convention.clone() }
 }
 
 /// Takes the declarations of all types that were asked for since the last call, and of the types
 /// that they use. Their problems are in `Types.take_problems`.
 pub fn Info.finish_types(info: Info, mut types: Types) -> Vec<gutted.model.Declaration> {
     while (try types.waiting.pop()).ok() is .Some(next) {
-        types.session.work.allow(0)
-        declare(info, mut types, next.0, next.1)
+        let id = gutted.model.TypeId.of(next)
+        let .Some(of) = types.pending.remove(id) else { continue }
+        if !types.session.work.spend(next.len()) { break }
+        declare(info, mut types, of, next)
     }
     std.mem.take(mut types.declared)
 }
@@ -100,13 +115,23 @@ priv fn number_type(kind: NumberKind, size: u32) -> gutted.model.Type {
 }
 
 priv fn lower(info: Info, mut types: Types, of: TypeRef, depth: u32, mut parts: u32, nickname: str) -> gutted.model.Type {
-    if of == VOID { return .Void }
-    if types.known.get_view(of.key) is .Some(known) { return known.to_owned() }
+    if types.known.get_view(of.key) is .Some(known) && (depth == 0 || depth + known.parts <= MOST_DEPTH) {
+        parts += known.parts
+        if parts > MOST_PARTS {
+            types.session.work.problem(.TooMany, "steps in a type")
+            return .Unknown(0)
+        }
+        if !types.session.work.spend(known.parts.to_u64() * 48) { return .Unknown(0) }
+        return known.value.clone()
+    }
     parts += 1
+    if !types.session.work.spend(24) { return .Unknown(0) }
     if depth > MOST_DEPTH || parts > MOST_PARTS {
+        parts = MOST_PARTS + 1
         types.session.work.problem(.TooMany, "steps in a type")
         return .Unknown(0)
     }
+    if of == VOID { return .Void }
     let form = describe_in(info, mut types.session, of, false)
     let lowered: gutted.model.Type = match form {
         .Nothing => .Void,
@@ -120,7 +145,13 @@ priv fn lower(info: Info, mut types: Types, of: TypeRef, depth: u32, mut parts: 
         }
         .Array { of: inner, counts } => {
             let out = lower(info, mut types, inner, depth + 1, mut parts, nickname)
-            for i in 0..std.num.min(counts.len(), MOST_DEPTH.to_u64()) { out = .Array { of: move out, count: counts[counts.len() - 1 - i] } }
+            if counts.len() > MOST_DEPTH - depth || parts > MOST_PARTS || counts.len() > MOST_PARTS - parts {
+                parts = MOST_PARTS + 1
+                types.session.work.problem(.TooMany, "array dimensions")
+                return .Unknown(0)
+            }
+            parts += counts.len().to_u32()
+            for i in 0..counts.len() { out = .Array { of: move out, count: counts[counts.len() - 1 - i] } }
             move out
         }
         .Function { result, parameters, is_variadic, convention } => {
@@ -139,7 +170,9 @@ priv fn lower(info: Info, mut types: Types, of: TypeRef, depth: u32, mut parts: 
         .Opaque { name, size } => if name.is_empty() || size > 0 { .Unknown(size) } else { return named(info, mut types, of, nickname) },
     }
     // A type that was cut is different at another depth.
-    if depth == 0 && parts <= MOST_PARTS && types.session.work.spend(16) { types.known.insert(of.key, lowered.clone()) }
+    if depth == 0 && parts <= MOST_PARTS && types.session.work.spend(parts.to_u64() * 48) {
+        types.known.insert(of.key, KnownType { value: lowered.clone(), parts })
+    }
     lowered
 }
 
@@ -154,7 +187,7 @@ priv fn lower_alias(info: Info, mut types: Types, of: TypeRef, name: str, inner:
     }
     if has_same_name || is_unnamed(target) {
         let id = named(info, mut types, inner, name)
-        types.known.insert(of.key, id.clone())
+        types.known.insert(of.key, KnownType { value: id.clone() })
         return id
     }
     named(info, mut types, of, "")
@@ -180,7 +213,7 @@ priv fn word_of(form: TypeForm) -> str {
 }
 
 priv fn named(info: Info, mut types: Types, of: TypeRef, nickname: str) -> gutted.model.Type {
-    if types.known.get_view(of.key) is .Some(known) { return known.to_owned() }
+    if types.known.get_view(of.key) is .Some(known) { return known.value.clone() }
     let form = describe_in(info, mut types.session, of, true)
     let own = match form {
         .Composite(composite) => if is_no_name(composite.name) { "" } else { qualified(composite.scope, composite.name) },
@@ -196,83 +229,106 @@ priv fn named(info: Info, mut types: Types, of: TypeRef, nickname: str) -> gutte
         .Opaque { .. } => true,
         _ => false,
     }
-    let look = if is_known_by_name_only { 0 } else { std.num.max(look_of(info, mut types, form), 1) }
+    let kind: DeclarationKind = match form {
+        .Composite(c) => match c.kind { .Struct => DeclarationKind.Struct, .Union => .Union, .Class => .Class },
+        .Enumeration(_) => DeclarationKind.Enum,
+        .Alias { .. } => DeclarationKind.Alias,
+        _ => DeclarationKind.Opaque,
+    }
+    let definition: Option<u64> = if is_known_by_name_only { Option<u64>.None } else { .Some(layout_of(info, mut types, form, 0)) }
+    if !types.session.work.spend(64 + base.len()) { return .Unknown(0) }
+    if base.len() > LONGEST_NAME {
+        types.session.work.problem(.TooMany, "letters in a qualified type name")
+        base = base[..base.floor_char_boundary(LONGEST_NAME - 24)].clone()
+    }
     let base_id = gutted.model.TypeId.of(base)
+    let layouts = types.looks.remove(base_id) ?? []
+    let number = layouts.len()
     let is_new = true
-    let number: u64 = 0
-    if types.looks.get_view(base_id) is .Some(looks) {
-        // A declaration means the first type with the name. A first declaration waits for its type.
-        if look == 0 { is_new = false } else {
-            number = looks.len()
-            for i in 0..looks.len() {
-                if looks[i] == look || looks[i] == 0 {
-                    number = i
-                    is_new = looks[i] == 0
-                    break
-                }
-            }
-            let _ = types.session.work.spend(looks.len())
+    for i in 0..layouts.len() {
+        if !types.session.work.spend(1) { return .Unknown(0) }
+        let prior = layouts[i]
+        if prior.kind != kind { continue }
+        if definition.is_none() || prior.definition == definition || prior.definition.is_none() {
+            number = i
+            is_new = prior.definition.is_none() && definition.is_some()
+            break
         }
     }
     let name = if number == 0 { move base } else { "$base (${number + 1})" }
-    let id: gutted.model.Type = .Named(gutted.model.TypeId.of(name))
-    types.known.insert(of.key, id.clone())
+    let key = gutted.model.TypeId.of(name)
+    let id: gutted.model.Type = .Named(key)
+    types.known.insert(of.key, KnownType { value: id.clone() })
     if is_new {
-        let looks = types.looks.remove(base_id) ?? []
-        if number < looks.len() { looks[number] = look } else { looks.push(look) }
-        types.looks.insert(base_id, move looks)
-        types.waiting.push((of, move name))
+        let layout = Layout { kind, definition }
+        if number < layouts.len() { layouts[number] = layout } else { layouts.push(layout) }
+        if !types.pending.contains(key) { types.waiting.push(move name) }
+        types.pending.insert(key, of)
     }
+    types.looks.insert(base_id, move layouts)
     id
-}
-
-/// The types of members count without their own members, because these can lead back to this type.
-priv fn look_of(info: Info, mut types: Types, form: TypeForm) -> u64 {
-    match form {
-        .Composite(composite) => {
-            let hash = mix(composite.size, if composite.kind == .Union { 2 } else { 1 })
-            for member in composite.members {
-                if member.role == .Static { continue }
-                let bits = if member.bits is .Some(bits) { bits.first.to_u64() << 32 | bits.count.to_u64() } else { 0 }
-                hash = mix(mix(mix(hash, std.hash.fnv1a(member.name)), member.offset), bits)
-                hash = mix(hash, brief_look(info, mut types.session, member.of))
-            }
-            hash
-        }
-        .Enumeration(enumeration) => {
-            let hash = mix(enumeration.size.to_u64(), 3)
-            for member in enumeration.members { hash = mix(mix(hash, std.hash.fnv1a(member.name)), member.value) }
-            hash
-        }
-        .Alias { of, .. } => mix(brief_look(info, mut types.session, of), 4),
-        _ => 5,
-    }
 }
 
 priv fn mix(a: u64, b: u64) -> u64 { std.hash.mix64(a.rotate_left(23) ^ b) }
 
-priv fn brief_look(info: Info, mut session: Session, of: TypeRef) -> u64 {
-    let at = of
-    let hash: u64 = 7
-    for _ in 0..4u64 {
-        match describe_in(info, mut session, at, false) {
-            .Number { kind, size, .. } => return mix(hash, mix(size.to_u64(), number_look(kind))),
-            .Pointer { to, .. } => {
-                hash = mix(hash, 11)
-                at = to
-            }
-            .Qualified { of: next, .. } => at = next,
-            .Array { of: next, counts } => {
-                for count in counts { hash = mix(hash, count) }
-                at = next
-            }
-            .Composite(composite) => return mix(hash, std.hash.fnv1a(composite.name)),
-            .Enumeration(enumeration) => return mix(hash, std.hash.fnv1a(enumeration.name)),
-            .Alias { name, .. } => return mix(hash, std.hash.fnv1a(name)),
-            _ => return hash,
-        }
+priv fn scoped(scope: str, name: str) -> u64 { mix(std.hash.fnv1a(scope), std.hash.fnv1a(name)) }
+
+/// A named member can refer back to its enclosing structure. Follow anonymous members, aliases
+/// and function signatures, and use the qualified name and size at a named structure.
+priv fn member_layout(info: Info, mut types: Types, of: TypeRef, depth: u32) -> u64 {
+    if of == VOID { return 0 }
+    if !types.session.work.spend(1) { return of.key }
+    if types.fingerprints.get_view(of.key) is .Some(hash) { return hash.to_owned() }
+    if depth >= MOST_DEPTH {
+        types.session.work.problem(.TooMany, "levels in a type signature")
+        return of.key
     }
+    let form = describe_in(info, mut types.session, of, false)
+    let hash = if is_unnamed(form) {
+        let full = describe_in(info, mut types.session, of, true)
+        layout_of(info, mut types, full, depth)
+    } else { layout_of(info, mut types, form, depth) }
+    if !types.session.work.has_given_up { types.fingerprints.insert(of.key, hash) }
     hash
+}
+
+priv fn layout_of(info: Info, mut types: Types, form: TypeForm, depth: u32) -> u64 {
+    let next = depth + 1
+    match form {
+        .Composite(c) => {
+            let hash = mix(mix(scoped(c.scope, c.name), c.size), match c.kind { .Struct => 1, .Union => 2, .Class => 3 })
+            for member in c.members {
+                if member.role == .Static { continue }
+                let bits = if member.bits is .Some(bits) { bits.first.to_u64() << 32 | bits.count.to_u64() } else { 0 }
+                hash = mix(mix(mix(hash, std.hash.fnv1a(member.name)), member.offset), bits)
+                hash = mix(hash, member_layout(info, mut types, member.of, next))
+            }
+            hash
+        }
+        .Enumeration(e) => {
+            let hash = mix(scoped(e.scope, e.name), mix(e.size.to_u64(), if e.is_signed { 4 } else { 5 }))
+            for member in e.members { hash = mix(mix(hash, std.hash.fnv1a(member.name)), member.value) }
+            hash
+        }
+        .Alias { name, scope, of } => mix(scoped(scope, name), member_layout(info, mut types, of, next)),
+        .Function { result, parameters, is_variadic, convention } => {
+            let hash = mix(std.hash.fnv1a(convention), mix(parameters.len(), if is_variadic { 6 } else { 7 }))
+            hash = mix(hash, member_layout(info, mut types, result, next))
+            for of in parameters { hash = mix(hash, member_layout(info, mut types, of, next)) }
+            hash
+        }
+        .Number { kind, size, .. } => mix(size.to_u64(), number_look(kind)),
+        .Pointer { to, size, kind } => mix(mix(size.to_u64(), match kind { .Plain => 8, .Reference => 9, .RvalueReference => 10 }), member_layout(info, mut types, to, next)),
+        .MemberPointer { to, of, size } => mix(mix(size.to_u64(), member_layout(info, mut types, of, next)), member_layout(info, mut types, to, next)),
+        .Qualified { of, by } => mix(std.hash.fnv1a("$by"), member_layout(info, mut types, of, next)),
+        .Array { of, counts } => {
+            let hash = mix(11, member_layout(info, mut types, of, next))
+            for count in counts { hash = mix(hash, count) }
+            hash
+        }
+        .Opaque { name, size } => mix(std.hash.fnv1a(name), size.to_u64()),
+        .Nothing => 0,
+    }
 }
 
 priv fn number_look(kind: NumberKind) -> u64 {
@@ -301,6 +357,7 @@ priv fn declare(info: Info, mut types: Types, of: TypeRef, name: str) {
                 }
                 let field_name = member.name.clone()
                 parts = 0
+                if !types.session.work.spend(name.len() + field_name.len() + 24) { break }
                 let nickname = if field_name.is_empty() { "$name::(at ${member.offset})" } else { "$name::$field_name" }
                 let of_field = lower(info, mut types, member.of, 1, mut parts, nickname)
                 fields.push(.{ name: move field_name, offset: member.offset, of: move of_field, bits: model_bits(member.bits) })
@@ -312,5 +369,5 @@ priv fn declare(info: Info, mut types: Types, of: TypeRef, name: str) {
         .Alias { of: inner, .. } => .Alias(lower(info, mut types, inner, 1, mut parts, name)),
         _ => .Struct { size: 0, fields: [] },
     }
-    types.declared.push(.{ name: name.clone(), shape: move shape })
+    if !types.session.work.has_given_up { types.declared.push(.{ name: name.clone(), shape: move shape }) }
 }
