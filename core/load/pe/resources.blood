@@ -12,37 +12,51 @@ priv const MANIFEST: u64 = 24
 priv const IS_NAMED: u64 = 0x8000_0000
 priv const DIRECTORY_HEADER: u64 = 16
 
-/// The type, the name and the language of a resource, as far as the walk has come.
+priv struct ResourceTree {
+    root: u64
+    directory: Measured
+    entry: Measured
+    data: Measured
+    /// Directories and data that the walk has seen. In a hostile file, they can lead to each other.
+    seen: std.BTreeSet<u64> = std.BTreeSet.new()
+}
+
+/// Where the walk is: the type of the resources, and how many levels are above.
 @derive(Copy)
 priv struct ResourcePath { kind: u64 = 0, level: u64 = 0 }
 
 /// Reads the tree of resources: types, then names, then languages.
 priv fn read_resources(image: Image, mut found: Found) {
     let directory = directory_of(image, RESOURCES) ?? return
-    read_resource_level(image, mut found, directory.at, directory.at, ResourcePath {}, "Rsrc")
+    let tree = ResourceTree { root: directory.at, directory: measure(RESOURCE_DIRECTORY, 4), entry: measure(RESOURCE_ENTRY, 4), data: measure(RESOURCE_DATA, 4) }
+    read_resource_level(image, mut found, mut tree, directory.at, ResourcePath {}, "Rsrc")
 }
 
 /// `label` joins what the levels above said.
-priv fn read_resource_level(image: Image, mut found: Found, root: u64, at: u64, path: ResourcePath, label: str) {
+priv fn read_resource_level(image: Image, mut found: Found, mut tree: ResourceTree, at: u64, path: ResourcePath, label: str) {
     let trouble = trouble_at(image, at)
     let .Some(counts) = number_at(image, at + 12, 4) else {
         found.loaded.problem(.OutOfRange, "resource directory", trouble)
         return
     }
     if !pays(mut found, DIRECTORY_HEADER, "resources", trouble) { return }
-    lay(mut found, address_of(image, at), measure(RESOURCE_DIRECTORY, 4), 1)
+    if !tree.seen.insert(at) {
+        found.loaded.problem(.Contradiction, "resource directory, which is in the tree twice", trouble)
+        return
+    }
+    lay(mut found, address_of(image, at), tree.directory, 1)
     let claimed = (counts & 0xFFFF) + (counts >> 16)
     let count = entries_at(image, mut found, at + DIRECTORY_HEADER, 8, claimed, "resource entries")
-    lay(mut found, address_of(image, at + DIRECTORY_HEADER), measure(RESOURCE_ENTRY, 4), count)
+    lay(mut found, address_of(image, at + DIRECTORY_HEADER), tree.entry, count)
     for i in 0..count {
         let entry = at + DIRECTORY_HEADER + 8 * i
         let (id, target) = (number_at(image, entry, 4) ?? 0, number_at(image, entry + 4, 4) ?? 0)
-        let name = resource_name(image, root, id, path.level)
+        let name = resource_name(image, tree.root, id, path.level)
         if !pays(mut found, 8 + name.len() + label.len(), "resources", trouble) { return }
-        let next = root + (target & 0x7FFF_FFFF)
+        let next = tree.root + (target & 0x7FFF_FFFF)
         let inner = ResourcePath { kind: if path.level == 0 { id } else { path.kind }, level: path.level + 1 }
-        if target & IS_NAMED == 0 { read_resource(image, mut found, next, inner.kind, "${label}_$name", id) } else if path.level < 2 {
-            read_resource_level(image, mut found, root, next, inner, "${label}_$name")
+        if target & IS_NAMED == 0 { read_resource(image, mut found, mut tree, next, inner.kind, "${label}_$name", id) } else if path.level < 2 {
+            read_resource_level(image, mut found, mut tree, next, inner, "${label}_$name")
         } else {
             found.loaded.problem(.Contradiction, "resources, which have a fourth level", trouble_at(image, entry))
         }
@@ -100,16 +114,18 @@ priv fn push_character(mut out: std.bytes.Bytes, code: u32) {
     for i in 0..following { out.push_byte((0x80 | code >> 6 * (following - 1 - i) & 0x3F).to_u8()) }
 }
 
-priv fn read_resource(image: Image, mut found: Found, at: u64, kind: u64, label: str, language: u64) {
+priv fn read_resource(image: Image, mut found: Found, mut tree: ResourceTree, at: u64, kind: u64, label: str, language: u64) {
     let trouble = trouble_at(image, at)
     let (data, size) = (number_at(image, at, 4) ?? 0, number_at(image, at + 4, 4) ?? 0)
     if piece_at(image, data).is_none() || fitting(image, data, 1, size) < size {
         found.loaded.problem(.OutOfRange, "resource $label", trouble)
         return
     }
-    lay(mut found, address_of(image, at), measure(RESOURCE_DATA, 4), 1)
     say_name(mut found, address_of(image, data), .Header, label.clone(), .Label)
+    if !tree.seen.insert(at) { return }
+    lay(mut found, address_of(image, at), tree.data, 1)
     if kind == STRING_TABLE {
+        if !pays(mut found, size, "resources", trouble) { return }
         read_strings(image, mut found, data, size, label)
         return
     }
