@@ -1,0 +1,176 @@
+namespace gutted
+
+@derive(Copy, Eq, cli.Value, std.Json)
+pub enum SymbolMatch { Contains, Prefix, Exact }
+
+@derive(Copy, Eq, Ord, cli.Value, std.Json)
+pub enum SymbolKind { Data, Function, Import, Label, Section }
+
+@derive(Copy, Eq, cli.Value, std.Json)
+pub enum SymbolProperty { Primary, Alias, Export, Referenced, Unreferenced, Outside, Entry }
+
+@derive(Copy, Eq, cli.Value, std.Json)
+pub enum SymbolSort { Address, Name, Kind, Origin, References }
+
+priv struct SymbolRow {
+    name: gutted.model.Naming
+    slot: gutted.model.Slot
+    kind: SymbolKind
+    exported: bool
+    references: u64
+}
+
+priv fn symbol_matches(text: str, query: str, mode: SymbolMatch, ignore_case: bool) -> bool {
+    if query.is_empty() { return true }
+    if ignore_case { return symbol_matches(std.text.ascii_lower_str(text), query, mode, false) }
+    match mode {
+        .Contains => text.contains(query),
+        .Prefix => text.starts_with(query),
+        .Exact => text == query,
+    }
+}
+
+priv fn symbol_origin(layer: gutted.model.Layer, origin: str) -> bool {
+    origin == layer.author || origin == "loader" && layer.strength == .Loaded ||
+        origin == "analysis" && (layer.strength is .Guess | .Derived)
+}
+
+/// A weaker primary is also visible as an alias. Keep its original slot and role.
+priv fn symbol_fact(session: Session, name: gutted.model.Naming) -> (gutted.model.Slot, gutted.model.Role) {
+    let facts = session.program.layer(name.by).facts
+    if facts.names.word(name.at, .{}) is .Some(original) && original.text == name.text {
+        return (.Name(name.at), original.role)
+    }
+    let slot = gutted.model.Fact.Alias { at: name.at, name: .{ text: name.text.clone() } }.slot()
+    if slot is .Alias(key) && facts.aliases.word(key, .{}) is .Some(alias) { return (slot, alias.role) }
+    (slot, .Label)
+}
+
+priv fn symbol_kind(session: Session, at: gutted.model.Address, role: gutted.model.Role) -> SymbolKind {
+    match role {
+        .Function => .Function,
+        .Section => .Section,
+        .Import => .Import,
+        // An export can name a function or a data object.
+        .Label | .Export => {
+            if session.program.import_at(at).is_some() { return .Import }
+            if session.program.function_at(at).is_some() { return .Function }
+            if session.program.cover_at(at) is .Some(item) && item.value is .Data { .. } { return .Data }
+            .Label
+        },
+    }
+}
+
+priv fn symbol_scope(session: Session, row: SymbolRow) -> str {
+    if row.kind == .Import && session.program.import_at(row.name.at) is .Some(known) && !known.value.library.is_empty() {
+        return known.value.library.clone()
+    }
+    let text = row.name.text
+    // A qualified parameter type in f(ns::T) is not a scope of f.
+    let end = (try text.find("(")).ok() ?? text.len()
+    if (try text[..end].rfind("::")).ok() is .Some(separator) { return text[..separator].clone() }
+    ""
+}
+
+priv fn symbol_cells(session: Session, row: SymbolRow) -> Vec<gutted.model.Text> {
+    let at = row.name.at
+    let address = gutted.model.Text {}
+    address.write(session.address_text(at), .Address, .Some(at), .Some(row.slot))
+    let label = gutted.model.Text {}
+    label.write(row.name.text, .Name, .Some(at), .Some(row.slot))
+    let kind = match row.kind {
+        .Data => "data", .Function => "function", .Import => "import", .Label => "label", .Section => "section",
+    }
+    [move address, move label, cell(kind, .Keyword, .None), cell(session.program.layer(row.name.by).author, .Text, .None),
+        cell(symbol_scope(session, row), .Name, .None), cell("${row.references}", .Number, .None),
+        cell(if row.name.counts { "primary" } else { "alias" }, .Keyword, .None),
+        cell(if row.exported { "export" } else { "" }, .Keyword, .None)]
+}
+
+priv fn symbol_order(session: Session, a: SymbolRow, b: SymbolRow, sort: SymbolSort, descending: bool) -> Ordering {
+    let order = match sort {
+        .Address => a.name.at.cmp(b.name.at),
+        .Name => a.name.text.cmp(b.name.text),
+        .Kind => a.kind.cmp(b.kind),
+        .Origin => session.program.layer(a.name.by).author.cmp(session.program.layer(b.name.by).author),
+        .References => a.references.cmp(b.references),
+    }
+    if order != .Equal { return if descending { order.reverse() } else { order } }
+    if a.name.at != b.name.at { return a.name.at.cmp(b.name.at) }
+    if a.name.counts != b.name.counts { return if a.name.counts { .Less } else { .Greater } }
+    a.name.text.cmp(b.name.text)
+}
+
+priv fn symbol_page(
+    session: Session, rows: [SymbolRow], skip: u64, limit: u64,
+) -> Answer needs { gutted.analysis.Monitor } fails { Refusal } {
+    let page = name_page(["address", "name", "kind", "origin", "scope", "references", "binding", "visibility"], limit)
+    for i in 0..rows.len() {
+        check_listing_cancelled()?
+        if !add_name_row(mut page, skip + i + 1, symbol_cells(session, rows[i]), "symbol")? { break }
+    }
+    .Table(move page.rows.table)
+}
+
+priv fn symbols(session: Session, request: Request) -> Answer needs { gutted.analysis.Monitor } fails { Refusal } {
+    let .Symbols { name, r#match, ignore_case, kind, origin, property, sort, descending, count, limit, after } = request else {
+        fail Refusal.bad_input("Expected a symbols request.", "")
+    }
+    if limit == 0 || limit > 1000 { fail Refusal.bad_input("--limit must be between 1 and 1000.", "") }
+    if count && after.is_some() { fail Refusal.bad_input("--count includes all matches and cannot be used with --after.", "") }
+    if name.is_none() && (r#match != .Contains || ignore_case) { fail Refusal.bad_input("--match and --ignore-case require --name.", "") }
+    if name is .Some(text) && (text.is_empty() || text.len() > MAX_STORED_ITEM) {
+        fail Refusal.bad_input("--name must contain 1 to $MAX_STORED_ITEM bytes.", "")
+    }
+    if origin is .Some(by) && by.is_empty() { fail Refusal.bad_input("--origin needs an author or group.", "") }
+    if after is .Some(raw) && (raw.len() > 20 || raw.starts_with("+")) { fail Refusal.bad_input("Expected a decimal row number.", "") }
+    let skip = row_after(after)?
+    check_listing_cancelled()?
+    let query = if ignore_case { std.text.ascii_lower_str(name ?? "") } else { (name ?? "").clone() }
+    let entry: Option<gutted.model.Address> = if property == .Some(.Entry) {
+        overview_entry(session, loader_for(session.program.file)?)
+    } else { .None }
+    let need_links = !count || property is .Some(.Referenced | .Unreferenced)
+    let index = if need_links { reference_index(session, true, .None, MOST_CALL_INDEX_ROWS)? } else { ReferenceIndex {} }
+    let lens = gutted.model.Lens.new(session.program, 4_000_000)
+    let places = stored_places(session, .Name)?
+    if sort == .Address && descending { places.reverse() }
+    let matches: Vec<SymbolRow> = []
+    let total: u64 = 0
+    let left: u64 = 134_217_728
+    for at in places {
+        check_listing_cancelled()?
+        if property == .Some(.Entry) && entry != .Some(at) { continue }
+        if property == .Some(.Outside) && session.program.region_at(at).is_some() { continue }
+        let references: Option<u64> = .None
+        for naming in move session.program.names_at(at) {
+            if property == .Some(.Primary) && !naming.counts || property == .Some(.Alias) && naming.counts { continue }
+            if origin is .Some(by) && !symbol_origin(session.program.layer(naming.by), by) { continue }
+            if naming.text.len() > MAX_STORED_ITEM { fail stored_item_limit(at) }
+            spend_stored_input(mut left, naming.text.len())?
+            if !symbol_matches(naming.text, query, r#match, ignore_case) { continue }
+            let (slot, role) = symbol_fact(session, naming)
+            if property == .Some(.Export) && role != .Export { continue }
+            let actual = symbol_kind(session, at, role)
+            if kind is .Some(wanted) && actual != wanted { continue }
+            // Aliases share the same incoming links, including calls through thunks.
+            if need_links && references.is_none() { references = .Some(links_in(index, mut lens, at)?.len()) }
+            if property == .Some(.Referenced) && references == .Some(0) { continue }
+            if property == .Some(.Unreferenced) && references != .Some(0) { continue }
+            total += 1
+            if count || sort == .Address && total <= skip { continue }
+            if matches.len() == 1_000_000 {
+                fail Refusal.bad_input("More than 1,000,000 names match.", "Narrow the filters or sort by address.")
+            }
+            matches.push(.{ name: move naming, slot, kind: actual, exported: role == .Export, references: references ?? 0 })
+            // Address order is already available. Keep just this page and one lookahead row.
+            if sort == .Address && matches.len() > limit { return symbol_page(session, matches, skip, limit)? }
+        }
+    }
+    check_listing_cancelled()?
+    if count { return .Table(.{ columns: ["count"], rows: [.{ cells: [cell("$total", .Number, .None)] }] }) }
+    if skip > total { fail Refusal.bad_input("There are only $total matching names.", "Leave out --after to start again.") }
+    if sort == .Address { return symbol_page(session, matches, skip, limit)? }
+    matches.sort_by { a, b => symbol_order(session, a, b, sort, descending) }
+    symbol_page(session, matches[skip..], skip, limit)?
+}

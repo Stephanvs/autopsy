@@ -2,6 +2,31 @@
 
 A symbol ties a name to an address. This area covers names, the scopes that hold them, and every source that can supply them: the symbol table of a file, its imports and exports, debug information, and encoded C++ names. It answers the question "what did the authors call this, and which line of source code did it come from?" A program with good symbols reads almost like its source. A program without them starts as thousands of numbered functions.
 
+## Browse the symbol table
+
+From the repository root, open the control flow sample. Find the most referenced functions, check the imports whose names start with `p`, then compare the count of primary names with `gut overview`. If you already have other projects here, add `--project control_flow-O0` before each command after `open`.
+
+```sh
+gut open samples/bin/linux-x86_64/control_flow-O0
+gut symbols --kind function --sort references --descending --limit 5
+gut symbols --kind function --sort references --descending --limit 5 --after 5
+gut symbols --kind import --name p --match prefix
+gut symbols --name gcd --match exact --origin elf
+gut symbols --property primary --count
+gut overview
+```
+
+Each row gives the address, name, kind, origin, scope, number of incoming references, primary or alias status and an `export` mark when present. Scope shows a known import library or the qualifier in a name such as `math::divisor`. It stays blank when neither is available. The reference count follows `gut references`, including uses through a jump stub. Names at the same address share that count. For example, `_start` and `entry` name the same place in this sample.
+
+Use `gut --json symbols` for the table with column names and links to the underlying facts. `gut list names` still gives just the address and primary name. The symbol table includes each visible spelling once per address, including aliases and weaker names still visible after a rename. It omits generated fallback names, parameters and local variables.
+
+- `--name TEXT` searches the full stored spelling. `--match` accepts `contains` (the default), `prefix` or `exact`. Add `--ignore-case` for ASCII letters. Regular expressions are not supported.
+- `--kind` accepts `function`, `data`, `label`, `import` or `section`. An exported function still matches `--kind function`.
+- `--origin` accepts the author shown in a row, such as `elf`, `pe`, `debug`, `assistant` or `person`. Use `loader` for file loaders or `analysis` for analysis passes.
+- `--property` accepts `primary`, `alias`, `export`, `referenced`, `unreferenced`, `outside` or `entry`. The last two select addresses outside mapped regions and the program entry reported by `gut overview`, respectively.
+- `--sort` accepts `address` (the default), `name`, `kind`, `origin` or `references`. Add `--descending` to reverse the chosen order. Sorts other than address accept up to one million matches.
+- `--count` counts all matches. For pages, use `--limit` from 1 to 1000 and pass the returned `more` value to `--after` with the same filters and order. The cursor counts matching rows, so a page can end between two names at one address. Start again after changing the project.
+
 ## Follow a rename
 
 After opening the control flow sample, try a rename and look up its former spelling.
