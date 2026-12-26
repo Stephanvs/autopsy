@@ -21,6 +21,7 @@ Open the file in a browser with JavaScript enabled. The report contains the sele
 - Use **Code**, **Split** or **Assembly** to choose the layout. Clear **Sync lines** to read the panes independently. Turn on **Bytes** to see instruction encodings.
 - Follow underlined names, branch targets and caller addresses inside the export. Press G to [jump to code](../search/README.md#jump-to-code) or Alt+V to revisit earlier jumps and selections. Browser Back and Forward still work for links.
 - Choose **Calls** or press Alt+L to [explore callers and callees](../graphs/README.md#explore-calls-in-an-offline-report). Select a row and press Shift+Enter to jump to the instruction that made the call.
+- Check **Mark as read** to tint the function in the list and both code panes. Uncheck it to clear the mark. The marks follow function addresses through searches, sorting and navigation. Reloading the report clears them.
 - An amber dot marks a function with a warning, a missing decompilation or a truncated listing. Read the message in the affected pane.
 - Add `--bookmarks` to include [bookmarks](../search/README.md#bookmark-a-place) at displayed addresses. Use the bookmark menu to jump to a marked line. Project comments, source locations and names can appear even when bookmarks are omitted. Review the file before sharing it.
 
@@ -36,7 +37,7 @@ In `main`, hover over the call to `gcd` or press Tab until the link has focus. T
 
 Try the argument `84` in `main`. Its preview shows `0x54`, `0o124`, `0b1010100` and the ASCII character `T`. Integer previews preserve all 64 bits and skip the instruction byte column. Press Escape to dismiss a preview.
 
-The table below the number shows how the same bits read as 1, 2, 4 and 8 bytes. Compare signed and unsigned decimal, padded hexadecimal and ASCII in both byte orders. A star marks a width that loses information in both decimal interpretations. In the ASCII columns, `␣` represents a space and `·` a nonprintable byte.
+**Float** and **Double** show how the bits read as IEEE 754 numbers. For example, `0x3fc00000` reads as the float `1.5`. **Low 32 bits** or **low 64 bits** means the original value exceeded that width. The integer table shows signed and unsigned decimal, padded hexadecimal and ASCII in both byte orders at 1, 2, 4 and 8 bytes. A star marks a width that loses information in both decimal interpretations. In the ASCII columns, `␣` represents a space and `·` a nonprintable byte.
 
 By default, hovering takes 350 ms and keyboard focus opens the preview immediately. Code previews start with five lines. Turn the wheel over the preview to change the size by one line, or hold Shift to change it by four. Excerpts use up to 16 lines from a 16 KiB window. In **Settings**, search for `hover` to adjust the defaults, choose **Keyboard focus** or turn previews off.
 
@@ -51,6 +52,8 @@ Press Alt+2 to focus pseudocode or Alt+3 for assembly. The footer shows the curs
 | Line or listing | Home and End go to the ends of a line. Ctrl+Home and Ctrl+End go to the ends of the current function's listing. |
 
 Use Alt+↑ or Alt+↓ to scroll a line without moving the cursor. Alt+Page Up and Alt+Page Down move the view by a screen within the current page. Alt+5 centers the selected line. To keep some context around the cursor, choose **Settings** → **Scrolling** and set a margin of 0 to 12 lines. The viewer reduces the margin when the pane is too short.
+
+The code cursor stays steady by default. In **Settings** → **Motion**, choose a blink cycle of 2, 1.2 or 0.8 seconds. **Reduce motion** suspends blinking, transitions and smooth scrolling. A reduced motion preference on your device also takes effect immediately. The selected cycle resumes when both settings are off.
 
 In `gcd`, click the arrow beside the `while` loop on line 2. The next visible line is now 7. Search for `a % b;` with Alt+F to reopen the loop at the match. Following the corresponding `DIV` instruction with **Sync lines** enabled also reveals the expression.
 
@@ -69,6 +72,8 @@ Use Alt with the wheel over a code pane to scroll sideways. Pseudocode line numb
 Click `RBP` in the assembly for `gcd`. The footer counts occurrences in the current function. Alt+N moves to the next occurrence and Alt+B goes back. Both wrap, cross pages and open folded matches in the visible panes. Names and numbers match whole tokens with the same spelling and case. Underlined links still follow their targets.
 
 Click the first assignment sign in `gcd`. Press Alt+N to step through the three assignments. The `!=` comparison stays separate, as do operators inside strings and comments.
+
+In a qualified name such as `A::B::C`, Alt+click `B` to highlight just that component. Alt+N and Alt+B visit matching components and standalone names in the visible panes. Matching is case-sensitive and requires browser support for CSS highlights. A normal click still selects the full name or follows its link.
 
 Click the parameter `a` in `gcd` and press Alt+H. Choose a color and select **Pin**. Repeat for `b`. Close the picker and press Escape to clear temporary highlights. Both pins stay visible. The viewer distinguishes locals by function, storage and defining instruction, so pinning `a` in `gcd` leaves `a` in `main` unchanged.
 
@@ -117,6 +122,8 @@ The tree shows 200 nodes per page. A `Truncated` row marks omitted content, incl
 
 In **Functions**, open the filter options beside the search box. Choose **Fuzzy** and type `ctwe` to find `copy_twice`. With **Wildcards**, `copy*ice` matches the same name. The pattern covers a whole field. A star matches any run of characters and a question mark matches one character. You can also choose **Contains**, **Starts with**, **Equals** or **Whole word** and turn on **Match case**.
 
+Choose **Regular expression** and enter `^(gcd|main)$` to keep two exact names. Column rules accept the same [patterns as Find](#find-text-and-run-commands). A pattern matches within a field, including hidden fields such as the version of an import. Use **One phrase** if the pattern contains the delimiter for separate terms.
+
 To find uses of `snprintf` in just one function, open **Imports**. Add a column rule that the **Function** equals `copy_twice`, then type `snprintf` into the search box. The search and the column rules both have to match. **Hide matches** reverses the result. **Highlight in place** keeps the surrounding rows visible while the arrow keys move between hits.
 
 In **Functions**, clear the search box, add an **Address** rule and choose **Between**. Enter `0x1001f40..0x10021a0` and choose **Apply**. The range includes both endpoints, `gcd` and `main`. Address and import ordinal columns also offer **Number equals**, **At least** and **At most**. Use unsigned 64-bit decimal or `0x` hexadecimal values. A qualified address such as `external:0x42` compares by its offset, 66. A missing ordinal never matches zero.
@@ -139,7 +146,13 @@ Clipboard text uses tabs and optional headings. If the browser denies clipboard 
 
 Press **Alt+F** in `gcd` and type `a % b;`. The match spans several syntax tokens. Click `%` to check the associated instruction. Find searches one line at a time across every page of the visible panes in the current function. It skips hidden instruction bytes. Use **Aa** to match case. A search accepts 256 UTF-16 code units and shows the first 4,096 non-overlapping matches. Browsers without the CSS Highlight API mark matching lines.
 
+Turn on `.*` to search by regular expression. Try `return\s+a;` in `gcd`. Groups, alternatives, character classes, Unicode properties, anchors and greedy or lazy repeats work within a line. Empty matches are skipped. Backreferences and lookaround are unsupported. Each repeat bound is at most 256. If a pattern exceeds the work limit, simplify it or search a single pane. Turn off the same button to search for literal punctuation again.
+
 **Commands** lists the actions currently available in the report. Type part of a name or shortcut, then use the arrows and Enter. Reopen the list to repeat the most recent available action. A command that needs a selection, a bookmark or project coverage appears when that information is available.
+
+Choose **Calculator** and enter `gcd+0x15`. The result is `0x1001f55`. Choose **Go to result** to see the division. Use `$` for the current address, `function::label` for a local assembly label and double quotes for names containing spaces. Names are case-sensitive and addresses must be in main memory. Single quotes pack up to eight printable ASCII characters into an integer. Try `'AB'` and compare the two byte orders.
+
+The calculator accepts decimal, hexadecimal, octal and binary integers. Arithmetic must stay between −2⁶³ and 2⁶⁴−1. Division rounds toward zero. Bitwise operations use unsigned 64-bit words. Shift counts run from 0 to 63. Expressions allow 256 characters and 32 levels of nesting.
 
 | Task | Keys |
 |---|---|

@@ -13,6 +13,8 @@ gut list coverage
 gut list strings --matching "%s%s"
 gut find operand snprintf
 gut find mnemonic DIV --function gcd
+gut find immediate 30..84 --function main
+gut strings-report --count
 gut show "next-function(gcd)"
 gut dump gcd --count 16 --marks
 gut disassemble gcd
@@ -75,6 +77,7 @@ The first group makes Gutted useful for reading a program. Each later group open
 | `open FILE` | Make a project, load the file and analyze it | [loading](loading/README.md) |
 | `overview` | Summarize the file, address range, processor and analysis results | [loading](loading/README.md#inspect-a-project) |
 | `list KIND` | List functions, strings, imports, exports, regions, symbols, types or problems | [symbols](symbols/README.md), [search](search/README.md) |
+| `strings-report` | Write complete quoted string definitions and their total to standard output | [string report](search/README.md#save-a-string-report) |
 | `symbols` | Filter and sort primary names and aliases by origin, kind and reference count | [symbol table](symbols/README.md#browse-the-symbol-table) |
 | `find-types` | Search stored declarations by name, kind, member, size, offset or enum value | [type search](types/README.md#find-a-type) |
 | `diff-notes SOURCE` | Compare comments, bookmarks and personal labels at the same addresses | [annotation differences](comparison/README.md#compare-annotations-by-address) |
@@ -191,6 +194,8 @@ The planned MCP server will read the same `Request` from a message. A graphical 
 | `dump` | [Inspect program and file bytes](#inspect-program-and-file-bytes) as numbers and text, with optional coverage marks |
 | `find` | Search [names, comments and instructions](search/README.md#names-comments-and-instructions) or [bytes, encoded text and numbers](search/README.md#bytes-and-numbers). Use `--preview` to check a byte pattern. |
 | `find pseudocode`, `find local` | [Search recovered lines](decompiler/README.md#search-pseudocode) and follow a local variable through a function |
+| `find immediate` | [Find a constant or range](search/README.md#find-numeric-operands-and-integer-data) in decoded instructions and integer data |
+| `strings-report` | [Count or save string definitions](search/README.md#save-a-string-report) by address and text |
 | `list strings`, `list coverage` | Find [strings and their uses](disassembly/README.md#strings-and-typed-data-in-gutted) and check [how many executable bytes belong to functions](analysis/README.md#function-discovery-and-coverage) |
 | `import types`, `retype` | Import a [C header](types/README.md#import-a-c-header) or assign a type or prototype to a single place |
 | `import symbols`, `show type`, `disassemble --source` | Read [debug information](symbols/README.md#use-debug-information) and inspect types and source locations |

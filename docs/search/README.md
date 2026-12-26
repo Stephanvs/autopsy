@@ -15,6 +15,7 @@ Press **G** in an [offline report](../interface/README.md#browse-an-offline-repo
 - Use a function name to qualify an assembly label. For example, `gcd::place_1001f4a+0xb` also leads to that `DIV`.
 - Type `gcd::next` for the local variable or `unsigned` for the first use of that type in each function. Type `%s%s` for an instruction using that string. Function names, labels, imports, comments and included bookmarks are searchable too. With `--coverage`, a region such as `.text` leads to its first exported function.
 - Exact matches precede prefixes and other substrings. The picker shows up to 100 matches. Use ↑ and ↓ to preview them without leaving the current location. Escape cancels the jump.
+- Clear **Include generated names** to skip function and assembly names derived from addresses, including their recent name lookups. A stored name such as `function_1001c20` still appears. Direct addresses and file offsets work either way. This choice lasts for the open tab.
 - Reopen the picker to see up to 20 recent queries and their destinations. Choosing an earlier relative jump takes you back to the original address. **Clear recent** forgets these entries.
 
 **Alt+V** opens the visit history. Filter by function, address or line, then pick a row to return to it. `Alt+[` and `Alt+]` step back and forward. `Alt+,` and `Alt+.` skip stops in the current function. Choose **Pseudocode** or **Assembly** for separate histories. The shortcuts then follow the last pane you used. Links appear in both lists. Choose **Shared** to follow all visits together.
@@ -55,6 +56,18 @@ gut find operand snprintf
 ```
 
 The first search returns `0x1000988  string  %s%s`. The second finds the same four bytes, `25732573`, even if nobody has identified them as a string. The other two commands show where the program uses the address and where it names the function.
+
+### Save a string report
+
+```sh
+gut strings-report > strings.txt
+gut strings-report --matching "%s%s" --count
+gut --json strings-report --from 0x1000988 --through 0x1000988
+```
+
+The Linux sample has 25 string definitions. The report lists each address with its complete quoted text and ends with a **Total** row. Identical strings at different addresses count separately. Both range endpoints are inclusive and apply to the start of the string. The second command prints `1`. Its filter matches decoded, case-sensitive text before escaping.
+
+The command refuses a report over 2 MiB of text, a definition over 256 KiB or more than 128 MiB of string input. Narrow the address range or use `--count` for the total. An unfiltered count reads the definition index alone.
 
 ### List strings used by a function
 
@@ -103,6 +116,20 @@ Use `gut find mnemonic DIV --function gcd` to search one function, including any
 These six searches match a substring by default. `--wildcard` gives `?` the meaning of one Unicode character and `*` the meaning of any sequence, including an empty one. `--whole-word` treats Unicode letters, numbers and underscores as part of a word. `--ignore-case` folds ASCII letters. Instruction searches use the code and processor mode known to the disassembler. They skip data, unclaimed bytes and listing comments.
 
 Use `gut find pseudocode snprintf` to search recovered C across the project. To see the lines that mention an exact local variable, use `gut find local b --function gcd`. The [pseudocode search guide](../decompiler/README.md#search-pseudocode) explains the result columns, diagnostics and cursors.
+
+### Find numeric operands and integer data
+
+```sh
+gut find immediate 0x54 --function main
+gut find immediate 30..84 --function main
+gut find immediate --function countdown -- -4
+gut find immediate 4 --magnitude --function countdown --limit 1
+gut find immediate 4 --magnitude --function countdown --after 0x1001e18
+```
+
+The first command finds `MOV ESI,0x54` at `0x1002262`. Decimal `84` gives the same result. Ranges include both endpoints. Put a negative query after `--` so the command accepts it as a value. The two `--magnitude` commands find both `4` and `-4`, including stack displacements. Use the same scope on each page.
+
+Each instruction appears once, even if several operands match. The search uses the processor's numeric operands before name substitution. It skips registers, branch destinations, comments and digits in names. It also checks defined scalar integers, characters, booleans and enums up to eight bytes, using their declared width, signedness and target byte order. It skips pointers, floats, aggregates and incomplete items. Use `--from` and `--through` instead of `--function` for an inclusive range of item starts. For a particular byte encoding, use `gut find number`.
 
 ### Bytes and numbers
 
