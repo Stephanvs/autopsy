@@ -1,0 +1,111 @@
+namespace gutted.analysis
+
+@derive(Copy, Eq, bind.Pack)
+pub struct DiscoveryDecision {
+    pub at: gutted.model.Address
+    pub reason: DiscoveryReason
+}
+
+@derive(Eq, bind.Pack)
+pub struct DiscoveryTrace {
+    pub decisions: Vec<DiscoveryDecision> = []
+    pub truncated: bool = false
+}
+
+priv const TRIALS_PER_PIECE: u64 = 256
+priv const TRIALS_PER_ENGINE: u64 = 65_536
+priv const DISCOVERY_FORMAT: u32 = 1
+
+/// Keep evidence outside the program. Observing a decision must not introduce
+/// another question, affect the fact budget or wake any dependent analysis.
+priv fn record_discovery(mut trace: DiscoveryTrace, at: gutted.model.Address, reason: DiscoveryReason) {
+    if trace.decisions.len() == TRIALS_PER_PIECE { trace.truncated = true; return }
+    trace.decisions.push(.{ at, reason })
+}
+
+priv struct DiscoveryLog {
+    by_job: std.BTreeMap<Job, DiscoveryTrace> = std.BTreeMap.new()
+    count: u64 = 0
+    truncated: bool = false
+}
+
+/// A unit can reject every trial and write no facts. Always replace its old
+/// evidence on commit, even for empty drafts, confirmation and erasure.
+priv fn replace_discovery(mut log: DiscoveryLog, job: Job, move trace: DiscoveryTrace) {
+    if log.by_job.remove(job) is .Some(old) { log.count -= old.decisions.len() }
+    let left = TRIALS_PER_ENGINE - log.count
+    if trace.decisions.len() > left {
+        trace.decisions.truncate(left)
+        log.truncated = true
+    }
+    if trace.decisions.is_empty() { return }
+    log.count += trace.decisions.len()
+    log.by_job.insert(job, move trace)
+}
+
+/// Only a settled snapshot represents complete runs of the current units.
+/// Overlapping pieces can visit the same address. Omit conflicting evidence.
+pub fn Engine.discovery<R: Roster>(engine: Engine<R>) -> Option<DiscoveryTrace> {
+    if !engine.news.is_empty() || !settled(engine) || engine.is_damaged || engine.depends_on_order() { return .None }
+    let out = DiscoveryTrace { truncated: engine.discovery_log.truncated }
+    let all: Vec<DiscoveryDecision> = []
+    for (_, trace) in move engine.discovery_log.by_job.entries_cloned() {
+        out.truncated = out.truncated || trace.truncated
+        all.append_move(move trace.decisions)
+    }
+    all.sort_by { a, b => a.at.cmp(b.at) }
+    let i: u64 = 0
+    while i < all.len() {
+        let trial = all[i]
+        i += 1
+        let conflict = false
+        while i < all.len() && all[i].at == trial.at {
+            if all[i].reason != trial.reason { conflict = true }
+            i += 1
+        }
+        if conflict { out.truncated = true } else { out.decisions.push(trial) }
+    }
+    .Some(move out)
+}
+
+priv fn pack_discovery(log: DiscoveryLog, mut out: Vec<u8>) {
+    bind.Pack.pack(DISCOVERY_FORMAT, mut out.items)
+    bind.Pack.pack(log.truncated, mut out.items)
+    bind.Pack.pack(log.by_job.len(), mut out.items)
+    for (job, trace) in log.by_job.entries_cloned() {
+        bind.Pack.pack(job, mut out.items)
+        bind.Pack.pack(trace.truncated, mut out.items)
+        bind.Pack.pack(trace.decisions.len(), mut out.items)
+        for decision in trace.decisions { bind.Pack.pack(decision, mut out.items) }
+    }
+}
+
+priv fn unpack_discovery(bytes: [u8], mut r: bind.Reader, passes: [Pass]) -> DiscoveryLog fails { Malformed } {
+    let format: u32 = bind.Pack.unpack(bytes, mut r)?
+    if format != DISCOVERY_FORMAT { fail Malformed { at: r.at } }
+    let log = DiscoveryLog { truncated: bind.Pack.unpack(bytes, mut r)? }
+    let count: u64 = bind.Pack.unpack(bytes, mut r)?
+    if count > TRIALS_PER_ENGINE { fail Malformed { at: r.at } }
+    let previous: Option<Job> = .None
+    for _ in 0..count {
+        let job: Job = bind.Pack.unpack(bytes, mut r)?
+        if job.pass.to_u64() >= passes.len || job.phase != passes[job.pass].phase || !passes[job.pass].scans_regions {
+            fail Malformed { at: r.at }
+        }
+        if previous is .Some(last) && job <= last { fail Malformed { at: r.at } }
+        previous = .Some(job)
+        let .Place(start) = job.unit else { fail Malformed { at: r.at } }
+        let trace = DiscoveryTrace { truncated: bind.Pack.unpack(bytes, mut r)? }
+        let n: u64 = bind.Pack.unpack(bytes, mut r)?
+        if n == 0 || n > TRIALS_PER_PIECE || n > TRIALS_PER_ENGINE - log.count { fail Malformed { at: r.at } }
+        for i in 0..n {
+            let item: DiscoveryDecision = bind.Pack.unpack(bytes, mut r)?
+            if item.at.space != start.space || item.at < start || item.at.offset() / PIECE != start.offset() / PIECE ||
+                i > 0 && item.at <= trace.decisions[i - 1].at { fail Malformed { at: r.at } }
+            trace.decisions.push(item)
+        }
+        log.count += n
+        log.by_job.insert(job, move trace)
+    }
+    move log
+}
