@@ -1,0 +1,168 @@
+namespace gutted
+
+priv fn saved_types(header: str) -> Session needs { gutted.model.Library, gutted.analysis.Monitor, std.tasks.Tasks } fails { Refusal } {
+    let session = Session.open(tiny(), Saved {})?
+    let sources: Vec<gutted.types.Source> = [.{ name: "types.h", text: header.clone() }]
+    let reply = session.ask_with_sources(.Import { kind: .Types, file: "types.h" }, asker("import"), sources)?
+    Session.open(tiny(), reply.additions)?
+}
+
+test "type diff pages within a record and compares bit positions, widths, offsets and types" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let earlier = saved_types("struct Packet { unsigned count:3; unsigned:1; unsigned flags:4; char tag; };")?
+        let later = saved_types("struct Packet { unsigned count:4; unsigned:1; unsigned flags:3; unsigned tag; };")?
+        let before = later.saved.clone()
+        let other = Option.Some(move earlier)
+        let request = cli.parse<Request>(["diff-types", "earlier", "--kind", "union", "--kind", "struct",
+            "--name", "packet", "--ignore-case", "--limit", "2"])?
+        let reply = later.ask_with_inputs(std.json.decode<Request>(std.json.encode(request))?, asker("view"), [], other)?
+        assert reply.additions == Saved {} && later.saved == before
+        assert std.json.decode<Answer>(std.json.encode(reply.answer))? == reply.answer
+        let .DiffTypes(first) = reply.answer else { fail NotFound {} }
+        assert first.types == TypeDiffCounts { changed: 1 } && first.members == TypeDiffCounts { changed: 4 }
+        assert first.more == .Some("2") && first.rows.len() == 2
+        assert first.rows[0] == TypeRow { name: "struct Packet", member: .None, change: .Changed {
+            source: .Struct { size: 4, fields: 4 }, destination: .Struct { size: 8, fields: 4 }
+        } }
+        assert first.rows[1].member == .Some("")
+        assert reply.answer.to_text().contains("struct Packet.(unnamed)  changed") && reply.answer.to_text().contains("--after 2")
+        let next = Request.DiffTypes { source: "earlier", after: first.more.clone() }
+        let tail = later.ask_with_inputs(next, assistant("continued"), [], other)?
+        let .DiffTypes(rest) = tail.answer else { fail NotFound {} }
+        assert rest.more.is_none() && rest.types == first.types && rest.members == first.members
+        assert [row.member.clone() for row in rest.rows] == [Option.Some("count"), .Some("flags"), .Some("tag")]
+        assert rest.rows[1].change is .Changed { source: .Field { bits: .Some(a), .. }, destination: .Field { bits: .Some(b), .. } }
+            && a.first == 4 && a.count == 4 && b.first == 5 && b.count == 3
+        assert tail.answer.to_text().contains("struct Packet.tag  changed  #4 +1 char -> #4 +4 uint32_t")
+        assert later.saved == before
+    } }
+}
+
+test "type diff compares signed enum values and union fields by name even at identical offsets" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let source = saved_types("""
+            enum State : signed char { Bad = -1, Ready = 1, Gone = 2 };
+            union Payload { unsigned code; char bytes[4]; };
+            typedef unsigned Count;
+            int process(Count count);
+            """)?
+        let destination = saved_types("""
+            enum State : unsigned char { Bad = 255, Ready = 1, New = 2 };
+            union Payload { int code; char bytes[4]; };
+            typedef int Count;
+            int process(Count total);
+            """)?
+        let all = Request.DiffTypes { source: "earlier" }
+        let answer = diff_types(source, destination, all)?
+        let .DiffTypes(page) = answer else { fail NotFound {} }
+        assert page.types == TypeDiffCounts { changed: 4 }
+        assert page.members == TypeDiffCounts { same: 2, changed: 2, removed: 1, added: 1 }
+        assert page.rows.len() == 8 && page.more.is_none()
+        assert page.rows[0].name == "Count" && page.rows[0].change is .Changed { source: .Alias { text: "uint32_t", .. }, destination: .Alias { text: "int32_t", .. } }
+        assert page.rows[2] == TypeRow { name: "enum State", member: .Some("Bad"), change: .Changed {
+            source: .Enumerator { index: 0, value: "-1" }, destination: .Enumerator { index: 0, value: "255" }
+        } }
+        assert page.rows[3].member == .Some("Gone") && page.rows[3].change is .Removed(_)
+        assert page.rows[4].member == .Some("New") && page.rows[4].change is .Added(_)
+        assert page.rows[5].name == "process" && page.rows[7].member == .Some("code")
+        assert answer.to_text().contains("union Payload.code  changed  #1 +0 uint32_t -> #1 +0 int32_t")
+        let filter = Request.DiffTypes { source: "earlier", kind: [.Function, .Function] }
+        let .DiffTypes(functions) = diff_types(source, destination, filter)? else { fail NotFound {} }
+        assert functions.rows == [page.rows[5].clone()] && functions.types.changed == 1
+        assert diff_types(source, source, all)? == .DiffTypes(.{ types: .{ same: 4 }, members: .{ same: 5 } })
+    } }
+}
+
+test "type diff reaches repeated unnamed fields beyond the preview and stops at named references" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let source = saved_types("struct List { char a,b,c,d,e,f,g,h; unsigned:1; unsigned:2; struct List *next; };")?
+        let destination = saved_types("struct List { char a,b,c,d,e,f,g,h; unsigned:1; unsigned:3; struct List *next; };")?
+        let .DiffTypes(page) = diff_types(source, destination, .DiffTypes { source: "earlier" })? else { fail NotFound {} }
+        assert page.types == TypeDiffCounts { changed: 1 } && page.members == TypeDiffCounts { same: 10, changed: 1 }
+        assert page.rows.len() == 2 && page.rows[1].member == .Some("")
+        assert page.rows[1].change is .Changed { source: .Field { index: 9, .. }, destination: .Field { index: 9, .. } }
+    } }
+}
+
+test "type diff respects visibility, denials, undo and redo without comparing system declarations" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let source = saved_types("typedef int Count;")?
+        let destination = saved_types("typedef int Count; struct Extra { unsigned id; };")?
+        let system = gutted.model.Draft.new()
+        system.say(.Type(.{ name: "LibraryOnly", shape: .Alias(.Bool) }))
+        tell(mut source, LIBRARY_TYPES, move system)
+        let hidden = gutted.model.Draft.new()
+        hidden.say(.Type(.{ name: "Count", shape: .Alias(.Void) }))
+        hidden.say(.Type(.{ name: "Denied", shape: .Alias(.Void) }))
+        hidden.say(.Type(.{ name: "Suggestion\x1b[0m", shape: .Alias(.Bool) }))
+        tell(mut source, ASSISTANT, move hidden)
+        let stated = gutted.model.Draft.new()
+        stated.say(.Type(.{ name: "Count", shape: .Alias(.Integer { size: 4, signed: true }) }))
+        stated.deny(.Type(gutted.model.TypeId.of("Denied")))
+        tell(mut source, PERSON, move stated)
+        let all = Request.DiffTypes { source: "earlier" }
+        let answer = diff_types(source, destination, all)?
+        let .DiffTypes(page) = answer else { fail NotFound {} }
+        assert page.types == TypeDiffCounts { same: 1, removed: 1, added: 1 } && page.members == TypeDiffCounts { added: 1 }
+        assert page.rows[0].name == "Suggestion\x1b[0m" && page.rows[0].change is .Removed(_)
+        assert page.rows[1].name == "struct Extra" && page.rows[2].member == .Some("id")
+        assert !answer.to_text().contains("\x1b")
+        let _ = destination.ask(.Undo, asker("undo"))?
+        let .DiffTypes(undone) = diff_types(source, destination, all)? else { fail NotFound {} }
+        assert undone.types == TypeDiffCounts { removed: 2 } && undone.members == TypeDiffCounts {}
+        let _ = destination.ask(.Redo, asker("redo"))?
+        assert diff_types(source, destination, all)? == answer
+    } }
+}
+
+test "type diff rejects missing projects, incompatible processors, invalid filters and cursors and respects cancellation" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let source = Session.open(tiny(), Saved {})?
+        let destination = Session.open(tiny(), Saved {})?
+        let arm = Session.open(std.sys.Fs.read("samples/bin/linux-aarch64/control_flow-O2")?, Saved {})?
+        let all = Request.DiffTypes { source: "earlier" }
+        assert (try destination.ask(all, asker("missing"))).is_err()
+        assert (try diff_types(source, arm, all)).err() is .Some(why) && why.message.contains("different processors")
+        assert diff_types(source, destination, all)? == .DiffTypes(.{})
+        for invalid in ["--limit 0", "--limit 1001", "--after 1", "--after +0", "--after invalid", "--ignore-case",
+            "--after 18446744073709551616"] {
+            let bad = cli.parse<Request>("diff-types earlier $invalid".split(" "))?
+            assert (try diff_types(source, destination, bad)).err() is .Some(why) && why.reason == .BadInput
+        }
+        assert (try cli.parse<Request>(["diff-types", "earlier", "--kind", "unknown"])).is_err()
+        provide { Monitor.Stopping } {
+            assert (try diff_types(source, destination, all)).err() is .Some(why) && why.reason == .Cancelled
+        }
+    } }
+}
+
+test "type diff bounds escaped output and resumes a deferred row with complete totals" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let source = Session.open(tiny(), Saved {})?
+        let destination = Session.open(tiny(), Saved {})?
+        let draft = gutted.model.Draft.new()
+        let padding = "\n".repeat(1 << 18)
+        for name in ["A", "B"] { draft.say(.Type(.{ name: "$name$padding", shape: .Alias(.Bool) })) }
+        tell(mut destination, PERSON, move draft)
+        let .DiffTypes(first) = diff_types(source, destination, .DiffTypes { source: "earlier" })? else { fail NotFound {} }
+        assert first.types.added == 2 && first.rows.len() == 1 && first.more == .Some("1")
+        let next = Request.DiffTypes { source: "earlier", after: first.more.clone() }
+        let .DiffTypes(last) = diff_types(source, destination, next)? else { fail NotFound {} }
+        assert last.types == first.types && last.rows.len() == 1 && last.rows[0].name.starts_with("B") && last.more.is_none()
+    } }
+}
+
+test "type diff refuses overdeep declarations instead of comparing truncated renderings" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let source = Session.open(tiny(), Saved {})?
+        let destination = Session.open(tiny(), Saved {})?
+        let draft = gutted.model.Draft.new()
+        let deep = gutted.model.Type.Void
+        for _ in 0..(MOST_NESTING + 1) { deep = .Pointer(move deep) }
+        draft.say(.Type(.{ name: "Deep", shape: .Alias(move deep) }))
+        tell(mut destination, PERSON, move draft)
+        let all = Request.DiffTypes { source: "earlier" }
+        assert (try diff_types(source, destination, all)).err() is .Some(why) && why.reason == .BadInput && why.message.contains("nesting")
+        assert diff_types(source, destination, .DiffTypes { source: "earlier", kind: [.Struct] })? == .DiffTypes(.{})
+    } }
+}
