@@ -93,16 +93,29 @@ def verify(folder, executable):
     destination = records(lambda name: listing(later, name))
     command = ("--project", later, "diff-records")
 
+    selected = tuple(token for kind in KINDS for token in ("--kind", kind.lower()))
+
     def diff(*options):
-        return gut(*command, earlier, *options)["DiffRecords"]["page"]
+        kinds = () if "--kind" in options else selected
+        return gut(*command, earlier, *kinds, *options)["DiffRecords"]["page"]
 
     page = expected(source, destination)
     rows = page["rows"]
     check.assertEqual([page[key] for key in ("same", "changed", "removed", "added")], [13, 2, 26, 9])
     check.assertEqual(diff("--limit", "1000"), page)
-    reverse = gut("--project", earlier, "diff-records", later, "--limit", "1000")
+    # All records use one cursor. Check a page that crosses into the name rows.
+    by_name = diff("--kind", "name")
+    modes = diff("--kind", "mode")
+    combined = gut(*command, earlier)["DiffRecords"]["page"]
+    check.assertEqual(combined["rows"], rows + by_name["rows"] + modes["rows"])
+    for key in ("same", "changed", "removed", "added"):
+        check.assertEqual(combined[key], page[key] + by_name[key] + modes[key])
+    boundary = gut(*command, earlier, "--limit", "2", "--after", str(len(rows) - 1))["DiffRecords"]["page"]
+    check.assertEqual(boundary["rows"], [rows[-1], by_name["rows"][0]])
+    check.assertEqual(boundary["more"], str(len(rows) + 1))
+    reverse = gut("--project", earlier, "diff-records", later, *selected, "--limit", "1000")
     check.assertEqual(reverse["DiffRecords"]["page"], expected(destination, source))
-    check.assertEqual(gut(*command, later + ".gut")["DiffRecords"]["page"], expected(destination, destination))
+    check.assertEqual(gut(*command, later + ".gut", *selected)["DiffRecords"]["page"], expected(destination, destination))
     cursor = ()
     for start in range(0, len(rows), 9):
         part = diff("--limit", "9", *cursor)
@@ -124,9 +137,9 @@ def verify(folder, executable):
                       expected(source, destination, ["Relocation"], space="", first=0x10031f0, last=0x1003580))
     for bad in [("--limit", "0"), ("--limit", "1001"), ("--after", str(len(rows) + 1)),
                 ("--from", "0x20", "--through", "0x10"), ("--from", "0x0", "--through", "external:0x1")]:
-        check.assertEqual(gut(*command, earlier, *bad, refused=True)["reason"], "BadInput")
+        check.assertEqual(gut(*command, earlier, *selected, *bad, refused=True)["reason"], "BadInput")
 
-    text = subprocess.check_output([executable, *command, earlier, "--limit", "1"],
+    text = subprocess.check_output([executable, *command, earlier, *selected, "--limit", "1"],
                                    cwd=folder, env=env, timeout=60).decode("utf-8-sig")
     check.assertIn("13 unchanged, 2 changed, 26 removed, 9 added", text)
     check.assertIn('external:0x6  changed  "atoi" library "libc.so.6" version "GLIBC_2.2.5" -> "strtol"', text)
