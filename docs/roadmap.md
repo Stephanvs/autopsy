@@ -45,6 +45,12 @@ Finish the smallest change that lets someone complete the next task. A wrong ans
 
 Add processor and format support alongside these tasks when a sample exposes a gap. The [scoreboard](features.md) tracks all 19 areas, including work outside this sequence. A partial row still needs work even if one sample passes.
 
+### Prioritize by sample results
+
+Run `python -B tools/check_cli.py PATH_TO_GUT --only ir_corpus` before choosing a missing operation to implement. The first run across 16 sample builds verified the graph structure of 858 functions. The decompiler still issued 700 warnings in 172 functions, including 676 for floating-point arithmetic and conversions. Windows x86-64 contributed 659 warnings, so these counts reflect the mix of code in the fixtures.
+
+Start with `FLOAT_ADD` and `INT2FLOAT` in `push` from the Linux x86-64 `data_types-O0` sample. Check the operand types and result against the source, including rounding and special values. Keep a diagnostic wherever Gutted still uses a placeholder. A drop in warnings alone cannot establish that the generated code is correct.
+
 ## Work in parallel
 
 Group related rows around a shared operation and a sample that proves it works. For example, one set of result columns supplies the report's filter rules, sort keys, clipboard values and CSV headings. A new list can reuse all four.
