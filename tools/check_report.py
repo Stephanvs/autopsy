@@ -2,6 +2,7 @@
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from functools import cache
 import html
 import json
 import os
@@ -584,7 +585,43 @@ def with_coverage_pages(page):
     return page.replace(payload, json.dumps(report).replace("<", "\\u003c"), 1)
 
 
-def verify(folder, executable, browser, jobs=DEFAULT_JOBS):
+# Probe name -> (fixture, checks, optional viewport). Prepare samples in this order
+# even when --only lists them in reverse, so the retype and second project come last.
+PROBES = {
+    "functions": ("functions", BROWSE),
+    "commands": ("functions", report_commands.CHECKS),
+    "commands-narrow": ("functions", report_commands.CHECKS, "390,844"),
+    "find": ("functions", report_find.CHECKS),
+    "find-long": ("find-long", report_find.LONG, "390,844"),
+    "find-limit": ("find-limit", report_find.LIMITS),
+    "filters": ("functions", report_filters.CHECKS),
+    "filters-narrow": ("functions", report_filters.CHECKS, "390,844"),
+    "sort": ("functions", report_sort.CHECKS),
+    "share": ("functions", report_share.CHECKS),
+    "settings": ("functions", report_settings.CHECKS),
+    "settings-narrow": ("functions", report_settings.CHECKS, "390,844"),
+    "narrow": ("functions", NARROW, "390,844"),
+    "sort-paged": ("paged", report_sort.PAGED, "390,844"),
+    "share-paged": ("paged", report_share.PAGED, "390,844"),
+    "string-pages": ("paged", STRING_PAGES),
+    "import-pages": ("paged", IMPORT_PAGES, "810,800"),
+    "literals": ("literals", LITERALS),
+    "matching-limit": ("matching-limit", TOO_MANY),
+    "no-marks": ("no-marks", NO_MARKS),
+    "empty": ("empty", EMPTY),
+    "limited": ("limited", PAGE),
+    "coverage-selected": ("coverage-selected", SELECTED_COVERAGE, "390,844"),
+    "unicode": ("unicode", UNICODE),
+    "long-function": ("long-function", LONG_FUNCTION),
+    "refusal": ("refusal", REFUSAL),
+    "stripped": ("stripped", STRINGS),
+    "imports": ("stripped", IMPORTS),
+    "coverage": ("stripped", COVERAGE),
+    "coverage-pages": ("coverage-pages", LIMITED_COVERAGE),
+}
+
+
+def verify(folder, executable, browser, jobs=DEFAULT_JOBS, only=None):
     comparisons = 0
 
     def gut(*args):
@@ -630,76 +667,86 @@ def verify(folder, executable, browser, jobs=DEFAULT_JOBS):
         comparisons += 1
         return page
 
-    # Finish all project edits and exports in order. Workers only receive immutable HTML.
-    gut("open", SAMPLE)
-    gut("bookmark", "gcd+0x15", "Remainder", "--group", "Arithmetic")
-    page = export("functions", "gcd", "main", "--callees", "--bookmarks")
-    no_marks = export("no-marks", "gcd")
-    empty = export("empty", "--after", "0xffffffffffffffff")
-    limited = export("limited", "--limit", "3", "--bookmarks", "--coverage")
-    selected = export("coverage-selected", "gcd", "--coverage")
-    gut("comment", "gcd", COMMENT)
-    commented = export("unicode", "gcd")
-    gut("undo")
-    gut("comment", "gcd+0x15", "}(]\n" * 405 + "測試")
-    long_function = export("long-function", "gcd")
-    gut("undo")
-    gut("retype", "classify", "double classify(void)")
-    refusal = export("refusal", "classify")
-    gut("open", STRIPPED)
-    stripped = export("stripped", "--coverage", project=STRIPPED.name + ".gut")
+    @cache
+    def open_sample(path):
+        if not path.is_file():
+            raise FileNotFoundError(f"Cannot find {path}")
+        gut("open", path)
+        if path == SAMPLE:
+            gut("bookmark", "gcd+0x15", "Remainder", "--group", "Arithmetic")
 
-    paged = with_uses(page)
-    probes = [
-        ("functions", page, BROWSE),
-        ("commands", page, report_commands.CHECKS),
-        ("commands-narrow", page, report_commands.CHECKS, "390,844"),
-        ("find", page, report_find.CHECKS),
-        ("find-long", with_source(page, "}(]\n" * 405 + "測試"), report_find.LONG, "390,844"),
-        ("find-limit", with_source(page, "a" * 4097 + "\n" * 2100 + "last row"), report_find.LIMITS),
-        ("filters", page, report_filters.CHECKS),
-        ("filters-narrow", page, report_filters.CHECKS, "390,844"),
-        ("sort", page, report_sort.CHECKS),
-        ("share", page, report_share.CHECKS),
-        ("settings", page, report_settings.CHECKS),
-        ("settings-narrow", page, report_settings.CHECKS, "390,844"),
-        ("narrow", page, NARROW, "390,844"),
-        ("sort-paged", paged, report_sort.PAGED, "390,844"),
-        ("share-paged", paged, report_share.PAGED, "390,844"),
-        ("string-pages", paged, STRING_PAGES),
-        ("import-pages", paged, IMPORT_PAGES, "810,800"),
-        ("literals", with_source(page, FRAGMENT), LITERALS),
-        ("matching-limit", with_source(page, "()" * 4097), TOO_MANY),
-        ("no-marks", no_marks, NO_MARKS),
-        ("empty", empty, EMPTY),
-        ("limited", limited, PAGE),
-        ("coverage-selected", selected, SELECTED_COVERAGE, "390,844"),
-        ("unicode", commented, UNICODE),
-        ("long-function", long_function, LONG_FUNCTION),
-        ("refusal", refusal, REFUSAL),
-        ("stripped", stripped, STRINGS),
-        ("imports", stripped, IMPORTS),
-        ("coverage", stripped, COVERAGE),
-        ("coverage-pages", with_coverage_pages(stripped), LIMITED_COVERAGE),
-    ]
+    @cache
+    def page(fixture):
+        if fixture == "stripped":
+            open_sample(STRIPPED)
+            return export(fixture, "--coverage", project=STRIPPED.name + ".gut")
+        if fixture == "coverage-pages":
+            return with_coverage_pages(page("stripped"))
+
+        open_sample(SAMPLE)
+        if fixture == "functions":
+            return export(fixture, "gcd", "main", "--callees", "--bookmarks")
+        if fixture == "paged":
+            return with_uses(page("functions"))
+        if fixture == "find-long":
+            return with_source(page("functions"), "}(]\n" * 405 + "測試")
+        if fixture == "find-limit":
+            return with_source(page("functions"), "a" * 4097 + "\n" * 2100 + "last row")
+        if fixture == "literals":
+            return with_source(page("functions"), FRAGMENT)
+        if fixture == "matching-limit":
+            return with_source(page("functions"), "()" * 4097)
+        if fixture == "no-marks":
+            return export(fixture, "gcd")
+        if fixture == "empty":
+            return export(fixture, "--after", "0xffffffffffffffff")
+        if fixture == "limited":
+            return export(fixture, "--limit", "3", "--bookmarks", "--coverage")
+        if fixture == "coverage-selected":
+            return export(fixture, "gcd", "--coverage")
+        if fixture in ("unicode", "long-function"):
+            if fixture == "unicode":
+                gut("comment", "gcd", COMMENT)
+            else:
+                gut("comment", "gcd+0x15", "}(]\n" * 405 + "測試")
+            result = export(fixture, "gcd")
+            gut("undo")
+            return result
+        if fixture == "refusal":
+            gut("retype", "classify", "double classify(void)")
+            return export(fixture, "classify")
+        raise ValueError(f"Unknown report fixture {fixture}")
+
+    # Finish all project commands before giving the immutable pages to browser workers.
+    probes = [(name, page(fixture), *args) for name, (fixture, *args) in PROBES.items()
+              if only is None or name in only]
     count = browse_all(folder, browser, probes, jobs)
-    print(f"Passed {count} browser checks and {comparisons} HTML/JSON comparisons.")
+    noun = "comparison" if comparisons == 1 else "comparisons"
+    print(f"Passed {count} browser checks and {comparisons} HTML/JSON {noun}.")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("gut", type=Path, help="path to the built gut executable")
-    parser.add_argument("browser", type=Path, help="path to Chrome or Chromium with headless support")
+    parser.add_argument("gut", type=Path, nargs="?", help="path to the built gut executable")
+    parser.add_argument("browser", type=Path, nargs="?", help="path to Chrome or Chromium with headless support")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--list", action="store_true", help="list probe names and exit")
+    modes.add_argument("--only", choices=PROBES, nargs="+", metavar="NAME", help="run only the named probes")
     parser.add_argument("--jobs", type=int, default=DEFAULT_JOBS,
                         help="maximum concurrent browsers (default up to 3, use 1 to run serially)")
     args = parser.parse_args()
+    if args.list:
+        print(*PROBES, sep="\n")
+        return
+    if not args.gut or not args.browser:
+        parser.error("gut and browser are required unless you use --list")
     if args.jobs < 1:
         parser.error("--jobs must be positive")
-    for path in (args.gut, args.browser, SAMPLE, STRIPPED):
+    for path in (args.gut, args.browser):
         if not path.is_file():
             parser.error(f"Cannot find {path}")
     with TemporaryDirectory(prefix="gutted-report-") as temp:
-        verify(Path(temp).resolve(), args.gut.resolve(), args.browser.resolve(), args.jobs)
+        verify(Path(temp).resolve(), args.gut.resolve(), args.browser.resolve(), args.jobs, args.only)
 
 
 if __name__ == "__main__":
