@@ -12,7 +12,7 @@ gut export html gcd main --callees > control-flow.html
 
 Open the file in a browser with JavaScript enabled. The report contains the selected code and needs no server or network connection. It is a read-only snapshot. Export again after changing the project.
 
-- Press `/` to filter by name or address and Enter to open the first match. Press J or K to move between matching functions. Escape clears the filter and highlights.
+- Choose **Functions** or **Strings**. Press `/` to filter the list and Enter to open the first match. J and K move between matches. Escape clears the filter and highlights. The arrows above a long list page through 100 results at a time.
 - Click a line or an operator such as `%` in `gcd` to highlight the corresponding instructions. Click an instruction to follow the link back. A local variable highlights its other occurrences on the displayed page. Some expressions have only one recorded origin, and some instructions have no matching statement.
 - Click a brace, bracket or parenthesis in the pseudocode. **Match** (Alt+M) goes to its partner. **Outer** (Alt+U) goes to the opening symbol of the enclosing pair. Symbols in comments and quoted text are ignored. Matching stops with a warning above 8,192 delimiters on one page or 131,072 in one function.
 - Use **Code**, **Split** or **Assembly** to choose the layout. Clear **Sync lines** to read the panes independently. Turn on **Bytes** to see instruction encodings.
@@ -24,6 +24,14 @@ For a whole project use `gut export html --limit 25`. The page shows the command
 `gut --json export html` returns the report data. Each function pairs its listing with recovered text and warnings or a reason pseudocode was unavailable. Token offsets count UTF-8 bytes.
 
 To check the viewer with an installed Chromium browser and a built copy of Gutted, run `python tools/check_report.py PATH_TO_GUT PATH_TO_CHROMIUM` from the repository root. The test uses a temporary project and browser profile.
+
+### Follow a string to its users
+
+Open [the optimized control flow sample](../../samples/bin/linux-x86_64/control_flow-O2) in a fresh project folder and run `gut export html > optimized.html`. The compiler stripped the local function names. In **Strings**, search for `%s%s` and select the result. The viewer highlights the instruction at `0x1001c73` in `function_1001c20`. Follow the **used by** link at the top of the assembly to see the jump from `main` at `0x1001f89`. Browser Back returns to the string use.
+
+Each result shows the literal beside the start of its storage, then the function beside the instruction that uses it. You can filter by text, function name or address. A compiler can reuse the end of one string for another. Here `%s` and `%s%s` share storage at `0x100054f`. Search for the operand address `0x1000551` to find the shorter string.
+
+The list covers string previews in the exported assembly. Long previews can be cut short. Use `gut list strings` for the whole project, including strings with no known users. To include a function and its callees, export with `gut export html FUNCTION --callees`.
 
 ## What it covers
 

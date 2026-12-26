@@ -11,6 +11,7 @@ from tempfile import TemporaryDirectory
 
 ROOT = Path(__file__).resolve().parents[1]
 SAMPLE = ROOT / "samples/bin/linux-x86_64/control_flow-O0"
+STRIPPED = SAMPLE.with_name("control_flow-O2")
 COMMENT = "測試 🦀 </ScRiPt><script>window.accidental=true</script> & <b> [(}"
 DATA = '<script id="data" type="application/json">'
 
@@ -153,12 +154,83 @@ check(el('source').getBoundingClientRect().bottom <= el('assembly').getBoundingC
       'stacked panes');
 click('#source [data-bracket]');
 check(!el('pair').hidden && el('outer').getBoundingClientRect().right <= window.innerWidth, 'pair controls fit');
+check(el('strings').offsetHeight, 'string navigation is visible');
+click('#strings');
+search('%s%s');
+check(one('.use').offsetHeight && el('functions').clientHeight >= one('.use').offsetHeight,
+      'one complete use fits above the code');
+await navigate(() => click('.use'));
+check(el('name').textContent === 'copy_twice' && one('#assembly .active .marked')?.textContent === '"%s%s"',
+      'find the format string on a narrow screen');
+await navigate(() => all('#assembly a').find(a => a.textContent === '0x10022fb').click());
+check(el('name').textContent === 'main' && one('#assembly .active')?.textContent.includes('CALL copy_twice'),
+      'follow the caller of the referencing function');
+"""
+
+STRINGS = r"""
+click('#strings');
+check(el('strings').getAttribute('aria-pressed') === 'true' && all('.use').length > 20,
+      'browse strings in the stripped export');
+search('ld-linux');
+check(!one('.use') && one('#functions .message').textContent.includes('No matching'), 'omit unused strings');
+search('Moved PERMANENTLY');
+check(all('.use').map(a => a.lastChild.textContent).join() === '0x1001a9d,0x1001e44',
+      'keep both uses of a string');
+click('[data-layout=source]');
+await navigate(() => el('query').dispatchEvent(new KeyboardEvent('keydown', {key:'Enter'})));
+check(el('assembly').offsetHeight && one('#assembly .active .marked')?.textContent === '"Moved Permanently"',
+      'show the referenced string even from source-only layout');
+check(el('name').textContent === 'function_1001a60' && el('status').textContent === '0x1001a9d',
+      'select the actual instruction in an unnamed function');
+await navigate(() => press('j'));
+check(el('name').textContent === 'main' && el('status').textContent === '0x1001e44' && el('next').disabled,
+      'next matching use');
+await navigate(() => press('k'));
+check(el('status').textContent === '0x1001a9d' && el('prev').disabled, 'previous matching use');
+search('0x100054F');
+check(all('.use').map(a => a.firstChild.textContent).join() === '"%s","%s%s"', 'two literals share storage');
+search('0x1000551');
+check(all('.use').length === 1 && one('.use span').textContent === '"%s"' && one('.use').title.includes('0x1000551'),
+      'search by the operand address of a suffix');
+await navigate(() => click('.use'));
+check(el('status').textContent === '0x1001c5a' && one('#assembly .active .marked')?.textContent === '"%s"',
+      'select the suffix independently');
+search('0x1001c73');
+check(all('.use').length === 1 && one('.use small').textContent === '0x100054f', 'search by use address');
+await navigate(() => click('.use'));
+check(el('name').textContent === 'function_1001c20' && one('#assembly .active')?.textContent.includes('LEA RDX'),
+      'jump to a string reference');
+await navigate(() => all('#assembly a').find(a => a.textContent === '0x1001f89').click());
+check(el('name').textContent === 'main' && one('#assembly .active')?.textContent.includes('JMP function_1001c20'),
+      'follow the tail jump in the stripped program');
+await navigate(() => history.back());
+check(one('.use[aria-current]') && one('#assembly .active .marked')?.textContent === '"%s%s"' &&
+      el('query').value === '0x1001c73', 'return to the filtered result');
+click('#names');
+check(!one('.use') && one('.item[aria-current] span').textContent === 'function_1001c20',
+      'return to the function list at the same place');
+"""
+
+STRING_PAGES = r"""
+click('#strings');
+check(all('.use').length === 100 && el('total').textContent === '101', 'bounded list and distinct use count');
+click('#functions .paging button:last-child');
+check(all('.use').length === 1 && one('.use span').textContent === '"item 100"', 'last page of uses');
+search('測試');
+check(all('.use').length === 2 && !one('#functions img'), 'deduplicate exact uses and render markup as text');
+await navigate(() => click('.use'));
+check(one('#assembly .active .marked')?.textContent === '"測試 <img>"' && el('status').textContent === '0x1001f40',
+      'UTF-8 offsets and a use at the function entry');
+await navigate(() => click('#next'));
+check(el('status').textContent === '0x1001f41', 'identical text in a different location');
 """
 
 NO_MARKS = """
 check(all('.item').length === 1, 'one selected function');
 check(el('marks').hidden && !one('[data-note]'), 'omit bookmarks by default');
 check(JSON.parse(el('data').textContent).bookmarks === null, 'omit bookmark data');
+click('#strings');
+check(!one('.use') && one('#functions .message').textContent.includes('in this export'), 'only the selected code');
 """
 
 EMPTY = """
@@ -259,6 +331,29 @@ def with_source(page, source):
     return page.replace(payload, json.dumps(report).replace("<", "\\u003c"), 1)
 
 
+def with_string_uses(page):
+    """Include a duplicate reference, two copies of a literal and a full results page."""
+    payload = page.split(DATA)[1].split("</script>", 1)[0]
+    report = json.loads(payload)
+    report["functions"] = report["functions"][:1]
+    listing = report["functions"][0]["listing"]
+    text, spans = bytearray(), []
+
+    def token(value, ink, at, cover):
+        start = len(text)
+        text.extend(value.encode())
+        spans.append({"from": start, "to": len(text), "ink": ink, "at": at, "about": {"Cover": {"at": cover}}})
+
+    for n in [0, *range(101)]:
+        at = hex(int(listing["at"], 16) + n)
+        token(at, "Address", at, at)
+        text.extend(b"  ")
+        token('"測試 <img>"' if n < 2 else f'"item {n}"', "Text", at, hex(0x2000 + n * 16))
+        text.extend(b"\n")
+    listing["text"] = {"text": text.decode(), "spans": spans}
+    return page.replace(payload, json.dumps(report).replace("<", "\\u003c"), 1)
+
+
 def verify(folder, executable, browser):
     comparisons = 0
 
@@ -266,9 +361,10 @@ def verify(folder, executable, browser):
         return run(folder, [executable, *args], GUT_LIBRARY=str(ROOT / "library"),
                    GUT_CACHE=str(folder / "cache"))
 
-    def export(name, *args):
+    def export(name, *args, project=None):
         nonlocal comparisons
-        command = ("export", "html", *args)
+        prefix = ("--project", project) if project else ()
+        command = (*prefix, "export", "html", *args)
         page = gut(*command)
         expected = json.loads(gut("--json", *command))["Report"]["report"]
         if page.count(DATA) != 1 or page.count("</body>") != 1:
@@ -286,6 +382,7 @@ def verify(folder, executable, browser):
     page = export("functions", "gcd", "main", "--callees", "--bookmarks")
     count = browse(folder, browser, "functions", page, BROWSE)
     count += browse(folder, browser, "narrow", page, NARROW, "390,844")
+    count += browse(folder, browser, "string-pages", with_string_uses(page), STRING_PAGES)
     count += browse(folder, browser, "literals", with_source(page, FRAGMENT), LITERALS)
     count += browse(folder, browser, "matching-limit", with_source(page, "()" * 4097), TOO_MANY)
     count += browse(folder, browser, "no-marks", export("no-marks", "gcd"), NO_MARKS)
@@ -299,6 +396,9 @@ def verify(folder, executable, browser):
     gut("undo")
     gut("retype", "classify", "double classify(void)")
     count += browse(folder, browser, "refusal", export("refusal", "classify"), REFUSAL)
+    gut("open", STRIPPED)
+    stripped = export("stripped", project=STRIPPED.name + ".gut")
+    count += browse(folder, browser, "stripped", stripped, STRINGS)
     print(f"Passed {count} browser checks and {comparisons} HTML/JSON comparisons.")
 
 
@@ -307,7 +407,7 @@ def main():
     parser.add_argument("gut", type=Path, help="path to the built gut executable")
     parser.add_argument("browser", type=Path, help="path to Chrome or Chromium with headless support")
     args = parser.parse_args()
-    for path in (args.gut, args.browser, SAMPLE):
+    for path in (args.gut, args.browser, SAMPLE, STRIPPED):
         if not path.is_file():
             parser.error(f"Cannot find {path}")
     with TemporaryDirectory(prefix="gutted-report-") as temp:
