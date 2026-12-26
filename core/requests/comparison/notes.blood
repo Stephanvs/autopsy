@@ -1,0 +1,191 @@
+namespace gutted
+
+@derive(Copy, Eq, cli.Value, std.Json)
+pub enum NoteKind { Comment, Bookmark, Label }
+
+@derive(Copy, Eq, Ord, std.Json)
+pub enum NoteField { Comment { place: gutted.model.Place }, Bookmark, Label }
+
+@derive(Eq, std.Json)
+pub struct NoteValue {
+    pub text: str
+    /// Present for every bookmark, including an ungrouped one.
+    pub group: Option<str> = .None
+}
+
+@derive(Eq, std.Json)
+pub enum NoteChange {
+    Added { destination: NoteValue }
+    Removed { source: NoteValue }
+    Changed { source: NoteValue, destination: NoteValue }
+}
+
+@derive(Eq, std.Json)
+pub struct NoteRow { pub at: gutted.model.Address, pub field: NoteField, pub change: NoteChange }
+
+@derive(Eq, std.Json)
+pub struct NoteDiff {
+    pub same: u64 = 0
+    pub changed: u64 = 0
+    pub removed: u64 = 0
+    pub added: u64 = 0
+    pub rows: Vec<NoteRow> = []
+    pub more: Option<str> = .None
+}
+
+@derive(Copy, Eq, Ord)
+priv struct NoteKey { at: gutted.model.Address, field: NoteField }
+
+priv fn add_note_key(mut keys: Vec<NoteKey>, key: NoteKey) needs { gutted.analysis.Monitor } fails { Refusal } {
+    if keys.len() % 256 == 0 { check_comparison()? }
+    if keys.len() == 4_000_000 {
+        fail Refusal.bad_input("The annotation index exceeds 4,000,000 entries.", "Select fewer kinds or a smaller address range.")
+    }
+    keys.push(key)
+}
+
+/// Index the union of keys, including those present on just one side. Resolve
+/// visibility afterwards so a denial or a weaker layer cannot produce an extra row.
+priv fn collect_note_keys(
+    session: Session, kinds: [NoteKind], first: gutted.model.Address, last: Option<gutted.model.Address>, mut keys: Vec<NoteKey>,
+) needs { gutted.analysis.Monitor } fails { Refusal } {
+    let comments = kinds.is_empty() || kinds.any({ kind => kind == .Comment })
+    let bookmarks = kinds.is_empty() || kinds.any({ kind => kind == .Bookmark })
+    let labels = kinds.is_empty() || kinds.any({ kind => kind == .Label })
+    for id in session.layers {
+        check_comparison()?
+        let layer = session.program.layer(id)
+        let facts = layer.facts
+        if comments {
+            let next = facts.comments.from(.{ at: first, place: .Before })
+            while next is .Some(remark) && remark.at <= (last ?? remark.at) {
+                add_note_key(mut keys, .{ at: remark.at, field: .Comment(remark.place) })?
+                next = facts.comments.above(remark)
+            }
+        }
+        if bookmarks {
+            let next = facts.bookmarks.from(first)
+            while next is .Some(at) && at <= (last ?? at) {
+                add_note_key(mut keys, .{ at, field: .Bookmark })?
+                next = facts.bookmarks.above(at)
+            }
+        }
+        if labels && layer.author == PERSON {
+            let next = facts.names.from(first)
+            while next is .Some(at) && at <= (last ?? at) {
+                add_note_key(mut keys, .{ at, field: .Label })?
+                next = facts.names.above(at)
+            }
+        }
+    }
+}
+
+/// Only copy the values on the requested page. Totals still cover every selected key.
+@derive(Copy)
+priv struct NoteView { text: view str, group: Option<view str> = .None }
+
+priv fn note_at(session: Session, key: NoteKey) -> Option<NoteView> {
+    let at = key.at
+    match key.field {
+        .Comment(place) => .Some(.{ text: session.program.comment_at(.{ at, place })?.value }),
+        .Bookmark => {
+            let mark = session.program.bookmark_at(at)?.value
+            .Some(.{ text: mark.text, group: .Some(mark.group) })
+        }
+        .Label => {
+            let name = session.program.name_at(at)?
+            if session.program.layer(name.by).author != PERSON { return .None }
+            .Some(.{ text: name.value.text })
+        }
+    }
+}
+
+priv fn NoteView.value(note: NoteView) -> NoteValue {
+    .{ text: note.text.to_owned(), group: if note.group is .Some(group) { .Some(group.to_owned()) } else { .None } }
+}
+
+priv fn note_bytes(note: Option<NoteView>) -> u64 {
+    let .Some(value) = note else { return 0 }
+    value.text.len() + (if value.group is .Some(group) { group.len() } else { 0 })
+}
+
+priv fn diff_notes(
+    source: Session, destination: Session, kinds: [NoteKind], from: Option<str>, through: Option<str>, limit: u64, after: Option<str>,
+) -> Answer needs { gutted.analysis.Monitor } fails { Refusal } {
+    if limit == 0 || limit > 1000 { fail Refusal.bad_input("--limit must be between 1 and 1000.", "") }
+    if after is .Some(raw) && (raw.len() > 20 || raw.starts_with("+")) {
+        fail Refusal.bad_input("The cursor must be a decimal row number.", "")
+    }
+    let skip = row_after(after)?
+    check_processors(source, destination)?
+    let space: Option<gutted.model.Space> = .None
+    let start = search_offset(destination, false, from, mut space)? ?? 0
+    let end = search_offset(destination, false, through, mut space)? ?? std.u64.MAX
+    if end < start { fail Refusal.bad_input("--through precedes --from.", "") }
+    let first = (space ?? gutted.model.Space.main()).at(start)
+    let last: Option<gutted.model.Address> = if space is .Some(selected) { .Some(selected.at(end)) } else { .None }
+    let keys: Vec<NoteKey> = []
+    collect_note_keys(source, kinds, first, last, mut keys)?
+    collect_note_keys(destination, kinds, first, last, mut keys)?
+    keys.sort()
+    keys.dedup()
+    let page = NoteDiff {}
+    let left = MAX_STORED_OUTPUT
+    for key in keys {
+        check_comparison()?
+        let a = note_at(source, key)
+        let b = note_at(destination, key)
+        if a.is_none() && b.is_none() { continue }
+        if a is .Some(old) && b is .Some(new) && old.text == new.text && (old.group ?? "") == (new.group ?? "") {
+            page.same += 1
+            continue
+        }
+        if a.is_none() { page.added += 1 }
+        else if b.is_none() { page.removed += 1 }
+        else { page.changed += 1 }
+        if page.added + page.removed + page.changed <= skip || page.more.is_some() { continue }
+        let size = note_bytes(a) + note_bytes(b)
+        if page.rows.len() == limit || size > left {
+            if page.rows.is_empty() { fail Refusal.bad_input("The annotation difference at ${key.at} exceeds 2 MiB.", "") }
+            page.more = .Some("${skip + page.rows.len()}")
+            continue
+        }
+        left -= size
+        let change: NoteChange = match (a, b) {
+            (.Some(old), .Some(new)) => .Changed { source: old.value(), destination: new.value() },
+            (.Some(old), .None) => .Removed(old.value()),
+            (.None, .Some(new)) => .Added(new.value()),
+            (.None, .None) => continue,
+        }
+        page.rows.push(.{ at: key.at, field: key.field, change: move change })
+    }
+    let count = page.added + page.removed + page.changed
+    if skip > count { fail Refusal.bad_input("There are only $count differences.", "Leave out --after to start again.") }
+    .DiffNotes(move page)
+}
+
+priv fn note_text(value: NoteValue) -> str {
+    let text = escape_control_characters(std.json.encode(value.text))
+    if value.group is .Some(group) { text.push(" in group ${escape_control_characters(std.json.encode(group))}") }
+    text
+}
+
+priv fn note_diff_text(page: NoteDiff) -> str {
+    let out = "${page.same} unchanged, ${page.changed} changed, ${page.removed} removed, ${page.added} added\n"
+    if !page.rows.is_empty() { out.push("\nSource -> destination\n") }
+    for row in page.rows {
+        let field = match row.field {
+            .Comment(.Before) => "comment before", .Comment(.Beside) => "comment beside",
+            .Comment(.After) => "comment after", .Comment(.Function) => "comment header",
+            .Bookmark => "bookmark", .Label => "label",
+        }
+        out.push("${row.at}  $field  ")
+        match row.change {
+            .Changed { source, destination } => out.push("changed  ${note_text(source)} -> ${note_text(destination)}\n"),
+            .Removed(source) => out.push("removed  ${note_text(source)} -> (none)\n"),
+            .Added(destination) => out.push("added  (none) -> ${note_text(destination)}\n"),
+        }
+    }
+    if page.more is .Some(last) { out.push("Continue with --after ${escape_control_characters(last)}\n") }
+    out
+}
