@@ -56,6 +56,8 @@ def linux(gut):
     page = gut("export", "ir", *names)["IrExport"]["page"]
     check.assertEqual(page["stage"], "optimized-ssa")
     push, average = page["functions"]
+    check.assertIsNone(push["float_result_bytes"])
+    check.assertEqual(average["float_result_bytes"], 8)
     verify_push(effects(push))
     floating = [(v, args) for v, args in effects(average) if v["op"].startswith("float_")]
     check.assertCountEqual([(v["op"], v["at"], v["width"], [a["width"] for a in args]) for v, args in floating],

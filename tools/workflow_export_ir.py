@@ -19,6 +19,8 @@ def graph(function):
     check.assertEqual(len(blocks), len(function["blocks"]))
     check.assertEqual(len(operations), len(function["operations"]))
     check.assertEqual(blocks[0]["predecessors"], [])
+    floating = function["float_result_bytes"]
+    check.assertIn(floating, (None, 4, 8))
     incoming = {bid: set() for bid in blocks}
     for op in operations.values():
         check.assertLessEqual(set(op["operands"]), operations.keys())
@@ -47,6 +49,9 @@ def graph(function):
             incoming[data["other"]].add(bid)
         else:
             check.assertEqual(kind, "Return")
+            if floating is not None:
+                check.assertIn(data["value"], operations)
+                check.assertEqual(operations[data["value"]]["value"]["width"], floating)
             if data["value"] is not None:
                 check.assertIn(data["value"], operations)
     for bid, sources in incoming.items():
