@@ -1,0 +1,166 @@
+namespace gutted
+
+/// Sørensen–Dice on distinct Unicode trigrams. Keep the counts to avoid rounding at the threshold.
+@derive(Copy, Eq, std.Json)
+pub struct SimilarSymbolScore { pub numerator: u64, pub denominator: u64 }
+
+@derive(Eq, std.Json)
+pub struct SimilarSymbolRow {
+    pub kind: SymbolKind
+    pub source: MatchedSymbol
+    pub destination: MatchedSymbol
+    pub score: SimilarSymbolScore
+}
+
+@derive(Eq, std.Json)
+pub struct SimilarSymbolPage {
+    pub minimum_score: u64
+    pub total: u64
+    pub rows: Vec<SimilarSymbolRow> = []
+    pub more: Option<str> = .None
+}
+
+@derive(Copy, Eq, Ord)
+priv struct SymbolPosting { kind: SymbolKind, gram: u64, index: u64 }
+
+priv struct SimilarPair { source: u64, destination: u64, score: SimilarSymbolScore }
+
+priv fn symbol_trigrams(name: str) -> Vec<u64> {
+    // Three 21-bit Unicode scalar values fit in one word without collisions.
+    let codes: Vec<u64> = []
+    let word: u64 = 0
+    let count: u64 = 0
+    for scalar in name.chars() {
+        word = ((word & 0x3ff_ffff_ffff) << 21) | scalar.to_u64()
+        count += 1
+        if count >= 3 { codes.push(word) }
+    }
+    codes.sort()
+    codes.dedup()
+    codes
+}
+
+priv fn similar_symbol_limit() -> Refusal {
+    Refusal.bad_input("Similar symbol comparison reached its work limit.", "Compare smaller projects or use match-symbols for exact names.")
+}
+
+// Entries in each normalized name and kind are ordered by side, then address.
+// Score each such name once, regardless of how many addresses share it.
+priv struct SymbolRun { start: u64, split: u64, end: u64, size: u64 }
+
+priv fn similar_symbol_pairs(
+    entries: Vec<SymbolEntry>, minimum_score: u64,
+) -> Vec<SimilarPair> needs { gutted.analysis.Monitor } fails { Refusal } {
+    let runs: Vec<SymbolRun> = []
+    let postings: Vec<SymbolPosting> = []
+    let start: u64 = 0
+    while start < entries.len() {
+        check_comparison()?
+        let end = start + 1
+        while end < entries.len() && same_symbol_group(entries[start], entries[end]) {
+            if end % 256 == 0 { check_comparison()? }
+            end += 1
+        }
+        let split = start + entries[start..end].partition_point { item => item.side == .Source }
+        let size: u64 = 0
+        if split < end {
+            let grams = symbol_trigrams(entries[start].key)
+            size = grams.len()
+            if postings.len() + size > 2_000_000 { fail similar_symbol_limit() }
+            for gram in grams { postings.push(.{ kind: entries[start].kind, gram, index: runs.len() }) }
+        }
+        runs.push(.{ start, split, end, size })
+        start = end
+    }
+    postings.sort()
+    let pairs: Vec<SimilarPair> = []
+    let shared = Vec.filled(runs.len(), 0u64)
+    let touched: Vec<u64> = []
+    let visits: u64 = 0
+    for i in 0..runs.len() {
+        check_comparison()?
+        let old = runs[i]
+        if old.start == old.split { continue }
+        let kind = entries[old.start].kind
+        let grams = symbol_trigrams(entries[old.start].key)
+        for gram in grams {
+            let key = SymbolPosting { kind, gram, index: 0 }
+            let p = postings.view_of().partition_point { item => item < key }
+            while p < postings.len() && postings[p].kind == kind && postings[p].gram == gram {
+                visits += 1
+                if visits % 1024 == 0 { check_comparison()? }
+                if visits > 16_000_000 { fail similar_symbol_limit() }
+                let j = postings[p].index
+                p += 1
+                if i == j { continue }
+                if shared[j] == 0 { touched.push(j) }
+                shared[j] += 1
+            }
+        }
+        for j in touched {
+            let new = runs[j]
+            let score = SimilarSymbolScore { numerator: 2 * shared[j], denominator: grams.len() + new.size }
+            shared[j] = 0
+            if score.numerator * 100 < score.denominator * minimum_score { continue }
+            if pairs.len() + (old.split - old.start) * (new.end - new.split) > 250_000 { fail similar_symbol_limit() }
+            for source in old.start..old.split {
+                for destination in new.split..new.end {
+                    if pairs.len() % 1024 == 0 { check_comparison()? }
+                    pairs.push(.{ source, destination, score })
+                }
+            }
+        }
+        touched.clear()
+    }
+    // Cross products fit in u64 because a name has at most MAX_STORED_ITEM bytes.
+    pairs.sort_by { a, b =>
+        (b.score.numerator * a.score.denominator).cmp(a.score.numerator * b.score.denominator)
+            .then(a.source.cmp(b.source)).then(a.destination.cmp(b.destination))
+    }
+    check_comparison()?
+    pairs
+}
+
+priv fn similar_symbols(
+    source: Session, destination: Session, minimum_score: u64, limit: u64, after: Option<str>,
+) -> Answer needs { gutted.analysis.Monitor } fails { Refusal } {
+    let skip = comparison_cursor(limit, after)?
+    if minimum_score == 0 || minimum_score > 100 { fail Refusal.bad_input("--minimum-score must be between 1 and 100.", "") }
+    let entries = comparison_symbols(source, destination)?
+    let pairs = similar_symbol_pairs(entries, minimum_score)?
+    let page = SimilarSymbolPage { minimum_score, total: pairs.len() }
+    if skip > page.total { fail Refusal.bad_input("There are only ${page.total} similar symbol pairs.", "Leave out --after to start again.") }
+    let left = MAX_STORED_OUTPUT
+    for pair in pairs[skip..std.num.min(skip + limit, page.total)] {
+        check_comparison()?
+        let row = SimilarSymbolRow {
+            kind: entries[pair.source].kind, source: matched_symbol(entries[pair.source])
+            destination: matched_symbol(entries[pair.destination]), score: pair.score
+        }
+        let size = std.num.max(std.json.encode(row).len() + 1, similar_symbol_line(row).len())
+        if size > left {
+            if page.rows.is_empty() { fail Refusal.bad_input("A similar symbol pair exceeds the 2 MiB limit.", "") }
+            break
+        }
+        left -= size
+        page.rows.push(move row)
+    }
+    let through = skip + page.rows.len()
+    if through < page.total { page.more = .Some("$through") }
+    .SimilarSymbols(move page)
+}
+
+priv fn similar_symbol_line(row: SimilarSymbolRow) -> str {
+    let kind = match row.kind { .Function => "function", .Import => "import", .Data => "data", .Label => "label", .Section => "section" }
+    let source = matched_place(row.source, "")
+    let destination = matched_place(row.destination, "")
+    let score = row.score
+    "$kind  $source -> $destination  (score ${score.numerator}/${score.denominator})\n"
+}
+
+priv fn similar_symbols_text(page: SimilarSymbolPage) -> str {
+    let out = "${counted(page.total, "similar symbol pair")} at ${page.minimum_score}% or higher by trigram similarity.\n"
+    for row in page.rows { out.push(similar_symbol_line(row)) }
+    if page.more is .Some(last) { out.push("Continue with --after ${escape_control_characters(last)}\n") }
+    out
+}
