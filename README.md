@@ -41,7 +41,7 @@ We listed what the toolkit has to do before we started on the engine. The [featu
 
 Each area has a page that explains how the two tools approach it, and a table of its features.
 
-The work comes in this order:
+[The plan for the command line](docs/cli.md) shows how a person will use all of this. The work comes in this order:
 
 1. Load ELF and PE files, decode x86-64, find functions, and print a listing.
 2. Recover variables and types, and print pseudocode.
@@ -49,7 +49,7 @@ The work comes in this order:
 
 ## How it is built
 
-One library holds all of the logic. Everything that a person or a program uses is a thin layer around it.
+One library holds all of the logic. Everything that a person or a program uses is a thin layer around it. [How Gutted is built](docs/architecture.md) explains the design.
 
 | Part | What it is | State |
 |---|---|---|
