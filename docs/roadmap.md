@@ -37,7 +37,7 @@ Finish the smallest change that lets someone complete the next task. A wrong ans
 | Order | Task | Work and acceptance check |
 |---|---|---|
 | 1 | Trust a result on optimized code | Improve [decompiler](decompiler/README.md) origin tracking, parameters and return types. Compare the same functions on both optimization levels and architectures. Every unsupported operation should have a visible diagnostic. |
-| 2 | Read an unfamiliar stripped file | Extend the coverage preview with [function discovery](analysis/README.md) evidence from incoming references and control flow. Show why the analysis accepted or rejected a candidate entry. |
+| 2 | Read an unfamiliar stripped file | The coverage preview shows direct references, control flow and region exclusions. Record the [function discovery](analysis/README.md) decision for each candidate so a reader can trace why a pass accepted or rejected that entry. |
 | 3 | Refine the analysis and resume | Extend [types](types/README.md), local-variable edits and bookmarks. Reopen a project, verify the same names and types in every view, then undo an edit without losing unrelated work. |
 | 4 | Compare two builds | Save decisions about ambiguous [matches](comparison/README.md). Reopen both projects and verify which pairs were accepted, rejected or left for review. |
 | 5 | Automate a repeatable review | Expose the tested requests through [scripting](scripting/README.md) and a local [MCP interface](assistants/README.md). Check that clients receive the same rows, links, warnings and continuation cursors as the CLI. |

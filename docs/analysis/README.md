@@ -72,6 +72,14 @@ The [flow pass](../../core/analysis/flow.blood) follows branches and calls from 
 
 The [analysis engine](../../core/analysis/engine.blood) tracks which answers each unit used. After an edit it revisits the affected units. The library can report progress and check for cancellation between batches. The CLI runs synchronously. See [the project guide](../cli.md#projects) for cache settings and full reanalysis.
 
+### Check instruction and data coverage
+
+Run `gut check-coverage --minimum 90` on the unoptimized Linux x86-64 control flow sample. Gutted counts 1,692 of 1,888 executable bytes marked as instructions or data. The remaining bytes include 110 padding bytes and 86 unmarked bytes. The total is 89.6%, so the command warns that coverage falls below 90%.
+
+The default minimum is 90. Set a whole percentage from 0 through 100. Gutted compares the exact fraction with the threshold before truncating the displayed percentage. A warning leaves the exit status successful. In JSON, check `CoverageCheck.check.total.below_minimum`. The total is absent when there are no executable bytes.
+
+Use `--limit` and `--after` to page through executable regions. Every page includes the total. The check counts instructions even outside functions and includes defined data. For a measure of function recovery, use `gut list coverage` instead.
+
 ### Function discovery and coverage
 
 Run `gut list coverage` to see how much of each executable region belongs to functions. In the control flow sample, the first row describes the `.text` region.

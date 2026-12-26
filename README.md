@@ -26,6 +26,8 @@ samples/bin/windows-x86_64/crackme-O2.exe: PE
 
 On Windows, the same command makes `gut.exe`. If you move the executable, put the `library` folder next to it or set `GUT_LIBRARY` to the absolute path of that folder.
 
+For a searchable offline manual, run `python -B tools/build_manual.py` from the repository root and open `build/manual/index.html`. Press **/** to search across the guides and **Enter** to open the first result. In an exported code browser, press **F1** for help with the current view.
+
 Open the control flow sample from the repository root and compare a function with its instructions.
 
 ```sh
@@ -143,7 +145,17 @@ blood run gutted.tools.samples.main -- --check
 
 Run `python -B tools/check_cli.py PATH_TO_GUT` after building the CLI. The checks use separate temporary projects and caches. Add `--browser PATH_TO_CHROMIUM` to exercise offline reports too. The runner starts up to six workflows at once, capped by the available CPU count. Use `--only reading dump` for a focused run or `--jobs 1` to run serially. CI runs native tests and CLI workflows on separate runners for each operating system.
 
+To check a CLI feature and its report view together, select each suite separately. Repeating either selector combines groups and removes duplicates.
+
+```sh
+python -B tools/check_cli.py PATH_TO_GUT --only check_coverage unreferenced --browser PATH_TO_CHROMIUM --report-only coverage coverage-selected coverage-pages
+```
+
+Omitting `--only` runs all CLI workflows. Omitting `--report-only` with a browser runs all report checks. Run `python -B tools/test_build_manual.py --browser PATH_TO_CHROMIUM` to check the manual at desktop and phone widths.
+
 For parallel development, give each independent change a checkout with its own `.blood/` and `build/`. Keep the request implementation and its tests together in `core/requests/`. Put new commands beside their related cases in `core/request.blood` so separate changes usually merge cleanly. Batch related native checks in one invocation, for example `blood test -k "call site snippets" -k "function metrics"`. Once the CLI is built, the Python workflows can run alongside native tests. Regenerate the shared feature scoreboard after integrating the changes.
+
+When edits would interrupt a long native run, use `python -B tools/check_snapshot.py --rev HEAD`. It resolves the commit once, unpacks its tracked files into a temporary directory, checks the package lock and runs the tests there. Append `-- -k "comparison"` for a focused run. The temporary directory starts with a fresh build cache and excludes uncommitted changes. Only run it on trusted commits. Tests have your normal permissions and uncached packages may require network access.
 
 Add an independent CLI check in `tools/workflow_NAME.py`. The runner passes the absolute path to the executable as the only argument. Create a temporary project and set its own `GUT_CACHE`, as in [the navigation checks](tools/check_navigation.py). Run `python -B tools/check_cli.py --list` to see the available workflows or `python -B tools/check_cli.py PATH_TO_GUT --only NAME` to run just yours. CI discovers new workflows automatically.
 

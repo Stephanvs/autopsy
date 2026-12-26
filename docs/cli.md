@@ -188,6 +188,8 @@ The planned MCP server will read the same `Request` from a message. A graphical 
 |---|---|
 | `identify`, `open`, `analyze` | Identify files, make a project and repeat the full analysis |
 | `overview` | Report file and memory properties, counts and analysis problems |
+| `check-coverage` | [Check instruction and data coverage](analysis/README.md#check-instruction-and-data-coverage) against a minimum percentage |
+| `list unreferenced` | [Find function entries without known references](search/README.md#find-unreferenced-functions) |
 | `bookmark`, `list bookmarks`, `remove bookmark` | Save, find and remove [project bookmarks](search/README.md#bookmark-a-place) |
 | `emulate` | [Evaluate a function](emulation/README.md) on supported Linux ELF targets and report its return value or stop reason |
 | `list`, `show`, `references`, `disassemble` | Inspect project facts, references and instructions |
@@ -204,6 +206,9 @@ The planned MCP server will read the same `Request` from a message. A graphical 
 | `name-history`, `search-old-names` | [Follow a renamed symbol](symbols/README.md#follow-a-rename) through edits, undo and redo |
 | `symbols`, `find-types` | [Find names and aliases](symbols/README.md#browse-the-symbol-table) and [search type declarations](types/README.md#find-a-type) |
 | `diff-notes` | [Compare stored annotations](comparison/README.md#compare-annotations-by-address) without editing either project |
+| `diff-references` | [Compare reference types and targets](comparison/README.md#compare-references) at each address and operand |
+| `diff-types` | [Compare saved declarations and members](comparison/README.md#compare-saved-types) by name |
+| `compare`, `diff`, `diff-map` | [Match functions](comparison/README.md#compare-two-builds), align instructions or [compare memory maps](comparison/README.md#compare-memory-maps) |
 | `comment`, `remove comment`, `list comments`, `comment-history` | [Edit positioned comments and review their history](disassembly/README.md#annotate-a-program) |
 | `export c` | Write [selected functions or a page of project pseudocode](decompiler/README.md#export-pseudocode) to standard output. Add `--callees` to follow calls from selected functions. Both C and HTML accept [`--argument-names`](decompiler/README.md#label-call-arguments). |
 | `export listing`, `export html` | Save a [text listing](loading/README.md#export-assembly) or a [standalone code browser](interface/README.md#browse-an-offline-report) with assembly and pseudocode |

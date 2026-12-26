@@ -138,6 +138,8 @@ If a remembered filter hides the open function, **Show all** temporarily reveals
 
 **Sort** orders the whole list before paging. Add columns to break ties and choose the direction for each. Addresses keep all their bits and names sort `item 2` before `item 10`. **Original order** followed by **Apply** clears the sort.
 
+Choose **Remove**, select the rows you want to set aside, then choose **Done**. You can also press Delete on a focused result. Navigation, copying and CSV export skip removed rows. **Undo** brings back the last row you removed. **Restore all** brings back every row in the current list. Functions, strings and imports have separate lists. Reloading the report clears all removals.
+
 **Copy / CSV** previews the current row, selected row numbers or all results, including later pages. Count from 1 in the filtered and sorted list. For example, `2, 4-6, 9` selects five rows. Overlapping ranges include each row once in display order. When highlighting in place, all results include the surrounding rows. Leave one column checked on the current row to copy a single cell.
 
 Clipboard text uses tabs and optional headings. If the browser denies clipboard access, the viewer selects the text for manual copying. CSV always includes headings. Formula-like values start with an apostrophe to keep spreadsheets from evaluating them. Both formats stop at 8 MiB and ask you to narrow the selection.
@@ -150,7 +152,15 @@ Turn on `.*` to search by regular expression. Try `return\s+a;` in `gcd`. Groups
 
 **Commands** lists the actions currently available in the report. Type part of a name or shortcut, then use the arrows and Enter. Reopen the list to repeat the most recent available action. A command that needs a selection, a bookmark or project coverage appears when that information is available.
 
+Press **F1** while a code pane, result, dialog or command has focus. Press **Esc** to return to the same control. If the browser reserves F1, choose **Help for current view** in **Commands**.
+
+Hover over a button to read its action or shortcut. To turn off these hints for the tab, open **Settings**, clear **Show button tooltips** and choose **Apply**. Screen reader labels remain available.
+
+Choose **Markers** beside the code to see the legend for warnings, Find matches, pinned names and any exported bookmarks. Clear a checkbox to hide that symbol in both margins. **Show all** restores the markers. The underlying text and highlights stay in place.
+
 Choose **Calculator** and enter `gcd+0x15`. The result is `0x1001f55`. Choose **Go to result** to see the division. Use `$` for the current address, `function::label` for a local assembly label and double quotes for names containing spaces. Names are case-sensitive and addresses must be in main memory. Single quotes pack up to eight printable ASCII characters into an integer. Try `'AB'` and compare the two byte orders.
+
+Type `gc` to see matching names. Choose a suggestion with the arrow keys and press Enter to insert it, or click it. The calculator quotes names when needed and keeps the rest of the expression. Esc closes suggestions.
 
 The calculator accepts decimal, hexadecimal, octal and binary integers. Arithmetic must stay between −2⁶³ and 2⁶⁴−1. Division rounds toward zero. Bitwise operations use unsigned 64-bit words. Shift counts run from 0 to 63. Expressions allow 256 characters and 32 levels of nesting.
 
@@ -214,7 +224,9 @@ The filter accepts a name, library, ordinal, version, address or calling functio
 
 Run `gut export html --coverage > coverage.html` on the optimized x86-64 control flow sample. Select **Coverage**. The report counts 1,904 bytes in executable regions. Functions account for 1,693 bytes and padding accounts for 135. The remaining 76 bytes fall in seven ranges in `.plt`.
 
-Expand `.plt` and select **Preview instructions** for the first range, `0x1002030` through `0x100203f`. It decodes as `PUSH`, `JMP` and `NOP`. The report reads the bytes in order, even after a jump. Follow the link at `0x1002040` to see the next listed function.
+Expand `.plt` and select **Preview instructions** for the first range, `0x1002030` through `0x100203f`. It decodes as `PUSH`, `JMP` and `NOP`. The report identifies a computed jump at `0x1002036`. The preview continues in byte order, so the following `NOP` need not execute. Follow the link at `0x1002040` to see the next listed function.
+
+The leftover code pass skips procedure linkage tables such as `.plt`. Other passes can still find functions there. The preview counts direct references to the first byte and shows up to eight sites. Select a linked site to open its instruction. Sites outside the export appear as plain addresses. When the lookup reaches its work limit, the report leaves the count unknown.
 
 The preview shows whether analysis marked the first byte as code and whether the bytes match a known function start pattern. In this example neither check finds evidence of a function. Data can also decode as instructions. Opening the preview leaves the analysis unchanged.
 

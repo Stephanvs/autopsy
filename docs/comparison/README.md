@@ -28,6 +28,69 @@ Use `--limit 5` and continue with the returned `--after` value, keeping both pro
 
 Run `python tools/check_compare.py PATH_TO_GUT` to check the results against disassembly on x86-64 and AArch64.
 
+### Narrow a match
+
+```sh
+gut --project control_flow-O2 compare control_flow-O0 --by mnemonics --minimum-length 2 --unique
+gut --project control_flow-O2 compare control_flow-O0 --source-from 0x10023a0 --source-through 0x10023a0 --destination-from 0x1002020 --destination-through 0x1002020
+```
+
+The first command omits one-instruction stubs and lists only unique pairs. The minimum uses bytes for the default method and instruction count for `--by mnemonics`. The summary counts short functions separately from incomplete and unmatched functions.
+
+The second command compares two six-byte bodies. Each range selects entries, so even a range containing just the entry address includes the entire body. Use any combination of the four inclusive bounds. Names resolve in the project on their side. The two bounds on one side must use the same address space.
+
+Gutted groups matches after restricting both sets of entries. A pair can be unique in the selection and ambiguous in the full program. Check the unrestricted result before transferring an annotation. The `transfer` command always checks the full projects. In JSON, `Comparison.page.scope` records the ranges and minimum length. `--unique` and `--unmatched` select different rows and cannot be combined.
+
+## Compare memory maps
+
+```sh
+gut --project control_flow-O2 diff-map control_flow-O0 --limit 10
+gut --project control_flow-O2 diff-map control_flow-O0 --from 0x1002030 --through 0x100203f
+```
+
+The first comparison reports 39 changed, eight removed and five added ranges in the two Linux x86-64 builds. Gutted splits the map at each visible region boundary in either project. Each row gives the affected inclusive range, then the full bounds, permissions and name of each visible region. A changed boundary can produce several rows. Holes on both sides produce none.
+
+Both projects must use the same processor variant. The optional bounds use destination names or addresses. Use `--after` with the returned cursor to continue with the same selection. In JSON, `DiffMap.page.rows` contains the differences and every page includes the totals.
+
+## Compare saved types
+
+Use the two projects from the [annotation example](#compare-annotations-by-address) and a different C declaration for each. Save these two headers, then import them.
+
+```c
+// earlier.h
+struct Packet { unsigned count; unsigned flags:3; char data[2]; };
+```
+
+```c
+// later.h
+struct Packet { unsigned count; unsigned flags:4; char data[4]; };
+```
+
+```sh
+gut --project earlier import types earlier.h
+gut --project later import types later.h
+gut --project later diff-types earlier --name Packet --kind struct
+```
+
+Look for the change in the width of `flags` from three bits to four and the larger `data` array. The summary counts the changed definition once and the changed fields separately. Field order, offsets, types and bit positions participate in the comparison. Reordering enum members also counts as a change.
+
+The comparison uses visible saved declarations, including suggestions. It excludes library and debug declarations. Names must match exactly, so renaming a type or field produces a removal and an addition. Use `--ignore-case` with `--name` for an ASCII case-insensitive filter. Repeat `--kind` to select structures, unions, enums, aliases or named function prototypes.
+
+JSON stores the counts and rows in `DiffTypes.page`. A field or enum member has its own row, so a long declaration can span pages. Use `--limit` and the returned `--after` value to continue with the same filters.
+
+## Compare references
+
+```sh
+gut --project control_flow-O2 diff-references control_flow-O0 --from main+0x63 --through main+0x74 --limit 2
+gut --project control_flow-O2 diff-references control_flow-O0 --from main+0x63 --through main+0x74 --kind call --kind pointer
+```
+
+The first example finds two changed references, two removals and one addition. At `0x1001d23`, operand 0 changes from a jump to `0x1001d3f` to a call to `0x1002040`. These are exact address comparisons. To follow code that moved between builds, [match functions](#compare-two-builds) first.
+
+Gutted pairs visible references by instruction or data address and operand. If either side has several targets for an operand, only shared targets pair up. Other targets appear as removals or additions. A filter matches either side of a change. Repeat `--kind` to include calls, jumps, reads, writes or pointers.
+
+The optional inclusive bounds resolve in the destination and select the addresses where references start. Use the returned `--after` value to continue. JSON stores the rows in `DiffReferences.page.rows`. A page holds at most 1,000 differences. The scan considers up to four million entries across both projects and up to 65,536 per starting address in each project.
+
 ## Compare two functions
 
 Use `diff` when you know which functions to compare, even if `compare` found no exact match. Give the source project, its function and then the function in the current project. Each function can be an entry name or address.

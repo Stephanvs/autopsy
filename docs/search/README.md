@@ -57,6 +57,21 @@ gut find operand snprintf
 
 The first search returns `0x1000988  string  %s%s`. The second finds the same four bytes, `25732573`, even if nobody has identified them as a string. The other two commands show where the program uses the address and where it names the function.
 
+### Find unreferenced functions
+
+Open the stripped Linux x86-64 sample and look for entries without known callers or data references.
+
+```sh
+gut open samples/bin/linux-x86_64/control_flow-O2
+gut --project control_flow-O2 list unreferenced
+gut --project control_flow-O2 list unreferenced --matching function_ --limit 2
+gut --project control_flow-O2 references entry
+```
+
+The sample has nine such entries, including the program entry point and eight generated names. Pass the last address to `--after` to continue a page with the same filter. A recorded call, jump, read, write or pointer to the entry excludes it. The check includes uses through a known jump stub, just like `gut references`. A reference into the middle of the body does not count.
+
+An empty reference list cannot establish that a function is unused. The operating system starts the program at its entry point, and a call through a computed address may have no recorded target.
+
 ### Save a string report
 
 ```sh
