@@ -163,6 +163,15 @@ For parallel development, give each independent change a checkout with its own `
 
 When edits would interrupt a long native run, use `python -B tools/check_snapshot.py --rev HEAD`. It resolves the commit once, unpacks its tracked files into a temporary directory, checks the package lock and runs the tests there. Append `-- -k "comparison"` for a focused run. The temporary directory starts with a fresh build cache and excludes uncommitted changes. Only run it on trusted commits. Tests have your normal permissions and uncached packages may require network access.
 
+Add `--workflows` to check, lint and build the CLI while the native tests run. The two processes use separate copies of the same archive, each with its own Blood store. You can keep editing the checkout. The command succeeds only if both suites pass and their package locks remain unchanged.
+
+```sh
+python -B tools/check_snapshot.py --rev HEAD --workflows --browser PATH_TO_CHROMIUM --jobs 6
+python -B tools/check_snapshot.py --workflows --only discovery diff_records -- -k "discovery" -k "record diff"
+```
+
+`--jobs` limits concurrent CLI workflows. `--only` selects CLI checks. Arguments after `--` go to `blood test`. The first line tests every workflow and the offline reports. The second runs a focused selection in both suites.
+
 Add an independent CLI check in `tools/workflow_NAME.py`. The runner passes the absolute path to the executable as the only argument. Create a temporary project and set its own `GUT_CACHE`, as in [the navigation checks](tools/check_navigation.py). Run `python -B tools/check_cli.py --list` to see the available workflows or `python -B tools/check_cli.py PATH_TO_GUT --only NAME` to run just yours. CI discovers new workflows automatically.
 
 For a report change, run `python -B tools/check_report.py --list` to see the available checks. For example, `python -B tools/check_report.py PATH_TO_GUT PATH_TO_CHROMIUM --only commands commands-narrow` checks keyboard control at two widths with one export. Independent browser workers each use a private profile. Pass `--jobs 1` to run one browser at a time.
