@@ -38,14 +38,15 @@ def main():
     if args.jobs < 1:
         parser.error("--jobs must be positive")
     checks = {}
+    # Give the longest suite a head start so it can overlap the shorter CLI checks.
+    if args.browser:
+        checks["report"] = ("report", (args.browser.resolve(), "--jobs", str(min(3, args.jobs))))
     for name in dict.fromkeys(args.only or CHECKS):
         if name == "compare":
             for arch in ARCHES:
                 checks[f"{name}/{arch}"] = (name, ("--arch", arch))
         else:
             checks[name] = (name, ())
-    if args.browser:
-        checks["report"] = ("report", (args.browser.resolve(), "--jobs", str(min(3, args.jobs))))
     start = perf_counter()
     failures = []
     with ThreadPoolExecutor(max_workers=min(args.jobs, len(checks))) as pool:
