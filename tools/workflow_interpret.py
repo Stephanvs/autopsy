@@ -61,6 +61,8 @@ def verify(folder, executable):
                       [f"{offset(3)}  sleb128  3 bytes  9bf159  -624485"])
     expect(offset(6), "filetime", trailer[6:14], "1970-01-01T00:00:00.1234567Z")
     expect(offset(14), "unix32", trailer[14:18], "1969-12-31T23:59:59Z")
+    expect(offset(14), "mactime", trailer[14:18], "2040-02-06T06:28:15Z")
+    expect(offset(22), "mactime", trailer[22:26], "1904-01-01T00:00:00Z")
     expect(offset(18), "unix64", trailer[18:26], "2000-02-29T00:00:00Z")
     for kind in ("uleb128", "sleb128"):
         check.assertIn("overflows", gut("--json", "interpret", offset(26), kind, refusal="BadInput"))
