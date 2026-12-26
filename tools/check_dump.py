@@ -34,26 +34,28 @@ def ascii_column(data):
     return "".join(chr(b) if 32 <= b < 127 else "." for b in data)
 
 
-def check_formats(dump, file, start, group, order):
-    # Fill 45 bytes in the first row, one full row and a short last row.
-    columns = 60 if group == 10 else 64
-    args = [f"file:{start:#x}", "--columns", str(columns), "--offset", str(columns - 45), "--count", "127",
+def check_formats(dump, file, start, group, order, *, edges=False):
+    # Leave a partial group on each side of the signed limits in the edge cases.
+    columns = 3 * group if edges else 64 - 64 % group
+    sizes = (1, columns, 2) if edges else (45, columns, 82 - columns)
+    args = [f"file:{start:#x}", "--columns", str(columns), "--offset", str(columns - sizes[0]), "--count", str(sum(sizes)),
             "--marks", "--group", str(group), "--order", order]
     formats = {"signed": (10, True), "hex": (16, False), "decimal": (10, False),
                "binary": (2, False), "octal": (8, False)}
-    together = dump(*args, "--formats", ",".join(formats))
+    together = [row["cells"] for row in dump(*args, "--formats", ",".join(formats))]
     for column, (radix, signed) in enumerate(formats.values(), 1):
+        selected = [[cells[0], cells[column], *cells[-2:]] for cells in together]
+        check_numbers(selected, file, start, group, order, radix, signed, sizes)
+        if edges:
+            continue  # Exercise all five formats in a single process per width and byte order.
         rows = dump(*args, "--radix", str(radix), *(["--signed"] if signed else []))
-        check_numbers(rows, file, start, group, order, radix, signed, columns)
-        for row, combined in zip(rows, together, strict=True):
-            cells = combined["cells"]
-            check.assertEqual([cells[0], cells[column], *cells[-2:]], row["cells"])
+        check.assertEqual(selected, [row["cells"] for row in rows])
 
 
-def check_numbers(rows, file, start, group, order, radix, signed, columns):
+def check_numbers(rows, file, start, group, order, radix, signed, sizes):
     check.assertEqual(len(rows), 3)
-    for row, size, offset in zip(rows, (45, columns, 82 - columns), (columns - 45, 0, 0)):
-        address, numbers, text, marks = row["cells"]
+    for row, size, offset in zip(rows, sizes, (sizes[1] - sizes[0], 0, 0)):
+        address, numbers, text, marks = row
         data = file[start:start + size]
         origins = [f"file:{i:#x}" for i in range(start, start + size)]
         check.assertEqual(tokens(address, "Address"), [(origins[0], origins[0])])
@@ -98,6 +100,13 @@ def verify(folder, executable):
     start = len(data)
     data += b"\xff" * 16 + (1 << 127).to_bytes(16, "little") + (1 << 127).to_bytes(16, "big")
     data += bytes(range(16)) + bytes(range(238, 256)) + b"\0\0"
+    edges = []
+    for group in (3, 5, 6, 7):
+        limit = 1 << (8 * group - 1)
+        for order in ("little", "big"):
+            edges.append((len(data), group, order))
+            data += b"\x80" + limit.to_bytes(group, order) + (limit - 1).to_bytes(group, order)
+            data += b"\xff" * group + b"\x80\x01"
     floats = []
     for group, code, smallest in [(4, "f", "1e-45"), (8, "d", "5e-324")]:
         for order, prefix in [("little", "<"), ("big", ">")]:
@@ -155,6 +164,8 @@ def verify(folder, executable):
     for group in (1, 2, 4, 8, 10, 16):
         for order in ("little", "big"):
             check_formats(dump, data, start - 45, group, order)
+    for at, group, order in edges:
+        check_formats(dump, data, at, group, order, edges=True)
 
     for at, group, order, expected in floats:
         rows = dump(f"file:{at:#x}", "--formats", "hex,float", "--group", str(group),
@@ -204,13 +215,14 @@ def verify(folder, executable):
     check.assertEqual(last["cells"][1]["text"], "00")
     gut("dump", f"file:{len(data):#x}", reason="NotFound")
     for args in ["--count 0", "--count 4097", "--columns 0", "--columns 65", "--offset 16",
-                 "--group 3", "--group 4 --columns 6", "--radix 3", "--signed",
+                 "--group 3", "--group 9 --columns 18", "--group 4 --columns 6", "--radix 3", "--signed",
                  "--formats hex,", "--formats hex,hex", "--formats binary,unknown",
                  "--formats float --group 2", "--formats hex,decimal --signed", "--formats hexfloat",
                  "--formats hexfloat --group 10", "--formats float --group 10 --columns 20",
+                 "--formats float --group 5 --columns 15", "--formats hexfloat --group 7 --columns 14",
                  "--formats hexfloat,hexfloat --group 2"]:
         gut("dump", "gcd", *args.split(), reason="BadInput")
-    print("60 integer layouts, decimal and exact hexadecimal floats, Unicode, covers, bounds and read-only journals passed.")
+    print("100 integer layouts, decimal and exact hexadecimal floats, Unicode, covers, bounds and read-only journals passed.")
 
 
 if __name__ == "__main__":
