@@ -1,0 +1,256 @@
+namespace gutted.decompile
+
+/// One occurrence in preorder. The parent is the last preceding row one level shallower.
+@derive(Eq, std.Json)
+pub struct SyntaxNode {
+    pub depth: u64
+    pub role: str
+    pub kind: str
+    pub detail: str = ""
+    pub type_name: str = ""
+    pub variable: Option<u32> = .None
+    pub at: Option<gutted.model.Address> = .None
+}
+
+priv const SYNTAX_ROWS: u64 = 16_384
+priv const SYNTAX_DEPTH: u64 = 64
+
+priv struct SyntaxWalk {
+    f: view gutted.ir.Function
+    nodes: Vec<SyntaxNode> = []
+    full: bool = false
+}
+
+/// Visit each use of a shared expression. Stop expanding a deep branch, or the whole tree
+/// when the row budget runs out. Include the omitted child's role in either marker.
+priv fn SyntaxWalk.begin(mut walk: SyntaxWalk, depth: u64, role: str) -> Option<u64> {
+    if walk.full { return .None }
+    let row = walk.nodes.len()
+    walk.full = row + 1 >= SYNTAX_ROWS
+    if walk.full || depth >= SYNTAX_DEPTH {
+        let detail = if walk.full { "node limit" } else { "depth limit" }
+        walk.nodes.push(.{ depth, role: role.clone(), kind: "Truncated", detail })
+        return .None
+    }
+    walk.nodes.push(.{ depth, role: role.clone(), kind: "" })
+    .Some(row)
+}
+
+priv fn syntax_type(tree: Tree, of: CType) -> str {
+    let name = if of.points_to_const { "const " } else { "" }
+    name.push(c_base_name(tree, of))
+    if of.stars > 0 {
+        name.push(" ")
+        name.push("*".repeat(of.stars.to_u64()))
+    }
+    name
+}
+
+priv fn SyntaxWalk.variable(mut walk: SyntaxWalk, tree: Tree, row: u64, variable: VariableId) {
+    walk.nodes[row].variable = .Some(variable.index)
+    walk.nodes[row].detail = tree.variables[variable.index].name.clone()
+    let name = syntax_type(tree, tree.variables[variable.index].of)
+    if tree.variables[variable.index].count is .Some(count) { name.push("[$count]") }
+    walk.nodes[row].type_name = move name
+}
+
+/// Statements and case arms have no separate origin in Tree.
+priv fn SyntaxWalk.first_instruction(mut walk: SyntaxWalk, row: u64) {
+    for i in row + 1..walk.nodes.len() {
+        if walk.nodes[i].at is .Some(address) {
+            walk.nodes[row].at = .Some(address)
+            return
+        }
+    }
+}
+
+pub fn Tree.syntax_nodes(tree: Tree, f: gutted.ir.Function) -> Vec<SyntaxNode> {
+    let walk = SyntaxWalk { f }
+    walk.nodes.push(.{
+        depth: 0, role: "function", kind: "Function", detail: tree.name.clone(),
+        type_name: syntax_type(tree, tree.result), at: .Some(gutted.model.Address.new(f.address))
+    })
+    for id in tree.parameters {
+        let .Some(row) = walk.begin(1, "parameter") else { break }
+        walk.nodes[row].kind = "Parameter"
+        walk.variable(tree, row, id)
+    }
+    walk.list(tree, tree.body, 1, "body")
+    move walk.nodes
+}
+
+priv fn SyntaxWalk.list(mut walk: SyntaxWalk, tree: Tree, list: [StatementId], depth: u64, role: str) {
+    for id in list {
+        if walk.full { break }
+        walk.statement(tree, id, depth, role)
+    }
+}
+
+priv fn SyntaxWalk.statement(mut walk: SyntaxWalk, tree: Tree, id: StatementId, depth: u64, role: str) {
+    let .Some(row) = walk.begin(depth, role) else { return }
+    let child = depth + 1
+    match tree.statements[id.index] {
+        .Declare { variable, value } => {
+            walk.nodes[row].kind = "Declare"
+            walk.variable(tree, row, variable)
+            if value is .Some(first) { walk.expression(tree, first, child, "value") }
+        },
+        .Assign { to, value } => {
+            walk.nodes[row].kind = "Assign"
+            walk.expression(tree, to, child, "to")
+            walk.expression(tree, value, child, "value")
+        },
+        .Do(value) => {
+            walk.nodes[row].kind = "Do"
+            walk.expression(tree, value, child, "value")
+        },
+        .If { condition, yes, no } => {
+            walk.nodes[row].kind = "If"
+            walk.expression(tree, condition, child, "condition")
+            walk.list(tree, yes, child, "yes")
+            walk.list(tree, no, child, "no")
+        },
+        .While { condition, body } => {
+            walk.nodes[row].kind = "While"
+            if condition is .Some(test_id) { walk.expression(tree, test_id, child, "condition") }
+            walk.list(tree, body, child, "body")
+        },
+        .DoWhile { condition, body } => {
+            walk.nodes[row].kind = "DoWhile"
+            walk.list(tree, body, child, "body")
+            walk.expression(tree, condition, child, "condition")
+        },
+        .For { first, condition, step, body } => {
+            walk.nodes[row].kind = "For"
+            walk.statement(tree, first, child, "first")
+            walk.expression(tree, condition, child, "condition")
+            walk.statement(tree, step, child, "step")
+            walk.list(tree, body, child, "body")
+        },
+        .Switch { on, cases } => {
+            walk.nodes[row].kind = "Switch"
+            walk.expression(tree, on, child, "on")
+            for case in cases {
+                if walk.full { break }
+                let .Some(arm) = walk.begin(child, "case") else { continue }
+                walk.nodes[arm].kind = "Case"
+                if case.values.is_empty() { walk.nodes[arm].detail = "default" }
+                for i in 0..case.values.len() {
+                    if i == 64 {
+                        if walk.begin(child + 1, "label") is .Some(more) {
+                            walk.nodes[more].kind = "Truncated"
+                            walk.nodes[more].detail = "case label limit"
+                        }
+                        break
+                    }
+                    if i > 0 { walk.nodes[arm].detail.push(", ") }
+                    walk.nodes[arm].detail.push(number_text(case.values[i], tree.type_of(on), .Natural))
+                }
+                walk.list(tree, case.body, child + 1, "body")
+                walk.first_instruction(arm)
+            }
+        },
+        .Break => walk.nodes[row].kind = "Break",
+        .Continue => walk.nodes[row].kind = "Continue",
+        .Return(value) => {
+            walk.nodes[row].kind = "Return"
+            if value is .Some(result) { walk.expression(tree, result, child, "value") }
+        },
+        .GoTo(label) => {
+            walk.nodes[row].kind = "GoTo"
+            walk.nodes[row].detail = "label_$label"
+        },
+        .Label(label) => {
+            walk.nodes[row].kind = "Label"
+            walk.nodes[row].detail = "label_$label"
+        },
+    }
+    walk.first_instruction(row)
+}
+
+priv fn SyntaxWalk.arguments(mut walk: SyntaxWalk, tree: Tree, arguments: [ExpressionId], depth: u64) {
+    for argument in arguments {
+        if walk.full { break }
+        walk.expression(tree, argument, depth, "argument")
+    }
+}
+
+priv fn SyntaxWalk.expression(mut walk: SyntaxWalk, tree: Tree, id: ExpressionId, depth: u64, role: str) {
+    let .Some(row) = walk.begin(depth, role) else { return }
+    let child = depth + 1
+    let of = tree.type_of(id)
+    walk.nodes[row].type_name = syntax_type(tree, of)
+    if walk.f.first_address(tree.expressions[id.index].origin) is .Some(address) {
+        walk.nodes[row].at = .Some(gutted.model.Address.new(address))
+    }
+    match tree.expressions[id.index].form {
+        .Number(value) => {
+            walk.nodes[row].kind = "Number"
+            walk.nodes[row].detail = number_text(value, of, .Natural)
+        },
+        .Text { text, .. } => {
+            if text.len() > 4096 {
+                walk.nodes[row].kind = "Truncated"
+                walk.nodes[row].detail = "text literal limit"
+            } else {
+                walk.nodes[row].kind = "Text"
+                walk.nodes[row].detail = quoted(text)
+            }
+        },
+        .Variable(variable) => {
+            walk.nodes[row].kind = "Variable"
+            walk.nodes[row].variable = .Some(variable.index)
+            walk.nodes[row].detail = tree.variables[variable.index].name.clone()
+        },
+        .Binary { operator, left, right } => {
+            walk.nodes[row].kind = "Binary"
+            walk.nodes[row].detail = operator_sign(operator)
+            walk.expression(tree, left, child, "left")
+            walk.expression(tree, right, child, "right")
+        },
+        .Not(inner) | .Negate(inner) | .Invert(inner) | .Cast(inner) | .Follow(inner) | .AddressOf(inner) => {
+            let (kind, sign) = match tree.expressions[id.index].form {
+                .Not(_) => ("Not", "!"),
+                .Negate(_) => ("Negate", "-"),
+                .Invert(_) => ("Invert", "~"),
+                .Cast(_) => ("Cast", ""),
+                .Follow(_) => ("Follow", "*"),
+                _ => ("AddressOf", "&"),
+            }
+            walk.nodes[row].kind = kind
+            walk.nodes[row].detail = sign
+            walk.expression(tree, inner, child, "operand")
+        },
+        .Choice { condition, yes, no } => {
+            walk.nodes[row].kind = "Choice"
+            walk.nodes[row].detail = "?:"
+            walk.expression(tree, condition, child, "condition")
+            walk.expression(tree, yes, child, "yes")
+            walk.expression(tree, no, child, "no")
+        },
+        .Index { base, index } => {
+            walk.nodes[row].kind = "Index"
+            walk.expression(tree, base, child, "base")
+            walk.expression(tree, index, child, "index")
+        },
+        .Field { base, offset } => {
+            walk.nodes[row].kind = "Field"
+            let name = "field_$offset"
+            if tree.type_of(base).base is .Record(index) && tree.records[index].declaration.is_some() {
+                if tree.records[index].names.lookup(offset) is .Some(field) { name = field }
+            }
+            walk.nodes[row].detail = move name
+            walk.expression(tree, base, child, "base")
+        },
+        .Call { name, arguments, .. } => {
+            walk.nodes[row].kind = "Call"
+            walk.nodes[row].detail = name.clone()
+            walk.arguments(tree, arguments, child)
+        },
+        .CallPointer { pointer, arguments } => {
+            walk.nodes[row].kind = "CallPointer"
+            walk.expression(tree, pointer, child, "pointer")
+            walk.arguments(tree, arguments, child)
+        },
+    }
+}
