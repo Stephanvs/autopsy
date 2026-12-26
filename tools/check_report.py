@@ -758,7 +758,8 @@ def main():
     parser.add_argument("browser", type=Path, nargs="?", help="path to Chrome or Chromium with headless support")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--list", action="store_true", help="list probe names and exit")
-    modes.add_argument("--only", choices=PROBES, nargs="+", metavar="NAME", help="run only the named probes")
+    modes.add_argument("--only", choices=PROBES, nargs="+", action="extend", metavar="NAME",
+                       help="run only the named probes (repeatable)")
     parser.add_argument("--overlay", choices=FEATURE_PROBES, action="append", default=[], metavar="MODULE",
                         help="test changed CSS/JS against an existing build, e.g. --overlay calls "
                              "(repeatable, runs that module's probes unless --only is supplied)")
@@ -788,11 +789,12 @@ def main():
             parser.error(f"Cannot find {path}")
     with TemporaryDirectory(prefix="gutted-report-") as temp:
         paths = Path(temp).resolve(), args.gut.resolve(), args.browser.resolve()
+        only = list(dict.fromkeys(args.only)) if args.only else None
         if not modules:
-            verify(*paths, args.jobs, args.only)
+            verify(*paths, args.jobs, only)
             return
         from overlay_report import OverlayError, prepare_overlay
-        only = args.only or [probe for module in modules for probe in FEATURE_PROBES[module]]
+        only = only or [probe for module in modules for probe in FEATURE_PROBES[module]]
         try:
             overlay = prepare_overlay(ROOT, args.overlay, args.overlay_base or "HEAD", args.overlay_new)
             verify(*paths, args.jobs, only, overlay)

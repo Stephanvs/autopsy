@@ -37,12 +37,19 @@ def main():
                         help="maximum concurrent checks (default up to 6)")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--list", action="store_true", help="list CLI workflows and exit")
-    modes.add_argument("--only", choices=CHECKS, nargs="+", help="run a subset of the CLI checks")
+    modes.add_argument("--only", choices=CHECKS, nargs="+", action="extend", metavar="NAME",
+                       help="run only these CLI workflows (repeatable, see --list)")
     parser.add_argument("--browser", type=Path, help="also test offline reports in this Chromium executable")
+    parser.add_argument("--report-only", nargs="+", action="extend", metavar="NAME",
+                        help="limit --browser to these probes (repeatable, see check_report.py --list)")
     args = parser.parse_args()
     if args.list:
+        if args.report_only:
+            parser.error("--report-only cannot be combined with --list")
         print(*CHECKS, sep="\n")
         return
+    if args.report_only and not args.browser:
+        parser.error("--report-only requires --browser")
     if not args.gut:
         parser.error("gut is required unless you use --list")
     for path in (args.gut, args.browser):
@@ -53,7 +60,15 @@ def main():
     checks = {}
     # Give the longest suite a head start so it can overlap the shorter CLI checks.
     if args.browser:
-        checks["report"] = (TOOLS / "check_report.py", (args.browser.resolve(), "--jobs", str(min(3, args.jobs))))
+        options = (args.browser.resolve(), "--jobs", str(min(3, args.jobs)))
+        if args.report_only:
+            from check_report import PROBES
+            names = dict.fromkeys(args.report_only)
+            for name in names:
+                if name not in PROBES:
+                    parser.error(f"unknown --report-only probe {name!r}, see check_report.py --list")
+            options += ("--only", *names)
+        checks["report"] = (TOOLS / "check_report.py", options)
     for name in dict.fromkeys(args.only or CHECKS):
         if name == "compare":
             for arch in ARCHES:
