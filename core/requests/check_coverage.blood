@@ -1,0 +1,156 @@
+namespace gutted
+
+@derive(Eq, std.Json)
+pub struct CoverageCheck {
+    pub minimum: u64
+    /// The whole project on every page, absent only when no bytes are executable.
+    pub total: Option<CoverageFigures> = .None
+    pub region_count: u64 = 0
+    pub regions: Vec<CheckedRegion> = []
+    pub more: Option<str> = .None
+}
+
+@derive(Eq, std.Json)
+pub struct CheckedRegion {
+    pub name: str
+    pub start: gutted.model.Address
+    pub last: gutted.model.Address
+    pub counts: CoverageFigures
+}
+
+/// Decimal byte counts preserve every digit even for totals across address spaces.
+/// Padding contributes to bytes, but only instructions and data contribute to covered.
+@derive(Eq, std.Json)
+pub struct CoverageFigures {
+    pub bytes: str
+    pub instructions: str
+    pub data: str
+    pub padding: str
+    pub unmarked: str
+    pub covered: str
+    pub percent: str
+    pub below_minimum: bool
+}
+
+priv struct MarkedBytes {
+    bytes: std.bigint.BigInt = std.bigint.BigInt.zero()
+    instructions: std.bigint.BigInt = std.bigint.BigInt.zero()
+    data: std.bigint.BigInt = std.bigint.BigInt.zero()
+    padding: std.bigint.BigInt = std.bigint.BigInt.zero()
+}
+
+priv fn MarkedBytes.include(mut total: MarkedBytes, part: MarkedBytes) {
+    total.bytes = total.bytes.add(part.bytes)
+    total.instructions = total.instructions.add(part.instructions)
+    total.data = total.data.add(part.data)
+    total.padding = total.padding.add(part.padding)
+}
+
+priv fn MarkedBytes.figures(counts: MarkedBytes, minimum: u64) -> CoverageFigures fails { Refusal } {
+    let covered = counts.instructions.add(counts.data)
+    let scaled = covered.mul(std.bigint.BigInt.from_u64(1000))
+    let tenths = scaled.div(counts.bytes) catch { _ => fail Refusal.bad_input("No executable bytes to measure.", "") }
+    let value = tenths.to_u64_wrapping()
+    CoverageFigures {
+        bytes: counts.bytes.to_str(), instructions: counts.instructions.to_str(), data: counts.data.to_str()
+        padding: counts.padding.to_str(), unmarked: counts.bytes.sub(covered).sub(counts.padding).to_str()
+        covered: covered.to_str(), percent: "${value / 10}.${value % 10}%"
+        below_minimum: scaled < counts.bytes.mul(std.bigint.BigInt.from_u64(minimum * 10))
+    }
+}
+
+priv fn check_coverage_cancelled() needs { gutted.analysis.Monitor } fails { Refusal } {
+    if gutted.analysis.Monitor.cancelled() { fail Refusal { reason: .Cancelled, message: "Coverage check cancelled." } }
+}
+
+/// Walk visible markings, including runs that started before this region. A single
+/// region fits in u64. Widen only after the scan, before adding regions or scaling.
+priv fn marked_bytes(session: Session, extent: gutted.model.Extent) -> MarkedBytes needs { gutted.analysis.Monitor } fails { Refusal } {
+    let instructions: u64 = 0
+    let data: u64 = 0
+    let padding: u64 = 0
+    let at = extent.start
+    let last = extent.last()
+    while at <= last {
+        check_coverage_cancelled()?
+        let .Some(found) = session.program.cover_at(at) else {
+            at = cover_after(session, at) ?? break
+            continue
+        }
+        let end = std.num.min(found.extent.last(), last)
+        if found.value.size() > 0 {
+            let size = end.offset() - at.offset() + 1
+            match found.value {
+                .Code { .. } => instructions += size,
+                .Data { .. } => data += size,
+                .Nothing(_) => padding += size,
+            }
+        }
+        at = end.plus(1) ?? break
+    }
+    MarkedBytes {
+        bytes: std.bigint.BigInt.from_u64(last.offset() - extent.start.offset() + 1)
+        instructions: std.bigint.BigInt.from_u64(instructions), data: std.bigint.BigInt.from_u64(data)
+        padding: std.bigint.BigInt.from_u64(padding)
+    }
+}
+
+priv fn check_coverage(
+    session: Session, minimum: u64, limit: u64, after: Option<str>,
+) -> Answer needs { gutted.analysis.Monitor } fails { Refusal } {
+    check_coverage_cancelled()?
+    if minimum > 100 { fail Refusal.bad_input("--minimum must be between 0 and 100.", "") }
+    if limit == 0 || limit > 1000 { fail Refusal.bad_input("--limit must be between 1 and 1000.", "") }
+    let skip = row_after(after)?
+    // Count hidden facts too. A gap can contain many denied starts.
+    let left: u64 = 1_048_576
+    for layer in session.layers {
+        let facts = session.program.layer(layer).facts
+        for size in [facts.regions.len(), facts.cover.len()] {
+            if size > left { fail Refusal.bad_input("Coverage check exceeds the work limit of 1,048,576 region and cover facts.", "") }
+            left -= size
+        }
+    }
+    let check = CoverageCheck { minimum }
+    let total = MarkedBytes {}
+    let names = MAX_STORED_OUTPUT
+    let next = Option.Some(gutted.model.Address.new(0))
+    while next is .Some(from) && session.program.region_from(from) is .Some(mapped) {
+        check_coverage_cancelled()?
+        next = gutted.model.next_address(mapped.extent.last())
+        if !mapped.value.access.execute || mapped.value.size == 0 { continue }
+        let counts = marked_bytes(session, mapped.extent)?
+        total.include(counts)
+        check.region_count += 1
+        if check.region_count <= skip || check.more.is_some() { continue }
+        if check.regions.len() == limit || mapped.value.name.len() > names {
+            if check.regions.is_empty() { fail Refusal.bad_input("The region name at ${mapped.extent.start} exceeds 2 MiB.", "") }
+            check.more = .Some("${skip + check.regions.len()}")
+            continue
+        }
+        names -= mapped.value.name.len()
+        check.regions.push(.{
+            name: mapped.value.name.clone(), start: mapped.extent.start, last: mapped.extent.last(), counts: counts.figures(minimum)?
+        })
+    }
+    check_coverage_cancelled()?
+    if skip > check.region_count { fail Refusal.bad_input("There are only ${check.region_count} executable regions.", "Leave out --after to start again.") }
+    if !total.bytes.is_zero() { check.total = .Some(total.figures(minimum)?) }
+    .CoverageCheck(move check)
+}
+
+priv fn coverage_figures_text(counts: CoverageFigures, minimum: u64) -> str {
+    let warning = if counts.below_minimum { "  WARNING below $minimum%" } else { "" }
+    "${counts.covered}/${counts.bytes} bytes (${counts.percent})  ${counts.instructions} instruction bytes, ${counts.data} data, ${counts.padding} padding, ${counts.unmarked} unmarked$warning\n"
+}
+
+priv fn coverage_check_text(check: CoverageCheck) -> str {
+    let total = check.total ?? return "No executable bytes to check.\n"
+    let out = "Minimum ${check.minimum}% of executable bytes marked as instructions or data. Padding counts as uncovered.\n"
+    out.push("Total  ${coverage_figures_text(total, check.minimum)}")
+    for item in check.regions {
+        out.push("${escape_control_characters(item.name)}  ${item.start}  ${coverage_figures_text(item.counts, check.minimum)}")
+    }
+    if check.more is .Some(last) { out.push("Continue with --after ${escape_control_characters(last)}\n") }
+    out
+}

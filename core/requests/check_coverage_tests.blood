@@ -1,0 +1,99 @@
+namespace gutted
+
+test "coverage check measures visible markings across regions regardless of function ownership" {
+    provide { gutted.model.Library.Empty, Desk } {
+        let session = Session.open(tiny(), Saved {})?
+        let draft = gutted.model.Draft.new()
+        coverage_region(mut draft, "left", at(0x1000), 10)
+        coverage_region(mut draft, "right", at(0x100a), 10)
+        draft.say(.Region { at: at(0x1014), mapped: .{ name: "data", size: 12, access: .{}, file_offset: 0, file_size: 0 } })
+        // Instructions outside a body count. The byte at 0x1005 has only a body claim.
+        draft.body(at(0x1003), gutted.model.Extent.new(at(0x1003), 5) ?? fail NotFound {})
+        draft.say(.Cover { at: at(0xffe), cover: .Code { size: 7 } })
+        draft.say(.Cover { at: at(0x1006), cover: .Data { size: 9, of: .Unknown(9) } })
+        draft.say(.Cover { at: at(0x100f), cover: .Code { size: 10 } })
+        tell(mut session, PERSON, move draft)
+        let request = cli.parse<Request>(["check-coverage", "--minimum", "95", "--limit", "1"])?
+        let reply = session.ask(std.json.decode<Request>(std.json.encode(request))?, asker("check"))?
+        assert reply.additions == Saved {} && std.json.decode<Answer>(std.json.encode(reply.answer))? == reply.answer
+        let .CoverageCheck(page) = reply.answer else { fail NotFound {} }
+        assert page.minimum == 95 && page.more == .Some("1") && page.region_count == 2 && page.regions.len() == 1
+        assert page.total == .Some(CoverageFigures {
+            bytes: "20", instructions: "10", data: "9", padding: "0", unmarked: "1", covered: "19", percent: "95.0%", below_minimum: false
+        })
+        assert page.regions[0] == CheckedRegion {
+            name: "left", start: at(0x1000), last: at(0x1009)
+            counts: .{ bytes: "10", instructions: "5", data: "4", padding: "0", unmarked: "1", covered: "9", percent: "90.0%", below_minimum: true }
+        }
+        let next = Request.CheckCoverage { minimum: 95, after: page.more.clone() }
+        let .CoverageCheck(rest) = session.ask(next, asker("next"))?.answer else { fail NotFound {} }
+        assert rest.total == page.total && rest.region_count == 2 && rest.more.is_none() && rest.regions.len() == 1
+        assert rest.regions[0].name == "right" && rest.regions[0].counts.percent == "100.0%" && !rest.regions[0].counts.below_minimum
+        assert !told(mut session, cli.parse<Request>(["check-coverage"])?).contains("WARNING")
+        assert told(mut session, .CheckCoverage { minimum: 100 }).contains("Total  19/20 bytes (95.0%)")
+    }
+}
+
+test "coverage check respects stronger padding, denials and zero-length claims" {
+    provide { gutted.model.Library.Empty, Desk } {
+        let session = Session.open(tiny(), Saved {})?
+        let old = gutted.model.Draft.new()
+        old.say(.Cover { at: at(0x2001), cover: .Code { size: 7 } })
+        old.say(.Cover { at: at(0x2008), cover: .Data { size: 1, of: .Unknown(1) } })
+        tell(mut session, ASSISTANT, move old)
+        let now = gutted.model.Draft.new()
+        coverage_region(mut now, "te\nxt", at(0x2000), 10)
+        now.say(.Cover { at: at(0x1fff), cover: .Nothing(3) })
+        now.deny(.Cover(at(0x2008)))
+        now.say(.Cover { at: at(0x2009), cover: .Code { size: 0 } })
+        tell(mut session, PERSON, move now)
+        let reply = session.ask(.CheckCoverage {}, asker("read"))?
+        let .CoverageCheck(check) = reply.answer else { fail NotFound {} }
+        assert check.minimum == 90 && check.total == .Some(CoverageFigures {
+            bytes: "10", instructions: "6", data: "0", padding: "2", unmarked: "2", covered: "6", percent: "60.0%", below_minimum: true
+        })
+        let text = reply.answer.to_text()
+        assert text.contains("WARNING below 90%") && text.contains("Padding counts as uncovered.") && text.contains("te\\x0axt")
+        assert !told(mut session, .CheckCoverage { minimum: 0 }).contains("WARNING")
+    }
+}
+
+test "coverage check distinguishes exact equality from a one-byte shortfall beyond 64 bits" {
+    provide { gutted.model.Library.Empty, Desk } {
+        let session = Session.open(tiny(), Saved {})?
+        let draft = gutted.model.Draft.new()
+        let bytes = std.u64.MAX - 5
+        let required = bytes / 10 * 9
+        for space in [gutted.model.Space.main(), gutted.model.Space.of("bank")] {
+            coverage_region(mut draft, "sparse", space.at(6), bytes)
+            draft.say(.Cover { at: space.at(6), cover: .Code { size: required - 1 } })
+        }
+        draft.say(.Cover { at: at(std.u64.MAX), cover: .Data { size: 1, of: .Unknown(1) } })
+        draft.say(.Cover { at: gutted.model.Space.of("bank").at(std.u64.MAX), cover: .Nothing(1) })
+        tell(mut session, PERSON, move draft)
+        let .CoverageCheck(check) = session.ask(.CheckCoverage {}, asker("sparse"))?.answer else { fail NotFound {} }
+        assert check.regions.len() == 2 && check.regions[0].last == at(std.u64.MAX)
+        assert !check.regions[0].counts.below_minimum && check.regions[0].counts.percent == "90.0%"
+        assert check.regions[1].counts.below_minimum && check.regions[1].counts.percent == "89.9%"
+        assert check.total == .Some(CoverageFigures {
+            bytes: "36893488147419103220", instructions: "33204139332677192896", data: "1", padding: "1"
+            unmarked: "3689348814741910322", covered: "33204139332677192897", percent: "89.9%", below_minimum: true
+        })
+    }
+}
+
+test "coverage check handles an empty project, invalid bounds and cancellation" {
+    provide { gutted.model.Library.Empty, Desk } {
+        let session = Session.open(tiny(), Saved {})?
+        let reply = session.ask(.CheckCoverage {}, asker("empty"))?
+        assert reply.answer == .CoverageCheck(.{ minimum: 90 })
+        assert reply.answer.to_text() == "No executable bytes to check.\n"
+        assert refusal_of(mut session, .CheckCoverage { minimum: 101 }).contains("--minimum")
+        assert refusal_of(mut session, .CheckCoverage { limit: 0 }).contains("--limit")
+        assert refusal_of(mut session, .CheckCoverage { limit: 1001 }).contains("--limit")
+        assert refusal_of(mut session, .CheckCoverage { after: .Some("1") }).contains("0 executable regions")
+        provide { Monitor.Stopping } {
+            assert (try session.ask(.CheckCoverage {}, asker("stop"))).err() is .Some(why) && why.reason == .Cancelled
+        }
+    }
+}
