@@ -1,0 +1,107 @@
+namespace gutted.decompile
+
+priv fn masked_scalar(width: u8, op: gutted.ir.Op, mask: u64, reversed: bool, input: Option<u64> = .None) -> gutted.ir.Function {
+    let f = gutted.ir.Function.new(64)
+    let word = if input is .Some(bits) { f.push(.Constant, width, [], bits, f.one_origin(64)) } else { f.input(.Register(0), width) }
+    let constant = f.push(.Constant, width, [], mask, gutted.ir.NOWHERE)
+    let masked = f.push(op, width, if reversed { [constant, word] } else { [word, constant] }, 0, f.one_origin(68))
+    let root = f.push(.FloatSqrt, width, [masked], 0, f.one_origin(72))
+    f.blocks.push(.{ effects: [root], end: .Return { value: .Some(root) } })
+    f.float_result = .Some(width)
+    move f
+}
+
+test "float sign mask recognizes either operand and keeps the original sign operation address" {
+    let abi = Convention { registers: .{ index: 0 }, arguments: [0], result: 1, stack_pointer: 2, kept: [], popped: 0, stack_arguments: 0 }
+    let program = gutted.model.Program.new([], [])
+    for (width, sign) in [(4u8, 0x8000_0000u64), (8u8, 0x8000_0000_0000_0000u64)] {
+        for reversed in [false, true] {
+            for op in [gutted.ir.Op.Xor, .And] {
+                let f = masked_scalar(width, op, if op is .Xor { sign } else { sign - 1 }, reversed)
+                assert f.faults() == []
+                let (tree, source) = make_tree(mut gutted.model.Lens.new(program), abi, false, [], move f)
+                let text = tree.write_c(source).text
+                assert !text.contains(" ^ ") && !text.contains(" & ")
+                if op is .Xor {
+                    assert text.contains(if width == 4 { "sqrtf(-float_from_bits(" } else { "sqrt(-double_from_bits(" })
+                    assert tree.expressions.any({ exp => exp.form is .Negate(_) && source.first_address(exp.origin) == .Some(68) })
+                } else {
+                    assert text.contains(if width == 4 { "sqrtf(fabsf(float_from_bits(" } else { "sqrt(fabs(double_from_bits(" })
+                    assert tree.expressions.any({ exp => exp.form is .Call { name, .. } && name.starts_with("fabs") && source.first_address(exp.origin) == .Some(68) })
+                }
+            }
+        }
+    }
+}
+
+test "float sign mask preserves negative zero as the input of absolute value" {
+    let program = gutted.model.Program.new([], [])
+    let single = masked_scalar(4, .And, 0x7FFF_FFFF, false, .Some(0x8000_0000))
+    let wide = masked_scalar(8, .And, 0x7FFF_FFFF_FFFF_FFFF, true, .Some(0x8000_0000_0000_0000))
+    assert scalar_body(move single, program).contains("fabsf(-0.0f)")
+    assert scalar_body(move wide, program).contains("fabs(-0.0)")
+}
+
+test "float sign mask rejects extra bits, partial masks, wrong operators and ambiguous operands" {
+    let program = gutted.model.Program.new([], [])
+    for (width, sign) in [(4u8, 0x8000_0000u64), (8u8, 0x8000_0000_0000_0000u64)] {
+        for op in [gutted.ir.Op.Xor, .And] {
+            let mask = if op is .Xor { sign } else { sign - 1 }
+            let symbol = if op is .Xor { " ^ " } else { " & " }
+            let wrong = masked_scalar(width, op, mask ^ 1, false)
+            let both = masked_scalar(width, op, mask, false, .Some(mask))
+            let other = masked_scalar(width, op, if op is .Xor { sign - 1 } else { sign }, true)
+            assert scalar_body(move wrong, program).contains(symbol)
+            assert scalar_body(move both, program).contains(symbol)
+            assert scalar_body(move other, program).contains(symbol)
+        }
+    }
+}
+
+test "float sign mask does not change integer results or integer to float casts" {
+    for cast in [false, true] {
+        let f = gutted.ir.Function.new(64)
+        let word = f.input(.Register(0), 4)
+        let sign = f.push(.Constant, 4, [], 0x8000_0000, gutted.ir.NOWHERE)
+        let toggled = f.push(.Xor, 4, [word, sign], 0, f.one_origin(68))
+        if cast {
+            let value = f.push(.FloatFromInt, 4, [toggled], 0, f.one_origin(72))
+            f.blocks.push(.{ effects: [value], end: .Return { value: .Some(value) } })
+            f.float_result = .Some(4)
+        } else {
+            f.blocks.push(.{ end: .Return { value: .Some(toggled) } })
+        }
+        let text = scalar_body(move f, gutted.model.Program.new([], []))
+        assert text.contains(" ^ ") && !text.contains("float_from_bits(")
+    }
+}
+
+test "float sign mask keeps a shared definition for integer and floating readers" {
+    let f = gutted.ir.Function.new(64)
+    let word = f.input(.Register(0), 4)
+    let one = f.push(.Constant, 4, [], 1, gutted.ir.NOWHERE)
+    let sum = f.push(.Add, 4, [word, one], 0, gutted.ir.NOWHERE)
+    let mask = f.push(.Constant, 4, [], 0x7FFF_FFFF, gutted.ir.NOWHERE)
+    let masked = f.push(.And, 4, [sum, mask], 0, f.one_origin(68))
+    let root = f.push(.FloatSqrt, 4, [masked], 0, f.one_origin(72))
+    f.blocks.push(.{ effects: [root], end: .Return { value: .Some(masked) } })
+    let text = scalar_body(move f, gutted.model.Program.new([], []))
+    assert text.split(" & ").len() == 2 && !text.contains("fabs")
+    assert text.contains("sqrtf(float_from_bits(")
+}
+
+test "float sign mask reads a call once and leaves nested bit operations to the ordinary plan" {
+    let f = gutted.ir.Function.new(64)
+    f.names.push("read_word")
+    let word = f.push(.Named, 8, [], 0, f.one_origin(64))
+    let sign = f.push(.Constant, 8, [], 0x8000_0000_0000_0000, gutted.ir.NOWHERE)
+    let toggled = f.push(.Xor, 8, [word, sign], 0, f.one_origin(68))
+    let mask = f.push(.Constant, 8, [], 0x7FFF_FFFF_FFFF_FFFF, gutted.ir.NOWHERE)
+    let masked = f.push(.And, 8, [mask, toggled], 0, f.one_origin(72))
+    let root = f.push(.FloatSqrt, 8, [masked], 0, f.one_origin(76))
+    f.blocks.push(.{ effects: [word, root], end: .Return { value: .Some(root) } })
+    f.float_result = .Some(8)
+    let text = scalar_body(move f, gutted.model.Program.new([], []))
+    assert text.split("read_word()").len() == 2 && text.contains(" ^ ")
+    assert text.contains("sqrt(fabs(double_from_bits(") && !text.contains(" & ")
+}
