@@ -181,6 +181,10 @@ int main(void)
         SCALAR(leading64, left);
         SCALAR(population32, (uint32_t)left);
         SCALAR(population64, left);
+        SCALAR(rotate32, (uint32_t)left);
+        SCALAR(rotate64, left);
+        SCALAR(swap32, (uint32_t)left);
+        SCALAR(swap64, left);
 
         ARRAY(mix_store, values, i % 65, digits);
 

@@ -359,3 +359,23 @@ EXAMPLE int population64(uint64_t x)
 {
     return __builtin_popcountll(x);
 }
+
+EXAMPLE uint32_t rotate32(uint32_t x)
+{
+    return (x << 7) | (x >> 25);
+}
+
+EXAMPLE uint64_t rotate64(uint64_t x)
+{
+    return (x >> 13) | (x << 51);
+}
+
+EXAMPLE uint32_t swap32(uint32_t x)
+{
+    return __builtin_bswap32(x);
+}
+
+EXAMPLE uint64_t swap64(uint64_t x)
+{
+    return __builtin_bswap64(x);
+}

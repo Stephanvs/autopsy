@@ -1,0 +1,108 @@
+namespace gutted.decompile
+
+@derive(Copy)
+priv enum BitCount { Swap, Fixed(u64), Variable(gutted.ir.ValueId) }
+
+@derive(Copy)
+priv struct BitIdiom { word: gutted.ir.ValueId, left: bool, count: BitCount }
+
+/// A constant left shift is usually a product by the time the expression reaches the printer.
+priv fn left_distance(f: gutted.ir.Function, id: gutted.ir.ValueId) -> Option<u64> {
+    let n = f.constant(f.arg(id, 1))?
+    if f.op(id) is .Shl { return .Some(n) }
+    if f.op(id) is .Mul && n > 1 && n & (n - 1) == 0 { return .Some(n.trailing_zeros()) }
+    .None
+}
+
+priv fn unextended(f: gutted.ir.Function, id: gutted.ir.ValueId) -> gutted.ir.ValueId {
+    if f.op(id) is .ZeroExtend { f.arg(id, 0) } else { id }
+}
+
+/// The count used by the opposite shift must give the rest of the word, even at zero.
+/// A masked count is in [0, bits), so bits - count is in [1, bits] in any IR width.
+priv fn rotation_count(f: gutted.ir.Function, direct: gutted.ir.ValueId, other: gutted.ir.ValueId, bits: u64) -> Option<gutted.ir.ValueId> {
+    let count = unextended(f, direct)
+    if !(f.op(count) is .And) || f.constant(f.arg(count, 1)) != .Some(bits - 1) { return .None }
+    let opposite = unextended(f, other)
+    if !(f.op(opposite) is .Sub) || f.constant(f.arg(opposite, 0)) != .Some(bits) { return .None }
+    // The subtraction may precede the zero extension (x86) or follow it (AArch64).
+    if unextended(f, f.arg(opposite, 1)) != count { return .None }
+    .Some(f.arg(count, 0))
+}
+
+priv fn bit_idiom(f: gutted.ir.Function, id: gutted.ir.ValueId) -> Option<BitIdiom> {
+    let width = f.width(id)
+    if width > 8 { return .None }
+    // A staged reversal ends with a rotation by half a word. Recognize the full operation first.
+    if width >= 2 && swapped_word(f, id) is .Some(word) { return .Some(.{ word, left: false, count: .Swap }) }
+    let bits = width.to_u64() * 8
+    for at in 0u32..2 {
+        let high = f.arg(id, at)
+        let low = f.arg(id, 1 - at)
+        if !(f.op(high) is .Shl | .Mul) || !(f.op(low) is .Shr) { continue }
+        let word = f.arg(high, 0)
+        if word != f.arg(low, 0) { continue }
+        let a = f.arg(high, 1)
+        let b = f.arg(low, 1)
+        if left_distance(f, high) is .Some(n) && n > 0 && n < bits && f.constant(b) == .Some(bits - n) {
+            let count: BitCount = if bits == 16 && n == 8 { .Swap } else { .Fixed(std.num.min(n, bits - n)) }
+            return .Some(.{ word, left: n <= bits - n, count })
+        }
+        if !(f.op(high) is .Shl) { continue }
+        if rotation_count(f, a, b, bits) is .Some(amount) { return .Some(.{ word, left: true, count: .Variable(amount) }) }
+        if rotation_count(f, b, a, bits) is .Some(amount) { return .Some(.{ word, left: false, count: .Variable(amount) }) }
+    }
+    .None
+}
+
+/// Follow the bits that can reach the result back through the shifts and masks. At each step
+/// a bit at position i contributes to position i + offset in the result.
+@derive(Copy)
+priv struct Piece { value: gutted.ir.ValueId, mask: u64, offset: i64 }
+
+priv fn swapped_word(f: gutted.ir.Function, id: gutted.ir.ValueId) -> Option<gutted.ir.ValueId> {
+    let width = f.width(id)
+    let all = gutted.ir.mask_of(width)
+    let pieces: Vec<Piece> = [.{ value: id, mask: all, offset: 0 }]
+    let seen = 0u64
+    let word: Option<gutted.ir.ValueId> = .None
+    // At most eight bytes, each with a shift, a mask, width conversions and a join.
+    for _ in 0..64 {
+        let .Some(piece) = pieces.try_pop() else { break }
+        let x = piece.value
+        let mask = piece.mask & gutted.ir.mask_of(f.width(x))
+        if mask == 0 || f.width(x) > 8 { return .None }
+        let from = mask.trailing_zeros()
+        if f.width(x) == width && from % 8 == 0 && mask >> from == 255 &&
+            from.to_i64() + piece.offset == 8 * (width.to_i64() - 1) - from.to_i64() &&
+            (word == .Some(x) || word.is_none() && !(f.op(x) is .And | .ZeroExtend | .Truncate)) {
+            if seen & mask != 0 { return .None }
+            word = .Some(x)
+            seen |= mask
+            continue
+        }
+        if f.args(x).is_empty() { return .None }
+        let inner = f.arg(x, 0)
+        let offset = piece.offset
+        match f.op(x) {
+            .Or => pieces.push(.{ value: f.arg(x, 1), mask, offset }),
+            .ZeroExtend | .Truncate => {},
+            .And => mask &= f.constant(f.arg(x, 1))?,
+            .Shl | .Mul => {
+                let n = left_distance(f, x)?
+                if n >= 64 || n % 8 != 0 { return .None }
+                mask >>= n
+                offset += n.to_i64()
+            },
+            .Shr => {
+                let n = f.constant(f.arg(x, 1))?
+                if n >= 64 || n % 8 != 0 { return .None }
+                mask <<= n
+                offset -= n.to_i64()
+            },
+            _ => return .None,
+        }
+        pieces.push(.{ value: inner, mask, offset })
+    }
+    if pieces.is_empty() && seen == all { word } else { .None }
+}
