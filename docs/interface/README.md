@@ -37,11 +37,13 @@ In `main`, hover over the call to `gcd` or press Tab until the link has focus. T
 
 Try the argument `84` in `main`. Its preview shows `0x54`, `0o124`, `0b1010100` and the ASCII character `T`. Integer previews preserve all 64 bits and skip the instruction byte column. Press Escape to dismiss a preview.
 
-**Float** and **Double** show how the bits read as IEEE 754 numbers. For example, `0x3fc00000` reads as the float `1.5`. **Low 32 bits** or **low 64 bits** means the original value exceeded that width. The integer table shows signed and unsigned decimal, padded hexadecimal and ASCII in both byte orders at 1, 2, 4 and 8 bytes. A star marks a width that loses information in both decimal interpretations. In the ASCII columns, `␣` represents a space and `·` a nonprintable byte.
+**Half**, **Float** and **Double** read the same bits as 16-, 32- and 64-bit IEEE 754 numbers. For example, `0x3e00` as Half and `0x3fc00000` as Float both give `1.5`. Half shows the exact decimal value of every finite reading, including `-0.0` for `0x8000`. A **low** label means the original integer exceeded that width.
 
-**Packed colors** reads the low 16, 24 or 32 bits of the integer, highest channel first. RGB565 expands the 5-bit red, 6-bit green and 5-bit blue channels to eight bits each. RGB24 reads `RRGGBB`. RGBA32 reads `RRGGBBAA` and BGRA32 reads `BBGGRRAA`. For example, `0x478da003` gives `#8DA003` in RGB24, `#478DA003` in RGBA32 and `#A08D4703` in BGRA32. The last two digits in each eight-digit code give the alpha channel. A checkerboard shows through transparent colors.
+The integer table shows signed and unsigned decimal, padded hexadecimal and ASCII in both byte orders at 1, 2, 4 and 8 bytes. A star marks a width that loses information in both decimal interpretations. In the ASCII columns, `␣` represents a space and `·` a nonprintable byte.
 
-Negative integers use two’s complement. A star beside the format means the value fits neither the signed nor the unsigned range at that width. To read bytes in memory at an address instead, use `gut interpret`. With a number focused, use Page Up and Page Down to scroll a long preview.
+The **Packed colors** section reads the low 16, 24 or 32 bits of the integer, most significant bits first. RGB565 expands the 5-bit red, 6-bit green and 5-bit blue channels to eight bits each. RGB24 reads `RRGGBB`. RGBA32 reads `RRGGBBAA` and BGRA32 reads `BBGGRRAA`. For example, `0x478da003` gives `#8DA003` in RGB24, `#478DA003` in RGBA32 and `#A08D4703` in BGRA32. The last two digits in each eight-digit code give the alpha channel. A checkerboard shows through transparent colors.
+
+Negative integers use two’s complement. A star beside the format means the value fits neither the signed nor the unsigned range at that width. To read bytes in memory at an address instead, use [`gut interpret`](../types/README.md#interpret-bytes-at-an-address). With a number focused, use Page Up and Page Down to scroll a long preview.
 
 By default, hovering takes 350 ms and keyboard focus opens the preview immediately. Code previews start with five lines. Turn the wheel over the preview to change the size by one line, or hold Shift to change it by four. Excerpts use up to 16 lines from a 16 KiB window. In **Settings**, search for `hover` to adjust the defaults, choose **Keyboard focus** or turn previews off.
 

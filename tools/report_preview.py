@@ -21,6 +21,7 @@ const widthValues = index => {
 };
 const fitsNumber = () => fits() && tip.scrollWidth <= tip.clientWidth;
 const floats = () => all('#code-preview .float-bits span').map(node => node.textContent);
+const floatLabels = () => all('#code-preview .float-bits b').map(node => node.textContent);
 const floatFits = () => one('#code-preview .float-bits').getBoundingClientRect().bottom <= tip.getBoundingClientRect().bottom;
 const original = one('#assembly .code').textContent;
 const caller = all('#assembly a').find(node => node.textContent === '0x1002267');
@@ -53,8 +54,8 @@ check(values().join() === '-4,-0x4,-0o4,-0b100', 'negative integer uses sign and
 check(widthValues(0).join() === '1,-4,252,0xfc,BE ·,LE ·' &&
     widthValues(3).slice(0,4).join() === '8,-4,18446744073709551612,0xfffffffffffffffc' &&
     !tip.textContent.includes('Low bytes only') && fitsNumber(), 'sign extend negative constants at all widths');
-check(floats().join() === 'NaN,NaN' && !one('.float-bits').textContent.includes('low'),
-      'reinterpret a signed instruction displacement at both widths');
+check(floats().join() === 'NaN,NaN,NaN' && floatLabels().join() === 'Half · 16 bits,Float · 32 bits,Double · 64 bits',
+      'reinterpret a signed instruction displacement at all three widths');
 check(one('#assembly .code').textContent === original, 'all disassembly text preserved');
 signed.blur();
 check(tip.hidden, 'close a preview when focus moves');
@@ -176,7 +177,7 @@ check(widthValues(0).slice(0,4).join() === '1*,127,127,0x7f' && widthValues(1)[0
 inspect('INT64_MIN');
 check(widthValues(3).slice(0,4).join() === '8,-9223372036854775808,9223372036854775808,0x8000000000000000' &&
       fitsNumber(), 'signed minimum at full precision inside the viewport');
-check(floats().join() === '0.0,-0.0', 'keep the sign of binary64 zero');
+check(floats().join() === '0.0,0.0,-0.0', 'keep the sign of binary64 zero');
 inspect('0xffffffffffffffffull');
 check(widthValues(3).slice(0,4).join() === '8,-1,18446744073709551615,0xffffffffffffffff' &&
       fitsNumber(), 'unsigned maximum is not truncated at eight bytes');
@@ -185,10 +186,29 @@ check(values()[0] === '18446744073709551681' &&
       widthValues(3).join() === '8*,65,65,0x0000000000000041,BE ·······A,LE A·······' &&
       fitsNumber(), 'wider constants retain their exact value above truncated readings');
 inspect('(unsigned __int128)0x13ff0000000000001');
-check(floats().join() === '1e-45,1.0000000000000002' && widthValues(2)[0] === '4*' &&
-      widthValues(3)[0] === '8*' && one('.float-bits').textContent.includes('low 32 bits') &&
-      one('.float-bits').textContent.includes('low 64 bits') && fitsNumber() && floatFits(),
-      'retain the low bit beyond JS integer precision and explain 32- and 64-bit truncation');
+check(floats().join() === '0.000000059604644775390625,1e-45,1.0000000000000002' &&
+      widthValues(1)[0] === '2*' && widthValues(2)[0] === '4*' && widthValues(3)[0] === '8*' &&
+      floatLabels().join() === 'Half · low 16 bits,Float · low 32 bits,Double · low 64 bits' &&
+      fitsNumber() && floatFits(), 'retain the low bit beyond JS integer precision and explain each truncation');
+for (const [encoded,half] of [
+    ['0','0.0'],['0x8000','-0.0'],['-32768','-0.0'],
+    ['0x0001','0.000000059604644775390625'],['0x8001','-0.000000059604644775390625'],
+    ['0x03ff','0.000060975551605224609375'],['0x0400','0.00006103515625'],
+    ['0x0401','0.000061094760894775390625'],['0x3555','0.333251953125'],
+    ['0x3e00','1.5'],['0xbe00','-1.5'],['0x4900','10'],
+    ['0x7bff','65504'],['0xfbff','-65504'],['0x7c00','inf'],['0xfc00','-inf'],
+    ['0x7c01','NaN'],['0x7e00','NaN'],['0xffff','NaN']
+]) {
+    inspect(encoded);
+    check(floats()[0] === half && floatLabels()[0] === 'Half · 16 bits' && fitsNumber() && floatFits() &&
+          tip.scrollTop === 0, 'exact binary16 reading for ' + encoded + ' is ' + half);
+}
+inspect('0x18000');
+check(floats()[0] === '-0.0' && floatLabels().join() === 'Half · low 16 bits,Float · 32 bits,Double · 64 bits' &&
+      scalar.getAttribute('aria-describedby') === tip.id && document.activeElement === scalar,
+      'keyboard preview marks only the truncated half and preserves negative zero');
+inspect('-32769');
+check(floats()[0] === 'NaN' && floatLabels()[0] === 'Half · low 16 bits', 'negative overflow into binary16');
 for (const [encoded,single,double] of [
     ['0x3fc00000','1.5','5.28426686e-315'],
     ['0x3ff8000000000000','0.0','1.5'],
@@ -203,7 +223,7 @@ for (const [encoded,single,double] of [
     ['0x7fefffffffffffff','NaN','1.7976931348623157e+308']
 ]) {
     inspect(encoded);
-    check(floats().join() === single + ',' + double && fitsNumber() && floatFits() && tip.scrollTop === 0,
+    check(floats().slice(1).join() === single + ',' + double && fitsNumber() && floatFits() && tip.scrollTop === 0,
           'IEEE 754 bits ' + encoded + ' read as ' + floats().join());
 }
 for (const [encoded,decimal] of [
