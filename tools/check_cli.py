@@ -45,7 +45,7 @@ def main():
         else:
             checks[name] = (name, ())
     if args.browser:
-        checks["report"] = ("report", (args.browser.resolve(),))
+        checks["report"] = ("report", (args.browser.resolve(), "--jobs", str(min(3, args.jobs))))
     start = perf_counter()
     failures = []
     with ThreadPoolExecutor(max_workers=min(args.jobs, len(checks))) as pool:

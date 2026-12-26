@@ -1,6 +1,7 @@
 """Verify offline HTML exports with a built gut executable and a Chromium browser."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import html
 import json
 import os
@@ -8,6 +9,8 @@ from pathlib import Path
 import re
 import subprocess
 from tempfile import TemporaryDirectory
+from threading import current_thread
+
 import report_filters
 import report_settings
 import report_share
@@ -18,6 +21,7 @@ SAMPLE = ROOT / "samples/bin/linux-x86_64/control_flow-O0"
 STRIPPED = SAMPLE.with_name("control_flow-O2")
 COMMENT = "測試 🦀 </ScRiPt><script>window.accidental=true</script> & <b> [(}"
 DATA = '<script id="data" type="application/json">'
+DEFAULT_JOBS = min(3, os.cpu_count() or 1)
 
 
 def run(folder, args, **env):
@@ -494,8 +498,32 @@ def browse(folder, browser, name, page, checks, size="1450,800"):
     passed = re.fullmatch(r"PASS ([1-9]\d*)", result)
     if not passed:
         raise RuntimeError(f"{name} failed\n{result}")
-    print(f"{name} passed {passed[1]} browser checks", flush=True)
     return int(passed[1])
+
+
+def browse_all(folder, browser, probes, jobs):
+    def check(probe):
+        # A thread can reuse its Chromium profile and cache once its previous browser exits.
+        worker = folder / current_thread().name
+        worker.mkdir(exist_ok=True)
+        return browse(worker, browser, *probe)
+
+    count = 0
+    failures = []
+    with ThreadPoolExecutor(max_workers=jobs, thread_name_prefix="browser") as pool:
+        pending = [(probe[0], pool.submit(check, probe)) for probe in probes]
+        # Report in declaration order even when Chromium finishes out of order.
+        for name, task in pending:
+            try:
+                passed = task.result()
+            except (RuntimeError, OSError, subprocess.SubprocessError) as error:
+                failures.append(f"[{name}] {error}")
+            else:
+                print(f"{name} passed {passed} browser checks", flush=True)
+                count += passed
+    if failures:
+        raise RuntimeError("\n".join(failures))
+    return count
 
 
 def with_source(page, source):
@@ -554,7 +582,7 @@ def with_coverage_pages(page):
     return page.replace(payload, json.dumps(report).replace("<", "\\u003c"), 1)
 
 
-def verify(folder, executable, browser):
+def verify(folder, executable, browser, jobs=DEFAULT_JOBS):
     comparisons = 0
 
     def gut(*args):
@@ -600,43 +628,54 @@ def verify(folder, executable, browser):
         comparisons += 1
         return page
 
+    # Finish all project edits and exports in order. Workers only receive immutable HTML.
     gut("open", SAMPLE)
     gut("bookmark", "gcd+0x15", "Remainder", "--group", "Arithmetic")
     page = export("functions", "gcd", "main", "--callees", "--bookmarks")
-    count = browse(folder, browser, "functions", page, BROWSE)
-    count += browse(folder, browser, "filters", page, report_filters.CHECKS)
-    count += browse(folder, browser, "sort", page, report_sort.CHECKS)
-    count += browse(folder, browser, "share", page, report_share.CHECKS)
-    count += browse(folder, browser, "settings", page, report_settings.CHECKS)
-    count += browse(folder, browser, "settings-narrow", page, report_settings.CHECKS, "390,844")
-    count += browse(folder, browser, "narrow", page, NARROW, "390,844")
-    paged = with_uses(page)
-    count += browse(folder, browser, "sort-paged", paged, report_sort.PAGED, "390,844")
-    count += browse(folder, browser, "share-paged", paged, report_share.PAGED, "390,844")
-    count += browse(folder, browser, "string-pages", paged, STRING_PAGES)
-    count += browse(folder, browser, "import-pages", paged, IMPORT_PAGES, "810,800")
-    count += browse(folder, browser, "literals", with_source(page, FRAGMENT), LITERALS)
-    count += browse(folder, browser, "matching-limit", with_source(page, "()" * 4097), TOO_MANY)
-    count += browse(folder, browser, "no-marks", export("no-marks", "gcd"), NO_MARKS)
-    count += browse(folder, browser, "empty", export("empty", "--after", "0xffffffffffffffff"), EMPTY)
+    no_marks = export("no-marks", "gcd")
+    empty = export("empty", "--after", "0xffffffffffffffff")
     limited = export("limited", "--limit", "3", "--bookmarks", "--coverage")
-    count += browse(folder, browser, "limited", limited, PAGE)
     selected = export("coverage-selected", "gcd", "--coverage")
-    count += browse(folder, browser, "coverage-selected", selected, SELECTED_COVERAGE, "390,844")
     gut("comment", "gcd", COMMENT)
-    count += browse(folder, browser, "unicode", export("unicode", "gcd"), UNICODE)
+    commented = export("unicode", "gcd")
     gut("undo")
     gut("comment", "gcd+0x15", "}(]\n" * 405 + "測試")
-    count += browse(folder, browser, "long-function", export("long-function", "gcd"), LONG_FUNCTION)
+    long_function = export("long-function", "gcd")
     gut("undo")
     gut("retype", "classify", "double classify(void)")
-    count += browse(folder, browser, "refusal", export("refusal", "classify"), REFUSAL)
+    refusal = export("refusal", "classify")
     gut("open", STRIPPED)
     stripped = export("stripped", "--coverage", project=STRIPPED.name + ".gut")
-    count += browse(folder, browser, "stripped", stripped, STRINGS)
-    count += browse(folder, browser, "imports", stripped, IMPORTS)
-    count += browse(folder, browser, "coverage", stripped, COVERAGE)
-    count += browse(folder, browser, "coverage-pages", with_coverage_pages(stripped), LIMITED_COVERAGE)
+
+    paged = with_uses(page)
+    probes = [
+        ("functions", page, BROWSE),
+        ("filters", page, report_filters.CHECKS),
+        ("filters-narrow", page, report_filters.CHECKS, "390,844"),
+        ("sort", page, report_sort.CHECKS),
+        ("share", page, report_share.CHECKS),
+        ("settings", page, report_settings.CHECKS),
+        ("settings-narrow", page, report_settings.CHECKS, "390,844"),
+        ("narrow", page, NARROW, "390,844"),
+        ("sort-paged", paged, report_sort.PAGED, "390,844"),
+        ("share-paged", paged, report_share.PAGED, "390,844"),
+        ("string-pages", paged, STRING_PAGES),
+        ("import-pages", paged, IMPORT_PAGES, "810,800"),
+        ("literals", with_source(page, FRAGMENT), LITERALS),
+        ("matching-limit", with_source(page, "()" * 4097), TOO_MANY),
+        ("no-marks", no_marks, NO_MARKS),
+        ("empty", empty, EMPTY),
+        ("limited", limited, PAGE),
+        ("coverage-selected", selected, SELECTED_COVERAGE, "390,844"),
+        ("unicode", commented, UNICODE),
+        ("long-function", long_function, LONG_FUNCTION),
+        ("refusal", refusal, REFUSAL),
+        ("stripped", stripped, STRINGS),
+        ("imports", stripped, IMPORTS),
+        ("coverage", stripped, COVERAGE),
+        ("coverage-pages", with_coverage_pages(stripped), LIMITED_COVERAGE),
+    ]
+    count = browse_all(folder, browser, probes, jobs)
     print(f"Passed {count} browser checks and {comparisons} HTML/JSON comparisons.")
 
 
@@ -644,12 +683,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("gut", type=Path, help="path to the built gut executable")
     parser.add_argument("browser", type=Path, help="path to Chrome or Chromium with headless support")
+    parser.add_argument("--jobs", type=int, default=DEFAULT_JOBS,
+                        help="maximum concurrent browsers (default up to 3, use 1 to run serially)")
     args = parser.parse_args()
+    if args.jobs < 1:
+        parser.error("--jobs must be positive")
     for path in (args.gut, args.browser, SAMPLE, STRIPPED):
         if not path.is_file():
             parser.error(f"Cannot find {path}")
     with TemporaryDirectory(prefix="gutted-report-") as temp:
-        verify(Path(temp).resolve(), args.gut.resolve(), args.browser.resolve())
+        verify(Path(temp).resolve(), args.gut.resolve(), args.browser.resolve(), args.jobs)
 
 
 if __name__ == "__main__":
