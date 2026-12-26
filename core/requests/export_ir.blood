@@ -1,0 +1,173 @@
+namespace gutted
+
+/// The decompiler's final SSA graph after edge splitting, before constructing C expressions.
+/// IDs are local to one optimized function. They can differ from the lift shown by "gut ir".
+@derive(Eq, std.Json)
+pub struct IrExport {
+    pub stage: str = "optimized-ssa"
+    pub functions: Vec<IrFunction> = []
+    pub more: Option<str> = .None
+}
+
+@derive(Eq, std.Json)
+pub struct IrFunction {
+    pub at: gutted.model.Address
+    pub name: str
+    pub blocks: Vec<IrBlock> = []
+    pub operations: Vec<IrOperation> = []
+    pub warnings: Vec<gutted.decompile.Trouble> = []
+    pub refusal: Option<Refusal> = .None
+}
+
+/// For an indirect call the first operand holds the target. For a phi, operand
+/// order matches the predecessor order of its block. Repeated inputs are significant.
+@derive(Eq, std.Json)
+pub struct IrOperation {
+    pub value: IrValue
+    pub operands: Vec<u32>
+    pub call_at: Option<gutted.model.Address> = .None
+    pub tail_call: bool = false
+    pub guarded_by: Option<u32> = .None
+}
+
+@derive(Eq, std.Json)
+pub struct IrBlock {
+    pub id: u32
+    pub predecessors: Vec<u32>
+    pub phis: Vec<u32>
+    pub effects: Vec<u32>
+    pub end: IrEnd
+    pub end_at: Option<gutted.model.Address>
+}
+
+@derive(Eq, std.Json)
+pub enum IrEnd {
+    Jump { to: u32 }
+    Branch { condition: u32, yes: u32, no: u32 }
+    Switch { index: u32, cases: Vec<IrCase>, other: u32 }
+    Return { value: Option<u32> }
+    Stop
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct IrCase { pub value: u64, pub to: u32 }
+
+/// A redirected export is itself a JSON document, including its continuation cursor.
+priv fn ir_export_text(page: IrExport) -> str { std.json.encode(page) }
+
+priv fn export_ir_end(f: gutted.ir.Function, end: gutted.ir.End) -> IrEnd {
+    match end {
+        .Jump(to) => .Jump(to.index),
+        .Branch { condition, yes, no } => .Branch { condition: condition.index, yes: yes.index, no: no.index },
+        .Switch { index, table, other } => {
+            let cases = f.tables[table]
+            .Switch {
+                index: index.index, other: other.index
+                cases: [IrCase { value: cases.values[i], to: cases.targets[i].index } for i in 0..cases.values.len()]
+            }
+        },
+        .Return { value } => .Return { value: if value is .Some(id) { .Some(id.index) } else { .None } },
+        .Stop => .Stop,
+    }
+}
+
+/// Keep only reachable blocks and live definitions. Live phi nodes are in the
+/// bitmap returned by live_values, but absent from its ordered list of values.
+priv fn export_ir_graph(
+    f: gutted.ir.Function, mut item: IrFunction,
+) -> u64 needs { gutted.analysis.Monitor } fails { Refusal } {
+    check_ir_size(f, item.warnings)?
+    let order = f.order()
+    let (_, live) = f.live_values(order)
+    let homes: Vec<Option<u32>> = Vec.filled(f.values.len(), .None)
+    let count = order.len()
+    for id in order {
+        check_ir_uses()?
+        let b = f.blocks[id.index]
+        count += b.before.len() + b.phis.len() + b.effects.len()
+        if b.end is .Switch { table, .. } { count += f.tables[table].targets.len() }
+        if count > MOST_SOURCE_SPANS || item.blocks.len() > MOST_SOURCE_BYTES / 64 { return MOST_SOURCE_SPANS + 1 }
+        for phi in b.phis { homes[phi.index] = .Some(id.index) }
+        for effect in b.effects { homes[effect.index] = .Some(id.index) }
+        item.blocks.push(.{
+            id: id.index
+            predecessors: [from.index for from in b.before]
+            phis: [phi.index for phi in b.phis if live[phi.index]]
+            effects: [effect.index for effect in b.effects if live[effect.index]]
+            end: export_ir_end(f, b.end), end_at: ir_origin(f, b.end_origin)
+        })
+    }
+    for i in 0..f.values.len() {
+        if i % 256 == 0 { check_ir_uses()? }
+        if !live[i] { continue }
+        let id = gutted.ir.ValueId { index: i.to_u32() }
+        let args = f.args(id)
+        count += 1 + args.len()
+        if count > MOST_SOURCE_SPANS || item.operations.len() > MOST_SOURCE_BYTES / 128 { return MOST_SOURCE_SPANS + 1 }
+        let op = IrOperation { value: ir_value(f, id, homes[i])?, operands: [arg.index for arg in args] }
+        let v = f.values[i]
+        if v.op is .Call {
+            op.call_at = .Some(gutted.model.Address.new(f.calls[v.number].instruction))
+            op.tail_call = f.calls[v.number].is_jump
+        }
+        if v.op.is_division() && v.number != 0 { op.guarded_by = .Some((v.number - 1).to_u32()) }
+        item.operations.push(move op)
+    }
+    count
+}
+
+priv fn export_ir_function(
+    session: Session, engine: gutted.decompile.Decompiler, mut item: IrFunction,
+) -> u64 needs { gutted.analysis.Monitor } fails { Refusal } {
+    let at = item.at
+    if session.program.region_at(at).is_none() {
+        item.refusal = .Some(Refusal { reason: .NotFound, message: "There is no function body at $at." })
+        return 0
+    }
+    let lens = gutted.model.Lens.new(session.program)
+    let .Some((f, _)) = engine.analyze(mut lens, at.offset(), mut item.warnings, { _, _ => {} }) else {
+        item.refusal = .Some(Refusal {
+            reason: .CannotDecompile, message: "Could not recover optimized IR at $at."
+            hint: "Use 'gut disassemble $at' to read the instructions."
+        })
+        return 0
+    }
+    export_ir_graph(f, mut item)?
+}
+
+priv fn export_ir(
+    session: Session, functions: [str], callees: bool, limit: Option<u64>, after: Option<str>,
+) -> Answer needs { gutted.analysis.Monitor } fails { Refusal } {
+    if callees && functions.is_empty() {
+        fail Refusal.bad_input("--callees requires at least one function.", "Choose one or more names or addresses.")
+    }
+    check_ir_uses()?
+    let starts = export_starts(session, functions, limit, after)?
+    if callees { starts = with_callees(session, starts)? }
+    let page = IrExport {}
+    if starts.is_empty() { return .IrExport(move page) }
+    if session.program.region_at(starts[0]).is_none() { check_debug_file(session)? }
+    let .Some(processor) = session.knowledge.processor else { fail no_processor() }
+    let engine = decompiler_for(processor, session.knowledge.convention, starts[0])?
+    // Reserve room for the JSON wrapper and a full address cursor.
+    let (bytes, spans) = (MOST_SOURCE_BYTES - 128, MOST_SOURCE_SPANS)
+    for at in starts {
+        if page.functions.len() == (limit ?? MOST_EXPORTED_FUNCTIONS) { break }
+        check_ir_uses()?
+        let item = IrFunction { at, name: session.name_of(at) }
+        let count = export_ir_function(session, engine, mut item)?
+        check_ir_uses()?
+        let size = if count > spans || item.name.len() > bytes { bytes + 1 } else { std.json.encode(item).len() + 1 }
+        if size > bytes {
+            if page.functions.is_empty() || !functions.is_empty() {
+                fail Refusal.bad_input("The selected IR exceeds the size limit.", "Select fewer or smaller functions.")
+            }
+            break
+        }
+        bytes -= size
+        spans -= count
+        page.functions.push(move item)
+    }
+    if page.functions.len() < starts.len() { page.more = .Some(starts[page.functions.len() - 1].offset_text()) }
+    .IrExport(move page)
+}
