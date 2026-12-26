@@ -12,7 +12,7 @@ gut export html gcd main --callees > control-flow.html
 
 Open the file in a browser with JavaScript enabled. The report contains the selected code and needs no server or network connection. It is a read-only snapshot. Export again after changing the project.
 
-- Choose **Functions** or **Strings**. Press `/` to filter the list and Enter to open the first match. J and K move between matches. Escape clears the filter and highlights. The arrows above a long list page through 100 results at a time.
+- Choose **Functions**, **Strings** or **Imports**. Press `/` to filter the list and Enter to open the first match. J and K move between matches. Escape clears the filter and highlights. The arrows above a long list page through 100 results at a time.
 - Click a line or an operator such as `%` in `gcd` to highlight the corresponding instructions. Click an instruction to follow the link back. A local variable highlights its other occurrences on the displayed page. Some expressions have only one recorded origin, and some instructions have no matching statement.
 - Click a brace, bracket or parenthesis in the pseudocode. **Match** (Alt+M) goes to its partner. **Outer** (Alt+U) goes to the opening symbol of the enclosing pair. Symbols in comments and quoted text are ignored. Matching stops with a warning above 8,192 delimiters on one page or 131,072 in one function.
 - Use **Code**, **Split** or **Assembly** to choose the layout. Clear **Sync lines** to read the panes independently. Turn on **Bytes** to see instruction encodings.
@@ -32,6 +32,12 @@ Open [the optimized control flow sample](../../samples/bin/linux-x86_64/control_
 Each result shows the literal beside the start of its storage, then the function beside the instruction that uses it. You can filter by text, function name or address. A compiler can reuse the end of one string for another. Here `%s` and `%s%s` share storage at `0x100054f`. Search for the operand address `0x1000551` to find the shorter string.
 
 The list covers string previews in the exported assembly. Long previews can be cut short. Use `gut list strings` for the whole project, including strings with no known users. To include a function and its callees, export with `gut export html FUNCTION --callees`.
+
+### Follow an import to its callers
+
+In the same optimized report, choose **Imports** and search for `snprintf`. Two calls in `function_1001c20` lead to the same local stub at `0x1002060`. Select the first call to see the instruction at `0x1001c6e` or the second to see `0x1001c8a`. The stub has its own row for the jump to the imported function. Follow **used by** back to `main` at `0x1001f89`.
+
+The filter accepts a name, library, ordinal, version, address or calling function. The report lists uses visible in the exported instructions, including calls through a recognized stub outside the selection. Run `gut list imports` for the whole project's import table.
 
 ## What it covers
 

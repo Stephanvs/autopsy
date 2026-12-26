@@ -165,6 +165,13 @@ check(el('name').textContent === 'copy_twice' && one('#assembly .active .marked'
 await navigate(() => all('#assembly a').find(a => a.textContent === '0x10022fb').click());
 check(el('name').textContent === 'main' && one('#assembly .active')?.textContent.includes('CALL copy_twice'),
       'follow the caller of the referencing function');
+click('#imports');
+search('snprintf');
+check(all('.import').length === 2 && one('.import small').textContent === 'libc.so.6',
+      'recognize references even when stubs are outside the export');
+await navigate(() => click('.import'));
+check(el('name').textContent === 'copy_twice' && el('status').textContent === '0x100214f' &&
+      one('#assembly .active .marked')?.textContent === 'snprintf', 'open an import use on a narrow screen');
 """
 
 STRINGS = r"""
@@ -211,6 +218,68 @@ check(!one('.use') && one('.item[aria-current] span').textContent === 'function_
       'return to the function list at the same place');
 """
 
+IMPORTS = r"""
+click('#imports');
+check(el('imports').getAttribute('aria-pressed') === 'true' && all('.import').length === 40,
+      'browse import uses in the stripped export');
+search('not-a-library');
+check(!one('.use') && one('#functions .message').textContent === 'No matching import uses', 'empty import search');
+for (const term of ['LIBC.so.6', 'glibc_2.2.5']) {
+    search(term);
+    check(all('.import').length === 40, 'search by library or version');
+}
+search('__libc_start_main');
+check(all('.import').length === 1 && one('.import').title.includes('external:0x1'), 'direct external target');
+await navigate(() => click('.import'));
+check(el('status').textContent === '0x1001954' &&
+      one('#assembly .active .marked')?.textContent === '__libc_start_main', 'highlight the resolved indirect call');
+search('0x1001a46');
+await navigate(() => click('.import'));
+check(one('#assembly .active')?.textContent.includes('JMP puts'), 'follow a tail jump to an import');
+search('function_1001c20');
+check(all('.import').length === 7, 'filter by user');
+for (const term of ['SnPrInTf', 'external:0x4', '0x1002060']) {
+    search(term);
+    check(all('.import').map(a => a.lastChild.textContent).join() === '0x1001c6e,0x1001c8a,0x1002060',
+          'group both callers with the stub by name, external address or local stub address');
+}
+check(all('.import')[2].textContent.includes('Stub') && one('.import').title.includes('GLIBC_2.2.5'),
+      'distinguish the stub and display version metadata');
+click('[data-layout=source]');
+await navigate(() => el('query').dispatchEvent(new KeyboardEvent('keydown', {key:'Enter'})));
+check(el('assembly').offsetHeight && one('#assembly .active .marked')?.textContent === 'snprintf' &&
+      one('#source .active')?.textContent.includes('snprintf(v1'), 'open import in both panes');
+await navigate(() => press('j'));
+check(el('status').textContent === '0x1001c8a' && one('#source .active')?.textContent.includes('"%s%s"'),
+      'next use in the same function');
+await navigate(() => click('#assembly .active .marked'));
+check(el('name').textContent === 'snprintf' && one('#assembly .code').textContent.includes('goes to snprintf'),
+      'navigate to the stub from the highlighted operand');
+await navigate(() => history.back());
+check(one('.import[aria-current]')?.lastChild.textContent === '0x1001c8a' && el('query').value === '0x1002060',
+      'return from the stub to the filtered result');
+await navigate(() => all('#assembly a').find(a => a.textContent === '0x1001f89').click());
+check(el('name').textContent === 'main' && one('#assembly .active')?.textContent.includes('JMP function_1001c20'),
+      'follow the caller from an import use');
+click('#strings');
+check(!el('query').value && !one('.import') && one('.use'), 'switch to strings');
+"""
+
+IMPORT_PAGES = r"""
+click('#imports');
+check(all('.import').length === 100 && el('total').textContent === '101', 'bounded list of import uses');
+click('#functions .paging button:last-child');
+check(all('.import').length === 1 && one('.import span').textContent === '#42', 'ordinal on second page');
+await navigate(() => click('.import'));
+check(el('status').textContent === '0x1001fa4' && one('#assembly .active .marked')?.textContent === 'symbol_100',
+      'select the last import on a later page');
+await navigate(() => press('k'));
+check(el('status').textContent === '0x1001fa3' && all('.import').length === 100, 'previous use crosses pages');
+search('#42');
+check(el('total').textContent === '101 / 101' && one('.import small').textContent === '測試 <img>' &&
+      !one('#functions img'), 'ordinal filter and inert library metadata');
+"""
+
 STRING_PAGES = r"""
 click('#strings');
 check(all('.use').length === 100 && el('total').textContent === '101', 'bounded list and distinct use count');
@@ -231,6 +300,9 @@ check(el('marks').hidden && !one('[data-note]'), 'omit bookmarks by default');
 check(JSON.parse(el('data').textContent).bookmarks === null, 'omit bookmark data');
 click('#strings');
 check(!one('.use') && one('#functions .message').textContent.includes('in this export'), 'only the selected code');
+click('#imports');
+check(!one('.use') && one('#functions .message').textContent === 'No referenced imports in this export',
+      'no import uses outside the selected code');
 """
 
 EMPTY = """
@@ -331,25 +403,32 @@ def with_source(page, source):
     return page.replace(payload, json.dumps(report).replace("<", "\\u003c"), 1)
 
 
-def with_string_uses(page):
-    """Include a duplicate reference, two copies of a literal and a full results page."""
+def with_uses(page):
+    """Include a duplicate reference, shared text and full pages of string and import uses."""
     payload = page.split(DATA)[1].split("</script>", 1)[0]
     report = json.loads(payload)
     report["functions"] = report["functions"][:1]
     listing = report["functions"][0]["listing"]
     text, spans = bytearray(), []
 
-    def token(value, ink, at, cover):
+    def token(value, ink, at, target, kind="Cover"):
         start = len(text)
         text.extend(value.encode())
-        spans.append({"from": start, "to": len(text), "ink": ink, "at": at, "about": {"Cover": {"at": cover}}})
+        spans.append({"from": start, "to": len(text), "ink": ink, "at": at, "about": {kind: {"at": target}}})
 
+    external, uses = "external:0x1", []
     for n in [0, *range(101)]:
         at = hex(int(listing["at"], 16) + n)
         token(at, "Address", at, at)
         text.extend(b"  ")
         token('"測試 <img>"' if n < 2 else f'"item {n}"', "Text", at, hex(0x2000 + n * 16))
+        if n == len(uses):
+            text.extend(b"  ")
+            uses.append({"function": listing["at"], "site": at, "target": external, "from": len(text), "stub": False})
+            token(f"symbol_{n}", "Name", at, external, "Name")
         text.extend(b"\n")
+    report["imports"] = [{"at": external, "name": "", "uses": uses,
+                          "origin": {"library": "測試 <img>", "ordinal": 42, "version": None}}]
     listing["text"] = {"text": text.decode(), "spans": spans}
     return page.replace(payload, json.dumps(report).replace("<", "\\u003c"), 1)
 
@@ -382,7 +461,9 @@ def verify(folder, executable, browser):
     page = export("functions", "gcd", "main", "--callees", "--bookmarks")
     count = browse(folder, browser, "functions", page, BROWSE)
     count += browse(folder, browser, "narrow", page, NARROW, "390,844")
-    count += browse(folder, browser, "string-pages", with_string_uses(page), STRING_PAGES)
+    paged = with_uses(page)
+    count += browse(folder, browser, "string-pages", paged, STRING_PAGES)
+    count += browse(folder, browser, "import-pages", paged, IMPORT_PAGES, "810,800")
     count += browse(folder, browser, "literals", with_source(page, FRAGMENT), LITERALS)
     count += browse(folder, browser, "matching-limit", with_source(page, "()" * 4097), TOO_MANY)
     count += browse(folder, browser, "no-marks", export("no-marks", "gcd"), NO_MARKS)
@@ -399,6 +480,7 @@ def verify(folder, executable, browser):
     gut("open", STRIPPED)
     stripped = export("stripped", project=STRIPPED.name + ".gut")
     count += browse(folder, browser, "stripped", stripped, STRINGS)
+    count += browse(folder, browser, "imports", stripped, IMPORTS)
     print(f"Passed {count} browser checks and {comparisons} HTML/JSON comparisons.")
 
 
