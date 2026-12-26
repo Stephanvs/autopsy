@@ -1,0 +1,208 @@
+namespace gutted
+
+@derive(Eq, std.Json)
+pub struct MatchedSymbol { pub at: gutted.model.Address, pub name: str, pub primary: bool }
+
+/// One over the number of possible pairs. Keep the fraction exact even for large groups.
+@derive(Copy, Eq, std.Json)
+pub struct SymbolConfidence { pub numerator: u64 = 1, pub denominator: u64 }
+
+/// The kind and name identify the group even if a page splits its members.
+@derive(Eq, std.Json)
+pub struct SymbolGroup {
+    pub kind: SymbolKind
+    pub name: str
+    pub source_count: u64
+    pub destination_count: u64
+    pub confidence: SymbolConfidence
+}
+
+@derive(Eq, std.Json)
+pub enum SymbolMatchRow {
+    Unique { group: SymbolGroup, source: MatchedSymbol, destination: MatchedSymbol }
+    Candidate { group: SymbolGroup, side: ComparisonSide, symbol: MatchedSymbol }
+}
+
+@derive(Eq, std.Json)
+pub struct SymbolMatchPage {
+    pub unique: u64 = 0
+    pub ambiguous: u64 = 0
+    pub rows: Vec<SymbolMatchRow> = []
+    pub more: Option<str> = .None
+}
+
+/// Sort the primary before aliases at the same address, then break ties by original spelling.
+@derive(Eq, Ord)
+priv struct SymbolEntry {
+    key: str
+    kind: SymbolKind
+    side: ComparisonSide
+    at: gutted.model.Address
+    alias: bool
+    spelling: str
+}
+
+priv fn SymbolEntry.symbol(entry: SymbolEntry) -> MatchedSymbol {
+    .{ at: entry.at, name: entry.spelling.clone(), primary: !entry.alias }
+}
+
+/// Strip only a final _0xADDRESS or _ADDRESS with the symbol's own full hex offset.
+/// Require at least four digits without 0x. External offsets are just table indices.
+/// A stored spelling like function_1000 must never collapse to just "function".
+priv fn symbol_match_key(session: Session, at: gutted.model.Address, name: str) -> str {
+    let split = (try name.rfind("_")).ok() ?? return name.clone()
+    if split == 0 || is_import(at) || parse_generated_name(session, name) == .Some(at) { return name.clone() }
+    let digits = name[split + 1..]
+    if digits.starts_with("0x") || digits.starts_with("0X") { digits = digits[2..] }
+    else if digits.len() < 4 { return name.clone() }
+    if (try gutted.model.hex_number(digits)).ok() == .Some(at.offset()) { return name[..split].clone() }
+    name.clone()
+}
+
+priv fn automatic_symbol(session: Session, name: gutted.model.Naming, role: gutted.model.Role) -> bool {
+    let layer = session.program.layer(name.by)
+    if layer.strength is .Guess | .Derived { return true }
+    if layer.strength != .Loaded { return false }
+    if name.text == "entry" && role is .Label | .Export && name.at.space == gutted.model.Space.main() { return true }
+    if layer.author != "pe" { return false }
+    // The PE loader names import slots after their targets. A similar spelling
+    // elsewhere, or one supplied by a user, is still an ordinary data name.
+    if role == .Label && (try name.text.strip_prefix("__imp_")).ok() is .Some(label) &&
+       layer.facts.fixups.word(name.at, .{}) is .Some(pointer) && pointer.to() is .Some(target) &&
+       is_import(target) && layer.facts.names.word(target, .{}) is .Some(imported) {
+        return label == imported.text
+    }
+    if role == .Import && session.program.import_at(name.at) is .Some(found) && found.value.ordinal is .Some(number) {
+        return name.text == "Ordinal_$number"
+    }
+    let prefix = match role { .Function => "tls_callback_", .Import => "import_", .Export => "Ordinal_", _ => return false }
+    if !name.text.starts_with(prefix) { return false }
+    let number: Option<u64> = try std.num.parse_u64(name.text[prefix.len()..])
+    number is .Some(n) && name.text == "$prefix$n"
+}
+
+priv fn collect_symbol_entries(
+    session: Session, side: ComparisonSide, mut entries: Vec<SymbolEntry>, mut left: u64,
+) needs { gutted.analysis.Monitor } fails { Refusal } {
+    // Enumerate visible facts, never display fallbacks or names borrowed by unnamed stubs.
+    for at in stored_places(session, .Name)? {
+        check_comparison()?
+        for name in move session.program.names_at(at) {
+            check_comparison()?
+            if name.text.len() > MAX_STORED_ITEM { fail stored_item_limit(at) }
+            spend_stored_input(mut left, name.text.len())?
+            let (_, role) = symbol_fact(session, name)
+            if name.text.is_empty() || automatic_symbol(session, name, role) { continue }
+            let kind = symbol_kind(session, at, role)
+            if kind is .Label | .Section { continue }
+            if kind == .Function && is_import(at) { kind = .Import }
+            else if kind == .Import && session.program.function_at(at).is_none() && session.program.prototype_at(at).is_none() { continue }
+            if entries.len() == 1_000_000 {
+                fail Refusal.bad_input("Symbol comparison exceeds 1,000,000 names.", "Choose smaller programs.")
+            }
+            let key = symbol_match_key(session, at, name.text)
+            entries.push(.{ key: move key, kind, side, at, alias: !name.counts, spelling: move name.text })
+        }
+    }
+}
+
+priv fn same_symbol_group(a: SymbolEntry, b: SymbolEntry) -> bool { a.kind == b.kind && a.key == b.key }
+
+priv fn match_symbols(
+    source: Session, destination: Session, unique: bool, limit: u64, after: Option<str>,
+) -> Answer needs { gutted.analysis.Monitor } fails { Refusal } {
+    let skip = comparison_cursor(limit, after)?
+    check_processors(source, destination)?
+    let entries: Vec<SymbolEntry> = []
+    let input: u64 = 134_217_728
+    collect_symbol_entries(source, .Source, mut entries, mut input)?
+    collect_symbol_entries(destination, .Destination, mut entries, mut input)?
+    check_comparison()?
+    entries.sort()
+    check_comparison()?
+    // Two spellings can name the same place after removing an address suffix.
+    entries.dedup_by({ a, b => same_symbol_group(a, b) && a.side == b.side && a.at == b.at })
+    let page = SymbolMatchPage {}
+    let count: u64 = 0
+    let left = MAX_STORED_OUTPUT
+    let i: u64 = 0
+    while i < entries.len() {
+        check_comparison()?
+        let first = i
+        while i < entries.len() && same_symbol_group(entries[first], entries[i]) {
+            if i % 256 == 0 { check_comparison()? }
+            i += 1
+        }
+        let members = entries[first..i]
+        let old = members.partition_point { member => member.side == .Source }
+        let new = members.len() - old
+        if old == 0 || new == 0 { continue }
+        let pair = old == 1 && new == 1
+        if pair { page.unique += 1 }
+        else {
+            page.ambiguous += 1
+            if unique { continue }
+        }
+        // Each candidate appears once. Never expand a group into old * new rows.
+        let size = if pair { 1u64 } else { members.len() }
+        let start = skip.saturating_sub(count)
+        count += size
+        if start >= size || left == 0 || page.rows.len() == limit { continue }
+        for j in start..std.num.min(size, start + (limit - page.rows.len())) {
+            check_comparison()?
+            let group = SymbolGroup {
+                kind: members[0].kind, name: members[0].key.clone(), source_count: old, destination_count: new
+                confidence: .{ denominator: old * new }
+            }
+            let row: SymbolMatchRow = if pair {
+                .Unique { group: move group, source: members[0].symbol(), destination: members[1].symbol() }
+            } else {
+                .Candidate { group: move group, side: members[j].side, symbol: members[j].symbol() }
+            }
+            let bytes = std.num.max(std.json.encode(row).len() + 1, symbol_match_row_text(row).len())
+            if bytes > left {
+                if page.rows.is_empty() { fail Refusal.bad_input("A symbol match exceeds the 2 MiB limit.", "") }
+                left = 0
+                break
+            }
+            left -= bytes
+            page.rows.push(move row)
+        }
+    }
+    if skip > count { fail Refusal.bad_input("There are only $count symbol match rows.", "Leave out --after to start again.") }
+    let through = skip + page.rows.len()
+    if through < count { page.more = .Some("$through") }
+    check_comparison()?
+    .SymbolMatches(move page)
+}
+
+priv fn matched_place(symbol: MatchedSymbol, key: str) -> str {
+    let place = "${symbol.at}"
+    if symbol.name != key { place.push(" ${escape_control_characters(symbol.name)}") }
+    if !symbol.primary { place.push(" [alias]") }
+    place
+}
+
+priv fn symbol_group_text(group: SymbolGroup) -> str {
+    let kind = match group.kind { .Function => "function", .Import => "import", .Data => "data", .Label => "label", .Section => "section" }
+    "$kind  ${escape_control_characters(group.name)}"
+}
+
+priv fn symbol_match_row_text(row: SymbolMatchRow) -> str {
+    match row {
+        .Unique { group, source, destination } =>
+            "unique  ${symbol_group_text(group)}  ${matched_place(source, group.name)} -> ${matched_place(destination, group.name)}\n",
+        .Candidate { group, side, symbol } => {
+            let counts = "${group.source_count} source, ${group.destination_count} destination, confidence 1/${group.confidence.denominator}"
+            "candidate  ${symbol_group_text(group)}  ${comparison_side(side)}  ${matched_place(symbol, group.name)}  ($counts)\n"
+        },
+    }
+}
+
+priv fn symbol_matches_text(page: SymbolMatchPage) -> str {
+    let out = "By symbol name, ${counted(page.unique, "unique pair")} and ${counted(page.ambiguous, "ambiguous group")}.\n"
+    if page.ambiguous > 0 { out.push("Confidence is 1 divided by the number of possible pairs with that name and kind.\n") }
+    for row in page.rows { out.push(symbol_match_row_text(row)) }
+    if page.more is .Some(last) { out.push("Continue with --after ${escape_control_characters(last)}\n") }
+    out
+}
