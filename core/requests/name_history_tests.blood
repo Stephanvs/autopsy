@@ -1,0 +1,130 @@
+namespace gutted
+
+test "name history and old-name CLI requests read a reopened sample and link each spelling" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = sample()?
+        let editor = Asker { role: .Person, stamp: .{ id: "first", time: 23, author: "Grace" } }
+        let _ = session.ask(.Rename { place: "gcd", name: "divisor" }, editor)?
+        let _ = session.ask(.Rename { place: "divisor", name: "euclid" }, asker("second"))?
+        let reopened = Session.open(std.sys.Fs.read("samples/bin/linux-x86_64/control_flow-O0")?, session.saved)?
+        let history = cli.parse<Request>(["name-history", "euclid", "--limit", "1", "--after", "0"])?
+        let reply = reopened.ask(std.json.decode<Request>(std.json.encode(history))?, asker("read"))?
+        assert reply.additions == Saved {} && std.json.decode<Answer>(std.json.encode(reply.answer))? == reply.answer
+        let .Table(page) = reply.answer else { fail NotFound {} }
+        assert page.columns == ["address", "journal", "time", "author", "id", "action", "before", "after"]
+        assert page.more == .Some("1") && coverage_cells(page) == [
+            ["0x1001f40", "person", "23", "Grace", "first", "set", "gcd", "divisor"]
+        ]
+        let search = cli.parse<Request>(["search-old-names", "divisor"])?
+        let found = reopened.ask(std.json.decode<Request>(std.json.encode(search))?, asker("read"))?
+        assert found.additions == Saved {} && reopened.saved == session.saved
+        let .Table(matches) = found.answer else { fail NotFound {} }
+        assert matches.columns == ["address", "former", "current"] && matches.more.is_none()
+        assert coverage_cells(matches) == [["0x1001f40", "divisor", "euclid"]]
+        assert locations(hits(mut reopened, .SearchOldNames { name: "gcd" })?) == ["0x1001f40"]
+        for span in [page.rows[0].cells[i].spans[0] for i in [0u64, 6, 7]] {
+            assert span.at == .Some(at(0x1001f40)) && span.about == .Some(.Name(at(0x1001f40)))
+        }
+        for value in matches.rows[0].cells {
+            assert value.spans[0].at == .Some(at(0x1001f40)) && value.spans[0].about == .Some(.Name(at(0x1001f40)))
+        }
+    } }
+}
+
+test "name history replays removals, undo and redo across pages" {
+    provide { gutted.model.Library.Empty, Desk } {
+        let session = Session.open(tiny(), Saved {})?
+        let _ = session.ask(.Rename { place: "entry", name: "start" }, asker("first"))?
+        let _ = session.ask(.Comment { place: "start", text: "unrelated" }, asker("other"))?
+        let _ = session.ask(.Remove { place: "start", kind: .Name }, asker("delete"))?
+        let _ = session.ask(.Undo, asker("back"))?
+        assert hits(mut session, .SearchOldNames { name: "start" })?.rows.is_empty()
+        let _ = session.ask(.Redo, asker("again"))?
+        let head = hits(mut session, .NameHistory { place: "0x1000", limit: 2 })?
+        assert head.more == .Some("2") && coverage_cells(head) == [
+            ["0x1000", "person", "0", "ada", "first", "set", "entry", "start"],
+            ["0x1000", "person", "0", "ada", "delete", "remove", "start", ""]
+        ]
+        let tail = hits(mut session, .NameHistory { place: "0x1000", after: head.more.clone() })?
+        assert tail.more.is_none() && coverage_cells(tail) == [
+            ["0x1000", "person", "0", "ada", "back", "undo", "", "start"],
+            ["0x1000", "person", "0", "ada", "again", "redo", "start", ""]
+        ]
+        let current = session.name_of(at(0x1000))
+        assert coverage_cells(hits(mut session, .SearchOldNames { name: "start" })?) == [["0x1000", "start", current]]
+        assert hits(mut session, .NameHistory { place: "0x1010" })?.rows.is_empty()
+    }
+}
+
+test "name history searches exact former spellings once per address, excluding current names" {
+    provide { gutted.model.Library.Empty, Desk } {
+        let session = Session.open(tiny(), Saved {})?
+        for (place, name) in [("0x10", "café"), ("0x10", "one"), ("0x10", "café"), ("0x10", "again"),
+            ("0x20", "café"), ("0x20", "two"), ("0x30", "café"), ("0x30", "three")] {
+            let _ = session.ask(.Rename { place: place.clone(), name: name.clone() }, asker("${session.journal.entries().len()}"))?
+        }
+        let _ = session.ask(.Undo, asker("undo"))?
+        let page = hits(mut session, cli.parse<Request>(["search-old-names", "café", "--limit", "1"])?)?
+        assert page.more == .Some("1") && coverage_cells(page) == [["0x10", "café", "again"]]
+        let tail = hits(mut session, .SearchOldNames { name: "café", after: page.more.clone() })?
+        assert tail.more.is_none() && coverage_cells(tail) == [["0x20", "café", "two"]]
+        assert locations(hits(mut session, .SearchOldNames { name: "three" })?) == ["0x30"]
+        for other in ["caf", "Café", "absent"] { assert hits(mut session, .SearchOldNames { name: other.clone() })?.rows.is_empty() }
+    }
+}
+
+test "name history uses the visible symbol across independent journals and atomic groups" {
+    provide { gutted.model.Library.Empty, Desk } {
+        let journal = gutted.model.Journal.new()
+        let place = at(0x1000)
+        let data = journal.record(asker("first").stamp, "group", [
+            .Say(.Name { at: place, name: .{ text: "temporary" } }),
+            .Say(.Name { at: at(0x1010), name: .{ text: "elsewhere" } }),
+            .Say(.Name { at: place, name: .{ text: "confirmed" } })
+        ]).line
+        let suggestions = gutted.model.Journal.new()
+        let proposed = suggestions.record(.{ id: "idea", time: 1, author: "helper" }, "proposal", [
+            .Say(.Name { at: place, name: .{ text: "suggestion" } })
+        ]).line
+        data.push(journal.record(.{ id: "return", time: 2, author: "ada" }, "withdraw", [.Withdraw(.Name(place))]).line)
+        proposed.push((suggestions.undo(.{ id: "back", time: 3, author: "helper" }) ?? fail NotFound {}).line)
+        let session = Session.open(tiny(), Saved { journal: move data, suggestions: move proposed })?
+        let result = hits(mut session, .NameHistory { place: "entry" })?
+        assert coverage_cells(result) == [
+            ["0x1000", "person", "0", "ada", "first", "set", "entry", "confirmed"],
+            ["0x1000", "person", "2", "ada", "return", "withdraw", "confirmed", "suggestion"],
+            ["0x1000", "assistant", "3", "helper", "back", "undo", "suggestion", "entry"]
+        ]
+        assert hits(mut session, .SearchOldNames { name: "temporary" })?.rows.is_empty()
+        assert coverage_cells(hits(mut session, .SearchOldNames { name: "suggestion" })?) == [["0x1000", "suggestion", "entry"]]
+    }
+}
+
+test "name history validates cursors, page sizes, spelling and cancellation" {
+    provide { gutted.model.Library.Empty, Desk } {
+        let session = Session.open(tiny(), Saved {})?
+        for raw in ["+1", "x", "18446744073709551616"] {
+            assert (try name_history(session, .At(at(0x1000)), 1, .Some(raw.clone()))).err() is .Some(why) && why.reason == .BadInput
+        }
+        for limit in [0u64, 1001] {
+            assert (try name_history(session, .Former("a"), limit, .None)).err() is .Some(why) && why.reason == .BadInput
+        }
+        assert (try name_history(session, .Former(" "), 1, .None)).err() is .Some(why) && why.reason == .BadInput
+        provide { Monitor.Stopping } {
+            assert (try name_history(session, .Former("a"), 1, .None)).err() is .Some(why) && why.reason == .Cancelled
+        }
+    }
+}
+
+test "name history defers a wide escaped row and resumes without truncating it" {
+    provide { gutted.model.Library.Empty, Desk } {
+        let session = Session.open(tiny(), Saved {})?
+        let _ = session.journal.record(asker("small").stamp, "rename", [.Say(.Name { at: at(0x1000), name: .{ text: "first" } })])
+        let wide = "\n".repeat(1 << 18)
+        let _ = session.journal.record(asker(wide).stamp, "rename", [.Say(.Name { at: at(0x1000), name: .{ text: "last" } })])
+        let page = hits(mut session, .NameHistory { place: "0x1000" })?
+        assert page.rows.len() == 1 && page.more == .Some("1")
+        let tail = hits(mut session, .NameHistory { place: "0x1000", after: page.more.clone() })?
+        assert tail.more.is_none() && tail.rows.len() == 1 && tail.rows[0].cells[4].text == wide
+    }
+}
