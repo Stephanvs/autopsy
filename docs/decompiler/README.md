@@ -60,6 +60,57 @@ In `gcd`, the phi operation `v14` chooses an input according to which block ran 
 
 IDs apply only to one lift of one function. Check them again after changing the analysis. Unused loads and phis can appear in the listing, but only live values have a lookup. Gutted refuses results above 10,000 inputs and uses combined. A value can span several instructions, and an unknown instruction address appears as `@?` or JSON `null`.
 
+## Choose an IR stage
+
+The three inspection commands accept the same `--stage` option. Omit it to inspect the original lift. To follow an ID from `export ir`, choose `optimized` on every lookup.
+
+```sh
+gut ir gcd --stage simplify
+gut ir gcd --stage stack
+gut ir gcd --stage optimized
+gut ir-uses gcd v5 --stage optimized
+gut ir-block gcd 1 --stage optimized
+```
+
+In the Linux x86-64 `control_flow-O0` sample, the lifted `v5` stores a value. After optimization `v5` computes the remainder using the two phi results from block 1. Treat the function, stage and ID together as the lookup key. JSON reports the chosen stage in `Ir.stage`, `IrUses.stage` or `IrBlock.page.stage`.
+
+The stages in order are `lift`, `simplify`, `stack`, `cases`, `calls`, `narrow`, `choices`, `loops`, `counters`, `signs` and `optimized`. The first three include any extra recovery rounds needed to discover jump targets and stack arguments. Inspection ends at the selected rewrite and skips C formatting.
+
+## Inspect an IR block
+
+Choose a reachable block from `gut ir`. On the Linux x86-64 `control_flow-O0` sample, inspect the loop in `gcd` and the switch in `days_in_month`.
+
+```sh
+gut ir-block gcd b4
+gut --json ir-block gcd 4
+gut --json ir-block days_in_month 3
+```
+
+In `gcd`, block 4 takes inputs from blocks 1 and 3. Its branch at `0x1001f4e` tests `v27` and goes to block 2 when true or block 3 otherwise. Each phi lists its inputs in predecessor order. Use `gut ir-uses gcd v14` to follow the live phi. The listing also shows `v51` as `(dead)`. Its result contributes nothing to the function, so `ir-uses` refuses that ID.
+
+In JSON, `IrBlock.page` gives the predecessors, operations with their direct inputs and `live` flags, terminator, successors and warnings. In `days_in_month`, `terminator.Switch` at `0x1001d81` uses `v148` to select one of twelve cases. The default destination is block 19. The case list preserves every mapping, while `successors` lists each destination once. Inspection is limited to 10,000 items and 2 MiB per block.
+
+## Export optimized IR
+
+`gut export ir` writes a JSON document containing the final optimized graph in static single assignment (SSA) form, before the decompiler builds C expressions. Try these commands in the same project.
+
+```sh
+gut export ir gcd days_in_month > selected.json
+gut export ir main --callees > from-main.json
+gut export ir --limit 2 > first.json
+gut export ir --limit 2 --after 0x1001d00 > second.json
+```
+
+The document has `stage` set to `optimized-ssa`, a `functions` array and a `more` cursor. With `--json`, read the same document under `IrExport.page`. Each function lists reachable blocks and live operations. Resolve each operand by `value.id` within that function. Use `--stage optimized` to look up its block and value IDs with `ir-block` and `ir-uses`.
+
+For example, the optimized `gcd` has four blocks and seven operations. The remainder operation has `value.id` 5 and `operands` set to `[1, 0]`. Both IDs refer to phi results in block 1. In `main`, the call to `gcd` has `call_at` set to `0x1002267` and `value.target` set to `0x1001f40`. An indirect call takes its target from the first operand.
+
+`--callees` follows known local calls and writes each function once, callees first. The sample exports eleven functions including `main`. On the optimized Linux x86-64 `control_flow-O2` build, the same command exports just `function_1001be0` and `main`.
+
+Omit function names to export the project in address order. Pass `more` back as `--after` until it is `null`. On the unoptimized sample the first two functions are `_start` and `classify`, so the next page starts with `days_in_month`. Each page holds up to 1,000 functions, 8 MiB of JSON and 500,000 graph items. An explicit selection, including any callees, must fit on one page.
+
+Check each function's `warnings` and `refusal` before using its graph. For example, on the Linux x86-64 `data_types-O0` sample, `gut export ir average_temperature` preserves `FLOAT_DIV` as a named operation at `0x1001ec2` and reports a warning. A function that fails recovery has a refusal and empty block and operation lists. Other functions remain available.
+
 ## Inspect a syntax tree
 
 Run `gut tree gcd` or `gut --json tree gcd+0x15` on the Linux x86-64 control flow sample. The declaration of `next` contains the remainder expression. Its operands refer to the same numbered variables as the parameters.

@@ -65,6 +65,32 @@ Both commands accept `--unique` to hide ambiguous rows while keeping group total
 
 Run `python tools/workflow_match_symbols.py PATH_TO_GUT` and `python tools/workflow_match_data.py PATH_TO_GUT` to reproduce the edits and checks in temporary projects.
 
+### Match similar symbol names
+
+Use `similar-symbols` to look for possible renames. Try the two unedited Linux x86-64 projects above.
+
+```sh
+gut --project control_flow-O2 similar-symbols control_flow-O0
+```
+
+```text
+2 similar symbol pairs at 60% or higher by trigram similarity.
+import  external:0x7 printf -> external:0x4 snprintf  (score 8/10)
+import  external:0x4 snprintf -> external:0x7 printf  (score 8/10)
+```
+
+Both builds import both functions. Each pair scores 80% even though `printf` writes to standard output and `snprintf` writes to a bounded buffer. Check the call sites and prototypes before carrying over annotations.
+
+A trigram is a sequence of three consecutive Unicode code points. All four distinct trigrams in `printf` occur among the six in `snprintf`. The score is twice the shared count divided by the sum of the two counts, or `2 × 4 / (4 + 6)`. Set `--minimum-score` to a whole percentage from 1 to 100. The default is 60. A threshold of 80 keeps both pairs and 81 drops both.
+
+The command uses the same case, kind, visibility and address suffix rules as `match-symbols`. Visible aliases carry an `[alias]` marker. For each name and kind at an address, the primary spelling wins. Equal names after suffix removal and names shorter than three code points are skipped.
+
+Results appear highest score first. Use `--limit 1` to see the first pair and add `--after 1` to see the second. Keep both projects and the threshold unchanged. JSON returns the total, rows and next cursor in `SimilarSymbols.page`.
+
+`--limit` accepts 1 to 1,000 pairs. A page can end early when its rows reach 2 MiB. The full comparison allows one million candidate names, 128 MiB of name text, two million destination trigram entries, 16 million visits to those entries and 250,000 qualifying pairs. Reducing the page size leaves these comparison limits unchanged.
+
+Run `python tools/workflow_similar_symbols.py PATH_TO_GUT` to check imports, renamed functions and data in temporary projects.
+
 ## Compare memory maps
 
 ```sh

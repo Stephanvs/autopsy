@@ -37,6 +37,20 @@ Use the up and down arrows to select a row. Right opens a branch or enters its f
 
 The tree includes confirmed calls from exported instructions to functions and imports in the same report. An import has no local body. A row marked *none in export* may have other callers or callees outside this file. The report supports 65,536 distinct calls. The tree shows 100 rows per page and expands up to 64 levels or 65,537 rows including the root. Collapse another branch or choose a new root to continue.
 
+## Draw a program call graph
+
+```sh
+gut program-graph --format json > calls.json
+gut program-graph main fibonacci gcd --format svg > arithmetic.svg
+gut program-graph --hide-imports --max-nodes 21 --format dot > local.dot
+```
+
+The first command includes every known function, including functions without callers. The second keeps just the named functions and the calls between them. On the Linux x86-64 `control_flow-O0` sample, `main` calls both selected functions and `fibonacci` has two distinct calls to itself. Select `gcd` alone to see one node without edges.
+
+Names and interior addresses resolve to function entries. Gutted keeps the first occurrence of each entry and accepts up to 1,000 arguments. If a local stub and an imported function share a name, use the address to select the intended one. A call through a known stub points to the imported function.
+
+`--hide-imports` omits imported nodes and calls to them. Local stubs remain visible. Set `--max-nodes` from 1 to 65,536 to refuse graphs over a chosen size. Existing graph work and format limits still apply. The [graph formats and layouts](#draw-a-graph) work here too.
+
 ## Draw a graph
 
 Open the [sample project](../cli.md#what-it-looks-like) and choose a function by name or by an address inside it.

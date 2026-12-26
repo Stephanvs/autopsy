@@ -120,6 +120,22 @@ The list covers the final trials in the current analysis. It excludes the prelim
 
 Both address bounds are inclusive and can use names. Use `--limit` and the returned `--after` value to page through one selection. In JSON, `Discovery.page.accepted` and `rejected` count all recorded trials in the range before the outcome filter. The engine retains at most 256 trials per analysis unit and 65,536 per project. Check `truncated` before using the counts. Reports include up to 1,000 decisions. An incomplete analysis can make the record unavailable.
 
+### Explain a function entry
+
+Open the two Linux x86-64 control flow builds in their own projects. Use an exact entry name or address.
+
+```sh
+gut --project control_flow-O0 entry-evidence gcd
+gut --project control_flow-O2 entry-evidence main
+gut --json --project control_flow-O2 entry-evidence 0x1002040 --limit 4
+```
+
+In O0 the ELF file already identifies `gcd`. The call at `0x1002267` appears as **reference only**. In the stripped O2 build the constants pass found a pointer at `0x100194d`. The same analysis of the startup function at `0x1001930` also identified `main` at `0x1001cc0`.
+
+The heading names the source of the visible function entry. Each row names the source of a visible call or pointer. **Also claimed entry** means the same unit of work supplied both the reference and a function claim at the destination. Several references can support one claim. This records the current evidence and cannot establish which reference was found first. For entries visited by the leftover code pass, the command also prints its recorded decision.
+
+In JSON, `EntryEvidence.page.total` counts incoming calls and pointers, and `claims` counts rows with `claims_entry` set. Both cover every page. The O2 stub at `0x1002040` has 13 calls. Continue with the returned `--after` value. The command refuses an incomplete analysis or a scan over 65,536 incoming reference records. Recheck after edits. For example, removing the O0 caller `main` withdraws its reference to `gcd` and undo restores it.
+
 ## Terms
 
 - **Basic block.** A run of instructions with one entry at the top and one exit at the bottom.

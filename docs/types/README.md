@@ -4,6 +4,29 @@ An instruction can read a pointer at offset 24 without saying what it points to.
 
 The full list of capabilities is in [features.tsv](features.tsv). The evidence for each row is in [sources.tsv](sources.tsv).
 
+## Interpret bytes at an address
+
+Use `gut interpret PLACE KIND` to try a reading without applying a type or editing the project. Compare the same 16 bytes in the Linux x86-64 `control_flow-O0` sample.
+
+```sh
+gut dump gcd --count 16
+gut interpret gcd guid
+gut interpret gcd uuid
+gut --json interpret gcd sleb128
+```
+
+The first four bytes of `gcd` are `55 48 89 e5`. The Windows GUID begins with `e5894855` and the network-order UUID begins with `554889e5`. These bytes belong to instructions. The example demonstrates byte order and makes no claim that an identifier is stored there.
+
+| Kind | Reading |
+|---|---|
+| `guid`, `uuid` | Read 16 bytes. GUID reverses the order within the first three fields. UUID keeps address order. |
+| `uleb128`, `sleb128` | Decode an unsigned or signed integer of up to 64 bits. Stop at the first byte with a clear high bit and reject overflow or truncation. |
+| `filetime` | Read eight little-endian bytes as a count of 100-nanosecond intervals since January 1, 1601. |
+| `mactime` | Read four big-endian bytes as unsigned seconds since January 1, 1904, as in HFS+ UTC timestamps. No local time zone adjustment is applied. |
+| `unix32`, `unix64` | Read four or eight bytes in target byte order as signed seconds since January 1, 1970. |
+
+Dates use UTC and support years 0001 through 9999. In JSON, `Interpret.result` includes the resolved address, kind, size, original byte order in hex and the value as text. Use `size` to advance past a variable-length integer. A program address includes visible fixups and edits. Use a file offset such as `file:0x0` for the original file bytes.
+
 ## Import a C header
 
 Save these declarations as `sample.h` in the repository root. The prototype matches [the sample's definition of `gcd`](../../samples/src/control_flow.c).

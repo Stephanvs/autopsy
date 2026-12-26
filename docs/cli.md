@@ -200,11 +200,14 @@ The planned MCP server will read the same `Request` from a message. A graphical 
 | `strings-report` | [Count or save string definitions](search/README.md#save-a-string-report) by address and text |
 | `list strings`, `list coverage` | Find [strings and their uses](disassembly/README.md#strings-and-typed-data-in-gutted) and check [how many executable bytes belong to functions](analysis/README.md#function-discovery-and-coverage) |
 | `import types`, `retype` | Import a [C header](types/README.md#import-a-c-header) or assign a type or prototype to a single place |
+| `interpret PLACE KIND` | [Read an identifier, variable-length integer or timestamp](types/README.md#interpret-bytes-at-an-address) without editing the project |
 | `import symbols`, `show type`, `disassemble --source` | Read [debug information](symbols/README.md#use-debug-information) and inspect types and source locations |
 | `decompile`, `tree` | Recover [C-like pseudocode](decompiler/README.md) or inspect its typed syntax tree on x86-64 and AArch64 |
-| `ir` | Inspect the lifted representation and [trace constants to instructions](decompiler/README.md#trace-a-constant-to-an-instruction) |
+| `ir FUNCTION [--stage STAGE]` | [Inspect a decompiler stage](decompiler/README.md#choose-an-ir-stage) and [trace constants to instructions](decompiler/README.md#trace-a-constant-to-an-instruction) |
 | `ir-uses FUNCTION VALUE` | [Follow a live value](decompiler/README.md#follow-an-ir-value) to its definition, ordered inputs and direct users |
+| `ir-block FUNCTION BLOCK` | [Inspect a block](decompiler/README.md#inspect-an-ir-block) with its predecessors, operations and exit. Use the same `--stage` on all three commands. |
 | `discovery` | Review [accepted and rejected function entries](analysis/README.md#review-function-entry-decisions) from the leftover code pass |
+| `entry-evidence FUNCTION` | [Explain a function entry](analysis/README.md#explain-a-function-entry) with calls, pointers and recorded decisions |
 | `calls`, `diagnose`, `metrics` | Read [call expressions and recovery diagnostics](decompiler/README.md#inspect-calls-and-recovery-quality) or [measure control flow](graphs/README.md#measure-functions) |
 | `name-history`, `search-old-names` | [Follow a renamed symbol](symbols/README.md#follow-a-rename) through edits, undo and redo |
 | `symbols`, `find-types` | [Find names and aliases](symbols/README.md#browse-the-symbol-table) and [search type declarations](types/README.md#find-a-type) |
@@ -214,9 +217,12 @@ The planned MCP server will read the same `Request` from a message. A graphical 
 | `diff-types` | [Compare saved declarations and members](comparison/README.md#compare-saved-types) by name |
 | `compare`, `diff`, `diff-map` | [Match functions](comparison/README.md#compare-two-builds), align instructions or [compare memory maps](comparison/README.md#compare-memory-maps) |
 | `match-symbols`, `match-data` | [Match stored names or defined data](comparison/README.md#match-symbols-or-defined-data) across builds |
+| `similar-symbols SOURCE` | [Rank similar names](comparison/README.md#match-similar-symbol-names) across builds by shared three-character sequences |
 | `comment`, `remove comment`, `list comments`, `comment-history` | [Edit positioned comments and review their history](disassembly/README.md#annotate-a-program) |
 | `export c` | Write [selected functions or a page of project pseudocode](decompiler/README.md#export-pseudocode) to standard output. Add `--callees` to follow calls from selected functions. Both C and HTML accept [`--argument-names`](decompiler/README.md#label-call-arguments). |
 | `export listing`, `export html` | Save a [text listing](loading/README.md#export-assembly) or a [standalone code browser](interface/README.md#browse-an-offline-report) with assembly and pseudocode |
+| `export ir` | [Save optimized SSA graphs as JSON](decompiler/README.md#export-optimized-ir) for a selection, its callees or the whole project |
+| `program-graph` | [Draw every known call or only calls between selected functions](graphs/README.md#draw-a-program-call-graph) |
 | `call-tree`, `graph flow`, `graph calls`, `graph callers`, `graph neighborhood` | Read a [call tree](graphs/README.md#read-a-call-tree) or export [basic blocks and call sites](graphs/README.md#draw-a-graph). Use `--depth` to follow calls through several functions. |
 | `graph refs-from`, `graph refs-to` | Trace references from or to an exact address. Use `--depth` to follow more than one link. |
 | `rename`, `rename-local`, `comment`, `remove`, `accept`, `undo`, `redo` | Edit the project and review suggestions |
