@@ -19,6 +19,17 @@ check(dialog.open && document.activeElement === field, 'focus settings search');
 check(one('#settings-dialog .content').scrollWidth <= dialog.clientWidth, 'settings fit the dialog');
 setting('theme','light');
 const light = getComputedStyle(keyword).color;
+const named = kind => all('#source .' + kind);
+check(named('Parameter').length > 2 && named('Parameter').every(n => ['a','b'].includes(n.textContent)) &&
+    named('Variable').length === 2 && named('Variable').every(n => n.textContent === 'next') &&
+    named('Global')[0].textContent === 'gcd', 'separate parameter uses, locals and symbols');
+for (const kind of ['Parameter','Variable','Global']) {
+    const initial = getComputedStyle(named(kind)[0]).color;
+    setting('color-' + kind,'#76156d','input');
+    check(named(kind).every(n => getComputedStyle(n).color === 'rgb(118, 21, 109)'), 'preview ' + kind + ' color');
+    click('#settings-reset-' + kind);
+    check(getComputedStyle(named(kind)[0]).color === initial, 'restore ' + kind + ' color');
+}
 setting('theme','dark');
 const dark = getComputedStyle(keyword).color;
 check(theme() === 'dark' && getComputedStyle(body).color !== 'rgb(29, 43, 48)' &&
