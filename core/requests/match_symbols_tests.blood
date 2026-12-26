@@ -1,0 +1,164 @@
+namespace gutted
+
+priv fn symbol_match_sample(offset: u64, external_role: gutted.model.Role) -> Session needs { gutted.model.Library } fails { Refusal } {
+    let session = Session.open(tiny(), Saved {})?
+    let draft = gutted.model.Draft.new()
+    let function = at(offset)
+    draft.say(.Function(function))
+    draft.say(.Name { at: function, name: .{ text: "read", role: .Function } })
+    draft.say(.Alias { at: function, name: .{ text: ".text", role: .Section } })
+    draft.say(.Name { at: at(offset + 1), name: .{ text: "label" } })
+    draft.say(.Name { at: at(offset + 2), name: .{ text: "hidden", role: .Function } })
+    draft.say(.Cover { at: at(offset + 3), cover: .Data { size: 1, of: .Unknown(1) } })
+    draft.say(.Alias { at: at(offset + 3), name: .{ text: "read", role: .Export } })
+    let external = gutted.model.Space.external().at(offset)
+    draft.say(.Function(external))
+    draft.say(.Name { at: external, name: .{ text: "read", role: external_role } })
+    draft.say(.Import { at: external, import: .{ library: "io" } })
+    let variable = gutted.model.Space.external().at(offset + 1)
+    draft.say(.Import { at: variable, import: .{} })
+    draft.say(.Name { at: variable, name: .{ text: "variable", role: .Import } })
+    draft.say(.Thunk { at: at(0x20), to: external })
+    draft.say(.Function(at(0x20)))
+    draft.say(.Function(at(0x30)))
+    tell(mut session, ASSISTANT, move draft)
+    let edit = gutted.model.Draft.new()
+    edit.deny(.Name(at(offset + 2)))
+    edit.say(.Name { at: function, name: .{ text: "local_$offset" } })
+    tell(mut session, PERSON, move edit)
+    session
+}
+
+test "match symbols compares visible names per kind including weaker names and standalone aliases" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let source = symbol_match_sample(0x2000, .Function)?
+        let destination = symbol_match_sample(0x3000, .Import)?
+        let request = cli.parse<Request>(["match-symbols", "older", "--unique", "--limit", "3"])?
+        let reply = destination.ask_with_inputs(std.json.decode<Request>(std.json.encode(request))?, asker("view"), [], .Some(move source))?
+        assert reply.additions == Saved {} && std.json.decode<Answer>(std.json.encode(reply.answer))? == reply.answer
+        let .SymbolMatches(page) = reply.answer else { fail NotFound {} }
+        assert page.unique == 3 && page.ambiguous == 0 && page.rows.len() == 3 && page.more.is_none()
+        let kinds = [SymbolKind.Data, .Function, .Import]
+        for i in 0..kinds.len() {
+            let .Unique { group, source: old, destination: new } = page.rows[i] else { fail NotFound {} }
+            assert group == SymbolGroup { name: "read", kind: kinds[i], source_count: 1, destination_count: 1, confidence: .{ denominator: 1 } }
+            assert old.primary == (i == 2) && new.primary == old.primary
+            assert old.at.offset() == (if i == 0 { 0x2003 } else { 0x2000 }) && new.at.offset() == old.at.offset() + 0x1000
+            assert is_import(old.at) == (i == 2) && is_import(new.at) == (i == 2)
+        }
+        assert reply.answer.to_text().contains("0x2000 [alias] -> 0x3000 [alias]")
+    } }
+}
+
+test "match symbols omits generated PE import pointer labels while retaining the imported functions" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = Session.open(std.sys.Fs.read("samples/bin/windows-x86_64/control_flow-O2.exe")?, Saved {})?
+        assert session.analyze() == .Finished
+        let slot = session.place("__imp_puts")?
+        let answer = match_symbols(session, session, false, 1000, .None)?
+        let text = answer.to_text()
+        assert text.contains("import  puts  external:") && !text.contains("__imp_") && !text.contains("tls_callback_")
+        let _ = session.ask(.Rename { place: "$slot", name: "__imp_puts" }, asker("explicit"))?
+        assert match_symbols(session, session, false, 1000, .None)?.to_text().contains("data  __imp_puts  $slot -> $slot")
+    } }
+}
+
+test "match symbols strips only a complete matching address suffix and counts each address once" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = Session.open(tiny(), Saved {})?
+        let here = at(0x1abc)
+        let key = "ns::μ_read@8+4"
+        for spelling in ["${key}_1aBc", "${key}_00001ABC", "${key}_0x1abc"] {
+            assert symbol_match_key(session, here, spelling) == key
+        }
+        for spelling in ["_1abc", "read@1abc", "read_1abd", "read_0x1abc.more", "read__1abc+4", "read_1abc_", "read_10000000000001abc",
+                         "read_2", "read+0x1abc", "read@@GLIBC_2.2.5", "function_1abc", "place_1abc"] {
+            assert symbol_match_key(session, here, spelling) == spelling
+        }
+        assert symbol_match_key(session, at(2), "read_2") == "read_2"
+        assert symbol_match_key(session, gutted.model.Space.external().at(0x1abc), "read_1abc") == "read_1abc"
+        let draft = gutted.model.Draft.new()
+        draft.say(.Name { at: here, name: .{ text: "${key}_1abc", role: .Function } })
+        draft.say(.Alias { at: here, name: .{ text: key.clone(), role: .Function } })
+        tell(mut session, PERSON, move draft)
+        let .SymbolMatches(page) = match_symbols(session, session, false, 1, .None)? else { fail NotFound {} }
+        assert page.unique == 1 && page.ambiguous == 0 && page.more.is_none()
+        let .Unique { group, source, destination } = page.rows[0] else { fail NotFound {} }
+        assert group.name == key && source == destination && source.name == "${key}_1abc" && source.primary
+    } }
+}
+
+test "match symbols pages duplicate members by name, side and address with exact confidence" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let source = Session.open(tiny(), Saved {})?
+        let destination = Session.open(tiny(), Saved {})?
+        let old = gutted.model.Draft.new()
+        let new = gutted.model.Draft.new()
+        for i in 0u64..3 {
+            old.say(.Name { at: at(0x2000 + i), name: .{ text: "common", role: .Function } })
+            if i < 2 { new.say(.Name { at: at(0x3000 + i), name: .{ text: "common", role: .Function } }) }
+        }
+        old.say(.Name { at: at(1), name: .{ text: "only", role: .Function } })
+        new.say(.Name { at: at(2), name: .{ text: "only", role: .Function } })
+        tell(mut source, PERSON, move old)
+        tell(mut destination, PERSON, move new)
+        let answer = match_symbols(source, destination, false, 4, .None)?
+        assert answer.to_text().contains("confidence 1/6") && answer.to_text().contains("Continue with --after 4")
+        let .SymbolMatches(first) = answer else { fail NotFound {} }
+        let .SymbolMatches(last) = match_symbols(source, destination, false, 4, first.more)? else { fail NotFound {} }
+        assert first.unique == 1 && first.ambiguous == 1 && first.rows.len() == 4 && first.more == .Some("4")
+        assert last.unique == 1 && last.ambiguous == 1 && last.rows.len() == 2 && last.more.is_none()
+        for i in 0u64..5 {
+            let row = if i < 4 { first.rows[i] } else { last.rows[0] }
+            let .Candidate { group, side, symbol } = row else { fail NotFound {} }
+            assert group == SymbolGroup { name: "common", kind: .Function, source_count: 3, destination_count: 2, confidence: .{ denominator: 6 } }
+            assert side == (if i < 3 { ComparisonSide.Source } else { ComparisonSide.Destination })
+            assert symbol.at == (if i < 3 { at(0x2000 + i) } else { at(0x3000 + i - 3) })
+        }
+        let .SymbolMatches(only) = match_symbols(source, destination, true, 1, .None)? else { fail NotFound {} }
+        assert only.rows == [last.rows[1].clone()] && only.unique == 1 && only.ambiguous == 1 && only.more.is_none()
+        assert (try match_symbols(source, destination, true, 1, .Some("2"))).is_err()
+    } }
+}
+
+test "match symbols rejects invalid pages, a missing project, oversized names and cancellation" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = Session.open(tiny(), Saved {})?
+        let all = Request.MatchSymbols { source: "older" }
+        assert (try session.ask(all, asker("missing"))).err() is .Some(reason) && reason.reason == .BadInput
+        assert match_symbols(session, session, false, 1, .None)? == .SymbolMatches(.{})
+        let other = Option.Some(Session.open(tiny(), Saved {})?)
+        for invalid in ["--limit 0", "--limit 1001", "--after +1", "--after invalid", "--after 1", "--after 18446744073709551615"] {
+            let bad = cli.parse<Request>("match-symbols older $invalid".split(" "))?
+            assert (try session.ask_with_inputs(bad, asker("bad"), [], other)).err() is .Some(why) && why.reason == .BadInput
+        }
+        provide { Monitor.Stopping } {
+            assert (try match_symbols(session, session, false, 1, .None)).err() is .Some(why) && why.reason == .Cancelled
+        }
+        let draft = gutted.model.Draft.new()
+        draft.say(.Name { at: at(1), name: .{ text: "x".repeat(MAX_STORED_ITEM + 1), role: .Function } })
+        tell(mut session, PERSON, move draft)
+        assert (try match_symbols(session, session, false, 1, .None)).err() is .Some(why) && why.reason == .BadInput
+    } }
+}
+
+test "match symbols budgets escaped rows, preserves totals and resumes with the next whole pair" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = Session.open(tiny(), Saved {})?
+        let draft = gutted.model.Draft.new()
+        for i in 0u64..3 {
+            let text = "$i"
+            text.push("\x1b".repeat(65536))
+            draft.say(.Name { at: at(i), name: .{ text: move text, role: .Function } })
+        }
+        tell(mut session, PERSON, move draft)
+        let answer = match_symbols(session, session, false, 10, .None)?
+        let text = answer.to_text()
+        assert !text.contains("\x1b") && text.contains("\\x1b")
+        let .SymbolMatches(first) = answer else { fail NotFound {} }
+        assert first.unique == 3 && first.rows.len() == 1 && first.more == .Some("1")
+        let .SymbolMatches(next) = match_symbols(session, session, false, 10, first.more)? else { fail NotFound {} }
+        assert next.unique == 3 && next.rows.len() == 1 && next.more == .Some("2")
+        assert next.rows[0] is .Unique { source, .. } && source.at == at(1)
+    } }
+}
