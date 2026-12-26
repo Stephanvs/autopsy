@@ -579,15 +579,20 @@ def with_coverage_pages(page):
     return page.replace(payload, json.dumps(report).replace("<", "\\u003c"), 1)
 
 
+FEATURE_PROBES = {}
+
+
 def feature_probes():
     """Each report_NAME.py owns its checks, including any extra fixtures."""
     for path in sorted(Path(__file__).parent.glob("report_*.py")):
         module = import_module(path.stem)
         name = path.stem.removeprefix("report_").replace("_", "-")
         fixture = getattr(module, "FIXTURE", "functions")
+        extra = getattr(module, "EXTRA_PROBES", {})
+        FEATURE_PROBES[name] = (name, name + "-narrow", *extra)
         yield name, (fixture, module.CHECKS)
         yield name + "-narrow", (fixture, module.CHECKS, "390,844")
-        yield from getattr(module, "EXTRA_PROBES", {}).items()
+        yield from extra.items()
 
 
 # Probe name -> (fixture, checks, optional viewport).
@@ -616,7 +621,7 @@ for name, probe in feature_probes():
     PROBES[name] = probe
 
 
-def verify(folder, executable, browser, jobs=DEFAULT_JOBS, only=None):
+def verify(folder, executable, browser, jobs=DEFAULT_JOBS, only=None, overlay=None):
     comparisons = 0
 
     def gut(*args):
@@ -660,7 +665,8 @@ def verify(folder, executable, browser, jobs=DEFAULT_JOBS, only=None):
                             raise RuntimeError(f"{name} has a broken instruction range at {at:#x}")
                         at += size
         comparisons += 1
-        return page
+        # Compare the real exports before substituting any presentation code.
+        return overlay(name, page) if overlay else page
 
     @cache
     def open_sample(path):
@@ -733,10 +739,19 @@ def main():
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--list", action="store_true", help="list probe names and exit")
     modes.add_argument("--only", choices=PROBES, nargs="+", metavar="NAME", help="run only the named probes")
+    parser.add_argument("--overlay", choices=FEATURE_PROBES, action="append", metavar="MODULE",
+                        help="test changed CSS/JS against an existing build, e.g. --overlay calls "
+                             "(repeatable, runs that module's probes unless --only is supplied)")
+    parser.add_argument("--overlay-base", metavar="REV",
+                        help="Git revision of the original report modules in the build (default HEAD)")
     parser.add_argument("--jobs", type=int, default=DEFAULT_JOBS,
                         help="maximum concurrent browsers (default up to 3, use 1 to run serially)")
     args = parser.parse_args()
+    if args.overlay_base is not None and not args.overlay:
+        parser.error("--overlay-base requires --overlay")
     if args.list:
+        if args.overlay:
+            parser.error("--overlay cannot be combined with --list")
         print(*PROBES, sep="\n")
         return
     if not args.gut or not args.browser:
@@ -747,7 +762,17 @@ def main():
         if not path.is_file():
             parser.error(f"Cannot find {path}")
     with TemporaryDirectory(prefix="gutted-report-") as temp:
-        verify(Path(temp).resolve(), args.gut.resolve(), args.browser.resolve(), args.jobs, args.only)
+        paths = Path(temp).resolve(), args.gut.resolve(), args.browser.resolve()
+        if not args.overlay:
+            verify(*paths, args.jobs, args.only)
+            return
+        from overlay_report import OverlayError, prepare_overlay
+        only = args.only or [probe for module in args.overlay for probe in FEATURE_PROBES[module]]
+        try:
+            overlay = prepare_overlay(ROOT, args.overlay, args.overlay_base or "HEAD")
+            verify(*paths, args.jobs, only, overlay)
+        except OverlayError as error:
+            parser.error(str(error))
 
 
 if __name__ == "__main__":
