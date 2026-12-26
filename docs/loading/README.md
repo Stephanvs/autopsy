@@ -14,9 +14,21 @@ The counts describe the current project, including edits. Instructions count onl
 gut export listing gcd classify > selected.lst
 gut export listing main --callees > calls.lst
 gut export listing --limit 25 > page.lst
+gut export listing gcd --no-bytes --no-source --marker "//" > compact.lst
+gut export listing gcd --byte-width 12 --comment-column 48 > aligned.lst
 ```
 
-Each function starts with its name and address. The body includes instruction bytes, labels, comments and available source locations. The text uses fixed columns and semicolons for comments. `gut --json export listing` returns the linked text and a `truncated` flag for each function.
+Each function starts with its name and address. The body includes instruction bytes, labels, comments and available source locations. `gut --json export listing` returns the linked text and a `truncated` flag for each function.
+
+| Option | Effect |
+|---|---|
+| `--no-bytes` | Omit the instruction bytes. |
+| `--no-source` | Omit source locations from debug information. |
+| `--byte-width N` | Reserve at least N characters for hex bytes, plus two spaces. Choose 0 to 128. The default is 20. A wider instruction keeps its bytes. |
+| `--comment-column N` | Start trailing comments at column N, counting from zero. Choose 0 to 256. The default is 60. Long lines keep at least two spaces before the comment. |
+| `--marker TEXT` | Choose `;`, `//`, `#` or `@` for comments, headings and notices. The default is `;`. Quote the marker in the shell. |
+
+These settings apply to text listings. The HTML report has its own display controls. Omit `--byte-width` when using `--no-bytes`.
 
 The [HTML report](../interface/README.md#browse-an-offline-report) and [C export](../decompiler/README.md#export-pseudocode) take the same function selection. For a whole project, pass the last address printed by one page to `--after` on the next. Use `--limit` from 1 to 1,000. The listing budget is 8 MiB and 500,000 spans per page. A single function can stop at an instruction boundary with a truncation notice. A named selection that exceeds the batch budget must be split.
 
