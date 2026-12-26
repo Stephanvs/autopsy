@@ -1,0 +1,158 @@
+namespace gutted
+
+priv enum NameQuery { At(gutted.model.Address), Former(str) }
+
+priv struct NameLog {
+    targets: Vec<Option<u64>>
+    next: u64 = 0
+    // Key by address and original entry so redo restores the original precedence.
+    active: gutted.model.Track<gutted.model.Item, u64>
+}
+
+priv fn name_log(journal: gutted.model.Journal) -> NameLog {
+    NameLog { targets: journal.edit_targets(), active: gutted.model.Track.new() }
+}
+
+priv fn name_revision(log: NameLog, at: gutted.model.Address) -> Option<(u64, u64)> {
+    let cursor = log.active.floor(.{ at, id: std.u64.MAX })?
+    let key = log.active.key_at(cursor)?
+    if key.at != at { return .None }
+    .Some((key.id, log.active.value_at(cursor)?))
+}
+
+/// A withdrawal lets a weaker layer speak again. A removal suppresses it.
+priv fn name_spelling(
+    session: Session, layers: [gutted.model.LayerId], logs: [NameLog], at: gutted.model.Address,
+) -> view str from { session } {
+    for (side, role) in [(0u64, Role.Person), (1, .Assistant)] {
+        let .Some((index, edit)) = name_revision(logs[side], at) else { continue }
+        let entries = journal_of(session, role).entries()
+        if entries[index].act is .Did(edits) {
+            if edits[edit] is .Say(.Name { name, .. }) { return name.text }
+            if edits[edit] is .Deny(_) { return "" }
+        }
+    }
+    // The journal only stores the new spelling. Use the underlying program's primary name.
+    for id in layers {
+        if session.program.layer(id).facts.names.word(at, .{}) is .Some(name) { return name.text }
+        if session.program.layer(id).facts.denials.find(.Name(at), .{}).is_some() { break }
+    }
+    ""
+}
+
+priv fn check_name_history() needs { gutted.analysis.Monitor } fails { Refusal } {
+    if gutted.analysis.Monitor.cancelled() { fail Refusal { reason: .Cancelled, message: "Name history cancelled." } }
+}
+
+priv fn name_history(
+    session: Session, query: NameQuery, limit: u64, after: Option<str>,
+) -> Answer needs { gutted.analysis.Monitor } fails { Refusal } {
+    if limit == 0 || limit > 1000 { fail Refusal.bad_input("--limit must be between 1 and 1000.", "") }
+    if after is .Some(raw) && (raw.len() > 20 || raw.starts_with("+")) {
+        fail Refusal.bad_input("The cursor must be a decimal row number.", "")
+    }
+    let first = row_after(after)?
+    if query is .Former(name) && name.trim().is_empty() { fail Refusal.bad_input("The former name is empty.", "") }
+    check_name_history()?
+    let columns: Vec<str> = match query {
+        .At(_) => ["address", "journal", "time", "author", "id", "action", "before", "after"],
+        .Former(_) => ["address", "former", "current"],
+    }
+    let page = NamePage {
+        widths: Vec.filled(columns.len(), 0)
+        rows: .{ table: .{ columns: move columns, rows: [] }, matching: "", limit, last: "" }
+    }
+    let number: u64 = 0
+    let found: Set<gutted.model.Address> = Set.new()
+    let layers = [id for id in session.layers if !(session.program.layer(id).strength is .Stated | .Suggested)]
+    layers.sort()
+    let personal = session.journal.entries()
+    let suggestions = session.suggestions.entries()
+    let logs = [name_log(session.journal), name_log(session.suggestions)]
+    while logs[0].next < personal.len() || logs[1].next < suggestions.len() {
+        let p = logs[0].next
+        let s = logs[1].next
+        if (p + s) % 256 == 0 { check_name_history()? }
+        let person = s == suggestions.len() || p < personal.len() && personal[p].stamp.time <= suggestions[s].stamp.time
+        let side = if person { 0u64 } else { 1u64 }
+        let index = logs[side].next
+        logs[side].next += 1
+        let target = logs[side].targets[index] ?? continue
+        let entries = if person { personal } else { suggestions }
+        let .Did(edits) = entries[target].act else { continue }
+        // A group is atomic. Only its last edit of each name can be seen.
+        let seen: Set<gutted.model.Address> = Set.new()
+        let i = edits.len()
+        while i > 0 {
+            i -= 1
+            if i > 0 && i % 256 == 0 { check_name_history()? }
+            let .Name(at) = edits[i].slot() else { continue }
+            if query is .At(wanted) && at != wanted || !seen.insert(at) { continue }
+            let before = name_spelling(session, layers, logs, at)
+            let key = gutted.model.Item { at, id: target }
+            if entries[index].act is .Undid(_) {
+                let _ = logs[side].active.remove(key)
+            } else {
+                let _ = logs[side].active.put(key, i)
+            }
+            let now = name_spelling(session, layers, logs, at)
+            if before == now { continue }
+            let current = if query is .Former(name) {
+                if before != name || !found.insert(at) { continue }
+                let text = session.name_of(at)
+                if text == name { continue }
+                text
+            } else { "" }
+            number += 1
+            if number <= first { continue }
+            let address = name_cell(session.address_text(at), at, .Address)
+            let cells: Vec<gutted.model.Text> = match query {
+                .Former(_) => [move address, name_cell(before, at), name_cell(current, at)],
+                .At(_) => {
+                    let stamp = entries[index].stamp
+                    let action = match entries[index].act {
+                        .Undid(_) => "undo", .Redid(_) => "redo",
+                        .Did(_) => match edits[i] { .Say(_) => "set", .Deny(_) => "remove", .Withdraw(_) => "withdraw" },
+                    }
+                    [move address, cell(if person { PERSON } else { ASSISTANT }, .Keyword, .None),
+                        cell("${stamp.time}", .Number, .None), cell(stamp.author, .Text, .None), cell(stamp.id, .Text, .None),
+                        cell(action, .Keyword, .None), name_cell(before, at), name_cell(now, at)]
+                }
+            }
+            if !page.add(number, move cells)? { return .Table(move page.rows.table) }
+        }
+    }
+    .Table(move page.rows.table)
+}
+
+priv fn name_cell(text: str, at: gutted.model.Address, ink: gutted.model.Ink = .Name) -> gutted.model.Text {
+    let out = gutted.model.Text {}
+    if !text.is_empty() { out.write(text, ink, .Some(at), .Some(.Name(at))) }
+    out
+}
+
+priv struct NamePage {
+    rows: Rows
+    widths: Vec<u64>
+    extra_bytes: u64 = 0
+}
+
+priv fn NamePage.add(mut page: NamePage, number: u64, move cells: Vec<gutted.model.Text>) -> bool fails { Refusal } {
+    // The terminal pads columns in characters. Count the extra bytes of UTF-8 separately.
+    let width: u64 = 0
+    for i in 0..cells.len() {
+        if cells[i].text.len() > MAX_STORED_OUTPUT { width = MAX_STORED_OUTPUT + 1; break }
+        let escaped = escape_control_characters(cells[i].text)
+        let count = letters(escaped)
+        page.extra_bytes += escaped.len() - count
+        page.widths[i] = std.num.max(page.widths[i], count)
+        width += page.widths[i] + 2
+    }
+    let used = page.rows.table.rows.len()
+    if width * (used + 1) + page.extra_bytes > MAX_STORED_OUTPUT {
+        if used == 0 { fail Refusal.bad_input("A name history row exceeds the 2 MiB limit.", "") }
+        page.rows.table.more = .Some(page.rows.last.clone())
+        return false
+    }
+    append_row(mut page.rows, "$number", move cells)
+}
