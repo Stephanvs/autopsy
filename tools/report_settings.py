@@ -349,3 +349,90 @@ click('#settings-apply');
 check(size(item()) === defaultResultSize && !root.hasAttribute('data-cursor-unfocused'),
       'group resets remove linked view values and restore the usual cursor');
 """
+
+TOOLTIPS = r"""
+const enabled = el('settings-tooltips'), dialog = el('settings-dialog'), field = el('settings-query');
+const commands = el('commands'), sort = el('sort'), split = one('[data-layout=both]');
+const data = [el('name'),one('.item'),one('#assembly [title]:not(button)'),el('settings-source-font')];
+const titles = data.map(node => node.title);
+const original = commands.title, storage = JSON.stringify(localStorage);
+check(enabled.checked && original.includes('Alt+P') && commands.getAttribute('aria-label') === 'Commands' &&
+    commands.getAttribute('aria-description') === original, 'preserve authored labels and describe shortcuts');
+check(split.title.includes('pseudocode') && split.title.includes('assembly') &&
+    el('names').title.includes('functions') && split.getAttribute('aria-description') === split.title,
+    'supply action descriptions for buttons without titles');
+click('#settings');
+field.value = 'button hover';
+field.dispatchEvent(new Event('input'));
+check(enabled.offsetWidth && enabled.labels[0].textContent.includes('tooltips') &&
+    !el('settings-theme').offsetWidth && el('settings-apply').title.includes('tab') &&
+    one('#settings-dialog .content').scrollWidth <= dialog.clientWidth, 'find button tooltips and preview in the dialog');
+enabled.click();
+check(!commands.title && !split.title && !el('settings-apply').title &&
+    commands.getAttribute('aria-label') === 'Commands' && commands.getAttribute('aria-description') === original,
+    'suppress hover tips immediately without losing accessible names or descriptions');
+check(data.every((node,i) => titles[i] && node.title === titles[i]), 'keep result, code, heading and form field titles');
+click('#settings-cancel');
+check(enabled.checked && commands.title === original && split.title && !dialog.open, 'cancel the tooltip preview');
+click('#settings');
+enabled.click();
+click('#settings-apply');
+click('#sort');
+click('#sort-apply');
+await Promise.resolve();
+const latest = sort.getAttribute('aria-description');
+check(!sort.title && latest.includes('Function') && sort.getAttribute('aria-label').includes('Function') &&
+    !el('settings').title, 'applied preference suppresses live sort explanations while preserving the newest description');
+const custom = document.createElement('button'), option = document.createElement('button');
+custom.hidden = option.hidden = true;
+custom.title = 'Open extra options';
+custom.setAttribute('aria-label','Options');
+custom.setAttribute('aria-description','Supplied by this control');
+option.setAttribute('role','option');
+option.title = 'Complete symbol data';
+body.append(custom,option);
+await Promise.resolve();
+check(!custom.title && custom.getAttribute('aria-description') === 'Supplied by this control' &&
+    custom.getAttribute('aria-label') === 'Options' && option.title === 'Complete symbol data',
+    'keep authored accessibility text and ignore data options on late additions');
+custom.title = 'Close extra options';
+await Promise.resolve();
+click('#settings');
+check(!enabled.checked && !custom.title, 'keep the applied setting when reopening');
+click('#settings-reset-tooltips');
+check(enabled.checked && sort.title === latest && custom.title === 'Close extra options' &&
+    commands.title === original, 'group reset shows current titles, including updates made while disabled');
+dialog.dispatchEvent(new Event('cancel',{cancelable:true}));
+check(!enabled.checked && !sort.title && !custom.title, 'Escape restores the last applied preference');
+click('#settings');
+enabled.click();
+click('#settings-apply');
+check(custom.title === 'Close extra options' && custom.getAttribute('aria-label') === 'Options' &&
+    custom.getAttribute('aria-description') === 'Supplied by this control' && JSON.stringify(localStorage) === storage,
+    'turn tooltips back on without writing preferences or replacing original metadata');
+"""
+
+TOOLTIP_PAGES = r"""
+click('#settings');
+click('#settings-tooltips');
+click('#settings-apply');
+click('#strings');
+await Promise.resolve();
+const arrows = () => all('#functions .paging button');
+check(arrows().length === 2 && arrows().every(node => !node.title && node.getAttribute('aria-label').includes('results')),
+    'newly created paging arrows keep accessible names while tooltips are off');
+arrows()[1].click();
+await Promise.resolve();
+check(arrows()[0].getAttribute('aria-label') === 'Previous results' && !arrows()[0].title &&
+    one('.item').title.includes('item 100'), 'recreated actions respect the setting and leave string data intact');
+click('#settings');
+click('#settings-reset-tooltips');
+click('#settings-apply');
+check(arrows().every(node => node.title === node.getAttribute('aria-label')), 'restore native hover titles on new controls');
+"""
+
+EXTRA_PROBES = {
+    "settings-tooltips": ("functions", TOOLTIPS),
+    "settings-tooltips-narrow": ("functions", TOOLTIPS, "390,844"),
+    "settings-tooltip-pages": ("paged", TOOLTIP_PAGES, "390,844"),
+}
