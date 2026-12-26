@@ -14,9 +14,13 @@ In the control flow sample, run `gut rename-local gcd b divisor` and decompile `
 
 Use `gut comment gcd "Greatest common divisor"` to annotate the function. Comments follow the function entry and the instructions behind expressions and branches. A comment on an instruction that disappeared during simplification can be absent from the pseudocode.
 
-The [decompiler](../design/decompiler.md) uses the program's calling convention to recover integer and pointer arguments on x86-64 and little-endian AArch64. It follows typedefs and uses the width and signedness of enums. For example, `gut show push` can retain `uint32_t id` from DWARF while the pseudocode prints `unsigned id`. The output omits `const` and `volatile`.
+The [decompiler](../design/decompiler.md) uses the program's calling convention to recover integer and pointer arguments on x86-64 and little-endian AArch64. It follows typedefs and uses the width and signedness of enums. For example, `gut show push` can retain `uint32_t id` from DWARF while the pseudocode prints `unsigned id`.
+
+An explicit `void *` parameter keeps its declaration. When the body reads integers through `const void *values`, the output can show `((const int *)values)[i]`. A store through a pointer to a read-only object gets an explicit cast. The writer preserves `const` on the target of a single pointer. It still omits `volatile`, qualifiers on the pointer itself and qualifiers inside multiple levels of indirection.
 
 When a parameter or local points to a known structure, Gutted can print a scalar access as `group->bonus`. It checks the offsets, alignment, widths and signedness against the program's declarations. Conflicting layouts, bit fields, indexed accesses and partial reads can leave the generic pointer expression in place.
+
+The [C writer](../design/decompiler.md) uses compiler builtins for overflow and bit counts. A leading-zero count on a zero input returns the operand's bit width. When the result only feeds a comparison, a simpler test can replace the count. For example, a 32-bit word has 32 leading zeros exactly when it equals zero.
 
 For known `printf` family prototypes, a literal format can tell Gutted how many arguments to recover from registers and stack slots. It counts width and precision arguments such as the two stars in `%*.*s`. It reads the compiler's size of `long` and accounts for the macOS arm64 rule that puts all unnamed arguments on the stack. Positional arguments, floating-point conversions and formats computed at run time can leave a call incomplete.
 
