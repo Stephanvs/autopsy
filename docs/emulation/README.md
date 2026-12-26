@@ -30,7 +30,7 @@ Check `status` before using the result. Try `./gut emulate gcd 48 18 --steps 1` 
 - The command uses Linux calling conventions for supported ELF files. It refuses PE and Mach-O files, even for the same processor.
 - Pass up to 64 integers or addresses in decimal or `0x` notation. Put `--` before a negative argument, as in `./gut emulate classify -- -7`. A fixed prototype supplies the width and signedness of the result. Without one, the command prints the unsigned contents of the integer return register. In this example, `0xffffffff` represents the C `int` value `-1`.
 - Each call has 64 MiB of guest memory and a default budget of 100,000 steps. Set `--steps` from 1 to 1,000,000. Repeated operations inside a single instruction can consume extra steps.
-- An external call, an unsupported instruction or a read of an unset value can stop the run. For example, `./gut emulate countdown 2` on the first sample stops at `puts`. Some optimized functions read a scratch register while setting up their stack, which can stop a call before its first calculation.
+- An external call, an unsupported instruction or a read of an unset value can stop the run. For example, `./gut emulate countdown 2` on the first sample stops at `puts`. On x86-64, pushing a full register onto the stack preserves any unset bytes. The call stops if it later reads one of those bytes.
 
 Run `blood test core/requests/emulation_sample_tests.blood` to check the [sample builds](../../samples/README.md) against the source.
 
