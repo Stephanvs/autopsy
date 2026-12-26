@@ -1,0 +1,88 @@
+namespace gutted
+
+priv const MOST_EXPORTED_FUNCTIONS: u64 = 1000
+priv const MOST_SOURCE_BYTES: u64 = 8 << 20
+priv const MOST_SOURCE_SPANS: u64 = 500_000
+
+/// Validate explicit choices before starting any work. A name and an address inside the
+/// same body select that function once, at its first position.
+priv fn export_starts(session: Session, functions: [str], limit: Option<u64>, after: Option<str>) -> Vec<gutted.model.Address> fails { Refusal } {
+    let starts: Vec<gutted.model.Address> = []
+    if !functions.is_empty() {
+        if limit.is_some() || after.is_some() {
+            fail Refusal.bad_input("Paging applies only to a whole project.", "Omit the function names or omit --limit and --after.")
+        }
+        if functions.len > MOST_EXPORTED_FUNCTIONS {
+            fail Refusal.bad_input("Select at most $MOST_EXPORTED_FUNCTIONS functions.", "Split the selection into smaller groups.")
+        }
+        let seen: Set<gutted.model.Address> = Set.new()
+        for place in functions {
+            let at = function_containing(session, session.place(place)?)?
+            if seen.insert(at) { starts.push(at) }
+        }
+        return starts
+    }
+
+    let size = limit ?? MOST_EXPORTED_FUNCTIONS
+    if size == 0 || size > MOST_EXPORTED_FUNCTIONS {
+        fail Refusal.bad_input("--limit must be between 1 and $MOST_EXPORTED_FUNCTIONS.", "")
+    }
+    let from = gutted.model.Address.new(0)
+    if after is .Some(place) {
+        let at = session.place(place)?
+        if at.space != gutted.model.Space.main() { fail Refusal.bad_input("Use a program address after --after.", "") }
+        from = at.plus(1) ?? return starts
+    }
+    // One extra start tells the caller whether to ask for a next page.
+    while starts.len() <= size {
+        let .Some(at) = session.program.function_from(from) else { break }
+        if at.space != gutted.model.Space.main() { break }
+        starts.push(at)
+        from = at.plus(1) ?? break
+    }
+    starts
+}
+
+priv fn export_c(session: Session, functions: [str], limit: Option<u64>, after: Option<str>) -> Answer fails { Refusal } {
+    let starts = export_starts(session, functions, limit, after)?
+    if starts.is_empty() { return .Source { functions: [], more: .None } }
+    if session.program.region_at(starts[0]).is_none() { check_debug_file(session)? }
+    let .Some(processor) = session.knowledge.processor else { fail no_processor() }
+    let decompiler = decompiler_for(processor, session.knowledge.convention, starts[0])?
+    let results: Vec<ExportedFunction> = []
+    let (bytes, spans) = (MOST_SOURCE_BYTES, MOST_SOURCE_SPANS)
+    for at in starts {
+        if results.len() == (limit ?? MOST_EXPORTED_FUNCTIONS) { break }
+        let body: SourceBody = if session.program.region_at(at).is_none() {
+            .Refused(Refusal { reason: .NotFound, message: "There is no function body at $at." })
+        } else {
+            match move try recover_function(session, decompiler, at) {
+                .Ok((text, warnings)) => .Recovered { text: move text, warnings: move warnings },
+                .Err(why) => .Refused(move why),
+            }
+        }
+        let (size, count) = source_size(body)
+        if size > bytes || count > spans {
+            if results.is_empty() || !functions.is_empty() {
+                fail Refusal.bad_input("The selected source exceeds the size limit.", "Use 'gut decompile $at' for one function or select fewer functions.")
+            }
+            break
+        }
+        bytes -= size
+        spans -= count
+        results.push(.{ at, body: move body })
+    }
+    let more: Option<str> = if results.len() < starts.len() { .Some(starts[results.len() - 1].offset_text()) } else { .None }
+    .Source { functions: move results, more: move more }
+}
+
+priv fn source_size(body: SourceBody) -> (u64, u64) {
+    match body {
+        .Recovered { text, warnings } => {
+            let bytes = text.text.len()
+            for warning in warnings { bytes += warning.what.len() + 64 }
+            (bytes, text.spans.len())
+        },
+        .Refused(why) => (why.message.len() + why.hint.len(), 0),
+    }
+}
