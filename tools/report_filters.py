@@ -1,5 +1,7 @@
 """Browser checks for the three filterable result lists in the offline report."""
 
+from report_share import STUBS
+
 CHECKS = r"""
 const namesOfRows = () => all('.item span:first-child').map(node => node.textContent);
 function configure(match, action='keep', terms='single', delimiter=',', sensitive=false) {
@@ -470,7 +472,124 @@ search('(%s){2}');
 check(warning.hidden && all('.use').length === 1, 'a new query gets a fresh work budget');
 """
 
+DISCARD_CHECKS = STUBS + r"""
+const names = () => all('.item span:first-child').map(node => node.textContent);
+const original = names(), tools = el('discard-tools'), total = el('total'), discard = el('discard');
+const keyOn = (node,key) => !node.dispatchEvent(new KeyboardEvent('keydown',{key,bubbles:true,cancelable:true}));
+const fits = () => [tools,one('.result-tools')].every(node => node.scrollWidth <= node.clientWidth);
+check(tools.hidden && !discard.disabled && discard.getAttribute('aria-pressed') === 'false' &&
+    !one('.item[role=button]') && fits(), 'normal results remain links until removal starts');
+const active = one('.item[aria-current]');
+active.focus();
+check(keyOn(active,'Delete') && !tools.hidden && total.textContent === '10' && !one('.item[aria-current]') &&
+    el('name').textContent === 'gcd' && one('.item') === document.activeElement && !location.hash,
+    'delete a focused result without changing the open function');
+click('#share');
+check(scope.value === 'all' && scope.options[0].disabled, 'no current row to copy when removed');
+toggle('at');
+toggle('status');
+click('#share-copy');
+click('#share-csv');
+const kept = original.slice(1);
+check(written[0] === kept.join('\n') && await downloads[0].file.text() === ['Function',...kept].join('\r\n'),
+    'the clipboard and CSV omit discarded rows and preserve result order');
+click('#share-close');
+click('#discard-undo');
+check(tools.hidden && names().join() === original.join() && one('.item[aria-current]') === document.activeElement,
+    'undo restores the active row and keyboard focus');
+search('co');
+const [drop,keep] = names();
+discard.click();
+check(one('.item').getAttribute('role') === 'button' && one('.item').getAttribute('aria-label').includes(drop) &&
+    !tools.hidden && fits(), 'make removal explicit and reachable by keyboard');
+click('.item span');
+check(total.textContent === '1 / 10' && names().join() === keep && !location.hash &&
+    el('query').value === 'co' && fits(), 'discard a matching row through its highlighted text');
+check(keyOn(document.activeElement,'Escape') && !one('.item[role=button]') && el('query').value === 'co',
+    'finish removing without clearing the filter');
+await navigate(() => press('j'));
+check(el('name').textContent === keep && el('prev').disabled && el('next').disabled,
+    'navigation uses only the remaining filtered results');
+search('');
+click('#sort');
+click('#sort-apply');
+check(!names().includes(drop) && names().length === 10 && one('.item[aria-current] span').textContent === keep,
+    'sorting keeps the removed row out of view and tracks the selected result');
+discard.click();
+const second = names()[0];
+check(keyOn(one('.item'),' ') && names().length === 9 && !names().includes(second), 'remove another row by keyboard');
+discard.click();
+click('#discard-undo');
+check(names().includes(second) && !names().includes(drop) && names().length === 10, 'undo most recent removal first');
+keyOn(one('.item'),'Delete');
+click('#discard-restore');
+check(tools.hidden && original.every(name => names().includes(name)) && el('sort').classList.contains('sorted'),
+    'restore all removed rows and keep the sort');
+click('#filter-options');
+click('#filter-add');
+const [column,kind,value] = el('filter-conditions').lastChild.children;
+column.value = 'name';
+kind.value = 'exact';
+value.value = 'gcd';
+el('filter-action').value = 'mark';
+el('filter-remember').checked = true;
+click('#filter-apply');
+const storage = 'gutted.filter.v1:' + location.pathname + ':names';
+const before = localStorage.getItem(storage);
+keyOn(one('.filter-hit'),'Delete');
+check(total.textContent === '0 / 10' && !one('.filter-hit') && el('next').disabled && el('prev').disabled,
+    'the cached column hits exclude removed rows');
+check(before && localStorage.getItem(storage) === before, 'never write removals into saved filters');
+click('#discard-undo');
+check(total.textContent === '1 / 11' && one('.filter-hit span').textContent === 'gcd',
+    'restore a highlighted match without reapplying filters');
+"""
+
+DISCARD_PAGES = r"""
+const discard = el('discard'), tools = el('discard-tools'), total = el('total');
+click('#strings');
+search('測試');
+const [first,second] = all('.use').map(link => link.hash);
+discard.click();
+all('.use')[1].click();
+check(all('.use').length === 1 && one('.use').hash === first && total.textContent === '1 / 100' &&
+    !one('#functions img'), 'drop one of two identically spelled strings by use, keeping the other inert');
+click('#imports');
+check(tools.hidden && total.textContent === '101' && discard.getAttribute('aria-pressed') === 'false',
+    'a different list has independent removals and starts in navigation mode');
+click('#functions .paging button:last-child');
+const last = one('.import').hash;
+discard.click();
+check(one('.import').hash === last && all('.import').length === 1, 'enter removal mode without resetting the page');
+click('.import');
+check(total.textContent === '100' && !one('#functions .paging') && all('.import').at(-1) === document.activeElement,
+    'the last row on a page falls back to the previous remaining row');
+click('#discard-undo');
+check(total.textContent === '101' && all('.import').length === 1 && one('.import').hash === last &&
+    document.activeElement === one('.import'), 'undo returns to the restored page');
+click('.import');
+click('#strings');
+search('測試');
+check(one('.use').hash === first && all('.use').length === 1, 'return to the string list with its removal intact');
+click('#discard-restore');
+check(all('.use').map(link => link.hash).join() === [first,second].join() && el('query').value === '測試',
+    'restore duplicates in place under the current query');
+click('#imports');
+check(total.textContent === '100' && !tools.hidden, 'restoring one list cannot restore a different list');
+click('#names');
+discard.click();
+click('.item');
+check(!one('.item') && total.textContent === '0' && el('share').disabled && el('next').disabled &&
+    el('prev').disabled && !tools.hidden && !location.hash, 'an entirely removed list has no shareable results');
+click('#discard-restore');
+check(total.textContent === '1' && one('.item[aria-current]') && !el('share').disabled &&
+    tools.hidden && !one('.item[role=button]'), 'restore all returns the final row to navigation mode');
+"""
+
 EXTRA_PROBES = {
+    "filter-discard": ("functions", DISCARD_CHECKS),
+    "filter-discard-narrow": ("functions", DISCARD_CHECKS, "390,844"),
+    "filter-discard-pages": ("paged", DISCARD_PAGES, "390,844"),
     "filter-regex": ("functions", REGEX_CHECKS),
     "filter-regex-narrow": ("functions", REGEX_CHECKS, "390,844"),
     "filter-ranges": ("functions", RANGE_CHECKS),
