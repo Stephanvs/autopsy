@@ -1,5 +1,24 @@
 namespace gutted
 
+@derive(Eq, std.Json)
+pub struct ComparedInstruction {
+    pub at: gutted.model.Address
+    pub bytes: str
+    pub mnemonic: str
+    /// Processor output before substituting project names for addresses.
+    pub text: str
+}
+
+@derive(Copy, Eq)
+priv enum BodyRead { Bytes, Mnemonics, Instructions }
+
+priv struct BodyDecoder {
+    keep: BodyRead
+    names: std.bytes.Bytes = std.bytes.Bytes.new()
+    count: u64 = 0
+    lines: Vec<ComparedInstruction> = []
+}
+
 priv struct ComparisonWork {
     bytes: u64
     steps: u64
@@ -70,10 +89,38 @@ priv fn collect_functions(
     counts
 }
 
-/// Concatenate visible code in address order. Gaps never contribute bytes.
 priv fn function_key(
     session: Session, parts: [gutted.model.Extent], by: MatchBy, mut work: ComparisonWork,
 ) -> Option<FunctionKey> needs { gutted.analysis.Monitor } fails { Refusal } {
+    let decoder = BodyDecoder { keep: if by == .Bytes { .Bytes } else { .Mnemonics } }
+    let code = read_comparison_body(session, parts, mut decoder, mut work)? ?? return .None
+    if by == .Bytes { .Some(.{ length: code.len(), sequence: move code }) }
+    else { .Some(.{ length: decoder.count, sequence: decoder.names.into_vec() }) }
+}
+
+priv fn comparison_instructions(
+    session: Session, entry: gutted.model.Address,
+) -> Vec<ComparedInstruction> needs { gutted.analysis.Monitor } fails { Refusal } {
+    check_comparison()?
+    if is_import(entry) || session.program.function_at(entry).is_none() {
+        fail Refusal.bad_input("$entry is not a local function entry.", "Choose an entry from 'gut list functions'.")
+    }
+    let parts = body_of(session, entry)
+    let work = ComparisonWork { bytes: 16 << 20, steps: 1_048_576 }
+    let decoder = BodyDecoder { keep: .Instructions }
+    if incomplete_bodies(session, work.steps)?.contains(entry) ||
+        !parts.any({ part => part.contains(entry) }) ||
+        read_comparison_body(session, parts, mut decoder, mut work)?.is_none() ||
+        !decoder.lines.any({ line => line.at == entry }) {
+        fail Refusal.bad_input("Cannot decode a complete function at $entry.", "Check 'gut list problems' and 'gut disassemble $entry'.")
+    }
+    move decoder.lines
+}
+
+/// All comparisons read visible code in address order. Gaps never contribute bytes.
+priv fn read_comparison_body(
+    session: Session, parts: [gutted.model.Extent], mut decoder: BodyDecoder, mut work: ComparisonWork,
+) -> Option<Vec<u8>> needs { gutted.analysis.Monitor } fails { Refusal } {
     let size: u64 = 0
     for part in parts {
         let length = (part.last().since(part.start) ?? std.u64.MAX).saturating_add(1)
@@ -81,8 +128,6 @@ priv fn function_key(
         size += length
     }
     let code: Vec<u8> = Vec.filled(size, 0)
-    let names = std.bytes.Bytes.new()
-    let instructions: u64 = 0
     let offset: u64 = 0
     for part in parts {
         let at = part.start
@@ -93,44 +138,49 @@ priv fn function_key(
             let last = std.num.min(found.extent.last(), part.last())
             let count = last.offset() - at.offset() + 1
             if session.program.read(at, mut code[offset..offset + count]) != count { return .None }
-            if by == .Mnemonics {
-                let more = append_mnemonics(session, at, context, code[offset..offset + count], mut names, mut work)? ?? return .None
-                instructions += more
+            if decoder.keep != .Bytes {
+                if !decoder.decode_part(session, at, context, code[offset..offset + count], mut work)? { return .None }
             }
             offset += count
             at = last.plus(1) ?? break
         }
     }
-    if by == .Bytes { .Some(.{ length: size, sequence: move code }) }
-    else { .Some(.{ length: instructions, sequence: names.into_vec() }) }
+    .Some(move code)
 }
 
-priv fn append_mnemonics(
-    session: Session, start: gutted.model.Address, context: [u32], code: [u8], mut names: std.bytes.Bytes, mut work: ComparisonWork,
-) -> Option<u64> needs { gutted.analysis.Monitor } fails { Refusal } {
-    let .Some(processor) = session.knowledge.processor else { return .None }
+priv fn BodyDecoder.decode_part(
+    mut decoder: BodyDecoder, session: Session, start: gutted.model.Address, context: [u32], code: [u8], mut work: ComparisonWork,
+) -> bool needs { gutted.analysis.Monitor } fails { Refusal } {
+    let .Some(processor) = session.knowledge.processor else { return false }
     let offset: u64 = 0
-    let count: u64 = 0
     let mode = gutted.processors.Context.from_words(context)
     while offset < code.len() {
-        let at = start.plus(offset) ?? return .None
+        let at = start.plus(offset) ?? return false
         if context.is_empty() { mode = default_context(session, at) }
         let bytes = code[offset..std.num.min(code.len(), offset + LONGEST_INSTRUCTION)]
-        if (try processor.decode(bytes, at.offset(), mode, mut work.reader.instruction)).is_err() { return .None }
+        if (try processor.decode(bytes, at.offset(), mode, mut work.reader.instruction)).is_err() { return false }
         let length = work.reader.instruction.length().to_u64()
-        if length == 0 || length > bytes.len() { return .None }
+        if length == 0 || length > bytes.len() { return false }
         work.reader.text.clear()
         work.reader.spans.clear()
         processor.write_spans(mut work.reader.instruction, mut work.reader.text, mut work.reader.spans)
-        let first = work.reader.spans.get_view(0) ?? return .None
-        if first.shows != .Mnemonic { return .None }
+        let first = work.reader.spans.get_view(0) ?? return false
+        if first.shows != .Mnemonic { return false }
         let mnemonic = work.reader.text.view_of()[first.from..first.to]
-        if mnemonic.is_empty() || mnemonic.eq(b"UNKNOWN") { return .None }
-        work.spend(mnemonic.len() + 4)?
-        names.push_u32_le(mnemonic.len().to_u32())
-        names.push_bytes(mnemonic)
-        count += 1
+        if mnemonic.is_empty() || mnemonic.eq(b"UNKNOWN") { return false }
+        if decoder.keep == .Instructions {
+            if decoder.lines.len() >= 65_536 { fail comparison_limit() }
+            let text = work.reader.text.to_str() ?? return false
+            let name = std.text.from_utf8_slice(mnemonic) ?? return false
+            work.spend(text.len() + name.len() + 2 * length)?
+            decoder.lines.push(.{ at, bytes: std.enc.hex_str(bytes[..length]), mnemonic: move name, text: move text })
+        } else {
+            work.spend(mnemonic.len() + 4)?
+            decoder.names.push_u32_le(mnemonic.len().to_u32())
+            decoder.names.push_bytes(mnemonic)
+            decoder.count += 1
+        }
         offset += length
     }
-    .Some(count)
+    true
 }
