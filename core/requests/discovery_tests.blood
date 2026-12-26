@@ -73,3 +73,95 @@ test "a missing pattern library still lets the session analyze instructions and 
         assert told(mut session, listing("0x1001f55", .Some(1), false)) == "0x1001f55  DIV dword ptr [RBP + -0x8]\n"
     } }
 }
+
+test "discovery request distinguishes a completed empty scan from unavailable evidence and cancellation" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = sample()?
+        let request = cli.parse<Request>(["discovery"])?
+        let before = session.program.revision()
+        let reply = session.ask(request, assistant("empty"))?
+        assert reply.answer == .Discovery(.{ truncated: false })
+        assert reply.answer.to_text().contains("0 accepted, 0 rejected")
+        assert reply.additions == Saved {} && session.saved == Saved {} && session.program.revision() == before
+        provide { Monitor.Stopping } {
+            assert (try session.ask(request, asker("cancel"))).err() is .Some(why) && why.reason == .Cancelled
+        }
+        let pending = gutted.model.Draft.new()
+        pending.say(.Name { at: session.place("main")?, name: .{ text: "pending_main", role: .Function } })
+        tell(mut session, PERSON, move pending)
+        let refusal = (try session.ask(request, asker("pending"))).err() ?? fail NotFound {}
+        assert refusal.reason == .BadInput && refusal.message.contains("unavailable")
+        assert session.engine.discovery().is_none()
+    } }
+}
+
+test "discovery request reports the stripped ELF rejection, honors inclusive bounds and rejects invalid input" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = Session.open(std.sys.Fs.read("samples/bin/linux-x86_64/control_flow-O2")?, Saved {})?
+        assert session.analyze() == .Finished
+        let before = session.program.revision()
+        let request = cli.parse<Request>(["discovery", "--outcome", "rejected", "--from", "entry+0x230", "--through", "0x1001b60"])?
+        let reply = session.ask(std.json.decode<Request>(std.json.encode(request))?, asker("bounded"))?
+        let row = ReportDecision { at: at(0x1001b60), accepted: false, reason: "The trial classified this code as part of another function." }
+        assert reply.answer == .Discovery(.{ rejected: 1, truncated: false, rows: [row.clone()] })
+        assert reply.answer.to_text().contains("0x1001b60  rejected  ${row.reason}")
+        assert std.json.decode<Answer>(std.json.encode(reply.answer))? == reply.answer
+        assert session.ask(.Discovery {}, asker("all"))?.answer == reply.answer
+        let accepted = session.ask(.Discovery { outcome: .Some(.Accepted) }, asker("accepted"))?.answer
+        assert accepted == .Discovery(.{ rejected: 1, truncated: false })
+        for bounded in [
+            Request.Discovery { from: .Some("0x1001b61") }, .Discovery { through: .Some("0x1001b5f") },
+            .Discovery { through: .Some("file:0x1001b60") }
+        ] {
+            assert session.ask(bounded, asker("outside"))?.answer == .Discovery(.{ truncated: false })
+        }
+        for flags in [
+            "--from 0x11 --through 0x10", "--from 0x10 --through file:0x10", "--limit 0", "--limit 1001",
+            "--after 2", "--after invalid", "--after +0", "--after 18446744073709551616", "--outcome accepted --after 1"
+        ] {
+            let bad = cli.parse<Request>("discovery $flags".split(" "))?
+            assert (try session.ask(bad, asker("bad"))).err() is .Some(why) && why.reason == .BadInput
+        }
+        assert (try cli.parse<Request>(["discovery", "--outcome", "unknown"])).is_err()
+        assert session.program.revision() == before && session.saved == Saved {}
+    } }
+}
+
+test "discovery request counts the entire Mach-O range and pages only matching decisions" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = Session.open(std.sys.Fs.read("samples/bin/macos-aarch64/control_flow-O2")?, Saved {})?
+        assert session.analyze() == .Finished
+        let request = cli.parse<Request>(["discovery", "--outcome", "accepted", "--limit", "1"])?
+        let accepted = session.ask(request, asker("accepted"))?.answer
+        let entry = ReportDecision {
+            at: at(0x100001aec), accepted: true, reason: "The trial passed and no earlier function was left open."
+        }
+        assert accepted == .Discovery(.{ accepted: 1, rejected: 187, truncated: false, rows: [entry.clone()] })
+        let name = "function_100001aec"
+        let one = Request.Discovery { from: .Some(name.clone()), through: .Some(name.clone()) }
+        assert session.ask(one, asker("name"))?.answer == .Discovery(.{ accepted: 1, truncated: false, rows: [entry.clone()] })
+
+        // The accepted entry falls between the first two rejections. It counts
+        // toward the range totals but must not consume a rejected-row cursor.
+        let from = "0x10000060c"
+        let through = "0x100001b10"
+        let first = cli.parse<Request>(["discovery", "--outcome", "rejected", "--from", from.clone(),
+            "--through", through.clone(), "--limit", "1"])?
+        let reply = session.ask(first, asker("first"))?
+        assert reply.answer.to_text().contains("Continue with --after 1")
+        let .Discovery(head) = reply.answer else { fail NotFound {} }
+        assert head == DiscoveryPage { accepted: 1, rejected: 3, truncated: false, more: .Some("1"), rows: [
+            .{ at: at(0x10000060c), accepted: false, reason: "The trial classified this code as part of another function." }
+        ] }
+        let next = Request.Discovery { outcome: .Some(.Rejected), from: .Some(from.clone()), through: .Some(through.clone()),
+            limit: 2, after: head.more.clone() }
+        let reason = "This block is within 256 bytes of the end of code with an unresolved jump."
+        let tail = session.ask(next, asker("next"))?.answer
+        assert tail == .Discovery(.{ accepted: 1, rejected: 3, truncated: false, rows: [
+            .{ at: at(0x100001b04), accepted: false, reason: reason.clone() }
+            .{ at: at(0x100001b10), accepted: false, reason: reason.clone() }
+        ] })
+        let end = Request.Discovery { outcome: .Some(.Rejected), from: .Some(from.clone()), through: .Some(through.clone()), after: .Some("3") }
+        assert session.ask(end, asker("end"))?.answer == .Discovery(.{ accepted: 1, rejected: 3, truncated: false })
+    } }
+}
