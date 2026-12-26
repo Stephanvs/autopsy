@@ -12,6 +12,12 @@ blood run gutted.tools.sleigh.main -- correct <Ghidra's Processors folder> libra
 
 The command compiles the definitions that a patch changes, and runs the tests in the patches with our emulator. It also decodes many instructions with Ghidra's definition and with the corrected one, and reports each one that differs although no patch names it. `--oracle` adds the instructions of an oracle folder to that comparison. It writes no files. [Update the library](../README.md#update-the-library) when it finds nothing wrong.
 
+## x86 bit scans
+
+When the source of `BSF` or `BSR` is zero, [Gutted follows AMD's convention](x86-bit-scan.patch). The instruction sets the zero flag and leaves the destination unchanged. This includes the upper half of a 64-bit register when the operand is 32 bits wide. Intel specifies an undefined destination for zero input.
+
+Clang uses this behavior for some optimized bit counts. For example, it can load 63 into `EAX`, scan a 32-bit value with `BSR`, then XOR `EAX` with 31. Preserving 63 for a zero input gives the expected 32 leading zeros.
+
 ## Check AArch64 vector instructions
 
 Run this from the repository root with Python 3.10 or later, Clang and llvm-objdump on the path.
