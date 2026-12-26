@@ -1,0 +1,149 @@
+namespace gutted.types
+
+test "a header can refer to an incomplete tag and define it later" {
+    let h = parse(Target {}, """
+        typedef struct Link Link;
+        struct Link { const volatile char *name; struct Link *next; unsigned count:12; unsigned:0; unsigned char bytes[]; };
+        int visit(Link *head, int (*callback)(const Link *, void *), void *context);
+        """)
+    assert h.problems.is_empty() && h.declarations.len() == 2
+    let .Struct { size, fields } = h.declarations[1].shape else { fail NotFound {} }
+    assert size == 24 && fields[4].offset == 20
+    assert fields[0].of == .Pointer(.Const(.Volatile(.Character(1))))
+    assert fields[1].of == .Pointer(.Named(gutted.model.TypeId.of("struct Link")))
+    assert fields[2].bits == .Some(.{ first: 0, count: 12 })
+    assert h.sizes.measure(.Named(gutted.model.TypeId.of("Link")))? == .{ size: 24, alignment: 8 }
+    let .Function(proto) = h.symbols[0].of else { fail NotFound {} }
+    assert proto.parameters.len() == 3 && proto.parameters[1].of is .Pointer(.Function(_))
+}
+
+test "declarator grouping changes the type" {
+    let h = parse(Target {}, "char *a[7]; char (*b)[7]; int (*const callbacks[3])(long, ...); int __stdcall api(void);")
+    assert h.problems.is_empty() && h.symbols.len() == 4
+    assert h.symbols[0].of == .Array { of: .Pointer(.Character(1)), count: 7 }
+    assert h.symbols[1].of == .Pointer(.Array { of: .Character(1), count: 7 })
+    let .Array { of: .Const(.Pointer(.Function(proto))), count: 3 } = h.symbols[2].of else { fail NotFound {} }
+    assert proto.variadic && proto.parameters[0].of == .Integer { size: 8, signed: true }
+    let .Function(api) = h.symbols[3].of else { fail NotFound {} }
+    assert api.convention == "__stdcall" && api.parameters.is_empty()
+}
+
+test "attributes, pragma pack, anonymous unions and numeric macros affect layout" {
+    let h = parse(Target.new(8, .Microsoft, false), """
+        #define N (1 << 2)
+        #pragma pack(push,1)
+        struct Wire { char tag; union { long id; char raw[N]; }; };
+        #pragma pack(pop)
+        struct __attribute__((packed, aligned(8))) Packet { char tag; unsigned long long id; char payload[]; };
+        enum State : unsigned short { Idle, Ready = N, Last };
+        """)
+    assert h.problems.is_empty() && h.constants.lookup("Last") == .Some(5)
+    let .Struct { size, fields } = h.declarations[1].shape else { fail NotFound {} }
+    assert size == 5 && fields[1].name == "" && fields[1].offset == 1
+    assert h.sizes.known.lookup(gutted.model.TypeId.of("struct Packet")) == .Some(.{ size: 16, alignment: 8 })
+    assert h.declarations[3].shape is .Enum { size: 2, signed: false, .. }
+}
+
+test "a broken declaration leaves the following function intact" {
+    let h = parse(Target {}, """
+        int good;
+        broken type;
+        static inline int f(int x) { return _Generic(x, int: ({ x; })); }
+        void logit(const char *fmt, ...) __attribute__((format(printf,1,2)));
+        _Noreturn void panic(void);
+        """)
+    assert h.problems.len() == 1 && h.problems[0].file == "<input>" && h.problems[0].line == 2
+    assert h.symbols.len() == 4 && h.symbols[2].format == .Some(1) && h.symbols[3].never_returns
+}
+
+test "input depth and invalid sizes produce diagnostics" {
+    let text = "int "
+    for _ in 0..10000 { text.push("(") }
+    text.push("n; int ok;")
+    let h = parse(Target {}, text)
+    assert h.problems.len() == 1 && h.symbols[0].name == "ok"
+    let bad = parse(Target {}, "struct Bad { int x[0xffffffffffffffffULL]; }; struct Good { unsigned n; };")
+    assert bad.problems.len() == 1 && bad.declarations[0].name == "struct Good"
+}
+
+test "the type of a place can omit the identifier and semicolon" {
+    let h = read_type(Target {}, "const volatile int *const [4]", [])
+    assert h.problems.is_empty() && h.symbols.len() == 1
+    assert h.symbols[0].of == .Array { of: .Const(.Pointer(.Const(.Volatile(.Integer { size: 4, signed: true })))), count: 4 }
+}
+
+test "array bounds use the size and alignment of earlier types on the selected target" {
+    let source = """
+        typedef long Count;
+        struct Row { char tag; Count data; };
+        unsigned char bytes[sizeof(struct Row) + alignof(Count) + sizeof(void *)];
+        enum Values { Neg = (int)0x80000000, Low = (unsigned char)257 };
+        """
+    let h = parse(Target {}, source)
+    assert h.problems.is_empty() && h.symbols[0].of is .Array { count: 32, .. }
+    assert h.constants.lookup("Neg") == .Some(0xffffffff80000000) && h.constants.lookup("Low") == .Some(1)
+    let w = parse(Target.new(8, .Microsoft, false), source)
+    assert w.problems.is_empty() && w.symbols[0].of is .Array { count: 20, .. }
+}
+
+test "compiler builtins and complex scalars keep their spelling across a round trip" {
+    let h = parse(Target {}, "typedef __builtin_va_list va_list; typedef __signed__ short Number; double _Complex conj(double _Complex);")
+    assert h.problems.is_empty()
+    assert h.sizes.measure(.Named(gutted.model.TypeId.of("double _Complex")))? == .{ size: 16, alignment: 8 }
+    let text = h.to_c()?
+    assert text.contains("typedef __builtin_va_list va_list;") && text.contains("double _Complex conj(double _Complex);")
+    assert parse(Target {}, text).symbols[0].of == h.symbols[0].of
+}
+
+test "bfloat16 and IEEE half keep distinct parameter types" {
+    let h = parse(Target {}, "__bf16 convert(_Float16 x); struct Pair { __bf16 a; _Float16 b; };")
+    assert h.problems.is_empty()
+    assert h.sizes.measure(.Named(gutted.model.TypeId.of("struct Pair")))? == .{ size: 4, alignment: 2 }
+    let text = h.to_c()?
+    assert text.contains("__bf16 convert(_Float16 x);")
+    assert parse(Target {}, text).symbols[0].of == h.symbols[0].of
+}
+
+test "vector storage and a redirected linker name survive printing" {
+    let source = """
+        typedef int Lane __attribute__((__vector_size__(16), __aligned__(8)));
+        int clock_read(Lane input);
+        __typeof__(clock_read) clock_read __asm__("__clock_read_time64");
+        """
+    let h = parse(Target {}, source)
+    assert h.problems.is_empty() && h.symbols.len() == 1
+    assert h.link_names.lookup("clock_read") == .Some("__clock_read_time64")
+    let again = parse(Target {}, h.to_c()?)
+    assert again.problems.is_empty() && again.link_names.lookup("clock_read") == .Some("__clock_read_time64")
+    assert again.sizes.measure(.Named(gutted.model.TypeId.of("Lane")))? == .{ size: 16, alignment: 8 }
+}
+
+test "array parameters decay even when the outer bound depends on another argument" {
+    let source = """
+        int sum(int n, int rows[n][4]) __asm__("sum_rows");
+        struct Names { char url[32 + sizeof("://")]; };
+        """
+    let h = parse(Target {}, source)
+    assert h.problems.is_empty() && h.link_names.lookup("sum") == .Some("sum_rows")
+    let .Function(f) = h.symbols[0].of else { fail NotFound {} }
+    assert f.parameters[1].of == .Pointer(.Array { of: .Integer { signed: true, size: 4 }, count: 4 })
+    let .Struct { size, .. } = h.declarations[0].shape else { fail NotFound {} }
+    assert size == 36
+}
+
+test "a later header aligns an earlier struct through a typedef" {
+    let a = parse(Target {}, "typedef struct { char code; int value; } Pair;")
+    let b = read(Target {}, [Source { name: "b.h", text: "struct Row { char tag; Pair item; };" }], a.declarations)
+    let .Struct { size, fields } = b.declarations[0].shape else { fail NotFound {} }
+    assert size == 12 && fields[1].offset == 4
+}
+
+test "enum storage widens when a value no longer fits the default integer" {
+    let h = parse(Target.new(8, .Microsoft, false), "enum Flags { All = 0xffffffff }; enum More { Huge = 1ULL << 40 }; enum Low { Negative = -2147483649 };")
+    assert h.declarations[0].shape is .Enum { size: 4, signed: false, .. }
+    assert h.declarations[1].shape is .Enum { size: 8, .. }
+    assert h.declarations[2].shape is .Enum { size: 8, signed: true, .. }
+    assert h.sizes.measure(.Named(gutted.model.TypeId.of("enum More")))?.size == 8
+    let again = parse(Target.new(8, .Microsoft, false), h.to_c()?)
+    assert again.declarations == h.declarations
+}

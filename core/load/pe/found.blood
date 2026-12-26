@@ -1,24 +1,27 @@
 namespace gutted.load.pe
 
-/// What the parts of the loader say, and how much more they may say.
-///
-/// A table that others point to can be read many times, so reading one costs as many bytes as it has.
-/// In an honest file, all tables together are smaller than the file. A hostile one runs out.
+/// A table can have many references to the same bytes. Each table has its own limit.
+priv struct Budget { subject: str, left: u64, stopped: bool = false }
+
 priv struct Found {
     loaded: gutted.load.Loaded
     labels: Vec<Label> = []
-    /// The same one can be there many times.
+    /// Can have duplicates.
     functions: Vec<FunctionStart> = []
+    libraries: Vec<str> = [""]
     externals: Vec<External> = []
     slots: Vec<Slot> = []
     declared: Vec<str> = []
-    bytes_left: u64
+    file_tables: Vec<(u64, u64)> = []
+    symbol_bytes: u64
+    table_limit: u64
+    budgets: Vec<Budget> = []
 }
 
 @derive(Copy, Eq, Ord)
 priv struct FunctionStart { at: u64, is_thumb: bool }
 
-/// A name for a place, which competes with the others for the same place. The lowest rank wins.
+/// The label with the lowest rank at a place becomes its name, and the others become aliases.
 priv struct Label { at: gutted.model.Address, rank: Rank, text: str, role: gutted.model.Role }
 
 @derive(Copy, Eq, Ord)
@@ -27,59 +30,60 @@ priv enum Rank {
     Exported
     Symbol
     Local
-    /// Where the header says that something is, such as the entry point.
     Entry
     Header
-    /// The name of a group that the linker put here.
     Group
-    /// A name that stands for a number.
     Numbered
 }
 
-/// Something from another file.
 priv struct External {
-    library: str
-    /// Empty when only the ordinal is known.
-    name: str
+    library: u64
+    name: Option<str> = .None
     ordinal: Option<u32> = .None
     is_function: bool = true
-    /// Text that names it, such as a forwarded export.
-    from: Option<gutted.model.Address> = .None
+    /// The text of the forwarded export that names it.
+    forwarder: Option<gutted.model.Address> = .None
 }
 
-/// A pointer to an external symbol. Nobody knows its value before the program runs, so the bytes are the
-/// ones that the file has.
+/// A place that depends on the address of an external symbol, such as a pointer or the operand of a call.
+/// Nobody knows that address yet, so `bytes` are what the file has there.
 @derive(Copy)
 priv struct Slot {
     at: gutted.model.Address
     bytes: u64
     size: u64
-    /// The index of the symbol in `Found.externals`.
+    /// An index in `Found.externals`.
     external: u64
 }
 
 priv const FREE_BYTES: u64 = 0x1_0000
 
 priv fn found_in(move loaded: gutted.load.Loaded, file_size: u64) -> Found {
-    Found { loaded: move loaded, bytes_left: FREE_BYTES + file_size }
+    Found { loaded: move loaded, symbol_bytes: FREE_BYTES + 2 * file_size, table_limit: FREE_BYTES + file_size }
 }
 
-/// Pays for reading `size` bytes, or answers `false` when there were too many.
+/// Answers `false` when fewer than `size` bytes are left. `at` is an offset in the file.
 priv fn pays(mut found: Found, size: u64, subject: str, at: u64) -> bool {
-    if size > found.bytes_left {
-        if found.bytes_left > 0 { found.loaded.problem(.TooMany, subject, at) }
-        found.bytes_left = 0
-        return false
+    for budget in mut found.budgets {
+        if budget.subject != subject { continue }
+        if budget.stopped { return false }
+        if size > budget.left {
+            found.loaded.problem(.TooMany, subject, at)
+            budget.stopped = true
+            return false
+        }
+        budget.left -= size
+        return true
     }
-    found.bytes_left -= size
-    true
+    found.budgets.push(Budget { subject: subject.clone(), left: found.table_limit })
+    pays(mut found, size, subject, at)
 }
 
 priv fn say_property(mut found: Found, name: str, move value: str) {
     if !value.is_empty() { found.loaded.draft.say(.Property(.{ name: name.clone(), value: move value })) }
 }
 
-/// Says that `count` structures lie at `at` one after the other.
+/// `count` structures, one after the other.
 priv fn lay(mut found: Found, at: gutted.model.Address, measured: Measured, count: u64) {
     if count == 0 || measured.size == 0 { return }
     if !found.declared.contains(measured.name) {
@@ -101,7 +105,6 @@ priv fn say_name(mut found: Found, at: gutted.model.Address, rank: Rank, move te
     if !text.is_empty() { found.labels.push(Label { at, rank, text: move text, role }) }
 }
 
-/// Says everything that needed all parts of the file, and hands back what the loader found.
 priv fn finish(move found: Found) -> gutted.load.Loaded {
     say_externals(mut found)
     found.functions.sort()
@@ -118,22 +121,23 @@ priv fn finish(move found: Found) -> gutted.load.Loaded {
 
 /// One place for each symbol, however many pointers lead to it.
 priv fn say_externals(mut found: Found) {
+    let libraries = std.mem.take(mut found.libraries)
     let externals = std.mem.take(mut found.externals)
     let order: Vec<u64> = [i for i in 0..externals.len()]
-    order.sort_by { a, b => compare_externals(externals[a], externals[b]) }
+    order.sort_by { a, b => compare_externals(libraries, externals[a], externals[b]) }
     let numbers: Vec<u64> = Vec.filled(externals.len(), 0)
     let count: u64 = 0
     for i in 0..order.len() {
         let external = externals[order[i]]
-        if i == 0 || compare_externals(externals[order[i - 1]], external) != .Equal {
+        if i == 0 || compare_externals(libraries, externals[order[i - 1]], external) != .Equal {
             count += 1
             let at = gutted.model.Space.external().at(count)
-            found.loaded.draft.say(.Import { at, import: .{ library: external.library.clone(), ordinal: external.ordinal } })
+            found.loaded.draft.say(.Import { at, import: .{ library: libraries[external.library].clone(), ordinal: external.ordinal } })
             if external.is_function { found.loaded.draft.say(.Function(at)) }
-            say_name(mut found, at, .Import, external_name(external), .Import)
+            say_name(mut found, at, .Import, external_name(external, libraries[external.library]), .Import)
         }
         numbers[order[i]] = count
-        if external.from is .Some(from) { found.loaded.draft.say(.Link { link: .{ from, to: gutted.model.Space.external().at(count) }, kind: .Pointer }) }
+        if external.forwarder is .Some(from) { found.loaded.draft.say(.Link { link: .{ from, to: gutted.model.Space.external().at(count) }, kind: .Pointer }) }
     }
     for slot in found.slots {
         let to = gutted.model.Space.external().at(numbers[slot.external])
@@ -141,17 +145,17 @@ priv fn say_externals(mut found: Found) {
     }
 }
 
-priv fn external_name(external: External) -> str {
-    if !external.name.is_empty() { return external.name.clone() }
+priv fn external_name(external: External, library: str) -> str {
+    if external.name is .Some(name) { return name.clone() }
     let ordinal = external.ordinal ?? 0
-    ordinal_name(external.library, ordinal) ?? "Ordinal_$ordinal"
+    ordinal_name(library, ordinal) ?? "Ordinal_$ordinal"
 }
 
 /// Windows ignores the case in the name of a library.
-priv fn compare_externals(a: External, b: External) -> Ordering {
-    let by_library = compare_without_case(a.library, b.library)
+priv fn compare_externals(libraries: [str], a: External, b: External) -> Ordering {
+    let by_library = if a.library == b.library { Ordering.Equal } else { compare_without_case(libraries[a.library], libraries[b.library]) }
     if by_library != .Equal { return by_library }
-    let by_name = std.bytes.cmp(a.name, b.name)
+    let by_name = a.name.cmp(b.name)
     if by_name != .Equal { return by_name }
     (a.ordinal ?? 0).cmp(b.ordinal ?? 0)
 }
@@ -166,14 +170,10 @@ priv fn compare_without_case(a: [u8], b: [u8]) -> Ordering {
 
 priv fn lower(letter: u8) -> u8 { if letter >= 'A' && letter <= 'Z' { letter + 32 } else { letter } }
 
-/// Names of Microsoft C++ say what they stand for behind the `@@` that ends the scope. 0 to 4 are
-/// variables, and 6 to 8 are tables of the compiler.
 priv fn is_data(name: str) -> bool {
     if !name.starts_with("?") { return false }
-    let end = name.find("@@") ?? return false
-    if end + 2 >= name.len() { return false }
-    let code = name.byte(end + 2)
-    code >= '0' && code <= '8' && code != '5'
+    let tree = gutted.demangle.decode_as(name, .Microsoft) ?? return false
+    tree.kind() is .Variable | .VirtualTable | .VirtualBaseTable | .TypeInfo | .TypeInfoName | .GuardVariable | .StringConstant
 }
 
 priv fn say_labels(mut found: Found) {

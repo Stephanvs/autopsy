@@ -1,14 +1,14 @@
 namespace gutted.load.pe
 
-/// What the lowest two bits say about the code of a range.
+/// By the lowest two bits of the start of a range.
 priv const CODE_KINDS: [str; 4] = ["ARM64", "ARM64EC", "x64", "unknown"]
-/// Code of x64, or of x86 in an x86 program.
+/// x64, or x86 in an x86 program.
 priv const KIND_OTHER: u64 = 2
 
-/// Which code a hybrid program has. A table says which ranges belong to which processor.
 priv struct Hybrid {
     machine: Machine
-    /// Sorted ranges with code for another processor than `machine`.
+    exceptions: Option<Directory> = .None
+    /// Sorted ranges with code that `machine` does not run.
     foreign: Vec<Directory>
 }
 
@@ -16,7 +16,7 @@ priv fn load_config(image: Image) -> Option<Record> {
     let directory = directory_of(image, LOAD_CONFIG)?
     let size = number_at(image, directory.at, 4)?
     let record = record_at(directory.at, if image.pointer == 8 { LOAD_CONFIG_64 } else { LOAD_CONFIG_32 }, image.pointer)
-    // Old linkers left the size in the structure at zero.
+    // Old linkers left `Size` at zero.
     cut(mut record.measured, if size == 0 { directory.size } else { size })
     .Some(move record)
 }
@@ -27,8 +27,8 @@ priv fn hybrid_metadata(image: Image, config: Record) -> Option<Record> {
     .Some(record_at(relative_to(image, pointer)?, if image.pointer == 4 { HYBRID_METADATA_X86 } else { HYBRID_METADATA }, 4))
 }
 
-/// Finds out for which processor the tables of a hybrid program are. An ARM64EC program says that it is
-/// for x64, so that x64 programs can use it, and most of its code is for ARM64.
+/// The header of an ARM64EC program says x64, so that x64 programs can use it, although most of its code is
+/// for ARM64.
 priv fn find_hybrid(image: Image, mut found: Found) -> Option<Hybrid> {
     let config = load_config(image)?
     let record = hybrid_metadata(image, config)?
@@ -51,22 +51,37 @@ priv fn find_hybrid(image: Image, mut found: Found) -> Option<Hybrid> {
     }
     let parts = ["${sizes[i]} bytes of ${if is_x86 && i == KIND_OTHER { "x86" } else { CODE_KINDS[i] }}" for i in 0..4 if sizes[i] > 0]
     say_property(mut found, "hybrid code", std.text.join(parts, ", "))
-    let is_arm64 = image.machine.family is .Arm64 || !is_x86 && sizes[0] + sizes[1] > sizes[KIND_OTHER]
+    let exceptions: Option<Directory> = .None
+    let is_arm64 = image.machine.family is .Arm64
+    if image.machine.number == X64 && sizes[0] + sizes[1] > sizes[KIND_OTHER] {
+        let entry = image.fields.number(image.header + 40, 4) ?? 0
+        let table = field_of(image, record, "ExtraRFETable")
+        let bytes = field_of(image, record, "ExtraRFETableSize")
+        let native_entry = false
+        for (kind, range) in ranges {
+            if kind < KIND_OTHER && entry >= range.at && entry - range.at < range.size { native_entry = true }
+        }
+        if native_entry || table == 0 || bytes == 0 || bytes % 8 != 0 || fitting(image, table, 1, bytes) != bytes {
+            found.loaded.problem(.Contradiction, "ARM64EC map without a matching x64 entry point and native exception table", trouble_at(image, map))
+            return .None
+        }
+        found.loaded.problem(.Contradiction, "x64 header with ARM64EC code, using ARM64", trouble_at(image, map))
+        exceptions = .Some(Directory { at: table, size: bytes })
+        is_arm64 = true
+    }
     let foreign = [range.1 for range in ranges if (range.0 == KIND_OTHER) == is_arm64 && range.1.size > 0]
     foreign.sort_by { a, b => a.at.cmp(b.at) }
     if !foreign.is_empty() { found.loaded.problem(.Unsupported, "code for a second processor in ${foreign.len()} ranges", trouble_at(image, map)) }
     let machine = if is_arm64 { machine_of(ARM64)? } else { image.machine.clone() }
     found.loaded.machine = .Some(library_machine(machine))
-    .Some(Hybrid { machine: move machine, foreign: move foreign })
+    .Some(Hybrid { machine: move machine, foreign: move foreign, exceptions })
 }
 
-/// Whether there is code for the other processor of a hybrid program at `at`.
 priv fn is_foreign_code(image: Image, at: u64) -> bool {
     let next = image.foreign.view_of().partition_point { range => range.at <= at }
     next > 0 && at - image.foreign[next - 1].at < image.foreign[next - 1].size
 }
 
-/// The functions that only the metadata of a hybrid program names.
 priv fn read_hybrid(image: Image, mut found: Found, config: Record) {
     if image.pointer == 4 { return }
     let record = hybrid_metadata(image, config) ?? return
@@ -82,14 +97,13 @@ priv fn read_hybrid(image: Image, mut found: Found, config: Record) {
 
 priv const FUNCTION_OVERRIDE: u64 = 7
 
-/// What each group of dynamic relocations is for.
+/// By `IMAGE_DYNAMIC_RELOCATION_*`.
 priv const DYNAMIC_KINDS: [(u64, str); 8] = [
     (1, "return guard prologs"), (2, "return guard epilogs"), (3, "import calls"), (4, "indirect calls"), (5, "jumps through tables")
     (6, "ARM64X"), (FUNCTION_OVERRIDE, "function overrides"), (8, "kernel import calls"),
 ]
 
-/// Places that the system patches when it loads the program, depending on the processor and on the fixes
-/// for speculative execution that it uses.
+/// Places that the system patches while it loads the program, depending on the processor.
 priv fn read_dynamic_relocations(image: Image, mut found: Found, config: Record) {
     let section = field_of(image, config, "DynamicValueRelocTableSection")
     if section == 0 || section > image.sections.len() { return }
@@ -102,7 +116,7 @@ priv fn read_dynamic_relocations(image: Image, mut found: Found, config: Record)
     let size = entries_at(image, mut found, table + 8, 1, number_at(image, table + 4, 4) ?? 0, "dynamic relocations")
     let kinds: Vec<str> = []
     let at: u64 = 0
-    // The first version has the symbol and the size, and the second one has sizes, symbol, group and flags.
+    // 1: Symbol, BaseRelocSize. 2: HeaderSize, FixupInfoSize, Symbol, SymbolGroup, Flags.
     let header = if version == 1 { image.pointer + 4 } else { 16 + image.pointer }
     while size - at >= header {
         let entry = table + 8 + at
@@ -122,7 +136,7 @@ priv fn read_dynamic_relocations(image: Image, mut found: Found, config: Record)
     say_property(mut found, "dynamic relocations", std.text.join(kinds, ", "))
 }
 
-/// Each override has the function that it is about, and others that can take its place.
+/// Each override has the original function, and those that can take its place.
 priv fn read_overrides(image: Image, mut found: Found, table: u64, size: u64) {
     let end = table + std.num.min((number_at(image, table, 4) ?? 0) + 4, size)
     let at = table + 4

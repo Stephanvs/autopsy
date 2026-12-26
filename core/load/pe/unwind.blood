@@ -1,6 +1,5 @@
 namespace gutted.load.pe
 
-/// Reads the exception directory, which has an entry for each function that changes the stack.
 priv fn read_unwind(image: Image, mut found: Found) {
     let directory = directory_of(image, EXCEPTIONS) ?? return
     let layout = match image.machine.unwind {
@@ -21,7 +20,7 @@ priv fn read_unwind(image: Image, mut found: Found) {
         let is_known = match image.machine.unwind {
             .None => true,
             .Triple => read_triple(image, mut found, at, mut handler),
-            .Packed(unit) => read_packed(image, mut found, at, unit, mut handler),
+            .Packed(is_arm64) => read_packed(image, mut found, at, is_arm64, mut handler),
             .Long => read_long(image, mut found, at, mut handler),
             .Compact => say_function(image, mut found, begin.wrapping_sub(image.base)),
             .CompactBig => say_function(image, mut found, swapped(begin).wrapping_sub(image.base)),
@@ -33,7 +32,7 @@ priv fn read_unwind(image: Image, mut found: Found) {
 
 priv fn swapped(word: u64) -> u64 { word.to_u32().swap_bytes().to_u64() }
 
-/// Functions share a few handlers, so only a new one counts.
+/// Functions share a few handlers, so this leaves the `last` one out.
 priv fn say_handler(image: Image, mut found: Found, at: u64, mut last: u64) {
     if at == last || at == 0 { return }
     last = at
@@ -44,16 +43,15 @@ priv const HAS_HANDLER: u64 = 3
 priv const IS_CHAINED: u64 = 4
 priv const LONGEST_CHAIN: u64 = 32
 
-/// An entry whose unwind information continues another one is a part of that function. The linker makes
-/// those when it moves code that hardly runs away from the rest.
+/// An entry whose unwind information continues another one is a part of that function.
 priv fn read_triple(image: Image, mut found: Found, entry: u64, mut handler: u64) -> bool {
     let (begin, end) = (number_at(image, entry, 4) ?? 0, number_at(image, entry + 4, 4) ?? 0)
     if begin >= end { return false }
     let (function, at) = (begin, entry)
-    for _ in 0..LONGEST_CHAIN {
+    for depth in 0..LONGEST_CHAIN {
         let unwind = number_at(image, at + 8, 4) ?? return false
         if unwind & 1 != 0 {
-            // It is the place of another entry.
+            // `RUNTIME_FUNCTION_INDIRECT`: the place of another entry.
             at = unwind - 1
         } else {
             let first = number_at(image, unwind, 4) ?? return false
@@ -65,30 +63,33 @@ priv fn read_triple(image: Image, mut found: Found, entry: u64, mut handler: u64
             }
             at = behind_codes
         }
+        if at == entry || depth + 1 == LONGEST_CHAIN {
+            found.loaded.problem(.Contradiction, "cyclic or excessive unwind chain", trouble_at(image, entry))
+            return say_function(image, mut found, begin)
+        }
         function = number_at(image, at, 4) ?? return false
     }
     if function == begin { return say_function(image, mut found, begin) }
     if !is_code_at(image, begin) || !is_code_at(image, function) || fitting(image, begin, 1, end - begin) < end - begin { return false }
-    // Parts lie side by side, and a hostile file can claim the same bytes for each of them.
+    // A hostile file can claim the same bytes for many parts.
     if !pays(mut found, end - begin, "parts of functions", trouble_at(image, entry)) { return true }
     if gutted.model.Extent.new(address_of(image, begin), end - begin) is .Some(extent) { found.loaded.draft.body(address_of(image, function), extent) }
     true
 }
 
-/// The unwind code that begins a part of a function without a prolog.
+/// `end_c`, which begins a part of a function without a prolog.
 priv const CONTINUES: u64 = 0xE5
 
-priv fn read_packed(image: Image, mut found: Found, entry: u64, unit: u64, mut handler: u64) -> bool {
+priv fn read_packed(image: Image, mut found: Found, entry: u64, is_arm64: bool, mut handler: u64) -> bool {
     let (begin, unwind) = (number_at(image, entry, 4) ?? 0, number_at(image, entry + 4, 4) ?? 0)
     match unwind & 3 {
         0 => (),
         // The rest of a function whose beginning has an entry of its own.
         2 => return true,
-        // With 3, it borrows the information of another entry, as the stubs of delayed imports do.
+        // With 3, it borrows the information of another entry, as thunks for far jumps do.
         _ => return say_function(image, mut found, begin),
     }
     let header = number_at(image, unwind, 4) ?? return false
-    let is_arm64 = unit == 4
     let has_handler = header >> 20 & 1 != 0
     let has_one_epilog = header >> 21 & 1 != 0
     let (epilogs, words) = if is_arm64 { (header >> 22 & 0x1F, header >> 27 & 0x1F) } else { (header >> 23 & 0x1F, header >> 28 & 0xF) }

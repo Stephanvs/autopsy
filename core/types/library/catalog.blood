@@ -1,0 +1,129 @@
+namespace gutted.types
+
+pub const INDEX: str = "library\tname\tdeclaration"
+
+priv struct Entry {
+    library: str
+    name: str
+    declaration: str
+}
+
+pub struct Catalog {
+    pub target: Target
+    pub declarations: Vec<gutted.model.Declaration> = []
+    priv rows: Vec<Entry> = []
+    priv exact: Map<(str, str), u64> = Map.new()
+    priv unique: Map<str, Option<u64>> = Map.new()
+}
+
+pub fn Catalog.new(target: Target) -> Catalog { Catalog { target } }
+
+pub fn Catalog.len(catalog: Catalog) -> u64 { catalog.rows.len() }
+
+/// The first two columns are the index. Parse only the prototypes the program uses.
+pub fn Catalog.add(mut catalog: Catalog, table: str) fails { Invalid } {
+    if table.len() > 8 << 20 { fail Invalid { message: "Type library exceeds 8 MiB" } }
+    let lines = table.lines()
+    if lines.is_empty() || lines[0] != INDEX { fail Invalid { message: "Missing type library header" } }
+    for line in lines[1..] {
+        if line.is_empty() || line.starts_with("#") { continue }
+        let cells = line.split("\t")
+        if cells.len() != 3 || cells[0].is_empty() || cells[1].is_empty() || line.len() > 8192 || catalog.rows.len() >= 65536 {
+            fail Invalid { message: "Invalid or oversized type library row" }
+        }
+        let name = cells[1]
+        if cells[0] == "type" {
+            if catalog.declarations.len() >= 256 { fail Invalid { message: "Too many shared type declarations" } }
+            let h = read(catalog.target, [Source { name: name.clone(), text: cells[2].clone() }], catalog.declarations)
+            if !h.problems.is_empty() || h.declarations.len() != 1 || h.declarations[0].name != name {
+                fail Invalid { message: "Invalid declaration for $name" }
+            }
+            catalog.declarations.push(h.declarations[0].clone())
+            continue
+        }
+        let library = module_name(cells[0])
+        let key = (library.clone(), name.clone())
+        if catalog.exact.contains(key) { fail Invalid { message: "Duplicate prototype for $library!$name" } }
+        let index = catalog.rows.len()
+        catalog.exact.insert(move key, index)
+        let first = !catalog.unique.contains(name)
+        catalog.unique.insert(name.clone(), if first { .Some(index) } else { .None })
+        catalog.rows.push(.{ library: move library, name: name.clone(), declaration: cells[2].clone() })
+    }
+}
+
+priv fn module_name(library: str) -> str {
+    let path = std.text.lower(library.replace("\\", "/"))
+    let name = std.path.file_name(path) ?? path.clone()
+    if name.ends_with(".dll") { return name[..name.len() - 4].clone() }
+    if name.ends_with(".dylib") { return name[..name.len() - 6].clone() }
+    if (try name.find(".so")).ok() is .Some(i) && (i + 3 == name.len() || name.byte(i + 3) == '.') { return name[..i].clone() }
+    name
+}
+
+priv fn find_entry(catalog: Catalog, library: str, name: str) -> Option<u64> {
+    if library.is_empty() { return catalog.unique.lookup(name) ?? .None }
+    if catalog.exact.lookup((library.clone(), name.clone())) is .Some(id) { return .Some(id) }
+    if catalog.target.rules is .Microsoft {
+        if library == "combase" || library.starts_with("api-ms-win-core-com-") { return catalog.exact.lookup(("ole32", name.clone())) }
+        if library.starts_with("api-ms-win-eventing-") || library.starts_with("api-ms-win-core-registry-") || library.starts_with("api-ms-win-security-") {
+            return catalog.exact.lookup(("advapi32", name.clone()))
+        }
+        if library == "kernelbase" || library == "ntdll" && name.starts_with("Rtl") || library.starts_with("api-ms-win-core-") {
+            return catalog.exact.lookup(("kernel32", name.clone()))
+        }
+        if library is "msvcrt" | "ucrtbase" || library.starts_with("api-ms-win-crt-") || library.starts_with("msvcr") || library.starts_with("vcruntime") {
+            if catalog.exact.lookup(("crt", name.clone())) is .Some(id) { return .Some(id) }
+            if catalog.exact.lookup(("c", name.clone())) is .Some(id) { return .Some(id) }
+            if (library == "ucrtbase" || library.starts_with("api-ms-win-crt-private-")) && name.starts_with("_o_") {
+                let wrapped = name[3..].clone()
+                if catalog.exact.lookup(("crt", wrapped.clone())) is .Some(id) { return .Some(id) }
+                return catalog.exact.lookup(("c", wrapped.clone()))
+            }
+        }
+    } else if library is "libc" | "libsystem.b" | "libsystem_c" | "libm" | "libdl" | "libpthread" | "librt" || library.starts_with("libc.musl-") {
+        if catalog.exact.lookup(("posix", name.clone())) is .Some(id) { return .Some(id) }
+        return catalog.exact.lookup(("c", name.clone()))
+    }
+    .None
+}
+
+priv fn match_entry(catalog: Catalog, library: str, symbol: str) -> Option<u64> {
+    if library.len() > 4096 || symbol.len() > 4096 || symbol.is_empty() { return .None }
+    let module = module_name(library)
+    if find_entry(catalog, module, symbol) is .Some(id) { return .Some(id) }
+    let name = if symbol.starts_with("__imp_") { symbol[6..].clone() } else { symbol.clone() }
+    if (try name.find("@")).ok() is .Some(i) && i > 0 { name = name[..i].clone() }
+    if find_entry(catalog, module, name) is .Some(id) { return .Some(id) }
+    if name.starts_with("_") {
+        name = name[1..].clone()
+        if find_entry(catalog, module, name) is .Some(id) { return .Some(id) }
+    }
+    // A neutral Windows name is useful only if the library offers both encodings.
+    if catalog.target.rules is .Microsoft && find_entry(catalog, module, "${name}A").is_some() {
+        return find_entry(catalog, module, "${name}W")
+    }
+    .None
+}
+
+priv fn decode_entry(catalog: Catalog, row: Entry) -> Symbol fails { Invalid } {
+    let header = read_type(catalog.target, row.declaration, catalog.declarations)
+    if !header.problems.is_empty() || header.symbols.len() != 1 || header.symbols[0].name != row.name || !(header.symbols[0].of is .Function(_)) {
+        let detail = if header.problems.is_empty() { "expected one function of this name" } else { header.problems[0].message.clone() }
+        fail Invalid { message: "${row.library}!${row.name}: $detail" }
+    }
+    let symbol = header.symbols[0].clone()
+    if catalog.target.rules is .Microsoft && catalog.target.pointer == 8 && symbol.of is .Function(prototype) && prototype.convention is "__stdcall" | "__cdecl" {
+        symbol.of = .Function(.{ convention: "", ..prototype.clone() })
+    }
+    symbol
+}
+
+pub fn Catalog.check(catalog: Catalog) fails { Invalid } {
+    for row in catalog.rows { let _ = decode_entry(catalog, row)? }
+}
+
+pub fn Catalog.lookup(catalog: Catalog, library: str, name: str) -> Option<Symbol> fails { Invalid } {
+    let index = match_entry(catalog, library, name) ?? return .None
+    .Some(decode_entry(catalog, catalog.rows[index])?)
+}

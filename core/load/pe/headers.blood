@@ -1,13 +1,11 @@
 namespace gutted.load.pe
 
-/// What the headers say about the shape of a program, before anything is in memory.
 @derive(Copy)
 priv struct Shape {
     is_flat: bool
     is_firmware: bool
     header: u64
     header_size: u64
-    /// Where the section headers end in the file.
     table_end: u64
     image_size: u64
     base: u64
@@ -16,7 +14,6 @@ priv struct Shape {
     has_bad_kind: bool
 }
 
-/// The system deals with memory in pages, and with files in sectors.
 priv const PAGE: u64 = 0x1000
 priv const SECTOR: u64 = 0x200
 priv const BASE_ALIGNMENT: u64 = 0x1_0000
@@ -44,13 +41,37 @@ pub fn load(file: [u8], mut loaded: gutted.load.Loaded) {
     let fields = gutted.load.Fields.new(file, false)
     let layout = read_layout(fields, mut found)
     let image = image_of(fields, move layout)
+    read_mapped_directories(mut image, mut found)
     if find_hybrid(image, mut found) is .Some(hybrid) {
         image.machine = hybrid.machine.clone()
         image.foreign = hybrid.foreign.clone()
+        if hybrid.exceptions is .Some(directory) { image.directories[EXCEPTIONS] = directory }
     }
     describe_headers(image, mut found)
     read_tables(image, mut found)
     loaded = finish(move found)
+}
+
+priv fn read_mapped_directories(mut image: Image, mut found: Found) {
+    let optional = image.header + 24
+    let start = optional + (if image.pointer == 8 { 112 } else { 96 })
+    let end = optional + (image.fields.number(optional - 4, 2) ?? 0)
+    let warned = false
+    for i in 0..MOST_DIRECTORIES {
+        let at = start + i * DIRECTORY_SIZE
+        if i >= image.directories.len() {
+            if at + DIRECTORY_SIZE <= end && (number_at(image, at, 8) ?? 0) != 0 {
+                found.loaded.problem(.Contradiction, "directory $i beyond NumberOfRvaAndSizes", at)
+            }
+            continue
+        }
+        let mapped = Directory { at: number_at(image, at, 4) ?? 0, size: number_at(image, at + 4, 4) ?? 0 }
+        if !warned && (mapped.at != image.directories[i].at || mapped.size != image.directories[i].size || file_offset_of(image, at) != .Some(at)) {
+            found.loaded.problem(.Contradiction, "data directories differ between the file and memory", at)
+            warned = true
+        }
+        image.directories[i] = mapped
+    }
 }
 
 priv fn read_tables(image: Image, mut found: Found) {
@@ -72,7 +93,7 @@ priv fn read_tables(image: Image, mut found: Found) {
     find_appended_data(image, mut found)
 }
 
-/// The parts of an `Image` that do not need the file any more.
+/// An `Image` without its view of the file.
 priv struct ImageLayout { header: u64, machine: Machine, pointer: u64, base: u64, sections: Vec<Section>, directories: Vec<Directory>, pieces: Vec<Piece> }
 
 priv fn image_of(fields: gutted.load.Fields, move layout: ImageLayout) -> Image {
@@ -94,9 +115,10 @@ priv fn read_layout(fields: gutted.load.Fields, mut found: Found) -> ImageLayout
     let subsystem = header_field(fields, optional, measured, "Subsystem")
     let section_alignment = header_field(fields, optional, measured, "SectionAlignment")
     let table = optional + header_field(fields, file_header, file_measured, "SizeOfOptionalHeader")
+    let firmware = subsystem >= 10 && subsystem <= 13
     let shape = Shape {
         is_flat: section_alignment < PAGE
-        is_firmware: subsystem >= 10 && subsystem <= 13
+        is_firmware: firmware && characteristics & IS_LIBRARY == 0
         header
         header_size: header_field(fields, optional, measured, "SizeOfHeaders")
         table_end: table + SECTION_HEADER_SIZE * header_field(fields, file_header, file_measured, "NumberOfSections")
@@ -108,6 +130,17 @@ priv fn read_layout(fields: gutted.load.Fields, mut found: Found) -> ImageLayout
     }
     let names = header_field(fields, file_header, file_measured, "PointerToSymbolTable") + SYMBOL_SIZE * header_field(fields, file_header, file_measured, "NumberOfSymbols")
     let sections = read_section_headers(fields, table, header_field(fields, file_header, file_measured, "NumberOfSections"), names, mut found)
+    check_header_values(fields, shape, sections, subsystem, is_wide, mut found)
+    if firmware {
+        for section in sections {
+            if section.file_size != 0 && section.file_offset % SECTOR != 0 {
+                found.loaded.problem(.Contradiction, "Windows and EFI disagree on the offset of section ${section.name}", section.file_offset)
+            }
+        }
+    }
+    if machine.family is .X86 && (machine.bits == 64) != is_wide {
+        found.loaded.problem(.Contradiction, "headers, and Windows does not load this file, because the machine and optional header have different widths", optional)
+    }
     if !shape.is_firmware && refusal(shape, sections, fields.len()) is .Some(reason) {
         found.loaded.problem(.Contradiction, "headers, and Windows does not load this file, because $reason", header)
     }
@@ -118,6 +151,53 @@ priv fn read_layout(fields: gutted.load.Fields, mut found: Found) -> ImageLayout
         header, machine: move machine, pointer: if is_wide { 8 } else { 4 }, base: shape.base
         sections: move sections, directories: move directories, pieces: move pieces
     }
+}
+
+priv fn check_header_values(fields: gutted.load.Fields, shape: Shape, sections: [Section], subsystem: u64, wide: bool, mut found: Found) {
+    let optional = shape.header + 24
+    if !shape.is_firmware && subsystem != 1 && (shape.base == 0 || wide && shape.base >= 0x8000_0000_0000) {
+        found.loaded.problem(.Contradiction, "image base outside user memory", optional)
+    }
+    if (fields.number(optional + 52, 4) ?? 0) != 0 { found.loaded.problem(.Contradiction, "nonzero Win32VersionValue", optional + 52) }
+    let checksum = fields.number(optional + 64, 4) ?? 0
+    if checksum != 0 && checksum != image_checksum(fields.bytes(0, fields.len()), optional + 64) {
+        found.loaded.problem(.Contradiction, "incorrect PE checksum", optional + 64)
+    }
+    let ranges: Vec<(u64, u64)> = []
+    let last = shape.header_size
+    for section in sections {
+        last = std.num.max(last, section.at + (if section.size == 0 { section.file_size } else { section.size }))
+        if section.name == ".text" && !holds_code(section) {
+            found.loaded.problem(.Contradiction, ".text has no code or execute flag", section.file_offset)
+        }
+        if section.file_offset > 0 && section.file_size > 0 {
+            ranges.push((section.file_offset, section.file_offset + section.file_size))
+        }
+    }
+    if !shape.is_flat && !shape.is_firmware && !sections.is_empty() && shape.image_size > round_up(last, shape.section_alignment) {
+        found.loaded.problem(.Contradiction, "SizeOfImage extends beyond the last section", optional + 56)
+    }
+    ranges.sort()
+    for i in 1..ranges.len() {
+        if ranges[i].0 < ranges[i - 1].1 {
+            found.loaded.problem(.Contradiction, "sections share file bytes", ranges[i].0)
+            break
+        }
+    }
+}
+
+priv fn image_checksum(bytes: [u8], skip: u64) -> u64 {
+    let sum: u64 = 0
+    let at: u64 = 0
+    while at < bytes.len() {
+        if at != skip && at != skip + 2 {
+            sum += bytes[at].to_u64()
+            if at + 1 < bytes.len() { sum += bytes[at + 1].to_u64() << 8 }
+        }
+        at += 2
+    }
+    while sum > 0xFFFF { sum = (sum & 0xFFFF) + (sum >> 16) }
+    (sum + bytes.len()) & 0xFFFF_FFFF
 }
 
 priv fn library_machine(machine: Machine) -> gutted.library.Machine { .{ container: .Pe, number: machine.number, bits: machine.bits, big_endian: machine.big_endian } }
@@ -134,22 +214,21 @@ priv fn read_directory(fields: gutted.load.Fields, at: u64) -> Directory {
     Directory { at: fields.number(at, 4) ?? 0, size: fields.number(at + 4, 4) ?? 0 }
 }
 
-/// `names` is where the string table begins, for the names that are too long for a header.
+/// `names` is the offset of the string table.
 priv fn read_section_headers(fields: gutted.load.Fields, table: u64, claimed: u64, names: u64, mut found: Found) -> Vec<Section> {
     let there = if table < fields.len() { std.num.min(claimed, (fields.len() - table) / SECTION_HEADER_SIZE) } else { 0 }
     if there < claimed { found.loaded.problem(.Truncated, "section headers, $there of $claimed are there", std.num.min(table, fields.len())) }
     let sections: Vec<Section> = []
     for i in 0..there {
-        let section = read_section_header(fields, table + i * SECTION_HEADER_SIZE, names)
-        if !pays(mut found, SECTION_HEADER_SIZE + section.name.len(), "section headers", table) { break }
+        let section = read_section_header(fields, table + i * SECTION_HEADER_SIZE, names, mut found)
         sections.push(move section)
     }
     sections
 }
 
-priv fn read_section_header(fields: gutted.load.Fields, at: u64, names: u64) -> Section {
+priv fn read_section_header(fields: gutted.load.Fields, at: u64, names: u64, mut found: Found) -> Section {
     Section {
-        name: section_name(fields, at, names)
+        name: section_name(fields, at, names, mut found)
         at: fields.number(at + 12, 4) ?? 0
         size: fields.number(at + 8, 4) ?? 0
         file_offset: fields.number(at + 20, 4) ?? 0
@@ -159,16 +238,21 @@ priv fn read_section_header(fields: gutted.load.Fields, at: u64, names: u64) -> 
 }
 
 /// `/123` stands for the name at 123 in the string table.
-priv fn section_name(fields: gutted.load.Fields, at: u64, names: u64) -> str {
+priv fn section_name(fields: gutted.load.Fields, at: u64, names: u64, mut found: Found) -> str {
     let short = fields.text(at, 8) ?? ""
     if !short.starts_with("/") { return short }
     let offset = std.num.parse_u64(short[1..]) ?? return short
-    let long = fields.text(names + offset, LONGEST_NAME) ?? return short
-    if long.is_empty() { short } else { long }
+    // An overlapping PE section can give its name to thousands of separate regions.
+    let limit = if found.loaded.machine is .Some(m) && m.container is .Pe { 96u64 } else { LONGEST_NAME }
+    let long = fields.text(names + offset, limit + 1) ?? return short
+    if long.len() > limit {
+        found.loaded.problem(.Truncated, "section name $short", at)
+        return short
+    }
+    if long.is_empty() || !pays(mut found, long.len(), "section names", at) { short } else { long }
 }
 
-/// Why Windows refuses to map this file, by the rules that its memory manager has. Only the first
-/// reason counts.
+/// The first reason why the memory manager of Windows refuses the file.
 priv fn refusal(shape: Shape, sections: Vec<Section>, file_size: u64) -> Option<str> {
     if shape.header % 4 != 0 { return .Some("the PE header is not on a multiple of 4") }
     if shape.has_bad_kind { return .Some("it does not say that it is a program") }
@@ -176,13 +260,14 @@ priv fn refusal(shape: Shape, sections: Vec<Section>, file_size: u64) -> Option<
     let is_power = alignment != 0 && alignment & (alignment - 1) == 0
     if !is_power || alignment % SECTOR != 0 && alignment != shape.section_alignment || alignment > shape.section_alignment { return .Some("its alignment is $alignment") }
     if shape.base % BASE_ALIGNMENT != 0 { return .Some("the image base is not a multiple of 64 KB") }
-    if shape.header_size == 0 || shape.header_size >= shape.image_size && !shape.is_flat { return .Some("its headers have a size of ${shape.header_size}") }
+    if !shape.is_flat && (shape.header_size == 0 || shape.header_size >= shape.image_size) { return .Some("its headers have a size of ${shape.header_size}") }
     if sections.is_empty() && !shape.is_flat { return .Some("it has no sections") }
     let next = round_up(shape.header_size, shape.section_alignment)
-    for section in sections {
+    for index in 0..sections.len() {
+        let section = sections[index]
         let size = if section.size == 0 { section.file_size } else { section.size }
         if size == 0 { return .Some("section ${section.name} is empty") }
-        if section.file_offset != 0 && section.file_size != 0 && section.file_offset + section.file_size > file_size { return .Some("section ${section.name} ends behind the end of the file") }
+        if !shape.is_flat && index + 1 == sections.len() && section.file_offset != 0 && section.file_size != 0 && section.file_offset + section.file_size > file_size { return .Some("section ${section.name} ends behind the end of the file") }
         if shape.is_flat {
             if section.at != section.file_offset || size > section.file_size { return .Some("section ${section.name} has other addresses than offsets, and its alignment is below a page") }
             continue
@@ -194,17 +279,21 @@ priv fn refusal(shape: Shape, sections: Vec<Section>, file_size: u64) -> Option<
     .None
 }
 
-/// Maps the sections and the headers, and answers what each byte of memory comes from.
 priv fn map_sections(shape: Shape, sections: Vec<Section>, is_wide: bool, file_size: u64, mut found: Found) -> Vec<Piece> {
     let pieces: Vec<Piece> = []
-    for section in sections {
+    for index in 0..sections.len() {
+        let section = sections[index]
         let size = if section.size == 0 { section.file_size } else { section.size }
+        if shape.is_flat && !shape.is_firmware && section.at + size > shape.image_size {
+            found.loaded.problem(.OutOfRange, "section ${section.name} beyond SizeOfImage", shape.header)
+            size = shape.image_size.saturating_sub(section.at)
+        }
         let is_same_place = shape.is_flat && section.at == section.file_offset
         let from = if section.file_size == 0 { 0 } else if shape.is_firmware || is_same_place { section.file_offset } else { section.file_offset / SECTOR * SECTOR }
         let raw_end = section.file_offset + section.file_size
         let end = if shape.is_firmware || shape.file_alignment == 0 { std.num.min(raw_end, section.file_offset + size) } else { round_up(raw_end, shape.file_alignment) }
         let mapped = if shape.is_flat { size } else { round_up(size, PAGE) }
-        // The whole file is in memory as it is, whatever the section says about its size there.
+        // Windows maps a flat file whole, whatever its sections say.
         let bytes = if is_same_place && !shape.is_firmware { mapped } else if section.file_offset == 0 || section.file_size == 0 { 0 } else { end - from }
         if bytes > 0 && raw_end > file_size { found.loaded.problem(.OutOfRange, "bytes of section ${section.name}", std.num.min(from, file_size)) }
         let block = gutted.model.Region {
@@ -214,7 +303,7 @@ priv fn map_sections(shape: Shape, sections: Vec<Section>, is_wide: bool, file_s
         map_piece(shape, section.at, move block, holds_code(section), is_wide, mut found, mut pieces)
     }
     if shape.is_flat && !shape.is_firmware { map_gaps(shape, sections, is_wide, file_size, mut found, mut pieces) } else {
-        // Windows clears the end of the last page, unless it had to read more than one page to see the headers.
+        // Windows clears the end of the last page, unless the section headers reach into the second page.
         let shown = if shape.table_end > PAGE && !shape.is_firmware { round_up(shape.header_size, PAGE) } else { shape.header_size }
         let block = gutted.model.Region {
             name: "headers", size: round_up(shape.header_size, PAGE), access: .{}
@@ -226,19 +315,19 @@ priv fn map_sections(shape: Shape, sections: Vec<Section>, is_wide: bool, file_s
     pieces
 }
 
-/// With an alignment below a page, Windows maps the file as one block, and every page can be written and
-/// executed.
+/// With an alignment below a page, Windows maps the file as one writable and executable block.
 priv fn map_gaps(shape: Shape, sections: Vec<Section>, is_wide: bool, file_size: u64, mut found: Found, mut pieces: Vec<Piece>) {
     found.loaded.problem(.Contradiction, "protection, because Windows makes all memory of a file with such a small alignment writable and executable", shape.header)
-    let order: Vec<(u64, u64)> = [(section.at, section.at + std.num.max(section.size, section.file_size)) for section in sections]
+    let order: Vec<(u64, u64)> = [(section.at, section.at + (if section.size == 0 { section.file_size } else { section.size })) for section in sections if section.at < shape.image_size]
     order.push((round_up(shape.image_size, PAGE), round_up(shape.image_size, PAGE)))
     order.sort_by { a, b => a.0.cmp(b.0) }
+    let available = std.num.min(file_size, shape.image_size)
     let next: u64 = 0
     for (start, end) in order {
         if start > next {
             let block = gutted.model.Region {
                 name: if next == 0 { "headers" } else { "between sections" }, size: start - next, access: .{}
-                file_offset: next, file_size: std.num.min(start - next, file_size.saturating_sub(next))
+                file_offset: next, file_size: std.num.min(start - next, available.saturating_sub(next))
             }
             map_piece(shape, next, move block, false, is_wide, mut found, mut pieces)
         }
@@ -263,25 +352,37 @@ priv fn map_piece(shape: Shape, at: u64, move block: gutted.model.Region, is_cod
     }
 }
 
-/// Lays a structure of the file header, which is in memory only where the system maps the headers.
+/// `at` is an offset in the file. Says nothing when the headers are not in memory there.
 priv fn lay_header(image: Image, mut found: Found, at: u64, measured: Measured, count: u64) {
     if count == 0 || file_offset_of(image, at) != .Some(at) { return }
     let last = at + measured.size * count - 1
     if file_offset_of(image, last) == .Some(last) { lay(mut found, address_of(image, at), measured, count) }
 }
 
-/// A section without bytes in the file can still have an offset there. Windows sets that to zero in memory.
+/// Windows clears `PointerToRawData` in memory when a section has no bytes in the file.
 priv fn clear_pointer(image: Image, mut found: Found, at: u64) {
     if file_offset_of(image, at) != .Some(at) { return }
     if gutted.model.Fixup.number(0, 4, false, .None) is .Some(fixup) { found.loaded.draft.say(.Fixup { at: address_of(image, at), fixup }) }
 }
 
+priv fn is_library_image(image: Image) -> bool { (image.fields.number(image.header + 22, 2) ?? 0) & IS_LIBRARY != 0 }
+
 priv fn say_entry(image: Image, mut found: Found, entry: u64, field: u64) {
-    if entry == 0 { return }
+    if entry == 0 && (image.header == 0 || is_library_image(image)) { return }
     let at = code_address(image, entry)
     if piece_at(image, entry).is_none() {
         found.loaded.problem(.OutOfRange, "entry point $at", field)
         return
+    }
+    if entry < (image.fields.number(image.header + 84, 4) ?? 0) && image.header != 0 {
+        found.loaded.problem(.Contradiction, "entry point in the headers", field)
+    } else {
+        for section in image.sections {
+            if entry < section.at || entry - section.at >= std.num.max(section.size, section.file_size) { continue }
+            if section.flags & SECTION_EXECUTES == 0 { found.loaded.problem(.Contradiction, "entry point in non-executable data", field) }
+            if section.flags & SECTION_WRITES != 0 { found.loaded.problem(.Contradiction, "entry point in writable memory", field) }
+            break
+        }
     }
     if !is_foreign_code(image, at.offset().wrapping_sub(image.base)) { found.functions.push(FunctionStart { at: at.offset(), is_thumb: is_thumb(image.machine, entry) }) }
     say_name(mut found, at, .Entry, "entry", .Export)
@@ -293,10 +394,10 @@ priv const SUBSYSTEMS: [(u64, str); 14] = [
     (14, "Xbox"), (16, "Windows boot application"), (17, "Xbox code catalog"),
 ]
 
-/// Bits of `DllCharacteristics` that make an attack harder.
-priv const HARDENING: [(u64, str); 8] = [
+/// Bits of `DllCharacteristics`.
+priv const HARDENING: [(u64, str); 7] = [
     (0x20, "64-bit address randomization"), (0x40, "address randomization"), (0x80, "signature required"), (0x100, "no execution of data")
-    (0x400, "no exception handlers"), (0x1000, "app container"), (0x4000, "control flow guard"), (0x200, "no isolation"),
+    (0x400, "no exception handlers"), (0x1000, "app container"), (0x4000, "control flow guard"),
 ]
 
 priv fn say_subsystem(mut found: Found, subsystem: u64) {
@@ -320,7 +421,7 @@ priv fn describe_headers(image: Image, mut found: Found) {
     say_property(mut found, "image base", address_of(image, 0).offset_text())
     let subsystem = header_field(fields, optional, measured, "Subsystem")
     say_subsystem(mut found, subsystem)
-    let is_library = (fields.number(file_header + 18, 2) ?? 0) & IS_LIBRARY != 0
+    let is_library = is_library_image(image)
     say_property(mut found, "kind", if is_library { "library" } else if subsystem == 1 { "driver" } else { "program" })
     let major = header_field(fields, optional, measured, "MajorLinkerVersion")
     say_property(mut found, "linker version", "$major.${header_field(fields, optional, measured, "MinorLinkerVersion")}")

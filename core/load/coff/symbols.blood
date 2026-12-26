@@ -8,15 +8,14 @@ priv const SECTION_CLASS: u64 = 104
 priv const WEAK_CLASS: u64 = 105
 priv const TOKEN_CLASS: u64 = 107
 
-/// The table of the linker and the compiler. Object files of the big form have wider section numbers.
+/// `entry_size` is 18, or 20 in object files of the big form, which have wider section numbers.
 @derive(Copy)
 priv struct SymbolTable { start: u64, count: u64, entry_size: u64, names: u64 }
 
 priv struct Symbol {
     name: str
     value: u64
-    /// Counted from 1. Zero is a symbol from another file, and the two highest numbers are for constants and
-    /// for the debugger.
+    /// Counted from 1. Symbols from other files have 0, and `ABSOLUTE` and `DEBUG_ONLY` are no sections.
     section: u64
     is_function: bool
     class: u64
@@ -32,14 +31,25 @@ priv fn symbol_table(fields: gutted.load.Fields, start: u64, claimed: u64, entry
     SymbolTable { start, count: there, entry_size, names: start + claimed * entry_size }
 }
 
-priv fn symbol_at(fields: gutted.load.Fields, table: SymbolTable, index: u64) -> Option<Symbol> {
+priv fn symbol_at(fields: gutted.load.Fields, table: SymbolTable, index: u64, mut found: Found) -> Option<Symbol> {
     if index >= table.count { return .None }
     let at = table.start + index * table.entry_size
     let is_big = table.entry_size > SYMBOL_SIZE
     let section = fields.number(at + 12, if is_big { 4 } else { 2 })?
     let behind = at + (if is_big { 16 } else { 14 })
-    // Zero in the first half says that the second one is an offset in the string table.
-    let name = if fields.number(at, 4) == .Some(0) { fields.text(table.names + (fields.number(at + 4, 4) ?? 0), LONGEST_NAME) ?? "" } else { fields.text(at, 8) ?? "" }
+    // With zero in the first half, the second one is an offset in the string table.
+    let name = if fields.number(at, 4) == .Some(0) {
+        let start = table.names + (fields.number(at + 4, 4) ?? 0)
+        let remaining = fields.len().saturating_sub(start)
+        let limit = std.num.min(remaining, found.symbol_bytes)
+        let text = fields.text(start, limit) ?? ""
+        if text.len() >= limit && remaining > limit && fields.number(start + limit, 1) != .Some(0) {
+            found.loaded.problem(.TooMany, "symbol names", at)
+            return .None
+        }
+        found.symbol_bytes = found.symbol_bytes.saturating_sub(text.len())
+        text
+    } else { fields.text(at, 8) ?? "" }
     .Some(Symbol {
         name: move name, value: fields.number(at + 8, 4)?
         section: if !is_big && section >= 0xFFFE { section | 0xFFFF_0000 } else { section }
@@ -47,7 +57,6 @@ priv fn symbol_at(fields: gutted.load.Fields, table: SymbolTable, index: u64) ->
     })
 }
 
-/// Only linkers of GNU leave symbols in a program.
 priv fn read_image_symbols(image: Image, mut found: Found) {
     let fields = image.fields
     let start = fields.number(image.header + 12, 4) ?? 0
@@ -55,10 +64,16 @@ priv fn read_image_symbols(image: Image, mut found: Found) {
     let table = symbol_table(fields, start, fields.number(image.header + 16, 4) ?? 0, SYMBOL_SIZE, mut found)
     let index: u64 = 0
     let bad: u64 = 0
-    while symbol_at(fields, table, index) is .Some(symbol) {
+    while index < table.count {
+        let entry = table.start + index * SYMBOL_SIZE
+        let section = fields.number(entry + 12, 2) ?? 0
+        if section == 0 || section > image.sections.len() {
+            index += 1 + (fields.number(entry + 17, 1) ?? 0)
+            continue
+        }
+        let .Some(symbol) = symbol_at(fields, table, index, mut found) else { break }
         index += 1 + symbol.extra
         if !names_a_place(symbol) || symbol.section > image.sections.len() { continue }
-        if !pays(mut found, symbol.name.len(), "symbol names", start) { break }
         let at = image.sections[symbol.section - 1].at + symbol.value
         if piece_at(image, at).is_none() {
             bad += 1
@@ -71,7 +86,7 @@ priv fn read_image_symbols(image: Image, mut found: Found) {
     if bad > 0 { found.loaded.problem(.OutOfRange, "$bad symbols", start) }
 }
 
-/// Whether a symbol is the name of a place in a section, and not of the section, a file or a line.
+/// `false` for the symbol of a section, a file or a line.
 priv fn names_a_place(symbol: Symbol) -> bool {
     if symbol.section == 0 || symbol.section >= DEBUG_ONLY || symbol.name.is_empty() { return false }
     let is_section = symbol.class == STATIC_CLASS && symbol.extra > 0 && symbol.value == 0 && !symbol.is_function

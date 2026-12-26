@@ -1,0 +1,104 @@
+namespace gutted
+
+priv fn diagnostics(header: gutted.types.Header) -> str {
+    let report = ""
+    for problem in header.problems[..std.num.min(10, header.problems.len())] {
+        report.push("\n${problem.file}:${problem.line}: ${problem.message}")
+    }
+    if header.problems.len() > 10 { report.push("\n${header.problems.len() - 10} more problems.") }
+    report
+}
+
+priv fn known_types(program: gutted.model.Program) -> Vec<gutted.model.Declaration> {
+    [declaration.clone() for (declaration, _) in program.declarations()]
+}
+
+priv fn assign_type(
+    header: gutted.types.Header, at: gutted.model.Address, symbol: gutted.types.Symbol, mut edits: Vec<gutted.model.Edit>,
+) -> bool {
+    if symbol.of is .Function(prototype) {
+        edits.push(.Say(.Prototype { at, prototype: prototype.clone() }))
+        // A plain declaration makes no promise either way. Withdraw this author's
+        // earlier _Noreturn claim and leave independent evidence in force.
+        if symbol.never_returns { edits.push(.Say(.Returns { at, returns: false })) }
+        else { edits.push(.Withdraw(.Returns(at))) }
+        return true
+    }
+    let layout = header.sizes.measure(symbol.of) ?? return false
+    if layout.size == 0 || gutted.model.Extent.new(at, layout.size).is_none() { return false }
+    edits.push(.Say(.Cover { at, cover: .Data { size: layout.size, of: symbol.of.clone() } }))
+    true
+}
+
+priv fn retype(
+    mut session: Session, asker: Asker, place: str, text: str,
+) -> Reply needs { gutted.analysis.Monitor, std.tasks.Tasks } fails { Refusal } {
+    let at = session.place(place)?
+    let header = gutted.types.read_type(session.target, text, known_types(session.program))
+    if !header.problems.is_empty() || header.symbols.len() != 1 {
+        fail Refusal.bad_input("Expected one C type or prototype.${diagnostics(header)}", "")
+    }
+    let edits: Vec<gutted.model.Edit> = [.Say(.Type(d.clone())) for d in header.declarations]
+    if !assign_type(header, at, header.symbols[0], mut edits) {
+        fail Refusal.bad_input("The type has no valid size at $place.", "Use a complete object type or a function prototype.")
+    }
+    let label = "Retyped ${session.name_of(at)} as ${text.trim()}."
+    change(mut session, asker, label, move edits)
+}
+
+priv fn unique_places(program: gutted.model.Program, header: gutted.types.Header) -> Map<str, Option<gutted.model.Address>> {
+    let names: Set<str> = Set.new()
+    for symbol in header.symbols { let _ = names.insert(header.link_names.lookup(symbol.name) ?? symbol.name.clone()) }
+    let places: Map<str, Option<gutted.model.Address>> = Map.new()
+    if names.is_empty() { return places }
+    let next = Option<gutted.model.Address>.Some(gutted.model.Address.new(0))
+    while next is .Some(from) {
+        let at = program.name_from(from) ?? break
+        next = gutted.model.next_address(at)
+        let .Some(known) = program.name_at(at) else { continue }
+        let name = known.value.text
+        if names.contains(name) {
+            let one = !places.contains(name)
+            places.insert(name.clone(), if one { .Some(at) } else { .None })
+        }
+    }
+    places
+}
+
+priv fn import_types(
+    mut session: Session, asker: Asker, file: str, sources: [gutted.types.Source],
+) -> Reply needs { gutted.analysis.Monitor, std.tasks.Tasks } fails { Refusal } {
+    if sources.is_empty() { fail Refusal.bad_input("No header supplied for $file.", "") }
+    let header = gutted.types.read(session.target, sources, known_types(session.program))
+    let edits: Vec<gutted.model.Edit> = []
+    let enumerators: Set<str> = Set.new()
+    for d in header.declarations {
+        if d.shape is .Enum { members, .. } { for m in members { let _ = enumerators.insert(m.name.clone()) } }
+        edits.push(.Say(.Type(d.clone())))
+    }
+    let constants: Vec<gutted.model.Member> = []
+    for name in header.constants.keys_view() {
+        if !enumerators.contains(name) { constants.push(.{ name: name.clone(), value: header.constants.lookup(name) ?? continue }) }
+    }
+    if !constants.is_empty() {
+        edits.push(.Say(.Type(.{ name: "constants from $file", shape: .Enum { size: 8, members: move constants } })))
+    }
+    let type_count = edits.len()
+    let places = unique_places(session.program, header)
+    let applied: u64 = 0
+    let skipped: u64 = 0
+    for symbol in header.symbols {
+        let link = header.link_names.lookup(symbol.name) ?? symbol.name.clone()
+        if places.lookup(link) is .Some(.Some(at)) && assign_type(header, at, symbol, mut edits) {
+            applied += 1
+        } else if symbol.of is .Function(_) {
+            type_count += 1
+            edits.push(.Say(.Type(.{ name: symbol.name.clone(), shape: .Alias(symbol.of.clone()) })))
+        } else { skipped += 1 }
+    }
+    if edits.is_empty() { fail Refusal.bad_input("No usable declarations in $file.${diagnostics(header)}", "") }
+    let label = "Imported ${counted(type_count, "type")} from $file. Typed ${counted(applied, "place")}."
+    if skipped != 0 { label.push(" Skipped ${counted(skipped, "object")}.") }
+    label.push(diagnostics(header))
+    change(mut session, asker, label, move edits)
+}

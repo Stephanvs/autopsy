@@ -1,0 +1,191 @@
+namespace gutted.types
+
+priv struct Preprocessor {
+    out: Tokens = Tokens {}
+    macros: Map<str, Macro> = Map.new()
+    files: Map<str, u64> = Map.new()
+    once: Set<u64> = Set.new()
+    active: Vec<u64> = []
+    left: u64 = 0
+}
+
+@derive(Copy)
+priv struct Branch { parent: bool, taken: bool, enabled: bool }
+
+priv fn enabled(stack: [Branch]) -> bool { stack.is_empty() || stack[stack.len() - 1].enabled }
+
+priv fn include_name(words: [str]) -> Option<str> {
+    let first = word_at(words, 0)
+    if first.len() >= 2 && first.starts_with("\"") && first.ends_with("\"") { return .Some(first[1..first.len() - 1].clone()) }
+    if first == "<" && words.len() >= 3 && words[words.len() - 1] == ">" { return .Some(std.text.join(words[1..words.len() - 1].to_vec(), "")) }
+    .None
+}
+
+pub struct Include { pub name: str, pub quoted: bool }
+
+/// Returns only literal includes. The caller chooses which files to supply.
+pub fn includes(text: str) -> Vec<Include> {
+    let comment = false
+    let names: Vec<Include> = []
+    let line = ""
+    for part in text.lines() {
+        if part.ends_with("\\") { line.push(part[..part.len() - 1]); continue }
+        line.push(part)
+        let words = lex(std.mem.take(mut line), mut comment) ?? continue
+        if word_at(words, 0) == "#" && word_at(words, 1) == "include" && include_name(words[2..]) is .Some(name) {
+            names.push(.{ name: name.clone(), quoted: words[2] != "<" })
+        }
+    }
+    names
+}
+
+priv fn emit(mut pp: Preprocessor, move words: Vec<str>, here: Location) {
+    for word in move words {
+        pp.out.words.push(move word)
+        pp.out.locations.push(here)
+    }
+}
+
+priv fn process_line(mut pp: Preprocessor, sources: [Source], here: Location, line: str, words: [str], mut stack: Vec<Branch>) fails { Invalid } {
+    if words.is_empty() { return }
+    let on = enabled(stack)
+    if words[0] != "#" {
+        if on {
+            let result = expanded(pp.macros, words, mut pp.left)?
+            emit(mut pp, move result, here)
+        }
+        return
+    }
+    if words.len() < 2 { return }
+    let op = words[1]
+    let name = word_at(words, 2)
+    if op == "if" || op == "ifdef" || op == "ifndef" {
+        errdefer stack.push(.{ parent: on, taken: false, enabled: false })
+        let yes = on && (if op == "if" { condition(pp.macros, words[2..], mut pp.left)? } else { pp.macros.contains(name) == (op == "ifdef") })
+        stack.push(.{ parent: on, taken: yes, enabled: yes })
+        return
+    }
+    if op == "endif" || op == "elif" || op == "else" {
+        let before = stack.pop() ?? fail Invalid { message: "Unexpected #$op" }
+        if op != "endif" {
+            errdefer stack.push(.{ parent: before.parent, taken: before.taken, enabled: false })
+            let yes = before.parent && !before.taken && (op == "else" || condition(pp.macros, words[2..], mut pp.left)?)
+            stack.push(.{ parent: before.parent, taken: before.taken || yes, enabled: yes })
+        }
+        return
+    }
+    if !on { return }
+    match op {
+        "define" => {
+            let macro = definition(line, words)?
+            let _ = pp.out.constants.remove(name)
+            if !macro.function && evaluate(macro.body, pp.out.constants) is .Some(value) { pp.out.constants.insert(name.to_owned(), value) }
+            pp.macros.insert(name.to_owned(), move macro)
+        }
+        "undef" => { let _ = pp.macros.remove(name); let _ = pp.out.constants.remove(name) }
+        "include" => {
+            let names = if name == "<" || name.starts_with("\"") { words[2..].to_vec() } else { expanded(pp.macros, words[2..], mut pp.left)? }
+            let path = include_name(names) ?? fail Invalid { message: "Invalid include" }
+            let folder = std.path.parent(sources[here.file].name) ?? ""
+            let local = if names[0] == "<" { Option<u64>.None } else { pp.files.lookup(std.path.normalize(std.path.join(folder, path))) }
+            let child = local ?? pp.files.lookup(std.path.normalize(path)) ?? fail Invalid { message: "Missing include $path" }
+            if pp.once.contains(child) { return }
+            if pp.active.len() >= 24 { fail Invalid { message: "Include depth exceeds 24" } }
+            preprocess_file(mut pp, sources, child)
+        }
+        "pragma" if name == "once" => { let _ = pp.once.insert(here.file) }
+        "pragma" if name == "pack" => {
+            let directive: Vec<str> = ["#pack"]
+            directive.append_move(expanded(pp.macros, words[3..], mut pp.left)?)
+            directive.push(";")
+            emit(mut pp, move directive, here)
+        }
+        "error" => fail Invalid { message: std.text.join(words[2..].to_vec(), " ") },
+        _ => (),
+    }
+}
+
+priv fn open_call(macros: Map<str, Macro>, words: [str], level: u64) -> u64 {
+    let depth = level
+    for i in 0..words.len() {
+        if words[i] == "(" {
+            if depth != 0 || i > 0 && macros.get_view(words[i - 1]) is .Some(macro) && macro.function { depth += 1 }
+        } else if depth > 0 && words[i] == ")" { depth -= 1 }
+    }
+    depth
+}
+
+priv fn preprocess_file(mut pp: Preprocessor, sources: [Source], file: u64) {
+    let here = Location { file, line: 1 }
+    let source = sources[file]
+    if source.text.len() > pp.left || source.text.len() > 8_388_608 {
+        issue(mut pp.out, sources, here, "Include budget exceeded")
+        pp.left = 0
+        return
+    }
+    pp.left -= source.text.len()
+    pp.active.push(file)
+    let stack: Vec<Branch> = []
+    let comment = false
+    let line = ""
+    let number: u64 = 0
+    let pending: Vec<str> = []
+    let level: u64 = 0
+    for part in source.text.lines() {
+        number += 1
+        if line.is_empty() && pending.is_empty() { here.line = number }
+        if part.ends_with("\\") { line.push(part[..part.len() - 1]); continue }
+        line.push(part)
+        try {
+            let words = lex(line, mut comment)?
+            if enabled(stack) && word_at(words, 0) != "#" {
+                level = open_call(pp.macros, words, level)
+                if level != 0 || !pending.is_empty() {
+                    if pending.len() + words.len() > 65536 {
+                        level = 0
+                        pending.clear()
+                        fail Invalid { message: "Too many tokens in a macro call" }
+                    }
+                    pending.append_move(move words)
+                    if level != 0 { line = ""; continue }
+                    words = std.mem.take(mut pending)
+                }
+            }
+            process_line(mut pp, sources, here, line, words, mut stack)?
+        } catch { Invalid { message } => issue(mut pp.out, sources, here, message) }
+        line = ""
+        if pp.out.words.len() > 1_500_000 {
+            issue(mut pp.out, sources, here, "Preprocessor output exceeds 1500000 tokens")
+            pp.left = 0
+        }
+        if pp.left == 0 { break }
+    }
+    if !pending.is_empty() { issue(mut pp.out, sources, here, "Unterminated macro call") }
+    if !stack.is_empty() { issue(mut pp.out, sources, here, "Missing #endif") }
+    if comment { issue(mut pp.out, sources, here, "Unterminated comment") }
+    pp.active.truncate(pp.active.len() - 1)
+}
+
+priv fn preprocess(sources: [Source], target: Target) -> Tokens {
+    let pp = Preprocessor { left: 65536 }
+    for i in 0..sources.len() {
+        pp.files.insert(std.path.normalize(sources[i].name), i)
+        pp.left = std.num.min(64_000_000, pp.left + 32 * std.num.min(sources[i].text.len(), 8_388_608))
+    }
+    for name in ["__has_extension", "__has_feature", "__has_builtin", "__building_module"] {
+        pp.macros.insert(name.clone(), .{ function: true, params: ["feature"], body: ["0"] })
+    }
+    pp.macros.insert("__STDC__", .{ body: ["1"] })
+    pp.macros.insert("__STDC_VERSION__", .{ body: ["202311L"] })
+    pp.macros.insert("__SIZEOF_POINTER__", .{ body: ["${target.pointer}"] })
+    if target.rules is .Microsoft {
+        pp.macros.insert("_WIN32", .{ body: ["1"] })
+        if target.pointer == 8 { pp.macros.insert("_WIN64", .{ body: ["1"] }) }
+    } else {
+        pp.macros.insert("__linux__", .{ body: ["1"] })
+        if target.pointer == 8 { pp.macros.insert("__LP64__", .{ body: ["1"] }) }
+    }
+    if !sources.is_empty() { preprocess_file(mut pp, sources, 0) }
+    let Preprocessor { out, .. } = move pp
+    out
+}

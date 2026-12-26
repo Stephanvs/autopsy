@@ -1,0 +1,140 @@
+namespace gutted.types
+
+priv fn attributes_text(attrs: Attributes) -> str {
+    let words: Vec<str> = []
+    if attrs.packed { words.push("packed") }
+    if attrs.aligned != 0 { words.push("aligned(${attrs.aligned})") }
+    if words.is_empty() { "" } else { " __attribute__((${std.text.join(words, ", ")}))" }
+}
+
+priv fn enum_number(value: u64, size: u8, signed: bool) -> str {
+    if size == 0 || size > 8 { return "$value" }
+    let width = size.to_u64() * 8
+    let mask = if size == 8 { std.u64.MAX } else { (1u64 << width) - 1 }
+    if signed && value >> (width - 1) & 1 == 1 { return "-${mask - (value & mask) + 1}" }
+    "${value & mask}"
+}
+
+priv struct Order {
+    indices: Map<gutted.model.TypeId, u64> = Map.new()
+    inline: Set<gutted.model.TypeId> = Set.new()
+    members: Set<str> = Set.new()
+}
+
+priv fn order_of(header: Header) -> Order {
+    let order = Order {}
+    for i in 0..header.declarations.len() {
+        let declaration = header.declarations[i]
+        order.indices.insert(gutted.model.TypeId.of(declaration.name), i)
+        match declaration.shape {
+            .Struct { fields, .. } | .Union { fields, .. } => {
+                for f in fields {
+                    if f.name.is_empty() && f.of is .Named(id) && f.bits.is_none() && header.anonymous.contains(id) { let _ = order.inline.insert(id) }
+                }
+            }
+            .Enum { members, .. } => { for m in members { let _ = order.members.insert(m.name.clone()) } }
+            .Alias(_) => (),
+        }
+    }
+    order
+}
+
+priv fn record_text(header: Header, order: Order, d: gutted.model.Declaration, inline: bool, depth: u64) -> str fails { Invalid } {
+    if depth > 32 { fail Invalid { message: "Anonymous member recursion" } }
+    let id = gutted.model.TypeId.of(d.name)
+    let union = d.shape is .Union { .. }
+    let kind = if union { "union" } else { "struct" }
+    let attrs = header.attributes.lookup(id) ?? Attributes {}
+    let member_attrs = header.member_attributes.lookup(id) ?? []
+    let text = ""
+    match d.shape {
+        .Struct { size, fields } | .Union { size, fields } => {
+            let members: Vec<Member> = []
+            for i in 0..fields.len() {
+                let f = fields[i]
+                let width: Option<u64> = if f.bits is .Some(bits) { .Some(bits.count.to_u64()) } else { .None }
+                let attr = if i < member_attrs.len() { member_attrs[i] } else { Attributes {} }
+                members.push(.{ name: f.name.clone(), of: f.of.clone(), width, attributes: attr })
+            }
+            let natural = header.sizes.record(members, union, attrs)?
+            let explicit = natural.layout.size != size || natural.fields != fields
+            if explicit { attrs = Attributes { packed: true } }
+            let suffix = if inline { "" } else if d.name.starts_with("$kind ") { d.name[kind.len()..].clone() } else { " ${d.name}" }
+            text.push("$kind${attributes_text(attrs)}$suffix {")
+            let end: u64 = 0
+            for i in 0..fields.len() {
+                let f = fields[i]
+                if explicit {
+                    if f.bits.is_some() || !union && f.offset < end || union && f.offset != 0 {
+                        fail Invalid { message: "Cannot preserve overlapping or displaced bit fields in ${d.name}" }
+                    }
+                    if !union && f.offset > end { text.push("\n    unsigned char __pad_$i[${f.offset - end}];") }
+                    let n = header.sizes.measure(f.of)?.size
+                    if f.offset > size || n > size - f.offset { fail Invalid { message: "Member outside ${d.name}" } }
+                    end = std.num.max(end, f.offset + n)
+                }
+                text.push("\n    ")
+                if f.name.is_empty() && f.bits.is_none() && f.of is .Named(anonymous) && order.inline.contains(anonymous) {
+                    let child = order.indices.lookup(anonymous) ?? fail Invalid { message: "Missing anonymous declaration" }
+                    text.push(record_text(header, order, header.declarations[child], true, depth + 1)?)
+                } else {
+                    let name = if f.name.is_empty() && f.bits.is_none() { "__unnamed_$i" } else { f.name.clone() }
+                    text.push(header.declarator(f.of, name)?)
+                }
+                if f.bits is .Some(bits) { text.push(" : ${bits.count}") }
+                if !explicit { text.push(attributes_text(members[i].attributes)) }
+                text.push(";")
+            }
+            if explicit && size > end {
+                let padding = if union { size } else { size - end }
+                text.push("\n    unsigned char __pad_end[$padding];")
+            }
+        }
+        _ => fail Invalid { message: "Expected a struct or union" },
+    }
+    text.push("\n}")
+    text
+}
+
+/// Emit declarations in source order. The reader records complete nested types before their users.
+pub fn Header.to_c(header: Header) -> str fails { Invalid } {
+    let order = order_of(header)
+    let out = ""
+    for name in header.names.values_view() {
+        if (name.starts_with("struct ") || name.starts_with("union ")) && !order.indices.contains(gutted.model.TypeId.of(name)) {
+            out.push("$name;\n")
+        }
+    }
+    for d in header.declarations {
+        let id = gutted.model.TypeId.of(d.name)
+        if order.inline.contains(id) || d.name == "__bf16" || d.name.ends_with(" _Complex") { continue }
+        let attrs = header.attributes.lookup(id) ?? Attributes {}
+        if attrs.pack != 0 { out.push("#pragma pack(push, ${attrs.pack})\n") }
+        match d.shape {
+            .Alias(of) => {
+                if header.vectors.lookup(id) is .Some(bytes) && of is .Array { of: element, .. } {
+                    out.push("typedef ${header.declarator(element, d.name)?} __attribute__((vector_size($bytes)))${attributes_text(attrs)}")
+                } else { out.push("typedef ${header.declarator(of, d.name)?}${attributes_text(attrs)}") }
+            }
+            .Struct { .. } | .Union { .. } => out.push(record_text(header, order, d, false, 0)?),
+            .Enum { size, signed, members } => {
+                let base = if header.enum_bases.contains(id) || size != header.sizes.target.integer {
+                    " : ${c_integer(header.sizes.target, size, signed)?}"
+                } else { "" }
+                let values = ["${m.name} = ${enum_number(m.value, size, signed)}" for m in members]
+                out.push("${d.name}$base { ${std.text.join(values, ", ")} }")
+            }
+        }
+        out.push(";\n")
+        if attrs.pack != 0 { out.push("#pragma pack(pop)\n") }
+    }
+    for symbol in header.symbols { out.push("${symbol_text(header, symbol)?};\n") }
+    for name in header.link_names.keys_view() {
+        let link = header.link_names.lookup(name) ?? continue
+        out.push("__typeof__($name) $name __asm__(\"$link\");\n")
+    }
+    for name in header.constants.keys_view() {
+        if !order.members.contains(name) { out.push("#define $name ${header.constants.lookup(name) ?? 0}ULL\n") }
+    }
+    out
+}

@@ -9,32 +9,32 @@ priv const STRING_TABLE: u64 = 6
 priv const VERSION: u64 = 16
 priv const MANIFEST: u64 = 24
 
-/// The highest bit of the first half of an entry, and the one of the second half.
+/// The highest bits of `Name` and of `OffsetToData`.
 priv const IS_NAMED: u64 = 0x8000_0000
 priv const IS_DIRECTORY: u64 = 0x8000_0000
 priv const DIRECTORY_HEADER: u64 = 16
 
 priv struct ResourceTree {
     root: u64
+    has_version: bool = false
+    has_manifest: bool = false
     directory: Measured
     entry: Measured
     data: Measured
-    /// Directories and data that the walk has seen. In a hostile file, they can lead to each other.
+    /// What the walk has seen, because the directories of a hostile file can lead to each other.
     seen: std.BTreeSet<u64> = std.BTreeSet.new()
 }
 
-/// Where the walk is: the type of the resources, and how many levels are above.
 @derive(Copy)
-priv struct ResourcePath { kind: u64 = 0, level: u64 = 0 }
+priv struct ResourcePath { kind: u64 = 0, id: u64 = 0, level: u64 = 0 }
 
-/// Reads the tree of resources: types, then names, then languages.
+/// The levels of the tree are types, names and languages.
 priv fn read_resources(image: Image, mut found: Found) {
     let directory = directory_of(image, RESOURCES) ?? return
     let tree = ResourceTree { root: directory.at, directory: measure(RESOURCE_DIRECTORY, 4), entry: measure(RESOURCE_ENTRY, 4), data: measure(RESOURCE_DATA, 4) }
     read_resource_level(image, mut found, mut tree, directory.at, ResourcePath {}, "Rsrc")
 }
 
-/// `label` joins what the levels above said.
 priv fn read_resource_level(image: Image, mut found: Found, mut tree: ResourceTree, at: u64, path: ResourcePath, label: str) {
     let trouble = trouble_at(image, at)
     let .Some(counts) = number_at(image, at + 12, 4) else {
@@ -56,8 +56,8 @@ priv fn read_resource_level(image: Image, mut found: Found, mut tree: ResourceTr
         let name = resource_name(image, tree.root, id, path.level)
         if !pays(mut found, 8 + name.len() + label.len(), "resources", trouble) { return }
         let next = tree.root + (target & 0x7FFF_FFFF)
-        let inner = ResourcePath { kind: if path.level == 0 { id } else { path.kind }, level: path.level + 1 }
-        if target & IS_DIRECTORY == 0 { read_resource(image, mut found, mut tree, next, inner.kind, "${label}_$name") } else if path.level < 2 {
+        let inner = ResourcePath { kind: if path.level == 0 { id } else { path.kind }, id: if path.level == 1 { id } else { path.id }, level: path.level + 1 }
+        if target & IS_DIRECTORY == 0 { read_resource(image, mut found, mut tree, next, inner, "${label}_$name") } else if path.level < 2 {
             read_resource_level(image, mut found, mut tree, next, inner, "${label}_$name")
         } else {
             found.loaded.problem(.Contradiction, "resources, which have a fourth level", trouble_at(image, entry))
@@ -73,7 +73,7 @@ priv fn resource_name(image: Image, root: u64, id: u64, level: u64) -> str {
 
 priv const LONGEST_RESOURCE_NAME: u64 = 256
 
-/// Text with its length in front.
+/// UTF-16 with its length in front.
 priv fn wide_text(image: Image, at: u64) -> str {
     let length = std.num.min(number_at(image, at, 2) ?? 0, LONGEST_RESOURCE_NAME)
     utf16_at(image, at + 2, length)
@@ -116,7 +116,8 @@ priv fn push_character(mut out: std.bytes.Bytes, code: u32) {
     for i in 0..following { out.push_byte((0x80 | code >> 6 * (following - 1 - i) & 0x3F).to_u8()) }
 }
 
-priv fn read_resource(image: Image, mut found: Found, mut tree: ResourceTree, at: u64, kind: u64, label: str) {
+priv fn read_resource(image: Image, mut found: Found, mut tree: ResourceTree, at: u64, path: ResourcePath, label: str) {
+    let kind = path.kind
     let trouble = trouble_at(image, at)
     let (data, size) = (number_at(image, at, 4) ?? 0, number_at(image, at + 4, 4) ?? 0)
     if piece_at(image, data).is_none() || fitting(image, data, 1, size) < size {
@@ -133,7 +134,20 @@ priv fn read_resource(image: Image, mut found: Found, mut tree: ResourceTree, at
     }
     lay_type(mut found, address_of(image, data), 1, if kind == MANIFEST { .Character { size: 1 } } else { .Unknown(1) }, size)
     if kind != VERSION && kind != MANIFEST || !pays(mut found, size, "resources", trouble) { return }
-    if kind == VERSION { read_version(image, mut found, data, size) } else {
+    if kind == VERSION {
+        if tree.has_version {
+            found.loaded.problem(.Contradiction, "additional version resource", trouble)
+            return
+        }
+        tree.has_version = true
+        read_version(image, mut found, data, size)
+    } else {
+        let expected = if is_library_image(image) { 2u64 } else { 1u64 }
+        if tree.has_manifest || path.id != expected {
+            found.loaded.problem(.Contradiction, "additional manifest, expected resource $expected", trouble)
+            return
+        }
+        tree.has_manifest = true
         let start = file_offset_of(image, data) ?? return
         say_property(mut found, "manifest", image.fields.text(start, size) ?? "")
     }
@@ -157,7 +171,6 @@ priv fn read_strings(image: Image, mut found: Found, data: u64, size: u64, label
     }
 }
 
-/// Entries of a version resource that people ask for, and the names of the properties for them.
 priv const VERSION_TEXTS: [(str, str); 12] = [
     ("CompanyName", "company"), ("ProductName", "product"), ("ProductVersion", "product version"), ("FileDescription", "description")
     ("FileVersion", "file version"), ("InternalName", "internal name"), ("OriginalFilename", "original file name"), ("LegalCopyright", "copyright")
@@ -166,8 +179,7 @@ priv const VERSION_TEXTS: [(str, str); 12] = [
 
 priv const DEEPEST_VERSION: u64 = 4
 
-/// A block of a version resource has its size, the size of its value, its kind, its key, its value and
-/// then more blocks. Each part begins at a multiple of four.
+/// Size, size of the value, kind, key, value, and more blocks. Values and blocks begin at multiples of 4.
 priv struct VersionBlock { key: str, value: u64, value_size: u64, end: u64 }
 
 priv fn version_block(image: Image, at: u64, end: u64) -> Option<VersionBlock> {
