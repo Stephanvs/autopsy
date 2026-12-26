@@ -1,0 +1,234 @@
+namespace gutted
+
+priv const REPORT_PREVIEW_CSS: str = r#"
+#code-preview {
+    position:fixed; z-index:5; width:max-content; max-width:min(490px,calc(100vw - 20px));
+    max-height:min(480px,48dvh); overflow:auto; overscroll-behavior:contain;
+    background:var(--surface); color:var(--ink); border:1px solid var(--edge);
+    box-shadow:0 6px 26px #14262835; border-radius:8px; padding:10px 12px;
+    font:13px/1.5 var(--mono); overflow-wrap:anywhere
+}
+#code-preview strong { display:block; font-size:12px; color:var(--accent) }
+#code-preview p { margin:5px 0; font-weight:600 }
+#code-preview pre { white-space:pre-wrap; font:inherit; margin:6px 0; padding:6px 8px; background:var(--paper) }
+#code-preview small { display:block; margin-top:5px; font:12px 'Segoe UI',system-ui,sans-serif; color:var(--muted) }
+#code-preview dl { display:grid; grid-template-columns:auto minmax(0,1fr); gap:3px 14px; margin:6px 0 0 }
+#code-preview dt { color:var(--muted) }
+#code-preview dd { margin:0 }
+#settings-dialog .setting-previews { border-top:1px solid var(--edge); margin-top:14px; padding-top:4px }
+.setting-previews select { max-width:52% }
+"#
+
+priv const REPORT_PREVIEW_JS: str = r#"
+const {preparePreview,setUpPreviews} = (() => {
+    const root = byId('panes'), tip = element('div','');
+    tip.id = 'code-preview';
+    tip.setAttribute('role','tooltip');
+    tip.hidden = true;
+    document.body.append(tip);
+    const defaults = {mode:'both', delay:350, lines:5};
+    let options = {...defaults}, anchor, title, waiting, leaving, excerpt, lineCount;
+
+    // Keep integers in arbitrary precision even for address-sized literals and signed minima.
+    function integer(text) {
+        if (text.length > 160) return;
+        if (text === 'INT64_MIN' || /^\(-(?:0x7fffffffffffffff|9223372036854775807)ll - 1\)$/i.test(text))
+            return -(1n << 63n);
+        if (/^\(-(?:0x7fffffff|2147483647) - 1\)$/i.test(text)) return -(1n << 31n);
+        if (/^'(?:[ -~]|\\['\\])'$/.test(text)) return BigInt(text.charCodeAt(text.length-2));
+        const parts = /^(?:\(unsigned __int128\))?([+-]?)(0x[\da-f]+|0b[01]+|0[0-7]+|0|[1-9]\d*)(?:ul{0,2}|l{1,2}u?)?$/i.exec(text);
+        if (!parts) return;
+        const digits = parts[2];
+        const amount = BigInt(/^0\d/.test(digits) ? '0o' + digits.slice(1) : digits);
+        return parts[1] === '-' ? -amount : amount;
+    }
+    function number(value) {
+        const fields = element('dl','');
+        const signed = value < 0n ? '-' : '', magnitude = value < 0n ? -value : value;
+        const field = (name,text) => fields.append(element('dt',name),element('dd',text));
+        field('Decimal',value.toString());
+        field('Hex',signed + '0x' + magnitude.toString(16));
+        field('Octal',signed + '0o' + magnitude.toString(8));
+        field('Binary',signed + '0b' + magnitude.toString(2));
+        if (value >= 0n && value < 128n) {
+            const char = Number(value);
+            field('ASCII',char === 32 ? 'Space' : char === 127 ? 'DEL' :
+                char < 32 ? 'Control · ^' + String.fromCharCode(64+char) : String.fromCharCode(char));
+        }
+        tip.append(element('strong','Integer'),fields);
+    }
+
+    // The function name span distinguishes a declaration from preceding comments and records.
+    // Decode at most one bounded window from its line, preserving UTF-8 byte offsets.
+    function snippet(text, span) {
+        const bytes = encoder.encode(text.text);
+        const start = span.from ? bytes.lastIndexOf(10,span.from-1)+1 : 0;
+        const part = decoder.decode(bytes.subarray(start,start+16384));
+        return (part + (start+16384 < bytes.length ? '…' : '')).split('\n',32).map(line => clean(line));
+    }
+    function reference(target) {
+        const i = addresses.get(target) ?? owners.get(target);
+        if (i === undefined) return;
+        const {listing,source} = entries[i];
+        const text = source.Recovered?.text;
+        const declaration = text?.spans.find(s => s.about?.Name?.at === listing.at && s.at === listing.at);
+        const label = functions[i].label;
+        // Offsets can carry an address-space prefix, such as file:0x40.
+        const base = listing.at.split(':').at(-1), at = target.split(':').at(-1);
+        const offset = BigInt(at) - BigInt(base);
+        const where = offset === 0n ? '' : ' ' + (offset < 0n ? '−' : '+') + ' 0x' +
+            (offset < 0n ? -offset : offset).toString(16);
+        tip.append(element('strong',label + where + ' · ' + target));
+        if (declaration) {
+            const lines = snippet(text,declaration);
+            const brace = lines.findIndex(line => line.includes('{'));
+            if (brace >= 0) {
+                const signature = lines.slice(0,brace+1).join(' ').split('{',1)[0].trim();
+                tip.append(element('p',signature));
+                if (target === listing.at && brace < lines.length-1) excerpt = lines.slice(brace+1);
+            }
+        }
+        if (!excerpt) {
+            const start = listing.text.spans.find(s => s.ink === 'Address' && s.about?.Cover && s.at === target);
+            if (start) excerpt = snippet(listing.text,start);
+        }
+        if (excerpt) {
+            tip.append(element('pre',''));
+            lineCount = Math.min(options.lines,excerpt.length);
+            showLines();
+        }
+        if (source.Refused) tip.append(element('small','Pseudocode unavailable'));
+        else if (hasWarning(entries[i])) tip.append(element('small','This function has a warning or a truncated listing.'));
+        if (excerpt?.length > 1) tip.append(element('small','Wheel changes lines · Shift for larger steps'));
+    }
+    function showLines() {
+        tip.querySelector('pre').textContent = excerpt.slice(0,lineCount).join('\n');
+    }
+    function place() {
+        const box = anchor.getBoundingClientRect();
+        const width = tip.offsetWidth, height = tip.offsetHeight;
+        const below = box.bottom + 5;
+        const top = below + height <= innerHeight - 8 ? below : box.top - height - 5;
+        tip.style.left = Math.max(8,Math.min(box.left,innerWidth-width-8)) + 'px';
+        tip.style.top = Math.max(8,Math.min(top,innerHeight-height-8)) + 'px';
+    }
+    function hide() {
+        clearTimeout(waiting);
+        clearTimeout(leaving);
+        if (anchor) {
+            anchor.removeAttribute('aria-describedby');
+            if (title) anchor.title = title;
+        }
+        anchor = excerpt = undefined;
+        tip.hidden = true;
+    }
+    function reveal() {
+        if (!anchor?.isConnected || !anchor.getClientRects().length || document.querySelector('dialog[open]')) {
+            hide();
+            return;
+        }
+        tip.replaceChildren();
+        const target = anchor.dataset.preview;
+        if (target) reference(target);
+        else {
+            const value = integer(anchor.textContent);
+            if (value !== undefined) number(value);
+        }
+        if (!tip.childElementCount) { hide(); return; }
+        tip.hidden = false;
+        anchor.setAttribute('aria-describedby',tip.id);
+        place();
+    }
+    function start(event) {
+        if (event.pointerType === 'touch' || options.mode === 'off') return;
+        const node = event.target.closest('[data-preview]');
+        if (!node || !root.contains(node)) return;
+        const keyboard = event.type === 'focusin';
+        if (!keyboard && options.mode !== 'both') return;
+        clearTimeout(leaving);
+        if (node === anchor && (!keyboard || !tip.hidden)) return;
+        hide();
+        anchor = node;
+        title = anchor.title;
+        anchor.removeAttribute('title');
+        if (keyboard || !options.delay) reveal();
+        else waiting = setTimeout(reveal,options.delay);
+    }
+    root.addEventListener('pointerover',start);
+    root.addEventListener('focusin',start);
+    root.addEventListener('pointerout',event => {
+        if (!anchor || !anchor.contains(event.target) || anchor.contains(event.relatedTarget)) return;
+        if (tip.hidden) hide();
+        else leaving = setTimeout(hide,160);
+    });
+    root.addEventListener('focusout',event => { if (event.target === anchor) hide(); });
+    tip.onpointerenter = () => clearTimeout(leaving);
+    tip.onpointerleave = hide;
+    tip.addEventListener('wheel',event => {
+        if (!excerpt || event.ctrlKey || event.metaKey || !event.deltaY) return;
+        const step = event.shiftKey ? 4 : 1;
+        const count = Math.max(1,Math.min(16,excerpt.length,lineCount + Math.sign(event.deltaY)*step));
+        if (count === lineCount) return;
+        event.preventDefault();
+        lineCount = count;
+        showLines();
+        place();
+    },{passive:false});
+    document.addEventListener('keydown',event => {
+        if (event.key !== 'Escape' || !anchor) return;
+        event.preventDefault();
+        hide();
+    },true);
+    document.addEventListener('pointerdown',event => { if (!tip.contains(event.target)) hide(); });
+    document.addEventListener('scroll',event => {
+        if (!anchor || event.target === tip) return;
+        // Tabbing to an offscreen token scrolls its pane just after focusin.
+        if (document.activeElement === anchor && !tip.hidden) {
+            const box = anchor.getBoundingClientRect(), pane = anchor.closest('.code').getBoundingClientRect();
+            if (box.bottom > pane.top && box.top < pane.bottom && box.right > pane.left && box.left < pane.right) {
+                place();
+                return;
+            }
+        }
+        hide();
+    },true);
+    window.addEventListener('resize',hide);
+    window.addEventListener('hashchange',hide);
+    window.addEventListener('blur',hide);
+    function preparePreview(el,span) {
+        const target = span.about?.Name?.at ?? span.about?.Link?.link.from;
+        if (target && destination(target)) el.dataset.preview = target;
+        else if (span.ink === 'Number' && !el.classList.contains('bytes')) el.dataset.preview = '';
+        else return;
+        if (!el.href && options.mode !== 'off') el.tabIndex = 0;
+    }
+    function setUpPreviews(group,setting,select,dialog,open) {
+        const fields = {};
+        function reset(values) {
+            for (const [id,control] of Object.entries(fields)) control.value = String(values[id]);
+        }
+        const box = group('Code previews','previews',() => reset(defaults));
+        function add(id,label,choices,keywords) {
+            const row = element('label',label,'setting-row');
+            fields[id] = select('preview-' + id,label,choices,() => {});
+            row.append(fields[id]);
+            setting(box,row,'hover tooltip ' + label + ' ' + keywords);
+        }
+        add('mode','Show previews',[['both','Hover and focus'],['focus','Keyboard focus'],['off','Off']],'keyboard numbers references');
+        add('delay','Hover delay',[[0,'Instant'],[150,'150 ms'],[350,'350 ms'],[700,'700 ms'],[1200,'1.2 s']],'pointer');
+        add('lines','Preview lines',[1,3,5,8,12,16].map(n => [n,n + (n === 1 ? ' line' : ' lines')]),'size wheel');
+        open.addEventListener('click',() => { hide(); reset(options); });
+        dialog.addEventListener('click',event => {
+            // Closing a modal can synchronously return focus to a code token.
+            if (!dialog.open) hide();
+            if (event.target.id !== 'settings-apply') return;
+            options = {mode:fields.mode.value,delay:Number(fields.delay.value),lines:Number(fields.lines.value)};
+            for (const node of root.querySelectorAll('span[data-preview]')) {
+                if (options.mode === 'off') node.removeAttribute('tabindex');
+                else node.tabIndex = 0;
+            }
+        });
+    }
+    return {preparePreview,setUpPreviews};
+})();
+"#

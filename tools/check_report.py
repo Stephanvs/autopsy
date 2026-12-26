@@ -15,6 +15,8 @@ from threading import current_thread
 import report_commands
 import report_filters
 import report_find
+import report_lines
+import report_preview
 import report_settings
 import report_share
 import report_sort
@@ -589,6 +591,10 @@ def with_coverage_pages(page):
 # even when --only lists them in reverse, so the retype and second project come last.
 PROBES = {
     "functions": ("functions", BROWSE),
+    "lines": ("functions", report_lines.CHECKS),
+    "lines-narrow": ("functions", report_lines.CHECKS, "390,844"),
+    "preview": ("functions", report_preview.CHECKS),
+    "preview-narrow": ("functions", report_preview.CHECKS, "390,844"),
     "commands": ("functions", report_commands.CHECKS),
     "commands-narrow": ("functions", report_commands.CHECKS, "390,844"),
     "find": ("functions", report_find.CHECKS),

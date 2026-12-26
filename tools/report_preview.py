@@ -1,0 +1,133 @@
+"""Verify exact integer and linked-code previews on an offline export."""
+
+CHECKS = r"""
+const tip = el('code-preview');
+const pause = ms => new Promise(resolve => setTimeout(resolve,ms));
+function pointer(node, type='pointerover',pointerType='mouse') {
+    node.dispatchEvent(new PointerEvent(type,{bubbles:true,pointerType}));
+}
+function wheel(deltaY,shiftKey=false) {
+    tip.dispatchEvent(new WheelEvent('wheel',{deltaY,shiftKey,cancelable:true}));
+}
+const fits = () => {
+    const r = tip.getBoundingClientRect();
+    return r.left >= 0 && r.right <= innerWidth && r.top >= 0 && r.bottom <= innerHeight;
+};
+const lines = () => one('#code-preview pre').textContent.split('\n');
+const values = () => all('#code-preview dd').map(node => node.textContent);
+const original = one('#assembly .code').textContent;
+const caller = all('#assembly a').find(node => node.textContent === '0x1002267');
+const branch = all('#assembly a').find(node => node.textContent === 'place_1001f69');
+const signed = all('#assembly .Number').find(node => node.textContent === '-0x4');
+check(tip.hidden && caller && branch && signed, 'sample contains previewable references and signed numbers');
+check(!one('#assembly .bytes[data-preview]'), 'instruction bytes are not integer constants');
+pointer(caller);
+check(tip.hidden, 'wait for a pointer dwell');
+pointer(caller,'pointerout');
+await pause(380);
+check(tip.hidden, 'cancel the delay on pointer exit');
+caller.focus();
+check(!tip.hidden && caller.getAttribute('aria-describedby') === tip.id &&
+    tip.textContent.includes('int main(') && tip.textContent.includes('0x1002267') &&
+    lines()[0].includes('CALL gcd'), 'keyboard focus previews a caller at its instruction');
+check(fits() && lines().length === 5 && !location.hash, 'default size inside viewport without jumping');
+wheel(-1);
+check(lines().length === 4, 'wheel shrinks the preview');
+wheel(1,true);
+check(lines().length === 8 && fits(), 'shift increases size by four');
+press('Escape');
+check(tip.hidden && !caller.hasAttribute('aria-describedby') && caller.title === 'Go to 0x1002267',
+    'restore original tooltip on dismissal');
+branch.focus();
+check(!tip.hidden && lines()[0].startsWith('0x1001f69') && tip.textContent.includes('+ 0x29'),
+      'preview the target of an internal branch rather than the function start');
+signed.focus();
+check(values().join() === '-4,-0x4,-0o4,-0b100', 'negative integer uses sign and magnitude');
+check(one('#assembly .code').textContent === original, 'all disassembly text preserved');
+signed.blur();
+check(tip.hidden, 'close a preview when focus moves');
+click('#settings');
+const delay = el('settings-preview-delay'), size = el('settings-preview-lines'), mode = el('settings-preview-mode');
+el('settings-query').value = 'hover';
+el('settings-query').dispatchEvent(new Event('input'));
+check(mode.offsetWidth && delay.offsetWidth && size.offsetWidth &&
+    el('settings-dialog').scrollWidth <= el('settings-dialog').clientWidth, 'search preview settings');
+delay.value = '0';
+size.value = '3';
+click('#settings-apply');
+pointer(caller,'pointerover','touch');
+check(tip.hidden, 'touch remains available for navigation');
+pointer(caller);
+check(!tip.hidden && lines().length === 3 && fits(), 'instant hover at selected size');
+await navigate(() => caller.click());
+check(tip.hidden && el('name').textContent === 'main' && el('status').textContent === '0x1002267',
+      'follow the original reference while previewing');
+const callee = all('#source a').find(node => node.textContent === 'gcd');
+const scalar = all('#source .Number').find(node => node.textContent === '84');
+const source = one('#source .code').textContent;
+pointer(callee);
+check(one('#code-preview p').textContent === 'unsigned gcd(unsigned a, unsigned b)' &&
+    tip.textContent.includes('0x1001f40') && lines().some(line => line.includes('a % b;')),
+    'linked pseudocode includes the signature, destination and body');
+press('Escape');
+const target = entries[0], savedSource = target.source;
+target.source = {Refused:{refusal:{message:'unavailable'}}};
+pointer(callee);
+check(lines()[0].startsWith('0x1001f40') && tip.textContent.includes('Pseudocode unavailable'),
+      'fall back to the assembly at the destination');
+press('Escape');
+target.source = savedSource;
+const bodyText = savedSource.Recovered.text;
+const prefix = '// 測試 <img>\n';
+savedSource.Recovered.text = {text:prefix + bodyText.text,spans:bodyText.spans.map(s =>
+    ({...s,from:s.from + encoder.encode(prefix).length,to:s.to + encoder.encode(prefix).length}))};
+pointer(callee);
+check(one('#code-preview p').textContent.startsWith('unsigned gcd(') && !tip.textContent.includes('測試') &&
+      !tip.querySelector('img'), 'find the function declaration after a multibyte comment');
+savedSource.Recovered.text = bodyText;
+scalar.focus();
+check(values().join() === '84,0x54,0o124,0b1010100,T', 'numeric bases and printable ASCII');
+const literal = scalar.textContent;
+for (const [encoded,decimal] of [
+    ['0xffffffffffffffffull','18446744073709551615'], ['INT64_MIN','-9223372036854775808'],
+    ['077','63'], ['0b101','5'], ["'Z'",'90'], ['(unsigned __int128)0xfull','15'],
+    ['(-0x7fffffff - 1)','-2147483648'], ['(-2147483647 - 1)','-2147483648'],
+    ['(-0x7fffffffffffffffll - 1)','-9223372036854775808'],
+    ['(-9223372036854775807ll - 1)','-9223372036854775808'],
+    ['(-9223372036854775807LL - 1)','-9223372036854775808']
+]) {
+    scalar.blur();
+    scalar.textContent = encoded;
+    scalar.focus();
+    check(!tip.hidden && values()[0] === decimal,'literal ' + encoded);
+}
+scalar.blur();
+scalar.textContent = '1+2';
+scalar.focus();
+check(tip.hidden, 'ignore unsupported expressions rather than evaluating them');
+scalar.textContent = literal;
+click('#settings');
+mode.value = 'off';
+click('#settings-cancel');
+pointer(callee);
+check(!tip.hidden && lines().length === 3,'cancel discards preview changes');
+click('#settings');
+mode.value = 'focus';
+click('#settings-apply');
+check(tip.hidden,'returning focus from settings dismisses the previous preview');
+pointer(callee);
+check(tip.hidden,'focus-only mode ignores pointer movement');
+callee.focus();
+check(!tip.hidden && fits(), 'focus-only mode still explains calls');
+click('#settings');
+mode.value = 'off';
+click('#settings-apply');
+pointer(callee);
+callee.focus();
+check(tip.hidden && !scalar.hasAttribute('tabindex'), 'disable both previews and extra tab stops');
+click('#settings');
+click('#settings-reset-previews');
+click('#settings-apply');
+scalar.focus();
+check(!tip.hidden && values()[0] === '84' && one('#source .code').textContent === source, 'restore preview defaults');
+"""
