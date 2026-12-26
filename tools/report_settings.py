@@ -246,6 +246,59 @@ check(CSS.highlights.has('code-cursor') && cursorStyle().backgroundColor === 'rg
 asm.focus();
 check(cursorStyle().backgroundColor === 'rgb(255, 238, 221)' && cursorStyle().color === 'rgb(0, 0, 0)',
       'switch to the inactive cursor when focus moves');
+{
+    const speed = el('settings-blink'), reduce = el('settings-reduce-motion'), hint = el('settings-motion-hint');
+    const device = matches => prefersReducedMotion.dispatchEvent(new MediaQueryListEvent('change',{matches}));
+    const reduced = () => root.hasAttribute('data-reduced-motion');
+    check(reduced() === prefersReducedMotion.matches, 'follow the device motion preference from startup');
+    device(false);
+    click('#settings');
+    setting('query','motion','input');
+    check(speed.offsetWidth && reduce.offsetWidth && hint.offsetWidth && speed.value === '0' && !speed.disabled &&
+        one('#settings-dialog .content').scrollWidth <= dialog.clientWidth, 'find motion controls at either width');
+    setting('blink','800');
+    reduce.click();
+    check(speed.disabled && !reduced(), 'explain the motion override before applying it');
+    click('#settings-cancel');
+    click('#settings');
+    check(!reduce.checked && speed.value === '0' && !speed.disabled, 'discard pending motion changes on cancel');
+    setting('blink','2000');
+    click('#settings-apply');
+    source.focus();
+    const animation = one('#source .row').getAnimations().find(a => a.animationName === 'code-blink');
+    animation.pause();
+    animation.currentTime = 100;
+    check(cursorStyle().backgroundColor === 'rgb(0, 17, 34)', 'blink in the chosen cursor color');
+    animation.currentTime = 1600;
+    check(cursorStyle().backgroundColor === 'rgba(0, 0, 0, 0)', 'hide even a custom cursor between blinks');
+    const probe = document.createElement('div');
+    probe.style.cssText = 'scroll-behavior:smooth;transition:opacity 1s;animation:code-blink 1s infinite';
+    body.append(probe);
+    const style = getComputedStyle(probe);
+    click('#settings');
+    device(true);
+    check(reduced() && speed.disabled && speed.value === '2000' && hint.textContent.includes('device') &&
+        style.animationName === 'none' && style.transitionDuration === '0s' && style.scrollBehavior === 'auto',
+        'a live device override switches off animations, transitions and smooth scrolling');
+    device(false);
+    check(!reduced() && !speed.disabled && style.animationName === 'code-blink' && style.scrollBehavior === 'smooth',
+        'restore motion when the device allows it');
+    reduce.click();
+    click('#settings-apply');
+    device(true);
+    device(false);
+    source.focus();
+    check(reduced() && style.animationName === 'none' && cursorStyle().backgroundColor === 'rgb(0, 17, 34)',
+        'an explicit reduction stays in force after device changes');
+    click('#settings');
+    check(reduce.checked && speed.disabled && speed.value === '2000', 'retain the chosen speed during reduction');
+    click('#settings-reset-motion');
+    click('#settings-apply');
+    check(!reduced() && !root.hasAttribute('data-cursor-blink') && swatch('CursorFocused').value === '#001122',
+        'reset motion independently of cursor colors');
+    device(prefersReducedMotion.matches);
+    probe.remove();
+}
 click('#strings');
 check(fontOf(item()).includes('Menlo') && size(item()) === 16, 'string uses inherit results by default');
 item().focus();

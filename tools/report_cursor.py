@@ -18,6 +18,49 @@ const alt = {altKey:true};
 press('2',true);
 check(document.activeElement === code && key('ArrowDown') && position() === 1,
     'start at the first visible line of the focused pane');
+{
+    const blink = row => row.getAnimations().find(a => a.animationName === 'code-blink');
+    const system = matches => prefersReducedMotion.dispatchEvent(new MediaQueryListEvent('change',{matches}));
+    system(false);
+    check(!blink(at(1)), 'default to a steady cursor');
+    click('#settings');
+    el('settings-blink').value = '1200';
+    click('#settings-apply');
+    code.focus();
+    key('Home',ctrl);
+    const row = at(1), glyph = character(), token = row.querySelector('.Type'), animation = blink(row);
+    const text = code.textContent;
+    const fill = () => getComputedStyle(row,'::highlight(code-cursor)').backgroundColor;
+    check(animation?.effect.getTiming().duration === 1200, 'use the selected duration for one full blink');
+    animation.pause();
+    animation.currentTime = 1;
+    const visible = fill();
+    animation.currentTime = 900;
+    check(visible !== 'rgba(0, 0, 0, 0)' && fill() === 'rgba(0, 0, 0, 0)' &&
+        getComputedStyle(token,'::highlight(code-cursor)').color === getComputedStyle(token).color,
+        'the hidden phase reveals the underlying syntax color');
+    check(at(1) === row && character() === glyph && selection.isCollapsed && code.textContent === text,
+        'blinking keeps the printed text, row, cursor range and selection intact');
+    key('ArrowRight');
+    check(fill() === visible && animation.currentTime === 0, 'restart visibly on keyboard movement');
+    asm.focus();
+    check(!blink(row), 'stop blinking when focus leaves the code pane');
+    key('Home',ctrl);
+    const instruction = one('#assembly .active');
+    check(blink(instruction) && all('.cursor-glyph').length === 1, 'move the blink to assembly');
+    system(true);
+    check(!blink(instruction) && character(), 'stop a live animation when the device requests reduced motion');
+    system(false);
+    check(blink(instruction), 'resume the selected interval when the device permits it');
+    press('Escape');
+    check(!blink(instruction) && !character() && !one('.cursor-glyph'), 'clear the animation with the cursor');
+    click('#settings');
+    click('#settings-reset-motion');
+    click('#settings-apply');
+    system(prefersReducedMotion.matches);
+    code.focus();
+    key('Home',ctrl);
+}
 const top = code.scrollTop;
 key('ArrowDown');
 check(position() === 2 && document.activeElement === code && code.scrollTop === top &&
