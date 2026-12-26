@@ -5,7 +5,7 @@ Gutted is a reverse engineering toolkit written in [Blood](https://github.com/an
 The goal is to do everything that Ghidra and IDA Pro do. That means loading any executable, disassembling it, finding its functions and data types, and turning the machine code back into code that a person can read.
 
 > [!NOTE]
-> Gutted is at the very start. It recognizes a dozen file formats, and nothing more. The [feature scoreboard](docs/features.md) shows what is planned and what is done.
+> Gutted is at the very start. The command recognizes a dozen file formats. The library behind it can already decode machine code of the processors that Ghidra knows, but no command uses that yet. The [feature scoreboard](docs/features.md) shows what is planned and what is done.
 
 ## Try it
 
@@ -14,6 +14,7 @@ You need [Blood](https://github.com/anomalyco/blood#get-started) 0.0.22, which n
 ```sh
 git clone https://github.com/Stephanvs/gutted
 cd gutted
+blood pkg fetch
 blood build gutted.cli.main -o gut
 ./gut identify samples/bin/linux-x86_64/crackme-O2 samples/bin/windows-x86_64/crackme-O2.exe
 ```
@@ -67,7 +68,8 @@ The library cannot open files, use the network or start programs. Its package as
 | [`core/`](core), [`cli/`](cli) | The library and the command |
 | [`docs/`](docs) | The feature index, with a folder for each area |
 | [`samples/`](samples) | Small programs, compiled for ten systems |
-| [`tools/`](tools) | Programs that check the index and compile the samples |
+| [`tools/`](tools) | Programs that check the index, compile the samples and compare the processor engine with Ghidra |
+| [`third_party/ghidra/`](third_party/ghidra) | Processor definitions from Ghidra |
 
 Before you send a change, run the checks that CI runs:
 
@@ -86,4 +88,4 @@ Ghidra is a project of the National Security Agency, and IDA Pro is a product of
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE). The processor definitions in `third_party/ghidra` come from Ghidra and are under the [Apache License 2.0](third_party/ghidra/LICENSE).

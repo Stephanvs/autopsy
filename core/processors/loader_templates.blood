@@ -1,0 +1,149 @@
+namespace gutted.processors
+
+// Templates describe the effect of a constructor. Four of the opcodes in them are not operations
+// but directives for the engine, which borrow numbers that no instruction needs.
+priv const CODE_BUILD: u64 = 60
+priv const CODE_DELAY_SLOT: u64 = 61
+priv const CODE_LABEL: u64 = 65
+priv const CODE_CROSS_BUILD: u64 = 66
+
+/// Reads the template that is open. `operands` is the number of operands of its constructor.
+priv fn read_template(mut l: Loader, operands: u32) -> u32 fails { LoadError } {
+    let labels = signed_or(l.r, ATT_LABELS, 0)?
+    if labels < 0 || labels > MOST_PARTS.to_i64() { fail stop_at(l.r, .OutOfRange) }
+    let result = read_result(mut l, operands)?
+    let first = l.d.actions.len()
+    let first_flow = l.d.flow_actions.len()
+    let first_varnode = l.d.varnodes.len()
+    while has_record(l.r) {
+        let action = read_action(mut l, operands, labels.to_u64())?
+        l.d.actions.push(action)
+        if affects_flow(action) { l.d.flow_actions.push(action) }
+    }
+    let actions = since(first, l.d.actions.len())
+    l.d.templates.push(Template {
+        actions
+        flow: since(first_flow, l.d.flow_actions.len())
+        labels: labels.to_u64()
+        steps: 1 + labels.to_u64() + actions.count.to_u64() + (l.d.varnodes.len() - first_varnode)
+        result
+    })
+    (l.d.templates.len() - 1).to_u32()
+}
+
+priv fn affects_flow(action: Action) -> bool {
+    match action {
+        .Emit { opcode, .. } => opcode is .Branch | .BranchIf | .BranchIndirect | .Call | .CallIndirect | .Return,
+        _ => true,
+    }
+}
+
+priv fn read_result(mut l: Loader, operands: u32) -> u32 fails { LoadError } {
+    let kind = open_any(mut l.r)?
+    let result = NONE
+    if kind == REC_HANDLE_TEMPLATE {
+        let handle = HandleTemplate {
+            space: read_part(mut l, operands)?
+            size: read_part(mut l, operands)?
+            pointer_space: read_part(mut l, operands)?
+            pointer_offset: read_part(mut l, operands)?
+            pointer_size: read_part(mut l, operands)?
+            temporary_space: read_part(mut l, operands)?
+            temporary_offset: read_part(mut l, operands)?
+        }
+        result = l.d.exports.len().to_u32()
+        l.d.exports.push(move handle)
+    } else if kind != REC_NULL {
+        fail stop_at(l.r, .UnexpectedRecord)
+    }
+    close_record(mut l.r)?
+    result
+}
+
+priv fn read_part(mut l: Loader, operands: u32) -> Part fails { LoadError } {
+    let kind = open_any(mut l.r)?
+    let part: Part = match kind {
+        REC_REAL => .Real(unsigned_of(l.r, ATT_VALUE)?),
+        REC_HANDLE_PART => {
+            let operand = operand_of(l, signed_of(l.r, ATT_VALUE)?.to_u64(), operands)?
+            match signed_of(l.r, ATT_SELECT)? {
+                0 => .HandleSpace { operand },
+                1 => .HandleOffset { operand },
+                2 => .HandleSize { operand },
+                3 => .HandlePlus { operand, plus: id_of(l.r, ATT_PLUS)? },
+                _ => fail stop_at(l.r, .OutOfRange),
+            }
+        },
+        REC_SPACE_PART => .Space(read_space_id(l)?),
+        REC_RELATIVE => .Label(unsigned_of(l.r, ATT_VALUE)?),
+        REC_START_PART => .Start,
+        REC_NEXT_PART => .Next,
+        REC_NEXT2_PART => .Next2,
+        REC_CURRENT_SPACE => .CurrentSpace,
+        REC_CURRENT_SPACE_SIZE => .CurrentSpaceSize,
+        REC_FLOW_REFERENCE | REC_FLOW_REFERENCE_SIZE | REC_FLOW_DESTINATION | REC_FLOW_DESTINATION_SIZE => .Injected,
+        _ => fail stop_at(l.r, .UnexpectedRecord),
+    }
+    close_record(mut l.r)?
+    part
+}
+
+/// Reads a varnode template and returns its index, or `NONE` for a null record.
+priv fn read_varnode_template(mut l: Loader, operands: u32) -> u32 fails { LoadError } {
+    let kind = open_any(mut l.r)?
+    let index = NONE
+    if kind == REC_VARNODE_TEMPLATE {
+        let template = VarnodeTemplate {
+            space: read_part(mut l, operands)?
+            offset: read_part(mut l, operands)?
+            size: read_part(mut l, operands)?
+        }
+        index = l.d.varnodes.len().to_u32()
+        l.d.varnodes.push(template)
+    } else if kind != REC_NULL {
+        fail stop_at(l.r, .UnexpectedRecord)
+    }
+    close_record(mut l.r)?
+    index
+}
+
+priv fn read_action(mut l: Loader, operands: u32, labels: u64) -> Action fails { LoadError } {
+    open_record(mut l.r, REC_OPERATION)?
+    let code = signed_of(l.r, ATT_CODE)?.to_u64()
+    let output = read_varnode_template(mut l, operands)?
+    let first = l.d.varnodes.len()
+    while has_record(l.r) {
+        if read_varnode_template(mut l, operands)? == NONE { fail stop_at(l.r, .UnexpectedRecord) }
+    }
+    let inputs = parts_since(l, first, l.d.varnodes.len())?
+    close_record(mut l.r)?
+    match code {
+        CODE_BUILD => .Build { operand: operand_of(l, real_input(l, inputs, 0)?, operands)? },
+        CODE_DELAY_SLOT => {
+            let bytes = real_input(l, inputs, 0)?
+            if bytes > LONGEST_DELAY_SLOT { fail stop_at(l.r, .OutOfRange) }
+            .DelaySlot { bytes: bytes.to_u32() }
+        },
+        CODE_LABEL => {
+            let index = real_input(l, inputs, 0)?
+            if index >= labels { fail stop_at(l.r, .BadReference) }
+            .Label { index }
+        },
+        CODE_CROSS_BUILD => {
+            let section = real_input(l, inputs, 1)?
+            if section >= l.d.section_count { fail stop_at(l.r, .BadReference) }
+            .CrossBuild { target: inputs.first, section: section.to_u32() }
+        },
+        _ => {
+            let .Some(opcode) = gutted.pcode.Opcode.from_code(code) else { fail stop_at(l.r, .OutOfRange) }
+            if affects_flow(.Emit { opcode, output, inputs }) && inputs.count == 0 { fail stop_at(l.r, .UnexpectedRecord) }
+            .Emit { opcode, output, inputs }
+        },
+    }
+}
+
+/// The constant that a directive has as input `at`.
+priv fn real_input(l: Loader, inputs: Range, at: u32) -> u64 fails { LoadError } {
+    if at >= inputs.count { fail stop_at(l.r, .UnexpectedRecord) }
+    if l.d.varnodes[inputs.first + at].offset is .Real(value) { value } else { fail stop_at(l.r, .UnexpectedRecord) }
+}

@@ -1,0 +1,468 @@
+namespace gutted.processors
+
+priv const DEFINITIONS: str = "third_party/ghidra/Processors"
+priv const EXPECTED: str = "core/processors/testdata"
+priv const START: u64 = 0x1000
+
+/// Loads a language from the files that Ghidra ships.
+priv fn load_language(family: str, list: str, id: str) -> Processor needs { std.sys.Fs } fails { std.sys.IoError, LoadError } {
+    let folder = "$DEFINITIONS/$family/data/languages"
+    for variant in read_variants(std.sys.Fs.read("$folder/$list")?)? {
+        if variant.id == id {
+            let definition = std.sys.Fs.read("$folder/${variant.definition_file}")?
+            return Processor.load(variant, definition, std.sys.Fs.read("$folder/${variant.specification_file}")?)?
+        }
+    }
+    fail LoadError { defect: .BadReference, offset: 0 }
+}
+
+priv fn bytes_of(hex: str) -> Vec<u8> { std.text.from_hex(hex) ?? [] }
+
+/// The length, the text and the p-code of the instruction that the bytes start with.
+priv fn describe(p: Processor, bytes: [u8], address: u64, context: Context) -> str {
+    let i = Instruction.new()
+    if !(try p.decode(bytes, address, context, mut i)).is_ok() { return "refused" }
+    // This goes back to the context before the instruction, which must not show in the other answers.
+    let _ = p.operand_bits(mut i)
+    let code = gutted.pcode.Code.new()
+    p.write_pcode(mut i, mut code)
+    let out = std.bytes.Bytes.new()
+    out.push_str("${i.length()}\t")
+    p.write_text(mut i, mut out)
+    out.push_byte('\t')
+    code.write_text(p.spaces(), mut out)
+    out.to_str() ?? "not text"
+}
+
+/// Decodes every row of a file with expected results, and returns the rows that differ. A file with
+/// fewer rows than `least` is wrong too, so that a missing fixture cannot pass.
+priv fn wrong_rows(p: Processor, file: str, least: u64) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let rows = std.sys.Fs.read_text("$EXPECTED/random/$file")?.lines()
+    let context = p.default_context(START)
+    let wrong: Vec<str> = if rows.len() < least { ["only ${rows.len()} rows"] } else { [] }
+    for row in rows {
+        let cells = row.split("\t")
+        let expected = if cells[1] == "0" { "refused" } else { "${cells[1]}\t${cells[2]}\t${cells[3]}" }
+        let actual = describe(p, bytes_of(cells[0]), START, context)
+        if actual != expected { wrong.push("${cells[0]}: $actual, expected $expected") }
+    }
+    wrong
+}
+
+/// Compares where control goes after every row of a file with facts, and what its operands are.
+priv fn wrong_facts(p: Processor, file: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let rows = std.sys.Fs.read_text("$EXPECTED/facts/$file")?.lines()
+    let context = p.default_context(START)
+    let wrong: Vec<str> = if rows.len() < 50 { ["only ${rows.len()} rows"] } else { [] }
+    let i = Instruction.new()
+    for row in rows {
+        let cells = row.split("\t")
+        if !(try p.decode(bytes_of(cells[0]), START, context, mut i)).is_ok() {
+            wrong.push("${cells[0]}: refused")
+            continue
+        }
+        let targets: Vec<gutted.pcode.Address> = []
+        let flow = p.flow(mut i, mut targets)
+        let out = std.bytes.Bytes.new()
+        out.push_str("${flow.kind.name()}\t")
+        if flow.next is .Some(next) { out.push_hex(next, 1, .Lower) } else { out.push_byte('-') }
+        out.push_byte('\t')
+        for target in targets {
+            out.push_str("${p.spaces()[target.space.index].name}:")
+            out.push_hex(target.offset, 1, .Lower)
+            out.push_byte(' ')
+        }
+        let expected = std.text.join(cells.slice(1, 4), "\t")
+        if out.to_str()? != expected { wrong.push("${cells[0]}: ${out.to_str()?}, expected $expected") }
+
+        let operands = p.operands(mut i)
+        let bits = p.operand_bits(mut i)
+        if operands.len() != cells.len() - 5 { wrong.push("${cells[0]}: ${operands.len()} operands") }
+        for at in 0..std.num.min(operands.len(), cells.len() - 5) {
+            let parts = cells[at + 5].split(" ")
+            if type_number(operands[at].kind) != parts[0].replace("400004", "400000") || !agrees(bits[at], bytes_of(parts[1])) {
+                wrong.push("${cells[0]}: operand $at is ${operands[at].kind} ${std.text.to_hex(bits[at])}, expected ${cells[at + 5]}")
+            }
+        }
+    }
+    wrong
+}
+
+/// Ghidra's number for the type of an operand. It adds 4 when a jump goes through the operand.
+priv fn type_number(kind: OperandKind) -> str {
+    match kind {
+        .Register => "200",
+        .Constant => "4000",
+        .Code => "2040",
+        .Data => "2080",
+        .Computed => "400000",
+    }
+}
+
+/// Ghidra has no bits for an operand without a field, and it repeats the bits that select a constructor
+/// in an earlier byte. So the right bits are all of its bits or some of them.
+priv fn agrees(ours: Vec<u8>, ghidra: Vec<u8>) -> bool {
+    if ours.len() != ghidra.len() { return false }
+    let any = false
+    for at in 0..ours.len() {
+        if ours[at] & ~ghidra[at] != 0 && ghidra != Vec.filled(ghidra.len(), 0u8) { return false }
+        if ours[at] != 0 { any = true }
+    }
+    any || ghidra == Vec.filled(ghidra.len(), 0u8)
+}
+
+test "x86 in 16 bits decodes like Ghidra" {
+    provide { std.sys.Host } {
+        let p = load_language("x86", "x86.ldefs", "x86:LE:16:Real Mode")?
+        assert wrong_rows(p, "x86_LE_16_Real Mode.tsv", 80)? == []
+        assert wrong_facts(p, "x86_LE_16_Real Mode.tsv")? == []
+    }
+}
+
+test "x86 in 32 bits decodes like Ghidra" {
+    provide { std.sys.Host } {
+        let p = load_language("x86", "x86.ldefs", "x86:LE:32:default")?
+        assert wrong_rows(p, "x86_LE_32_default.tsv", 80)? == []
+        assert wrong_facts(p, "x86_LE_32_default.tsv")? == []
+    }
+}
+
+test "x86 in 64 bits decodes like Ghidra" {
+    provide { std.sys.Host } {
+        let p = load_language("x86", "x86.ldefs", "x86:LE:64:default")?
+        assert wrong_rows(p, "x86_LE_64_default.tsv", 80)? == []
+        assert wrong_facts(p, "x86_LE_64_default.tsv")? == []
+    }
+}
+
+test "ARM decodes like Ghidra" {
+    provide { std.sys.Host } {
+        let p = load_language("ARM", "ARM.ldefs", "ARM:LE:32:v8")?
+        assert wrong_rows(p, "ARM_LE_32_v8.tsv", 80)? == []
+        assert wrong_facts(p, "ARM_LE_32_v8.tsv")? == []
+    }
+}
+
+test "Thumb decodes like Ghidra" {
+    provide { std.sys.Host } {
+        let p = load_language("ARM", "ARM.ldefs", "ARM:LE:32:v8T")?
+        assert wrong_rows(p, "ARM_LE_32_v8T.tsv", 80)? == []
+        assert wrong_facts(p, "ARM_LE_32_v8T.tsv")? == []
+    }
+}
+
+test "AArch64 decodes like Ghidra" {
+    provide { std.sys.Host } {
+        let p = load_language("AARCH64", "AARCH64.ldefs", "AARCH64:LE:64:v8A")?
+        assert wrong_rows(p, "AARCH64_LE_64_v8A.tsv", 80)? == []
+        assert wrong_facts(p, "AARCH64_LE_64_v8A.tsv")? == []
+    }
+}
+
+test "MIPS decodes like Ghidra" {
+    provide { std.sys.Host } {
+        let p = load_language("MIPS", "mips.ldefs", "MIPS:BE:32:default")?
+        assert wrong_rows(p, "MIPS_BE_32_default.tsv", 80)? == []
+        assert wrong_facts(p, "MIPS_BE_32_default.tsv")? == []
+    }
+}
+
+test "RISC-V decodes like Ghidra" {
+    provide { std.sys.Host } {
+        let p = load_language("RISCV", "riscv.ldefs", "RISCV:LE:64:default")?
+        assert wrong_rows(p, "RISCV_LE_64_default.tsv", 80)? == []
+        assert wrong_facts(p, "RISCV_LE_64_default.tsv")? == []
+    }
+}
+
+test "the 8048 decodes like Ghidra" {
+    provide { std.sys.Host } {
+        // Its default context depends on the address.
+        let p = load_language("8048", "8048.ldefs", "8048:LE:16:default")?
+        assert wrong_rows(p, "8048_LE_16_default.tsv", 30)? == []
+        let .Some(bank) = p.context_variables().find_index({ v => v.name == "DBF" }) else { fail NotFound {} }
+        let values = [p.default_context(address).get(p.context_variables()[bank]) for address in [0u64, 0x7FF, 0x800, 0xFFF, 0x1000]]
+        assert values == [0, 0, 1, 1, 0]
+    }
+}
+
+test "the MSP430 decodes like Ghidra" {
+    provide { std.sys.Host } {
+        // SWPB @R9 reads the second byte at a pointer, which needs a temporary of the engine.
+        let p = load_language("TI_MSP430", "TI_MSP430.ldefs", "TI_MSP430:LE:16:default")?
+        assert wrong_rows(p, "TI_MSP430_LE_16_default.tsv", 25)? == []
+    }
+}
+
+test "a jump in the delay slot of a jump is no instruction" {
+    provide { std.sys.Host } {
+        let p = load_language("MIPS", "mips.ldefs", "MIPS:BE:32:default")?
+        let bytes = bytes_of("0f0ef2f70c6553e0")
+        assert describe(p, bytes, START, p.default_context(START)) == "4\tjal 0x0c3bcbdc\tUNIMPLEMENTED -"
+        assert flow_of(p, bytes, START)? == Flow { kind: .Call, next: .Some(0x1004), delay_slot: .Invalid }
+    }
+}
+
+test "jump tables decode to the size at which Ghidra gives up" {
+    provide { std.sys.Host } {
+        // Each entry of a table is a constructor inside the one before, and 62 of them fit. The longest
+        // instruction here has 505 bytes.
+        let p = load_language("JVM", "JVM.ldefs", "JVM:BE:32:default")?
+        assert wrong_rows(p, "JVM_BE_32_default.tsv", 12)? == []
+    }
+}
+
+test "operands have a kind, a value and the bits that encode them" {
+    provide { std.sys.Host } {
+        let p = load_language("x86", "x86.ldefs", "x86:LE:64:default")?
+        let context = p.default_context(START)
+        let i = Instruction.new()
+
+        // IMUL EBP,ESP,-0x4d74a421
+        p.decode(bytes_of("69ecdf5b8bb2"), START, context, mut i)?
+        let operands = p.operands(mut i)
+        assert [o.kind for o in operands] == [.Register, .Register, .Constant]
+        assert operands[0].value is .Some(target) && p.register_name(target) == .Some("EBP")
+        assert p.operand_bits(mut i) == [bytes_of("003800000000"), bytes_of("000700000000"), bytes_of("0000ffffffff")]
+        assert p.opcode_bits(mut i) == bytes_of("ffc000000000")
+
+        // JGE 0x0000104a
+        p.decode(bytes_of("7d48"), START, context, mut i)?
+        let target = p.operands(mut i)[0]
+        assert target.kind == .Code
+        assert target.value is .Some(place) && place.offset == 0x104A && place.space == p.code_space()
+        assert p.operand_bits(mut i) == [bytes_of("00ff")]
+
+        // MOV dword ptr [RBP + -0x8],EDI
+        p.decode(bytes_of("897df8"), START, context, mut i)?
+        assert p.operands(mut i)[0] == OperandValue { kind: .Computed, value: .None }
+    }
+}
+
+test "instructions with the same form differ only in their fields" {
+    provide { std.sys.Host } {
+        let p = load_language("x86", "x86.ldefs", "x86:LE:64:default")?
+        let context = p.default_context(START)
+        let i = Instruction.new()
+        p.decode(bytes_of("b801000000"), START, context, mut i)?
+        let first = i.form()
+        p.decode(bytes_of("b9ff000000"), START, context, mut i)?
+        let second = i.form()
+        p.decode(bytes_of("01c8"), START, context, mut i)?
+        assert first == second
+        assert first != i.form()
+    }
+}
+
+test "a jump with a delay slot continues after the slot" {
+    provide { std.sys.Host } {
+        let p = load_language("MIPS", "mips.ldefs", "MIPS:BE:32:default")?
+        let context = p.default_context(START)
+        let i = Instruction.new()
+        let targets: Vec<gutted.pcode.Address> = []
+        // bne v0,zero,0x00001010 with addiu v0,v0,0x1 in its delay slot
+        p.decode(bytes_of("1440000324420001"), START, context, mut i)?
+        assert p.flow(mut i, mut targets) == Flow { kind: .ConditionalJump, next: .Some(0x1008), delay_slot: .Bytes(4) }
+        assert [t.offset for t in targets] == [0x1010]
+        assert i.length() == 4
+    }
+}
+
+test "an instruction can change the context of its target" {
+    provide { std.sys.Host } {
+        let p = load_language("ARM", "ARM.ldefs", "ARM:LE:32:v8")?
+        let context = p.default_context(START)
+        let i = Instruction.new()
+        // blx 0x00001010 continues in Thumb mode there.
+        p.decode(bytes_of("020000fa"), START, context, mut i)?
+        let there = context.clone()
+        for change in i.changes() { if change.address == 0x1010 { there.apply(change) } }
+        let thumb = bytes_of("7047")
+        assert describe(p, thumb, 0x1010, there).starts_with("2\tbx lr\t")
+        assert there != context
+        // Decoding only reports the change.
+        assert context == p.default_context(START)
+    }
+}
+
+test "a context variable switches the instruction set" {
+    provide { std.sys.Host } {
+        let p = load_language("ARM", "ARM.ldefs", "ARM:LE:32:v8")?
+        let context = p.default_context(START)
+        let .Some(at) = p.context_variables().find_index({ v => v.name == "TMode" }) else { fail LoadError { defect: .BadReference, offset: 0 } }
+        let mode = p.context_variables()[at]
+        assert context.get(mode) == 0
+        context.set(mode, 1)
+        assert context.get(mode) == 1
+        assert describe(p, bytes_of("7047"), START, context).starts_with("2\tbx lr\t")
+    }
+}
+
+priv fn refusal_of(p: Processor, bytes: [u8], address: u64) -> Option<Refusal> {
+    let i = Instruction.new()
+    match try p.decode(bytes, address, p.default_context(address), mut i) {
+        .Ok(_) => .None,
+        .Err(refusal) => .Some(refusal),
+    }
+}
+
+test "bytes that are no instruction are refused with a reason" {
+    provide { std.sys.Host } {
+        let p = load_language("MIPS", "mips.ldefs", "MIPS:BE:32:default")?
+        assert refusal_of(p, bytes_of("00000000"), START) == .None
+        assert refusal_of(p, bytes_of("4db76d1d"), START) == .Some(.Unknown)
+        assert p.alignment() == 2
+        assert refusal_of(p, bytes_of("00000000"), START + 1) == .Some(.Misaligned)
+        assert refusal_of(p, [], START) == .Some(.NoBytes)
+    }
+}
+
+priv fn flow_of(p: Processor, bytes: [u8], address: u64) -> Flow fails { Refusal } {
+    let i = Instruction.new()
+    p.decode(bytes, address, p.default_context(address), mut i)?
+    let targets: Vec<gutted.pcode.Address> = []
+    p.flow(mut i, mut targets)
+}
+
+test "a delay slot without its bytes is missing" {
+    provide { std.sys.Host } {
+        let p = load_language("MIPS", "mips.ldefs", "MIPS:BE:32:default")?
+        // jal 0x00001400, and then addiu v0,v0,0x1 in the slot.
+        assert flow_of(p, bytes_of("0c00050024420001"), START)? == Flow { kind: .Call, next: .Some(0x1008), delay_slot: .Bytes(4) }
+        for cut in ["0c000500", "0c00050024", "0c0005002442", "0c000500244200"] {
+            assert flow_of(p, bytes_of(cut), START)? == Flow { kind: .Call, next: .None, delay_slot: .Missing }
+        }
+        // No instruction starts with ff, so one byte is enough to know.
+        for slot in ["0c000500ffffffff", "0c000500ff"] {
+            assert flow_of(p, bytes_of(slot), START)? == Flow { kind: .Call, next: .Some(0x1004), delay_slot: .Invalid }
+        }
+        assert flow_of(p, bytes_of("24420001"), START)? == Flow { kind: .Next, next: .Some(0x1004), delay_slot: .None }
+    }
+}
+
+test "nothing runs after the last instruction of a space" {
+    provide { std.sys.Host } {
+        let long = load_language("x86", "x86.ldefs", "x86:LE:64:default")?
+        assert flow_of(long, bytes_of("90"), std.u64.MAX)?.next == .None
+        assert flow_of(long, bytes_of("90"), std.u64.MAX - 1)?.next == .Some(std.u64.MAX)
+        let real = load_language("x86", "x86.ldefs", "x86:LE:16:Real Mode")?
+        assert flow_of(real, bytes_of("90"), 0x10_FFEF)?.next == .None
+        assert flow_of(real, bytes_of("90"), 0x10_FFEE)?.next == .Some(0x10_FFEF)
+        let mips = load_language("MIPS", "mips.ldefs", "MIPS:BE:32:default")?
+        assert flow_of(mips, bytes_of("0c00050024420001"), 0xFFFF_FFF8)? == Flow { kind: .Call, next: .None, delay_slot: .Bytes(4) }
+        assert flow_of(mips, bytes_of("0c00050024420001"), 0xFFFF_FFF4)?.next == .Some(0xFFFF_FFFC)
+    }
+}
+
+/// Everything that can be asked about an instruction, as one text.
+priv fn ask_everything(p: Processor, mut i: Instruction) -> str {
+    let targets: Vec<gutted.pcode.Address> = [gutted.pcode.Address { space: p.code_space(), offset: 1 }]
+    let flow = p.flow(mut i, mut targets)
+    let code = gutted.pcode.Code.new()
+    p.write_pcode(mut i, mut code)
+    let text = std.bytes.Bytes.new()
+    p.write_text(mut i, mut text)
+    let bits = p.operand_bits(mut i).len() + p.opcode_bits(mut i).len()
+    let seen = targets.len() + code.ops.len() + text.len() + p.operands(mut i).len() + bits
+    "$flow, $seen answers, length ${i.length()}, ${i.changes().len()} changes"
+}
+
+test "an instruction is empty unless this processor decoded it" {
+    provide { std.sys.Host } {
+        let x86 = load_language("x86", "x86.ldefs", "x86:LE:64:default")?
+        let mips = load_language("MIPS", "mips.ldefs", "MIPS:BE:32:default")?
+        let nothing = "${Flow { kind: .Unclear, next: .None, delay_slot: .None }}, 0 answers, length 0, 0 changes"
+        let i = Instruction.new()
+        assert ask_everything(x86, mut i) == nothing
+
+        let refused: [(str, u64, Refusal); 3] = [("06", START, .Unknown), ("", START, .NoBytes), ("4db76d1d", START + 1, .Misaligned)]
+        for case in refused {
+            // The instruction from before must not shine through.
+            mips.decode(bytes_of("0c00050024420001"), START, mips.default_context(START), mut i)?
+            assert ask_everything(mips, mut i) != nothing
+            let p = if case.2 is .Misaligned { mips } else { x86 }
+            assert (try p.decode(bytes_of(case.0), case.1, p.default_context(START), mut i)).err() == .Some(case.2)
+            assert ask_everything(p, mut i) == nothing
+            assert ask_everything(mips, mut i) == nothing
+            assert i.form() == []
+        }
+
+        x86.decode(bytes_of("69ecdf5b8bb2"), START, x86.default_context(START), mut i)?
+        assert ask_everything(mips, mut i).starts_with("${Flow { kind: .Unclear, next: .None, delay_slot: .None }}, 0 answers")
+        assert ask_everything(x86, mut i).starts_with("${Flow { kind: .Next, next: .Some(START + 6), delay_slot: .None }}, ")
+        // The same files give the same processor.
+        let again = load_language("x86", "x86.ldefs", "x86:LE:64:default")?
+        assert ask_everything(again, mut i) == ask_everything(x86, mut i)
+    }
+}
+
+test "parts of a register go by its name when they have the lowest bytes" {
+    provide { std.sys.Host } {
+        // These are Ghidra's answers for every part of a0, which is big-endian, and for some of RAX.
+        let mips = load_language("MIPS", "mips.ldefs", "MIPS:BE:32:default")?
+        for offset in 0x10u64..0x14 {
+            for size in 1u32..5 {
+                if offset + size.to_u64() > 0x14 { continue }
+                let name: Option<str> = if offset + size.to_u64() == 0x14 { .Some("a0") } else { .None }
+                assert mips.register_name(register_at(mips, offset, size)) == name
+            }
+        }
+        let x86 = load_language("x86", "x86.ldefs", "x86:LE:64:default")?
+        let parts: [(u64, u32, str); 8] = [
+            (0, 1, "AL"), (0, 2, "AX"), (0, 3, "EAX"), (0, 4, "EAX"), (0, 5, "RAX"), (0, 8, "RAX"), (1, 1, "AH"), (4, 4, ""),
+        ]
+        for part in parts { assert (x86.register_name(register_at(x86, part.0, part.1)) ?? "") == part.2 }
+    }
+}
+
+priv fn register_at(p: Processor, offset: u64, size: u32) -> gutted.pcode.Varnode {
+    let index: u32 = 0
+    for at in 0..p.spaces().len() { if p.spaces()[at].name == "register" { index = at.to_u32() } }
+    gutted.pcode.Varnode { space: gutted.pcode.SpaceId { index }, size, offset }
+}
+
+test "decoding at the ends of the address space does not trap" {
+    provide { std.sys.Host } {
+        let p = load_language("x86", "x86.ldefs", "x86:LE:64:default")?
+        // JMP with a distance of 16 from the last addresses wraps to the start.
+        assert describe(p, bytes_of("eb10"), 0xFFFF_FFFF_FFFF_FFFE, p.default_context(0)) == "2\tJMP 0x00000010\tBRANCH - ram:10:8"
+        let mips = load_language("MIPS", "mips.ldefs", "MIPS:BE:32:default")?
+        let i = Instruction.new()
+        mips.decode(bytes_of("1440000324420001"), 0xFFFF_FFFF_FFFF_FFFC, mips.default_context(0), mut i)?
+        let targets: Vec<gutted.pcode.Address> = []
+        let _ = mips.flow(mut i, mut targets)
+        let code = gutted.pcode.Code.new()
+        mips.write_pcode(mut i, mut code)
+        assert code.ops.len() > 0
+    }
+}
+
+test "decoding again into the same instruction allocates nothing" {
+    provide { std.sys.Host } {
+        let p = load_language("x86", "x86.ldefs", "x86:LE:64:default")?
+        let context = p.default_context(START)
+        let i = Instruction.new()
+        let targets: Vec<gutted.pcode.Address> = []
+        let code = gutted.pcode.Code.new()
+        let text = std.bytes.Bytes.new()
+        let samples = [bytes_of("897df8"), bytes_of("7d48"), bytes_of("e800010000"), bytes_of("69ecdf5b8bb2")]
+        for sample in samples {
+            p.decode(sample, START, context, mut i)?
+            let _ = p.flow(mut i, mut targets)
+            code.clear()
+            p.write_pcode(mut i, mut code)
+            text.clear()
+            p.write_text(mut i, mut text)
+        }
+        let before = std.perf.heap_allocs()
+        for sample in samples {
+            p.decode(sample, START, context, mut i)?
+            let _ = p.flow(mut i, mut targets)
+            code.clear()
+            p.write_pcode(mut i, mut code)
+            text.clear()
+            p.write_text(mut i, mut text)
+        }
+        assert std.perf.heap_allocs() == before
+    }
+}
