@@ -63,6 +63,19 @@ Use `./gut export c gcd classify > selected.c` to save two functions together. T
 
 To find a format string used by `main` or a function it calls, run `./gut list strings --function main --callees --matching "%s%s"`. In the report, choose **Strings** and search for `%s%s`. Select the result to see the instruction at `0x1002165` in `copy_twice`. The [search guide](docs/search/README.md#search-a-project) also covers byte patterns, numbers and addresses. You can [supply your own declarations](docs/types/README.md#import-a-c-header) with `./gut import types FILE`.
 
+To find where a function calls an imported routine, run `./gut list imports --function main --callees --matching snprintf`. The [offline report](docs/interface/README.md#follow-an-import-to-its-callers) links each use to its instruction. Add `--coverage` to an HTML export to inspect unexplained ranges across the project.
+
+Open the optimized build to [compare both projects](docs/comparison/README.md#compare-two-builds).
+
+```sh
+./gut open samples/bin/linux-x86_64/control_flow-O2
+./gut --project control_flow-O2 compare control_flow-O0
+./gut --project control_flow-O2 compare control_flow-O0 --by mnemonics
+./gut --project control_flow-O2 compare control_flow-O0 --unmatched
+```
+
+The report separates unique pairs from ambiguous groups. Identical instruction bytes can call different functions. Check the addresses before [copying a name, comment or bookmark](docs/comparison/README.md#review-and-copy-an-annotation). Once both projects exist, use `--project` to select one.
+
 The [sample programs](samples/README.md) include source code so you can check what the decompiler recovered.
 
 ## The plan
@@ -117,6 +130,8 @@ blood run gutted.tools.samples.main -- --check
 ```
 
 To compare decompiled functions with their [C source](tools/roundtrip/functions.c), run `blood run gutted.tools.roundtrip.main`. This extra check needs Clang with x86-64 and AArch64 support, LLD, and a working native C toolchain. See [how the comparison works](docs/design/decompiler.md#10-tests).
+
+Run `python tools/check_optimized.py PATH_TO_GUT` with Clang on your path to recompile the optimized x86-64 and AArch64 `main` functions. This checks their output and return values using the sample's original C helpers and lookup tables.
 
 When a feature works and a test proves it, change its `status` in `docs/<area>/features.tsv` to `done`. Then update the scoreboard with `blood run gutted.tools.index.main -- --write`.
 
