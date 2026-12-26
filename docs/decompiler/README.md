@@ -42,6 +42,24 @@ In the call operands, `0x54@0x1002262` links 84 to the earlier `MOV ESI,0x54`. T
 
 An `@?` suffix means the translator could not attribute the value to one instruction. Examples include masks synthesized during translation and values with merged origins. Omit `--constant-origins` for a shorter listing. In either form, `Ir.constants` in JSON records each occurrence with its function-local value ID, width in bytes, number and optional instruction address. The half-open range from `from` to `to` selects the literal in the UTF-8 bytes of `Ir.text`. These IDs apply to the lifted function before optimization.
 
+## Follow an IR value
+
+Use the value ID from `gut ir`, or the `value` field of an inline literal in `Ir.constants`. On the same Linux x86-64 sample, look up 84 and follow it to the call.
+
+```sh
+gut --json ir main
+gut ir-uses main v467
+gut ir-uses main v476
+gut ir-uses gcd v14
+gut --json ir-uses gcd 27
+```
+
+`v467` is the constant at `0x1002262`. Its only user is operand 1 of `v476`, the call to `gcd` at `0x1002267`. Operand numbers start at zero. Inspecting the call in turn shows the constant as its second input.
+
+In `gcd`, the phi operation `v14` chooses an input according to which block ran last. Block 1 supplies `v4` and block 3 supplies `v14` itself on the loop back. The lookup stops at direct uses and preserves repeated operands. The comparison `v27` has just one user, the branch at `0x1001f4e`.
+
+IDs apply only to one lift of one function. Check them again after changing the analysis. Unused loads and phis can appear in the listing, but only live values have a lookup. Gutted refuses results above 10,000 inputs and uses combined. A value can span several instructions, and an unknown instruction address appears as `@?` or JSON `null`.
+
 ## Inspect a syntax tree
 
 Run `gut tree gcd` or `gut --json tree gcd+0x15` on the Linux x86-64 control flow sample. The declaration of `next` contains the remainder expression. Its operands refer to the same numbered variables as the parameters.
