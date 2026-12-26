@@ -1,0 +1,171 @@
+namespace gutted
+
+@derive(Copy, Eq, cli.Value, std.Json)
+pub enum ReferenceKind { Call, Jump, Read, Write, Pointer }
+
+@derive(Copy, Eq, std.Json)
+pub struct ReferenceValue { pub kind: gutted.model.LinkKind, pub to: gutted.model.Address }
+
+@derive(Copy, Eq, std.Json)
+pub enum ReferenceChange {
+    Added { destination: ReferenceValue }
+    Removed { source: ReferenceValue }
+    Changed { source: ReferenceValue, destination: ReferenceValue }
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct ReferenceRow { pub from: gutted.model.Address, pub operand: u8, pub change: ReferenceChange }
+
+@derive(Eq, std.Json)
+pub struct ReferenceDiff {
+    pub same: u64 = 0
+    pub changed: u64 = 0
+    pub removed: u64 = 0
+    pub added: u64 = 0
+    pub rows: Vec<ReferenceRow> = []
+    pub more: Option<str> = .None
+}
+
+/// Count even hidden keys against the scan budget. Only the program can tell
+/// which of the claims at a source survived denials and stronger layers.
+priv fn collect_reference_sources(
+    session: Session, first: gutted.model.Address, last: Option<gutted.model.Address>, mut sources: Vec<gutted.model.Address>,
+) needs { gutted.analysis.Monitor } fails { Refusal } {
+    for id in session.layers {
+        check_comparison()?
+        let links = session.program.layer(id).facts.links
+        let next = links.from(.{ from: first, to: gutted.model.Address.new(0) })
+        while next is .Some(link) && link.from <= (last ?? link.from) {
+            if sources.len() % 256 == 0 { check_comparison()? }
+            if sources.len() == 4_000_000 {
+                fail Refusal.bad_input("The reference index exceeds 4,000,000 entries.", "Select a smaller source address range.")
+            }
+            sources.push(link.from)
+            next = links.above(link)
+        }
+    }
+}
+
+priv fn visible_references(
+    session: Session, at: gutted.model.Address,
+) -> Vec<(gutted.model.Link, gutted.model.LinkKind)> fails { Refusal } {
+    // One step for the question and one per key. A partial set could make a target appear unique.
+    let lens = gutted.model.Lens.new(session.program, 65_536 + 2)
+    let links = lens.links_from(at)
+    if lens.is_exhausted() { fail Refusal.bad_input("More than 65,536 reference entries start at $at.", "") }
+    links.sort_by { a, b => a.0.cmp(b.0) }
+    links
+}
+
+priv fn single_target(links: [(gutted.model.Link, gutted.model.LinkKind)], i: u64) -> bool {
+    let operand = links[i].0.operand
+    (i == 0 || links[i - 1].0.operand != operand) && (i + 1 == links.len || links[i + 1].0.operand != operand)
+}
+
+priv fn reference_value(pair: (gutted.model.Link, gutted.model.LinkKind)) -> ReferenceValue {
+    .{ kind: pair.1, to: pair.0.to }
+}
+
+/// Merge in operand and target order. For an operand with several targets,
+/// only equal targets correspond, even when just one difference remains on each side.
+priv fn compare_references_at(
+    left: [(gutted.model.Link, gutted.model.LinkKind)], right: [(gutted.model.Link, gutted.model.LinkKind)],
+    kinds: [gutted.model.LinkKind], skip: u64, limit: u64, mut page: ReferenceDiff,
+) needs { gutted.analysis.Monitor } fails { Refusal } {
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < left.len || j < right.len {
+        check_comparison()?
+        let paired = i < left.len && j < right.len && left[i].0.operand == right[j].0.operand &&
+            (left[i].0.to == right[j].0.to || single_target(left, i) && single_target(right, j))
+        let (link, change) = if paired {
+            let link = left[i].0
+            let source = reference_value(left[i])
+            let destination = reference_value(right[j])
+            i += 1
+            j += 1
+            if !kinds.is_empty() && !kinds.any({ kind => kind == source.kind || kind == destination.kind }) { continue }
+            if source == destination {
+                page.same += 1
+                continue
+            }
+            page.changed += 1
+            (link, ReferenceChange.Changed { source, destination })
+        } else if j == right.len || i < left.len && left[i].0 < right[j].0 {
+            let link = left[i].0
+            let source = reference_value(left[i])
+            i += 1
+            if !kinds.is_empty() && !kinds.any({ kind => kind == source.kind }) { continue }
+            page.removed += 1
+            (link, ReferenceChange.Removed(source))
+        } else {
+            let link = right[j].0
+            let destination = reference_value(right[j])
+            j += 1
+            if !kinds.is_empty() && !kinds.any({ kind => kind == destination.kind }) { continue }
+            page.added += 1
+            (link, ReferenceChange.Added(destination))
+        }
+        if page.changed + page.removed + page.added > skip && page.rows.len() < limit {
+            page.rows.push(.{ from: link.from, operand: link.operand, change })
+        }
+    }
+}
+
+priv fn diff_references(
+    source: Session, destination: Session, kinds: [ReferenceKind], from: Option<str>, through: Option<str>, limit: u64, after: Option<str>,
+) -> Answer needs { gutted.analysis.Monitor } fails { Refusal } {
+    if limit == 0 || limit > 1000 { fail Refusal.bad_input("--limit must be between 1 and 1000.", "") }
+    if after is .Some(raw) && (raw.len() > 20 || raw.starts_with("+")) {
+        fail Refusal.bad_input("The cursor must be a decimal row number.", "")
+    }
+    let skip = row_after(after)?
+    check_processors(source, destination)?
+    let space: Option<gutted.model.Space> = .None
+    let start = search_offset(destination, false, from, mut space)? ?? 0
+    let end = search_offset(destination, false, through, mut space)? ?? std.u64.MAX
+    if end < start { fail Refusal.bad_input("--through precedes --from.", "") }
+    let first = (space ?? gutted.model.Space.main()).at(start)
+    let last: Option<gutted.model.Address> = if space is .Some(selected) { .Some(selected.at(end)) } else { .None }
+    let selected: Vec<gutted.model.LinkKind> = []
+    for kind in kinds {
+        let wanted: gutted.model.LinkKind = match kind {
+            .Call => .Call, .Jump => .Jump, .Read => .Read, .Write => .Write, .Pointer => .Pointer,
+        }
+        if !selected.any({ k => k == wanted }) { selected.push(wanted) }
+    }
+    let sources: Vec<gutted.model.Address> = []
+    collect_reference_sources(source, first, last, mut sources)?
+    collect_reference_sources(destination, first, last, mut sources)?
+    sources.sort()
+    sources.dedup()
+    let page = ReferenceDiff {}
+    for at in sources {
+        check_comparison()?
+        let left = visible_references(source, at)?
+        let right = visible_references(destination, at)?
+        compare_references_at(left, right, selected, skip, limit, mut page)?
+    }
+    let count = page.changed + page.removed + page.added
+    if skip > count { fail Refusal.bad_input("There are only $count differences.", "Leave out --after to start again.") }
+    let shown = skip + page.rows.len()
+    if shown < count { page.more = .Some("$shown") }
+    .DiffReferences(move page)
+}
+
+priv fn reference_text(value: ReferenceValue) -> str { "${use_text(value.kind)} ${value.to}" }
+
+priv fn reference_diff_text(page: ReferenceDiff) -> str {
+    let out = "${page.same} unchanged, ${page.changed} changed, ${page.removed} removed, ${page.added} added\n"
+    if !page.rows.is_empty() { out.push("\nSource -> destination\n") }
+    for row in page.rows {
+        out.push("${row.from}  operand ${row.operand}  ")
+        match row.change {
+            .Changed { source, destination } => out.push("changed  ${reference_text(source)} -> ${reference_text(destination)}\n"),
+            .Removed(source) => out.push("removed  ${reference_text(source)} -> (none)\n"),
+            .Added(destination) => out.push("added  (none) -> ${reference_text(destination)}\n"),
+        }
+    }
+    if page.more is .Some(last) { out.push("Continue with --after ${escape_control_characters(last)}\n") }
+    out
+}
