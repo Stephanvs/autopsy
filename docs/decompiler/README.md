@@ -50,11 +50,27 @@ gut undo
 
 After the edit, `main` passes `(int *)local_40` as the first argument. Undo restores the previous call. Saving a prototype leaves the function name and comments alone. Use `--suggest` on both commands to put the edit in the suggestions journal.
 
-The preview expires if the program, symbol inputs, either journal, the receiving role or the proposed declaration changes. Run the preview again to get a new token. In JSON, `Prototype.preview` contains the function address, declaration, structured prototype, suggestion flag and token.
+The preview expires if the program, symbol inputs, either journal, the receiving role or the proposed declaration changes. Identical project copies share the same token even in different folders. Run the preview again after an edit. In JSON, `Prototype.preview` contains the function address, declaration, structured prototype, suggestion flag and token.
 
 Gutted refuses to save a guess for a stub, an incomplete function or a decompilation with warnings. It also refuses types it cannot describe in the project, such as a structure without a declaration. Use `gut retype` to supply a known signature or replace an existing declaration.
 
 Run `python tools/check_prototype.py PATH_TO_GUT` to check the saved facts, caller output and edit history on x86-64 and AArch64. The macOS examples also check that the fortified `__snprintf_chk` call keeps the string argument passed on the stack.
+
+## Label call arguments
+
+When two arguments have the same type, a name can explain their order. In the Linux x86-64 `control_flow-O0` project, give `gcd` named parameters and look at the call in `main`.
+
+```sh
+gut retype gcd "unsigned gcd(unsigned dividend, unsigned divisor)"
+gut decompile main --argument-names
+gut export c main --argument-names > main.c
+gut export html main --argument-names > main.html
+gut undo
+```
+
+The call reads `gcd(/* dividend */ v2, /* divisor */ 84)`. Each label in the JSON text links to the call instruction and the declaration supplying the name. The number `84` keeps its own instruction address. The example's undo removes the declaration from the project. The saved files retain their labels.
+
+The option uses named parameters of direct calls, including declarations found through stubs. It skips unnamed parameters, variadic extras and indirect calls. Names over 256 bytes are omitted and each function has a 1 MiB limit for labels. Run `python tools/check_argument_names.py PATH_TO_GUT` to compare all three outputs on x86-64 and AArch64.
 
 ## Search pseudocode
 
