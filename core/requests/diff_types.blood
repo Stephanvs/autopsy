@@ -1,0 +1,322 @@
+namespace gutted
+
+@derive(Eq, std.Json)
+pub enum TypeValue {
+    Struct { size: u64, fields: u64 }
+    Union { size: u64, fields: u64 }
+    Enum { size: u8, signed: bool, members: u64 }
+    Alias { of: gutted.model.Type, text: str }
+    Field { index: u64, offset: u64, bits: Option<gutted.model.Bits>, of: gutted.model.Type, text: str }
+    Enumerator { index: u64, value: str }
+}
+
+@derive(Eq, std.Json)
+pub enum TypeChange {
+    Added { destination: TypeValue }
+    Removed { source: TypeValue }
+    Changed { source: TypeValue, destination: TypeValue }
+}
+
+@derive(Eq, std.Json)
+pub struct TypeRow {
+    pub name: str
+    /// None for the definition itself. An unnamed bit-field has an empty name.
+    pub member: Option<str>
+    pub change: TypeChange
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct TypeDiffCounts {
+    pub same: u64 = 0
+    pub changed: u64 = 0
+    pub removed: u64 = 0
+    pub added: u64 = 0
+}
+
+@derive(Eq, std.Json)
+pub struct TypeDiff {
+    pub types: TypeDiffCounts = .{}
+    pub members: TypeDiffCounts = .{}
+    pub rows: Vec<TypeRow> = []
+    pub more: Option<str> = .None
+}
+
+@derive(Copy)
+priv struct TypeWork {
+    items: u64 = 4_000_000
+    bytes: u64 = 134_217_728
+}
+
+priv fn type_work_limit() -> Refusal {
+    Refusal.bad_input("Type comparison reached its work limit.", "Select fewer types with --name or --kind.")
+}
+
+priv fn TypeWork.spend(mut work: TypeWork, bytes: u64) needs { gutted.analysis.Monitor } fails { Refusal } {
+    if work.items % 256 == 0 { check_comparison()? }
+    if work.items == 0 || bytes > work.bytes { fail type_work_limit() }
+    work.items -= 1
+    work.bytes -= bytes
+}
+
+/// Bound recursive equality and rendering as well as the number of declarations.
+/// Named references stop here, even for a self-referential record.
+priv fn TypeWork.visit(
+    mut work: TypeWork, program: gutted.model.Program, of: gutted.model.Type, depth: u64 = 0,
+) needs { gutted.analysis.Monitor } fails { Refusal } {
+    if depth > MOST_NESTING { fail Refusal.bad_input("A type exceeds the nesting limit of $MOST_NESTING.", "") }
+    work.spend(0)?
+    match of {
+        .Pointer(inner) | .Const(inner) | .Volatile(inner) | .Array { of: inner, .. } =>
+            work.visit(program, inner, depth + 1)?,
+        .Named(id) => if program.declaration(id) is .Some(known) { work.spend(known.value.name.len())? },
+        .Function(prototype) => {
+            work.spend(prototype.convention.len())?
+            work.visit(program, prototype.result, depth + 1)?
+            for parameter in prototype.parameters {
+                work.spend(parameter.name.len())?
+                work.visit(program, parameter.of, depth + 1)?
+            }
+        },
+        _ => {},
+    }
+}
+
+@derive(Copy)
+priv enum TypePart {
+    Definition { shape: view gutted.model.Shape }
+    Field { field: view gutted.model.Field }
+    Enumerator { value: u64, size: u8, signed: bool }
+}
+
+@derive(Copy)
+priv struct TypeItem {
+    name: view str
+    index: u64 = 0
+    part: TypePart
+}
+
+priv fn project_type(program: gutted.model.Program, id: gutted.model.TypeId) -> Option<TypeItem> from { program } {
+    let known = program.declaration(id)?
+    if !(program.layer(known.by).strength is .Stated | .Suggested) { return .None }
+    .Some(.{ name: known.value.name, part: .Definition(known.value.shape) })
+}
+
+/// Collect just the project journals' keys, then consult the program for the
+/// winner. A denial, a weaker suggestion or a library fallback is not a row.
+priv fn collect_type_ids(
+    session: Session, mut ids: Vec<gutted.model.TypeId>,
+) needs { gutted.analysis.Monitor } fails { Refusal } {
+    for id in session.layers {
+        let layer = session.program.layer(id)
+        if !(layer.strength is .Stated | .Suggested) { continue }
+        check_comparison()?
+        if layer.facts.types.len() > 1_000_000 - ids.len() { fail type_work_limit() }
+        layer.facts.types.for_each { key, _, _ => ids.push(key) }
+    }
+}
+
+priv fn field_item(fields: [gutted.model.Field], index: u64) -> TypeItem {
+    .{ name: fields[index].name, index, part: .Field(fields[index]) }
+}
+
+priv fn enum_item(members: [gutted.model.Member], index: u64, size: u8, signed: bool) -> TypeItem {
+    .{ name: members[index].name, index, part: .Enumerator { value: members[index].value, size, signed } }
+}
+
+priv fn type_members(
+    program: gutted.model.Program, item: Option<TypeItem>, mut work: TypeWork,
+) -> Vec<TypeItem> needs { gutted.analysis.Monitor } fails { Refusal } {
+    let .Some(definition) = item else { return [] }
+    let .Definition(shape) = definition.part else { return [] }
+    let items: Vec<TypeItem> = []
+    match shape {
+        .Struct { fields, .. } | .Union { fields, .. } => for i in 0..fields.len() {
+            let field = fields[i]
+            work.spend(field.name.len())?
+            work.visit(program, field.of)?
+            items.push(field_item(fields, i))
+        },
+        .Enum { size, signed, members } => for i in 0..members.len() {
+            let member = members[i]
+            work.spend(member.name.len())?
+            items.push(enum_item(members, i, size, signed))
+        },
+        .Alias(of) => work.visit(program, of)?,
+    }
+    // Keep repeated names (including unnamed fields) in declaration order.
+    items.sort_by { a, b => a.name.cmp(b.name).then(a.index.cmp(b.index)) }
+    items
+}
+
+priv struct TypePair { source: Option<TypeItem>, destination: Option<TypeItem> }
+
+priv fn next_type_pair(left: [TypeItem], right: [TypeItem], mut i: u64, mut j: u64) -> Option<TypePair> {
+    if i == left.len() && j == right.len() { return .None }
+    let take_left = j == right.len() || i < left.len() && left[i].name <= right[j].name
+    let take_right = i == left.len() || j < right.len() && right[j].name <= left[i].name
+    let pair = TypePair { source: .None, destination: .None }
+    if take_left { pair.source = .Some(left[i]); i += 1 }
+    if take_right { pair.destination = .Some(right[j]); j += 1 }
+    .Some(move pair)
+}
+
+priv fn selected_type(item: Option<TypeItem>, kinds: [TypeKind]) -> bool {
+    item is .Some(found) && found.part is .Definition(shape) && kinds.any({ k => type_kind(shape) == k })
+}
+
+priv fn same_type_item(a: TypeItem, b: TypeItem) -> bool {
+    // The declaration order is observable even when union offsets or enum values coincide.
+    if a.index != b.index { return false }
+    match a.part {
+        .Definition(x) => b.part is .Definition(y) && x == y,
+        .Field(x) => b.part is .Field(y) && x == y,
+        .Enumerator { value: x, size: sx, signed: ax } =>
+            b.part is .Enumerator { value: y, size: sy, signed: ay } && member_value(x, sx, ax) == member_value(y, sy, ay),
+    }
+}
+
+priv fn type_value(program: gutted.model.Program, item: TypeItem) -> TypeValue {
+    match item.part {
+        .Definition(shape) => match shape {
+            .Struct { size, fields } => .Struct { size, fields: fields.len() },
+            .Union { size, fields } => .Union { size, fields: fields.len() },
+            .Enum { size, signed, members } => .Enum { size, signed, members: members.len() },
+            .Alias(of) => .Alias { of: of.clone(), text: type_text(program, of, "") },
+        },
+        .Field(field) => .Field { index: item.index, offset: field.offset, bits: field.bits,
+            of: field.of.clone(), text: type_text(program, field.of, "") },
+        .Enumerator { value, size, signed } => .Enumerator { index: item.index, value: member_value(value, size, signed) },
+    }
+}
+
+priv struct TypePages {
+    skip: u64
+    limit: u64
+    left: u64 = MAX_STORED_OUTPUT
+    count: u64 = 0
+    page: TypeDiff = .{}
+}
+
+priv fn TypeDiffCounts.record(mut counts: TypeDiffCounts, pair: TypePair) -> bool {
+    if pair.source.is_none() { counts.added += 1 }
+    else if pair.destination.is_none() { counts.removed += 1 }
+    else if pair.source is .Some(a) && pair.destination is .Some(b) && same_type_item(a, b) {
+        counts.same += 1
+        return false
+    } else { counts.changed += 1 }
+    true
+}
+
+/// A definition and each of its changed members consume separate rows. A large
+/// record can continue on another page without losing the enclosing type name.
+priv fn TypePages.record(
+    mut pages: TypePages, source: Session, destination: Session, name: str, pair: TypePair,
+) needs { gutted.analysis.Monitor } fails { Refusal } {
+    check_comparison()?
+    let item = pair.source ?? pair.destination ?? return
+    let definition = item.part is .Definition(_)
+    let different = if definition { pages.page.types.record(pair) } else { pages.page.members.record(pair) }
+    if !different { return }
+    pages.count += 1
+    if pages.count <= pages.skip || pages.page.more.is_some() { return }
+    let cursor = pages.skip + pages.page.rows.len()
+    if pages.page.rows.len() == pages.limit { pages.page.more = .Some("$cursor"); return }
+    let change: TypeChange = match (pair.source, pair.destination) {
+        (.Some(a), .Some(b)) => .Changed { source: type_value(source.program, a), destination: type_value(destination.program, b) },
+        (.Some(a), .None) => .Removed(type_value(source.program, a)),
+        (.None, .Some(b)) => .Added(type_value(destination.program, b)),
+        (.None, .None) => return,
+    }
+    let row = TypeRow { name: name.clone(), member: if definition { .None } else { .Some(item.name.to_owned()) }, change: move change }
+    let size = std.num.max(std.json.encode(row).len() + 1, type_row_text(row).len())
+    if size > pages.left {
+        if pages.page.rows.is_empty() { fail Refusal.bad_input("A type difference exceeds the 2 MiB limit.", "") }
+        pages.page.more = .Some("$cursor")
+        return
+    }
+    pages.left -= size
+    pages.page.rows.push(move row)
+}
+
+priv fn diff_types(source: Session, destination: Session, request: Request) -> Answer needs { gutted.analysis.Monitor } fails { Refusal } {
+    let .DiffTypes { kind, name, ignore_case, limit, after, .. } = request else { fail Refusal.bad_input("Expected a type diff.", "") }
+    if limit == 0 || limit > 1000 { fail Refusal.bad_input("--limit must be between 1 and 1000.", "") }
+    if after is .Some(raw) && (raw.len() > 20 || raw.starts_with("+")) {
+        fail Refusal.bad_input("The cursor must be a decimal row number.", "")
+    }
+    if kind.len() > 64 { fail Refusal.bad_input("Repeat --kind at most 64 times.", "") }
+    if ignore_case && name.is_none() { fail Refusal.bad_input("--ignore-case requires --name.", "") }
+    let needle = type_needle(name, "--name", ignore_case)?
+    let pages = TypePages { limit, skip: row_after(after)? }
+    check_processors(source, destination)?
+    let work = TypeWork {}
+    let ids: Vec<gutted.model.TypeId> = []
+    collect_type_ids(source, mut ids)?
+    collect_type_ids(destination, mut ids)?
+    ids.sort()
+    ids.dedup()
+    let names: Vec<(str, gutted.model.TypeId)> = []
+    for id in ids {
+        work.spend(0)?
+        let item = project_type(source.program, id) ?? project_type(destination.program, id) ?? continue
+        work.spend(item.name.len())?
+        if type_contains(item.name, needle, ignore_case) { names.push((item.name.to_owned(), id)) }
+    }
+    names.sort_by { a, b => a.0.cmp(b.0) }
+    for (owner, id) in names {
+        check_comparison()?
+        let pair = TypePair { source: project_type(source.program, id), destination: project_type(destination.program, id) }
+        if !kind.is_empty() && !selected_type(pair.source, kind) && !selected_type(pair.destination, kind) { continue }
+        let old = type_members(source.program, pair.source, mut work)?
+        let new = type_members(destination.program, pair.destination, mut work)?
+        pages.record(source, destination, owner, pair)?
+        let x: u64 = 0
+        let y: u64 = 0
+        while next_type_pair(old, new, mut x, mut y) is .Some(member) {
+            pages.record(source, destination, owner, member)?
+        }
+    }
+    if pages.skip > pages.count { fail Refusal.bad_input("There are only ${pages.count} differences.", "Leave out --after to start again.") }
+    .DiffTypes(move pages.page)
+}
+
+priv fn type_value_text(part: TypeValue) -> str {
+    match part {
+        .Struct { size, fields } => "struct, ${counted(size, "byte")}, ${counted(fields, "field")}",
+        .Union { size, fields } => "union, ${counted(size, "byte")}, ${counted(fields, "field")}",
+        .Enum { size, signed, members } =>
+            "enum, ${if signed { "int" } else { "uint" }}${size.to_u64() * 8}_t, ${counted(members, "member")}",
+        .Alias { text, .. } => escape_control_characters(text),
+        .Field { index, offset, bits, text, .. } => {
+            let range = if bits is .Some(b) { " bit ${b.first} : ${b.count}" } else { "" }
+            "#${index + 1} +$offset$range ${escape_control_characters(text)}"
+        },
+        .Enumerator { index, value } => "#${index + 1} = ${escape_control_characters(value)}",
+    }
+}
+
+priv fn type_row_text(row: TypeRow) -> str {
+    let label = escape_control_characters(row.name)
+    if row.member is .Some(name) { label.push(".${if name.is_empty() { "(unnamed)" } else { escape_control_characters(name) }}") }
+    match row.change {
+        .Changed { source, destination } => {
+            let a = type_value_text(source)
+            let b = type_value_text(destination)
+            if a == b { "$label  changed  $a\n" } else { "$label  changed  $a -> $b\n" }
+        },
+        .Removed(source) => "$label  removed  ${type_value_text(source)} -> (none)\n",
+        .Added(destination) => "$label  added  (none) -> ${type_value_text(destination)}\n",
+    }
+}
+
+priv fn type_counts_text(counts: TypeDiffCounts) -> str {
+    "${counts.same} unchanged, ${counts.changed} changed, ${counts.removed} removed, ${counts.added} added\n"
+}
+
+priv fn type_diff_text(page: TypeDiff) -> str {
+    let out = "Types    ${type_counts_text(page.types)}Members  ${type_counts_text(page.members)}"
+    if !page.rows.is_empty() { out.push("\nSource -> destination\n") }
+    for row in page.rows { out.push(type_row_text(row)) }
+    if page.more is .Some(last) { out.push("Continue with --after ${escape_control_characters(last)}\n") }
+    out
+}
