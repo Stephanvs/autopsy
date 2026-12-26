@@ -15,6 +15,11 @@ const fits = () => {
 };
 const lines = () => one('#code-preview pre').textContent.split('\n');
 const values = () => all('#code-preview dd').map(node => node.textContent);
+const widthValues = index => {
+    const group = all('#code-preview .number-widths tbody')[index];
+    return Array.from(group.querySelectorAll('tr:first-child > *, .bytes-text span'),node => node.textContent);
+};
+const fitsNumber = () => fits() && tip.scrollWidth <= tip.clientWidth;
 const original = one('#assembly .code').textContent;
 const caller = all('#assembly a').find(node => node.textContent === '0x1002267');
 const branch = all('#assembly a').find(node => node.textContent === 'place_1001f69');
@@ -43,6 +48,9 @@ check(!tip.hidden && lines()[0].startsWith('0x1001f69') && tip.textContent.inclu
       'preview the target of an internal branch rather than the function start');
 signed.focus();
 check(values().join() === '-4,-0x4,-0o4,-0b100', 'negative integer uses sign and magnitude');
+check(widthValues(0).join() === '1,-4,252,0xfc,BE ·,LE ·' &&
+    widthValues(3).slice(0,4).join() === '8,-4,18446744073709551612,0xfffffffffffffffc' &&
+    !tip.textContent.includes('Low bytes only') && fitsNumber(), 'sign extend negative constants at all widths');
 check(one('#assembly .code').textContent === original, 'all disassembly text preserved');
 signed.blur();
 check(tip.hidden, 'close a preview when focus moves');
@@ -87,7 +95,38 @@ check(one('#code-preview p').textContent.startsWith('unsigned gcd(') && !tip.tex
 savedSource.Recovered.text = bodyText;
 scalar.focus();
 check(values().join() === '84,0x54,0o124,0b1010100,T', 'numeric bases and printable ASCII');
+check(widthValues(1).join() === '2,84,84,0x0054,BE ·T,LE T·' && tip.textContent.includes('little-endian'),
+      'pad the bytes before reversing their order for ASCII');
 const literal = scalar.textContent;
+function inspect(encoded) {
+    scalar.blur();
+    scalar.textContent = encoded;
+    scalar.focus();
+}
+inspect('0x41424344');
+check(widthValues(0).join() === '1*,68,68,0x44,BE D,LE D' &&
+    widthValues(1).join() === '2*,17220,17220,0x4344,BE CD,LE DC' &&
+    widthValues(2).join() === '4,1094861636,1094861636,0x41424344,BE ABCD,LE DCBA' &&
+    tip.textContent.includes('Low bytes only') && fitsNumber(), 'truncate low bytes and show both ASCII byte orders');
+inspect('0x3c696d673e20007f');
+check(widthValues(3)[4] === 'BE <img>␣··' && !tip.querySelector('img') && fitsNumber(),
+      'ASCII markup stays inert and spaces are distinct from nonprintable bytes');
+inspect('255');
+check(widthValues(0).join() === '1,-1,255,0xff,BE ·,LE ·' && !tip.textContent.includes('Low bytes only'),
+      'an exact unsigned value can have a negative signed interpretation');
+inspect('-129');
+check(widthValues(0).slice(0,4).join() === '1*,127,127,0x7f' && widthValues(1)[0] === '2',
+      'flag a negative value below the signed minimum');
+inspect('INT64_MIN');
+check(widthValues(3).slice(0,4).join() === '8,-9223372036854775808,9223372036854775808,0x8000000000000000' &&
+      fitsNumber(), 'signed minimum at full precision inside the viewport');
+inspect('0xffffffffffffffffull');
+check(widthValues(3).slice(0,4).join() === '8,-1,18446744073709551615,0xffffffffffffffff' &&
+      fitsNumber(), 'unsigned maximum is not truncated at eight bytes');
+inspect('(unsigned __int128)0x10000000000000041');
+check(values()[0] === '18446744073709551681' &&
+      widthValues(3).join() === '8*,65,65,0x0000000000000041,BE ·······A,LE A·······' &&
+      fitsNumber(), 'wider constants retain their exact value above truncated readings');
 for (const [encoded,decimal] of [
     ['0xffffffffffffffffull','18446744073709551615'], ['INT64_MIN','-9223372036854775808'],
     ['077','63'], ['0b101','5'], ["'Z'",'90'], ['(unsigned __int128)0xfull','15'],
@@ -96,9 +135,7 @@ for (const [encoded,decimal] of [
     ['(-9223372036854775807ll - 1)','-9223372036854775808'],
     ['(-9223372036854775807LL - 1)','-9223372036854775808']
 ]) {
-    scalar.blur();
-    scalar.textContent = encoded;
-    scalar.focus();
+    inspect(encoded);
     check(!tip.hidden && values()[0] === decimal,'literal ' + encoded);
 }
 scalar.blur();
