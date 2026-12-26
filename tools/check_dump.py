@@ -35,23 +35,24 @@ def ascii_column(data):
 
 
 def check_formats(dump, file, start, group, order):
-    # Leave 19 positions blank, then fill a short first row, one full row and a short last row.
-    args = [f"file:{start:#x}", "--columns", "64", "--offset", "19", "--count", "127",
+    # Fill 45 bytes in the first row, one full row and a short last row.
+    columns = 60 if group == 10 else 64
+    args = [f"file:{start:#x}", "--columns", str(columns), "--offset", str(columns - 45), "--count", "127",
             "--marks", "--group", str(group), "--order", order]
     formats = {"signed": (10, True), "hex": (16, False), "decimal": (10, False),
                "binary": (2, False), "octal": (8, False)}
     together = dump(*args, "--formats", ",".join(formats))
     for column, (radix, signed) in enumerate(formats.values(), 1):
         rows = dump(*args, "--radix", str(radix), *(["--signed"] if signed else []))
-        check_numbers(rows, file, start, group, order, radix, signed)
+        check_numbers(rows, file, start, group, order, radix, signed, columns)
         for row, combined in zip(rows, together, strict=True):
             cells = combined["cells"]
             check.assertEqual([cells[0], cells[column], *cells[-2:]], row["cells"])
 
 
-def check_numbers(rows, file, start, group, order, radix, signed):
+def check_numbers(rows, file, start, group, order, radix, signed, columns):
     check.assertEqual(len(rows), 3)
-    for row, size, offset in zip(rows, (45, 64, 18), (19, 0, 0)):
+    for row, size, offset in zip(rows, (45, columns, 82 - columns), (columns - 45, 0, 0)):
         address, numbers, text, marks = row["cells"]
         data = file[start:start + size]
         origins = [f"file:{i:#x}" for i in range(start, start + size)]
@@ -74,6 +75,23 @@ def check_numbers(rows, file, start, group, order, radix, signed):
         start += size
 
 
+def hexfloat_cases():
+    # Negative maximum finite values fill their slots. Check the smallest subnormal,
+    # a special encoding and a fragment too, even when the fragment fits a smaller width.
+    for group, largest, expected, exponent, special, label in [
+        (2, 0xfbff, "-0x1.ffcp+15", -24, 0x8000, "-0x0p+0"),
+        (4, 0xff7fffff, "-0x1.fffffep+127", -149, 0xff800000, "-inf"),
+        (8, 0xffefffffffffffff, "-0x1.fffffffffffffp+1023", -1074, 0x7ff8000000000032, "nan"),
+        (10, 0xfffe_ffffffffffffffff, "-0x1.fffffffffffffffep+16383", -16445, 0x4000 << 64, "invalid"),
+        (16, (0xffff << 112) - 1, "-0x1." + "f" * 28 + "p+16383", -16494, 0x7fff << 112, "inf"),
+    ]:
+        for order in ["big", "little"]:
+            fragment = bytes(range(1, group))
+            raw = b"".join(n.to_bytes(group, order) for n in (largest, 1, special))
+            values = [expected, f"0x1p{exponent}", label, "0x" + fragment.hex()]
+            yield group, order, raw + (fragment if order == "big" else fragment[::-1]), values
+
+
 def verify(folder, executable):
     # Append patterns outside the ELF mappings. Never change the tracked sample.
     data = SAMPLE.read_bytes()
@@ -88,6 +106,11 @@ def verify(folder, executable):
             floats.append((len(data), group, order, expected))
             data += struct.pack(f"{prefix}{len(expected)}{code}", *map(float, expected))
             data += (0x1234).to_bytes(group // 2, order)
+    exact = []
+    for group, order, raw, expected in hexfloat_cases():
+        exact.append((len(data), group, order, len(raw), expected))
+        data += raw
+    data += bytes(-len(data) % 4)
     texts = []
     for encoding, order, codec in [
         ("utf8", "native", "utf-8"), ("utf16", "little", "utf-16-le"),
@@ -129,7 +152,7 @@ def verify(folder, executable):
     before = journals()
     check.assertEqual(set(before), {"journal.jsonl", "suggestions.jsonl"})
     check.assertTrue(all(before.values()))
-    for group in (1, 2, 4, 8, 16):
+    for group in (1, 2, 4, 8, 10, 16):
         for order in ("little", "big"):
             check_formats(dump, data, start - 45, group, order)
 
@@ -139,6 +162,15 @@ def verify(folder, executable):
         actual = [token for row in rows for token in tokens(row["cells"][2], "Number")]
         partial = "0x1234" if group == 4 else "0x00001234"
         check.assertEqual(actual, [(f"file:{at+i*group:#x}", text) for i, text in enumerate([*expected, partial])])
+
+    for at, group, order, count, expected in exact:
+        rows = dump(f"file:{at:#x}", "--formats", "hex,hexfloat", "--group", str(group),
+                    "--columns", str(2 * group), "--order", order, "--count", str(count))
+        actual = [token for row in rows for token in tokens(row["cells"][2], "Number")]
+        check.assertEqual(actual, [(f"file:{at+i*group:#x}", text) for i, text in enumerate(expected)])
+        width = len(expected[0])
+        for row, left, right in zip(rows, expected[::2], expected[1::2], strict=True):
+            check.assertEqual(row["cells"][2]["text"], f"{left:>{width}} {right:>{width}}")
 
     for at, encoding, order, glyphs in texts:
         rows = dump(f"file:{at:#x}", "--columns", "3", "--count", str(len(glyphs)),
@@ -174,9 +206,11 @@ def verify(folder, executable):
     for args in ["--count 0", "--count 4097", "--columns 0", "--columns 65", "--offset 16",
                  "--group 3", "--group 4 --columns 6", "--radix 3", "--signed",
                  "--formats hex,", "--formats hex,hex", "--formats binary,unknown",
-                 "--formats float --group 2", "--formats hex,decimal --signed"]:
+                 "--formats float --group 2", "--formats hex,decimal --signed", "--formats hexfloat",
+                 "--formats hexfloat --group 10", "--formats float --group 10 --columns 20",
+                 "--formats hexfloat,hexfloat --group 2"]:
         gut("dump", "gcd", *args.split(), reason="BadInput")
-    print("50 integer layouts, side-by-side columns, IEEE floats, Unicode, covers, bounds and read-only journals passed.")
+    print("60 integer layouts, decimal and exact hexadecimal floats, Unicode, covers, bounds and read-only journals passed.")
 
 
 if __name__ == "__main__":

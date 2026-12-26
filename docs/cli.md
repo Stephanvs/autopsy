@@ -139,17 +139,17 @@ file:0x0  7f 45 4c 46  .ELF  FFFF
 | `--count` | `128` | Range length in bytes, 1 to 4096, including unmapped addresses |
 | `--columns` | `16` | Bytes per row, 1 to 64 |
 | `--offset` | `0` | Blank byte positions before the first byte. Must be less than `--columns`. |
-| `--group` | `1` | Bytes per number. Choose 1, 2, 4, 8 or 16. The group size must divide `--columns` evenly. |
+| `--group` | `1` | Bytes per number. Choose 1, 2, 4, 8, 10 or 16. The group size must divide `--columns` evenly. |
 | `--radix` | `16` | Number base, 2, 8, 10 or 16 |
 | `--signed` | Off | Show signed integers. Requires `--radix 10`. |
-| `--formats` | Off | Choose columns in order from `hex`, `decimal`, `signed`, `octal`, `binary` and `float`. Omit `--radix` and `--signed` when using this option. |
+| `--formats` | Off | Choose columns in order from `hex`, `decimal`, `signed`, `octal`, `binary`, `float` and `hexfloat`. Omit `--radix` and `--signed` when using this option. |
 | `--order` | `native` | Byte order for numbers, UTF-16 and UTF-32. Use the program's order (`native`), `little` or `big`. |
 | `--encoding` | `ascii` | Text encoding, `ascii`, `utf8`, `utf16` or `utf32` |
 | `--marks` | Off | Add one mark per byte. `C` means code, `D` data, `-` padding, `?` unknown and `F` original file. |
 
 For example, `gut dump gcd --group 4 --order little --radix 10 --signed` reads signed 32-bit little-endian integers.
 
-Use `gut dump gcd --count 16 --group 4 --formats hex,decimal,signed,float` to see four interpretations of the same words. Floating-point columns read 4-byte or 8-byte IEEE values in the chosen byte order. Partial groups appear as hexadecimal bytes with a `0x` prefix. Each column keeps its own links to the same addresses.
+Use `gut dump gcd --count 16 --group 4 --formats hex,decimal,signed,float` to see four interpretations of the same words. The `float` column prints decimal readings of 4-byte or 8-byte IEEE values. For an [exact hexadecimal reading](types/README.md#interpret-bytes-at-an-address), use `hexfloat` with groups of 2, 4, 8, 10 or 16 bytes. For example, `--columns 20 --group 10 --formats hex,hexfloat` reads two x87 values per row. Both floating-point formats honor `--order` and show partial groups as hexadecimal bytes with a `0x` prefix. Each column keeps its own links to the same addresses.
 
 Each row starts with the address of its first byte. Gutted skips holes, leaves blank positions to preserve alignment and marks each subsequent region with `new region`. A partial group uses only the available bytes. Numbers and characters stop at region boundaries. The dump stops at the end of the file or address space. If the range contains no readable bytes, the command returns `NotFound`.
 
