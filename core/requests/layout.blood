@@ -1,0 +1,126 @@
+namespace gutted
+
+priv struct LayoutView {
+    hex: bool
+    table: Table = .{ columns: ["offset", "bytes", "bits", "type", "member"], rows: [] }
+    widths: [u64; 5] = [0; 5]
+    path: Vec<gutted.model.TypeId> = []
+}
+
+priv fn layout_limit() -> Refusal {
+    Refusal.bad_input("Layout exceeds 10000 rows or 2 MiB of text.", "Use a smaller --depth or inspect a nested type directly.")
+}
+
+priv fn LayoutView.row(
+    mut view: LayoutView, id: gutted.model.TypeId, at: u64, size: Option<u64>, bits: str, of: str, member: str,
+) fails { Refusal } {
+    let about: Option<gutted.model.Slot> = .Some(.Type(id))
+    let offset = if view.hex { hex_text(at) } else { "$at" }
+    let bytes = if size is .Some(n) { if view.hex { hex_text(n) } else { "$n" } } else { "?" }
+    let cells: Vec<gutted.model.Text> = [
+        cell(offset, .Number, about), cell(bytes, .Number, about), cell(bits, .Number, about),
+        cell(of, if of == "padding" { .Keyword } else { .Type }, about), cell(member, .Name, about)
+    ]
+    let width: u64 = 0
+    for i in 0..cells.len() {
+        view.widths[i] = std.num.max(view.widths[i], escape_control_characters(cells[i].text).len())
+        width += view.widths[i] + 2
+    }
+    let count = view.table.rows.len() + 1
+    if count > 10000 || width > MAX_STORED_OUTPUT / count { fail layout_limit() }
+    view.table.rows.push(.{ cells: move cells })
+}
+
+/// A bit field occupies only the bytes touched by its bits. The stored bit index
+/// counts from the low bit of the whole unit, including on big-endian targets.
+priv fn field_range(program: gutted.model.Program, sizes: gutted.types.Sizes, field: gutted.model.Field) -> Option<(u64, u64)> {
+    let of = stored_type(program, field.of)?
+    let width = (try sizes.measure(of)).ok()?.size
+    let .Some(bits) = field.bits else { return .Some((field.offset, width)) }
+    if bits.count == 0 { return .Some((field.offset, 0)) }
+    let first = bits.first.to_u64()
+    let low = first / 8
+    let high = (first + bits.count.to_u64() + 7) / 8
+    if high > width { return .None }
+    let skip = if sizes.target.big_endian { width - high } else { low }
+    if skip > std.u64.MAX - field.offset { return .None }
+    .Some((field.offset + skip, high - low))
+}
+
+priv fn layout_fields(
+    program: gutted.model.Program, sizes: gutted.types.Sizes, mut view: LayoutView,
+    id: gutted.model.TypeId, base: u64, prefix: str, depth: u64,
+) needs { gutted.analysis.Monitor } fails { Refusal } {
+    check_stored_cancelled()?
+    let known = program.declaration(id) ?? return
+    let size = match known.value.shape {
+        .Struct { size, .. } | .Union { size, .. } => size,
+        _ => return,
+    }
+    if view.path.contains(id) { fail Refusal.bad_input("Cyclic record layout for ${known.value.name}.", "Check for a record containing itself by value.") }
+    if size > std.u64.MAX - base { fail Refusal.bad_input("Record offset overflow.", "") }
+    view.path.push(id)
+    let fields = match known.value.shape {
+        .Struct { fields, .. } | .Union { fields, .. } => fields,
+        _ => return,
+    }
+    if fields.len() > 10000 - view.table.rows.len() { fail layout_limit() }
+
+    // Sort by actual offset, retaining declaration order for overlapping members.
+    // Unknown extents make the complement unreliable, so omit padding at this level.
+    let order: Vec<(u64, u64)> = []
+    let lengths: Vec<Option<u64>> = []
+    let complete = true
+    for i in 0..fields.len() {
+        if i % 256 == 0 { check_stored_cancelled()? }
+        let field = fields[i]
+        let extent = field_range(program, sizes, field)
+        if extent is .Some((start, length)) && start <= size && length <= size - start {
+            order.push((start, i))
+            lengths.push(.Some(length))
+        } else {
+            if field.offset > size { fail Refusal.bad_input("Member outside ${known.value.name}.", "") }
+            order.push((field.offset, i))
+            lengths.push(.None)
+            complete = false
+        }
+    }
+    order.sort()
+    let next: u64 = 0
+    for (offset, i) in order {
+        if i % 256 == 0 { check_stored_cancelled()? }
+        if complete && offset > next { view.row(id, base + next, .Some(offset - next), "", "padding", prefix)? }
+        let field = fields[i]
+        let part = if field.name.is_empty() { "<anonymous $i>" } else { field.name.clone() }
+        let path = if prefix.is_empty() { part.clone() } else { "$prefix.$part" }
+        let bits = if field.bits is .Some(b) { "${b.first % 8}:${b.count}" } else { "" }
+        view.row(id, base + offset, lengths[i], bits, type_text(program, field.of, ""), path)?
+        if lengths[i] is .Some(n) {
+            next = std.num.max(next, offset + n)
+            if depth > 0 && field.bits.is_none() && stored_type(program, field.of) is .Some(.Named(child)) {
+                layout_fields(program, sizes, mut view, child, base + offset, path, depth - 1)?
+            }
+        }
+    }
+    if complete && next < size { view.row(id, base + next, .Some(size - next), "", "padding", prefix)? }
+    let _ = view.path.try_pop()
+}
+
+priv fn record_layout(session: Session, name: str, depth: u64, hex: bool) -> Answer needs { gutted.analysis.Monitor } fails { Refusal } {
+    check_stored_cancelled()?
+    if depth > 16 { fail Refusal.bad_input("--depth must be between 0 and 16.", "") }
+    let program = session.program
+    let requested = gutted.model.TypeId.of(name)
+    if program.declaration(requested).is_none() {
+        fail Refusal { reason: .NotFound, message: "There is no type '$name' in this program.", hint: "Use 'gut find-types' for the full type name." }
+    }
+    let bad = Refusal.bad_input("Expected a structure, union or alias of one.", "Use 'gut find-types --kind struct --kind union'.")
+    let .Some(.Named(id)) = stored_type(program, .Named(requested)) else { fail bad }
+    let record = program.declaration(id) ?? fail bad
+    if !(record.value.shape is .Struct { .. } | .Union { .. }) { fail bad }
+    let sizes = stored_sizes(session.target, program.declarations())?
+    let view = LayoutView { hex }
+    view.row(id, 0, type_bytes(program, sizes, record.value), "", record.value.name, "")?
+    layout_fields(program, sizes, mut view, id, 0, "", depth)?
+    .Table(move view.table)
+}
