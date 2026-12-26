@@ -1,0 +1,138 @@
+namespace gutted
+
+test "disassembly display keeps the same typed links for function offsets and incoming references" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = sample()?
+        let cmd = cli.parse<Request>("disassemble gcd+0x15 --address function --address-width 4 --uppercase".split(" "))?
+        let reply = session.ask(std.json.decode<Request>(std.json.encode(cmd))?, asker("view"))?
+        assert reply.additions == Saved {} && session.saved == Saved {}
+        let .Page(page) = std.json.decode<Answer>(std.json.encode(reply.answer))? else { fail NotFound {} }
+        assert page.text.contains("; used by main+0x00C7\ngcd+0x0000  PUSH RBP")
+        assert page.text.contains("; used by gcd+0x0027\ngcd+0x000A  CMP")
+        assert page.text.contains("gcd+0x0027  JMP place_1001f4a")
+        let .Page(original) = session.ask(listing("gcd", .None, false), asker("plain"))?.answer else { fail NotFound {} }
+        assert [(s.ink, s.at, s.about) for s in page.spans] == [(s.ink, s.at, s.about) for s in original.spans]
+        let jump = page.span_at(page.text.find("gcd+0x0027  JMP")?) ?? fail NotFound {}
+        assert jump.at == .Some(at(0x1001f67)) && jump.about == .Some(.Cover(at(0x1001f40)))
+        assert page.text[jump.from..jump.to] == "gcd+0x0027"
+        let one = cli.parse<Request>("disassemble gcd+10 --count 1 --address function".split(" "))?
+        assert told(mut session, one).ends_with("gcd+0xa  CMP dword ptr [RBP + -0x8],0x0\n")
+        let .Err(why) = try session.ask(.Disassemble { place: "gcd", count: .None, address: .Rva }, asker("missing")) else { fail NotFound {} }
+        assert why.reason == .NotFound && why.message.contains("image base")
+    } }
+}
+
+test "disassembly display shows PE offsets from the original file, image and memory block" {
+    provide { std.sys.SystemFs, gutted.model.Library.Empty, Desk } {
+        let session = Session.open(std.sys.Fs.read("samples/bin/windows-x86_64/hello-O2.exe")?, Saved {})?
+        for (style, expected) in [
+            ("absolute", "0x14000140A"), ("qualified", ".text:0x14000140A"), ("block", ".text+0x00040A")
+            ("file", "file:0x00080A"), ("rva", "rva:0x00140A")
+        ] {
+            let cmd = cli.parse<Request>("disassemble rva:0x140a --count 1 --address $style --address-width 6 --uppercase".split(" "))?
+            let .Page(page) = session.ask(cmd, asker(style))?.answer else { fail NotFound {} }
+            let token = page.span_at(page.text.find(expected)?) ?? fail NotFound {}
+            assert token.ink == .Address && token.at == .Some(at(0x14000140a))
+            assert page.text[token.from..token.to] == expected
+        }
+    }
+}
+
+test "disassembly display groups bytes and reverses only instructions without changing item boundaries" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = sample()?
+        let flags = "--byte-group 2 --byte-separator : --reverse-bytes --uppercase --address-width 8"
+        let cmd = cli.parse<Request>("disassemble gcd+0x15 --count 2 $flags".split(" "))?
+        let .Page(page) = session.ask(std.json.decode<Request>(std.json.encode(cmd))?, asker("group"))?.answer else { fail NotFound {} }
+        assert page.text == "0x01001F55  F875:F7               DIV dword ptr [RBP + -0x8]\n0x01001F58  F455:89               MOV dword ptr [RBP + -0xc],EDX"
+        let bytes = page.span_at(page.text.find("F875")?) ?? fail NotFound {}
+        assert bytes.ink == .Number && page.text[bytes.from..bytes.to] == "F875:F7"
+        let short = cli.parse<Request>("disassemble gcd+0x15 --count 2 --address file --byte-limit 2 --reverse-bytes --byte-separator .".split(" "))?
+        let text = told(mut session, short)
+        assert text.starts_with("file:0xf55  f8.75 ") && text.contains("\nfile:0xf58  f4.55 ")
+        let data = cli.parse<Request>("disassemble 0x1000988 --count 2 --bytes --byte-limit 3 --byte-group 2 --reverse-bytes --uppercase".split(" "))?
+        let values = told(mut session, data)
+        assert values.contains("0x1000988  2573 25 ") && values.contains("char [5] \"%s%s\"")
+        assert values.contains("0x100098D  6F6E 65 ") && values.contains("char [4] \"one\"")
+    } }
+}
+
+test "disassembly display preserves old requests and allows up to 64 bytes of a larger datum" {
+    provide { gutted.model.Library.Empty, Desk } {
+        let file = tiny()
+        for _ in 0..65 { file.push(0x61) }
+        file.push(0xfe)
+        let session = Session.open(move file, Saved {})?
+        let draft = gutted.model.Draft.new()
+        draft.say(.Region { at: at(0x1000), mapped: .{ name: ".data", size: 66, access: .{}, file_offset: 64, file_size: 66 } })
+        draft.say(.Cover { at: at(0x1000), cover: .Data { size: 65, of: .Array { of: .Character(1), count: 65 } } })
+        tell(mut session, PERSON, move draft)
+        let old = std.json.decode<Request>(r#"{"Disassemble":{"place":"entry","count":1,"bytes":true,"source":false}}"#)?
+        let text = told(mut session, old)
+        assert text == told(mut session, listing("entry", .Some(1), true))
+        assert text.contains("0x1000  ${"61".repeat(16)}  char [65]")
+        let wide = cli.parse<Request>("disassemble entry --count 2 --byte-limit 64 --byte-group 16 --byte-separator :".split(" "))?
+        let shown = told(mut session, wide)
+        let group = "61".repeat(16)
+        assert shown.contains("0x1000  $group:$group:$group:$group  char [65]") && shown.contains("\n0x1041  fe ")
+    }
+}
+
+test "disassembly display capitalizes hex digits in an unresolved address operand" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let file = tiny()
+        file.push_bytes(b"\xeb\x09")
+        let session = Session.open(move file, Saved {})?
+        let draft = gutted.model.Draft.new()
+        draft.say(.Region { at: at(0x1000), mapped: .{ name: ".text", size: 2, access: .{ execute: true }, file_offset: 64, file_size: 2 } })
+        tell(mut session, PERSON, move draft)
+        let cmd = cli.parse<Request>("disassemble entry --count 1 --uppercase".split(" "))?
+        assert told(mut session, cmd).ends_with("0x1000  JMP 0x0000100B\n")
+    } }
+}
+
+test "disassembly display respects the selected body, named spaces and bytes without file storage" {
+    provide { gutted.model.Library.Empty, Desk } {
+        let session = Session.open(tiny(), Saved {})?
+        let draft = gutted.model.Draft.new()
+        draft.say(.Space(.{ name: "bankA" }))
+        let first = gutted.model.Space.of("bankA").at(0xa0)
+        let entry = first.plus(10) ?? fail NotFound {}
+        draft.say(.Region { at: first, mapped: .{ name: "résumé", size: 12, access: .{}, file_offset: 0, file_size: 4 } })
+        draft.say(.Byte { at: entry, value: 0xab })
+        draft.say(.Function(entry))
+        draft.say(.Name { at: entry, name: .{ text: "start" } })
+        draft.body(entry, gutted.model.Extent.new(first, 1) ?? fail NotFound {})
+        draft.body(entry, gutted.model.Extent.new(entry, 2) ?? fail NotFound {})
+        draft.body(at(0x1000), gutted.model.Extent.new(first, 1) ?? fail NotFound {})
+        tell(mut session, PERSON, move draft)
+        let body = cli.parse<Request>("disassemble start --address function --uppercase".split(" "))?
+        let text = told(mut session, body)
+        assert text.starts_with("start-0xA  7F ") && text.contains("start+0x0  AB 00 ")
+        let file = cli.parse<Request>("disassemble start --address file --uppercase --address-width 4".split(" "))?
+        let offsets = told(mut session, file)
+        assert offsets.starts_with("file:0x0000  7F ") && offsets.contains("bankA:0x00AA  AB 00 ")
+        let block = cli.parse<Request>("disassemble start --count 1 --address block --uppercase".split(" "))?
+        assert told(mut session, block).contains("résumé+0xA  AB 00 ")
+        let shared = cli.parse<Request>("disassemble bankA:0xa0 --count 1 --address function".split(" "))?
+        assert told(mut session, shared).starts_with("bankA:0xa0  7f ")
+    }
+}
+
+test "disassembly display rejects invalid widths and unsafe separators before reading a place" {
+    provide { gutted.model.Library.Empty, Desk } {
+        let session = Session.open(tiny(), Saved {})?
+        for option in [
+            "--address-width 0", "--address-width 17", "--byte-group 0", "--byte-group 65"
+            "--byte-limit 0", "--byte-limit 65", "--byte-separator abcde"
+        ] {
+            let cmd = cli.parse<Request>("disassemble nowhere $option".split(" "))?
+            assert (try session.ask(cmd, asker(option))).err() is .Some(why) && why.reason == .BadInput
+        }
+        for separator in ["\r", "\n", "\t", "\x1b", "é"] {
+            let cmd = Request.Disassemble { place: "entry", count: .None, byte_separator: .Some(separator.clone()) }
+            assert refusal_of(mut session, cmd).contains("--byte-separator")
+        }
+        assert (try cli.parse<Request>(["disassemble", "entry", "--address", "typo"])).is_err()
+    }
+}
