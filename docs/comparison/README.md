@@ -53,6 +53,49 @@ The two functions must decode completely on the same processor variant. The comm
 
 Run `python tools/check_diff.py PATH_TO_GUT` to check the rows against both disassemblies.
 
+## Compare annotations by address
+
+Use `diff-notes` when two projects use the same addresses. From the repository root, make two copies of the control flow sample and open each as its own project. Choose unused names for the copies.
+
+```sh
+cp samples/bin/linux-x86_64/control_flow-O0 earlier
+cp samples/bin/linux-x86_64/control_flow-O0 later
+gut open earlier
+gut open later
+gut --project earlier comment gcd "Euclid" --position header
+gut --project later comment gcd "Greatest common divisor" --position header
+gut --project earlier bookmark gcd "Review" --group Math
+gut --project later bookmark gcd "Review" --group Arithmetic
+gut --project later rename gcd divisor
+gut --project later diff-notes earlier
+```
+
+```text
+0 unchanged, 2 changed, 0 removed, 1 added
+
+Source -> destination
+0x1001f40  comment header  changed  "Euclid" -> "Greatest common divisor"
+0x1001f40  bookmark  changed  "Review" in group "Math" -> "Review" in group "Arithmetic"
+0x1001f40  label  added  (none) -> "divisor"
+```
+
+The source is `earlier` on the left. The current project is `later` on the right. A removal means only the source has that annotation. An addition means only the destination has it. Both projects keep their files and journals. Like `compare`, this command requires the same processor variant. It pairs exact addresses in the same address space, even if the functions there differ. Use `compare` to look for relocated functions.
+
+The default includes all three kinds. Repeat `--kind` to select a subset. The inclusive bounds `--from` and `--through` accept addresses or names in the destination. Either bound restricts the result to its address space.
+
+```sh
+gut --project later diff-notes earlier --kind comment --kind bookmark --from divisor --through divisor+0x15
+gut --project later diff-notes earlier --limit 2
+gut --project later diff-notes earlier --limit 2 --after 2
+gut --json --project later diff-notes earlier --kind label
+```
+
+Rows follow address order. At one address the command checks comments in order of position (`before`, `beside`, `after`, `header`), then the bookmark and the label. Moving a comment to another position produces a removal and an addition. A bookmark includes both its group and its text. Comments and bookmarks use the values visible in `list comments` and `list bookmarks`, including visible suggestions. Labels cover personal renames only. Generated names, imported symbols, aliases, suggested names and local variables are outside this comparison.
+
+In JSON, `DiffNotes.page.rows` gives the address, field and change. A header has comment place `Function`. Each change supplies the source value for `Removed`, the destination value for `Added`, or both values for `Changed`. Unchanged values count toward `same` and have no row. Totals cover the entire selection. Use the returned `more` value with `--after` and keep the projects and filters unchanged. A page holds at most 1,000 differences and 2 MiB of annotation text and groups.
+
+Run `python tools/workflow_notes.py PATH_TO_GUT` to check the example in temporary projects and verify that comparisons leave both projects unchanged.
+
 ## Review and copy an annotation
 
 With the two projects above, add a comment at the old function entry and preview its transfer.
