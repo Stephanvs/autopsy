@@ -21,8 +21,8 @@ priv fn add_row(mut rows: Rows, resume_after: str, move cells: Vec<gutted.model.
 
 priv fn list(session: Session, request: Request) -> Answer needs { gutted.analysis.Monitor } fails { Refusal } {
     let .List { kind, matching, limit, after, function, callees } = request else { fail Refusal.bad_input("Expected a list request.", "") }
-    if kind != .Strings && (function.is_some() || callees) {
-        fail Refusal.bad_input("--function and --callees require 'gut list strings'.", "")
+    if !(kind is .Strings | .Imports) && (function.is_some() || callees) {
+        fail Refusal.bad_input("--function and --callees require 'gut list strings' or 'gut list imports'.", "")
     }
     if callees && function.is_none() { fail Refusal.bad_input("--callees requires --function.", "") }
     if function.is_some() && (limit == 0 || limit > 1000) { fail Refusal.bad_input("--limit must be between 1 and 1000 with --function.", "") }
@@ -31,7 +31,7 @@ priv fn list(session: Session, request: Request) -> Answer needs { gutted.analys
         .Functions | .Exports | .Names => ["address", "name"],
         .Strings => ["address", "type", "text", "used by", "evidence"],
         .Coverage => ["region", "bytes", "functions", "padding", "data", "unknown"],
-        .Imports => ["address", "name", "from"],
+        .Imports => if function.is_some() { ["address", "name", "from", "used by"] } else { ["address", "name", "from"] },
         .Regions => ["start", "end", "access", "name"],
         .Fixups => ["address", "bytes", "to"],
         .Modes => ["address", "variable", "value", "author"],
@@ -44,11 +44,11 @@ priv fn list(session: Session, request: Request) -> Answer needs { gutted.analys
     let rows = Rows { table: Table { columns: move columns, rows: [] }, matching: matching.clone(), limit, last: "" }
     match kind {
         .Functions => list_functions(session, after, mut rows)?,
-        .Strings => if function is .Some(place) {
-            list_function_strings(session, place, callees, after, mut rows)?
-        } else { list_strings(session, after, mut rows)? },
+        .Strings | .Imports => if function is .Some(place) {
+            list_function_uses(session, kind, place, callees, after, mut rows)?
+        } else if kind == .Imports { list_imports(session, after, mut rows)? }
+        else { list_strings(session, after, mut rows)? },
         .Coverage => list_coverage(session, row_after(after)?, mut rows),
-        .Imports => list_imports(session, after, mut rows)?,
         .Exports => list_names(session, after, { role => role is .Export }, mut rows)?,
         .Names => list_names(session, after, { _ => true }, mut rows)?,
         .Regions => list_regions(session, after, mut rows)?,
@@ -88,15 +88,19 @@ priv fn list_imports(session: Session, after: Option<str>, mut rows: Rows) fails
     while next is .Some(from) && from.space == gutted.model.Space.external() {
         let at = first_import(session, from) ?? return
         if !is_import(at) { return }
-        let cells = named_place(session, at, .Name(at))
-        let origin = if session.program.import_at(at) is .Some(known) { import_text(known.value) } else { "" }
-        cells.push(cell(origin, .Text, .Some(.Import(at))))
-        if !add_row(mut rows, session.address_text(at), move cells) { return }
+        if !add_row(mut rows, session.address_text(at), import_cells(session, at)) { return }
         next = gutted.model.next_address(at)
     }
 }
 
 priv fn is_import(at: gutted.model.Address) -> bool { at.space == gutted.model.Space.external() }
+
+priv fn import_cells(session: Session, at: gutted.model.Address) -> Vec<gutted.model.Text> {
+    let cells = named_place(session, at, .Name(at))
+    let origin = if session.program.import_at(at) is .Some(known) { import_text(known.value) } else { "" }
+    cells.push(cell(origin, .Text, .Some(.Import(at))))
+    cells
+}
 
 priv fn list_names(session: Session, after: Option<str>, is_wanted: gutted.model.Role -> bool, mut rows: Rows) fails { Refusal } {
     let next = place_after(session, after, gutted.model.Address.new(0))?
@@ -225,13 +229,69 @@ priv fn list_changes(journal: gutted.model.Journal, after: u64, mut rows: Rows) 
     }
 }
 
-priv fn list_strings(session: Session, after: Option<str>, mut rows: Rows) fails { Refusal } {
-    let from = place_after(session, after, gutted.model.Address.new(0))? ?? return
-    for extent in strings_of(session) {
-        let at = extent.start
-        if at < from { continue }
-        let users = session.program.links_to(at)
-        let shown = [users[i].0 for i in 0..std.num.min(users.len(), MOST_USERS)]
-        if !add_string_row(session, at, shown, users.len(), mut rows) { return }
+/// Read a pointer slot once, as the listing does.
+priv fn pointer_target(session: Session, mut lens: gutted.model.Lens, to: gutted.model.Address) -> gutted.model.Address fails { Refusal } {
+    if session.program.cover_at(to) is .Some(field) && field.begins == to && field.value is .Data { of: .Pointer(_), .. } {
+        let links = lens.links_from(to)
+        if lens.is_exhausted() { fail call_work_limit() }
+        for (link, kind) in links { if kind == .Pointer { return link.to } }
     }
+    to
+}
+
+/// Sort a direct link before a read of the pointer that led to it.
+@derive(Copy, Eq, Ord)
+priv struct FunctionUse {
+    target: gutted.model.Address
+    site: gutted.model.Address
+    indirect: bool
+    link: gutted.model.Link
+}
+
+priv fn list_function_uses(
+    session: Session, listing: Listed, place: str, callees: bool, after: Option<str>, mut rows: Rows,
+) needs { gutted.analysis.Monitor } fails { Refusal } {
+    check_listing_cancelled()?
+    let root = function_containing(session, session.place(place)?)?
+    let first = if listing == .Imports { gutted.model.Space.external().at(0) } else { gutted.model.Address.new(0) }
+    let from = place_after(session, after, first)? ?? return
+    if listing == .Imports && !is_import(from) { return }
+    let functions: Vec<gutted.model.Address> = if callees { with_callees(session, [root])? } else { [root] }
+    let index = reference_index(session, false, if callees { .None } else { .Some(root) }, MOST_CALL_INDEX_ROWS)?
+    let lens = gutted.model.Lens.new(session.program, MOST_REFERENCE_STEPS)
+    let uses: Vec<FunctionUse> = []
+    for function in functions {
+        check_listing_cancelled()?
+        for (link, kind) in move links_out(index, session, mut lens, function)? {
+            if listing == .Strings && !(kind is .Pointer | .Read) { continue }
+            let .Some(source) = session.program.cover_at(link.from) else { continue }
+            if !(source.value is .Code { .. }) { continue }
+            let target = if listing == .Imports {
+                import_target(session, mut lens, link.to, kind)? ?? continue
+            } else { pointer_target(session, mut lens, link.to)? }
+            if target >= from { uses.push(.{ target, site: link.from, indirect: target != link.to, link }) }
+        }
+    }
+    // Shared function bodies and multiple operands can name the same use.
+    uses.sort()
+    uses.dedup_by({ a, b => a.target == b.target && a.site == b.site })
+    let left = MOST_SOURCE_BYTES
+    let i: u64 = 0
+    while i < uses.len() {
+        check_listing_cancelled()?
+        let at = uses[i].target
+        let start = i
+        while i < uses.len() && uses[i].target == at { i += 1 }
+        if listing == .Imports {
+            if !add_import_row(session, at, uses[start..i], mut left, mut rows)? { return }
+        } else {
+            let shown = [uses[n].link for n in start..std.num.min(i, start + MOST_USERS)]
+            if !add_string_row(session, at, shown, i - start, mut rows) { return }
+        }
+    }
+}
+
+priv fn append_site(session: Session, mut used: gutted.model.Text, link: gutted.model.Link) {
+    if !used.text.is_empty() { used.plain(", ") }
+    used.write(session.address_text(link.from), .Address, .Some(link.from), .Some(.Link(link)))
 }

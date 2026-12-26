@@ -55,6 +55,12 @@ The first row shows `%s%s` at `0x100054f`. The next shows `%s` at `0x1000551`, t
 
 Each row groups reads and pointers to one string address, including uses through one pointer slot. It shows the first four instruction addresses and counts any others. `--matching` looks for an exact substring in the displayed cells. A scoped page holds 1 to 1,000 matching rows. Use the last returned address with `--after` to continue. If a call tree exceeds 1,000 functions or traversal reaches its work limit, Gutted refuses the request. Select a smaller function or omit `--callees`.
 
+### Find imports used by a function
+
+Run `gut list imports --function main --callees --matching snprintf` on the same unoptimized sample. The last column lists the calls at `0x100214f` and `0x100216e` in `copy_twice`. With `--json`, each instruction links to its actual operand, which can be a local stub. Omit `--function` and `--callees` to see the project's full import table.
+
+On the optimized x86-64 sample, `main` ends by jumping to another function. Select that function with `gut list imports --function 0x1001c20 --matching snprintf`. The two call addresses agree with the [offline report](../interface/README.md#follow-an-import-to-its-callers). Filter by library, name or address and use `--limit` and `--after` to page by import.
+
 Omit both scope flags for the project-wide list, which also includes strings with no known users. For text beyond the 256-byte preview, use `gut find string`.
 
 ### Names, comments and instructions
