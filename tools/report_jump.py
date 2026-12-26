@@ -35,20 +35,36 @@ check(chosen().textContent.includes('Bookmark in gcd') && el('jump-preview').tex
       'bookmark and assembly preview');
 type('place_1001f4a');
 check(chosen().textContent.includes('Label in gcd') && el('jump-preview').textContent.includes('CMP'), 'label');
-for (const text of ['0x1001f55','16785237','0o100017525','0b1000000000001111101010101','gcd+21','+0x15','$+21']) {
+for (const text of ['0x1001f55','16785237','0o100017525','0b1000000000001111101010101','gcd+21','+0x15','$+21',
+                    'gcd::place_1001f4a+0xb','file:0xf55','FILE: 3925']) {
     type(text);
     check(chosen()?.textContent.includes('0x1001f55'), 'address expression ' + text);
 }
 radix('0x');
+type('file:f55');
+check(chosen()?.textContent.includes('File offset in gcd') && el('jump-preview').textContent.includes('DIV'),
+      'use the selected base for unprefixed file offsets');
 type('1001f55');
 check(el('jump-preview').textContent.includes('DIV'), 'hexadecimal as default');
 radix('');
 check(!rows().length, 'switch back to decimal');
-for (const invalid of ['+0xffffffffffffffff','-0x1001f41','0x1001f42','0x10000000000000000','<img>']) {
+for (const invalid of ['+0xffffffffffffffff','-0x1001f41','0x1001f42','0x10000000000000000','<img>',
+                       'file:0xf42','file:0x1001f55','file:-1','file:0x10000000000000000','main::place_1001f4a+0xb']) {
     type(invalid);
     go();
     check(!rows().length && picker.open && !one('#jump-dialog img') && !location.hash, 'no target for ' + invalid);
 }
+const offsets = report.file_offsets;
+delete report.file_offsets;
+type('file:0xf55');
+check(!rows().length, 'older exports have no file destinations');
+const high = {start:'0x1001f53',last:'0x1001f55',file:'0xfffffffffffffffd'};
+report.file_offsets = [high,high,{start:'0x1001f4a',last:'0x1001f4a',file:'0xffffffffffffffff'}];
+type('file:0xffffffffffffffff');
+check(rows().length === 2 && chosen().textContent.includes('0x1001f55'), 'preserve 64-bit offsets and distinct mappings');
+key('ArrowDown');
+check(el('jump-preview').textContent.includes('CMP'), 'preview an alternate mapping of the same file byte');
+report.file_offsets = offsets;
 type('gcd+0x15');
 await navigate(go);
 check(!picker.open && one('#assembly .active')?.textContent.includes('DIV') &&
@@ -92,6 +108,23 @@ await navigate(go);
 check(one('#source .active .marked')?.textContent === 'unsigned', 'highlight a type without an instruction address');
 await navigate(() => press('[',true));
 check(one('#source .active .marked')?.textContent === 'next', 'history restores a source token by UTF-8 offset');
+click('[data-layout=source]');
+press('g');
+type('file:0xf55');
+await navigate(go);
+check(!el('assembly').hidden && one('#assembly .active')?.textContent.includes('DIV') &&
+      reportHistory.currentAddress() === '0x1001f55', 'open the destination of a copied file offset');
+press('g');
+check(chosen().querySelector('strong')?.textContent === 'file:0xf55' && !chosen().querySelector('span') &&
+      chosen().textContent.includes('0x1001f55'),
+      'keep both the file query and resolved address in recent jumps');
+click('#jump-close');
+click('[data-layout=source]');
+press('g');
+type('file:0xf40');
+await navigate(go);
+check(!el('assembly').hidden && one('#assembly .active')?.textContent.includes('PUSH'),
+      'reveal assembly when a file offset lands exactly at the entry');
 """
 
 REGION = r"""

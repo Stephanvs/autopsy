@@ -63,6 +63,12 @@ format('text');
 check(write.disabled && !output.value, 'no invented selection');
 format('name');
 check(write.disabled && !output.value, 'no stale identifier');
+format('location');
+check(output.value === '0x1001f40' && selected.parentElement.hidden && fits(), 'default to the function entry');
+format('relative');
+check(output.value === 'gcd+0x0' && fits(), 'include a zero delta at function entry');
+format('file');
+check(output.value === 'file:0xf40' && !written.length && fits(), 'preview the entry file offset without copying');
 format('source');
 write.click();
 await Promise.resolve();
@@ -174,8 +180,50 @@ for (const unavailable of [false,true]) {
     navigator.clipboard.write = savedWrite;
     denied = false;
 }
+click('#sync');
+click('[data-layout=source]');
+percent.click();
+press('c',true);
+format('location');
+check(output.value === '0x1001f55', 'resolve a clicked pseudocode token without assembly synchronization');
+format('relative');
+check(output.value === 'gcd+0x15', 'show the exact offset from the function entry');
+format('file');
+check(output.value === 'file:0xf55' && !write.disabled, 'resolve the original file offset of an instruction');
+write.click();
+await Promise.resolve();
+check(written.at(-1) === 'file:0xf55' && repeat.title.includes('Original file offset'), 'remember the file offset format');
+click('#copy-close');
+click('[data-layout=assembly]');
+all('#assembly .Keyword').find(node => node.textContent === 'CMP').click();
+press('r',true);
+await Promise.resolve();
+check(!dialog.open && written.at(-1) === 'file:0xf4a', 'repeat with a new instruction in assembly-only view');
+const offsets = report.file_offsets;
+delete report.file_offsets;
+repeat.click();
+check(dialog.open && write.disabled && !output.value && status.textContent.includes('No original file offset') &&
+    written.length === 5, 'an older export without a file map cannot repeat a stale offset');
+report.file_offsets = offsets;
+click('#copy-close');
+selectRows(divide);
+click('#copy-code');
+format('file');
+check(output.value === 'file:0xf55' && selected.parentElement.hidden, 'selected assembly overrides the last visit');
+click('#copy-close');
+selection.removeAllRanges();
+click('[data-layout=both]');
+click('#sync');
+selection.setBaseAndExtent(percent.firstChild,0,percent.firstChild,1);
+click('#copy-code');
+format('location');
+check(output.value === '0x1001f55', 'prefer the selected source token over another origin on the same line');
+click('#copy-close');
+selection.removeAllRanges();
 await navigate(() => { location.hash = '#' + entries.find(e => e.listing.name === 'main').listing.at; });
 click('#copy-code');
+format('relative');
+check(output.value === 'main+0x0', 'switch the address and function name on navigation');
 format('bare');
 check(output.value.includes('CALL gcd') && output.value.includes('LEA RDI,[place_10009ce]') &&
     !output.value.includes('classify:') && !output.value.includes(';') && fits(),
@@ -258,4 +306,47 @@ enabled = false;
 changed();
 press('g',true);
 check(full.hidden && calls === 3, 'hide unavailable controls and shortcuts');
+
+// Keep a real dialog and replace only the address data to cover spaces and
+// high bits that the tiny ELF fixture cannot exercise.
+const entry = functions[current], base = entry.at, origins = panes[1].origins;
+const currentAddress = reportHistory.currentAddress;
+function previewSite(start,at,listed=true) {
+    entry.at = start;
+    panes[1].origins = new Map(listed ? [[at,[0]]] : []);
+    reportHistory.currentAddress = () => at;
+    click('#copy-code');
+}
+previewSite('0xfffffffffffffffe','0xffffffffffffffff');
+format('relative');
+check(output.value === 'main+0x1', 'preserve low address bits up to the last 64-bit offset');
+report.file_offsets = [{start:entry.at,last:'0xffffffffffffffff',file:'0x20000000000001'}];
+format('file');
+check(output.value === 'file:0x20000000000002', 'include the range end and preserve large file offsets');
+report.file_offsets[0].file = '0xffffffffffffffff';
+format('file');
+check(!output.value && write.disabled, 'reject a file offset that would overflow');
+click('#copy-close');
+previewSite('#deadbeef:0x20','#deadbeef:0x10');
+format('location');
+check(output.value === '#deadbeef:0x10', 'keep the address space on an instruction address');
+format('relative');
+check(output.value === 'main-0x10', 'handle a disjoint body before the entry in the same space');
+report.file_offsets = [{start:'0x10',last:'0x20',file:'0x0'}];
+format('file');
+check(!output.value && write.disabled, 'do not reuse a main space offset from another address space');
+entry.at = '0x20';
+format('relative');
+check(!output.value && write.disabled, 'reject subtraction across address spaces');
+click('#copy-close');
+previewSite('0x20','0x11',false);
+for (const name of ['location','relative','file']) {
+    format(name);
+    check(!output.value && write.disabled, 'ignore addresses between exported instruction sites for ' + name);
+}
+click('#copy-close');
+entry.at = base;
+panes[1].origins = origins;
+reportHistory.currentAddress = currentAddress;
+report.file_offsets = offsets;
 """
