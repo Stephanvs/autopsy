@@ -1,0 +1,82 @@
+namespace gutted
+
+priv fn instruction_matches(
+    line: gutted.model.Text, kind: FindKind, pattern: StoredPattern, mut comparisons: u64,
+) -> bool needs { gutted.analysis.Monitor } fails { Refusal } {
+    if line.spans.is_empty() || line.spans[0].ink != .Keyword { return false }
+    let mnemonic = line.spans[0]
+    let (start, end) = match kind {
+        .Instruction => (0u64, line.text.len()),
+        .Mnemonic => (mnemonic.from, mnemonic.to),
+        .Operand => (mnemonic.to, line.text.len()),
+        _ => return false,
+    }
+    let field = line.text[start..end].trim()
+    if field.is_empty() { return false }
+    if pattern.ignore_case { stored_matches(std.text.ascii_lower_str(field), pattern, mut comparisons)? }
+    else { stored_matches(field, pattern, mut comparisons)? }
+}
+
+priv fn find_instruction(
+    session: Session, kind: FindKind, query: str, ignore_case: bool, whole_word: bool, wildcard: bool, limit: u64, after: Option<str>,
+) -> Answer needs { gutted.analysis.Monitor } fails { Refusal } {
+    check_stored_cancelled()?
+    check_debug_file(session)?
+    let next = place_after(session, after, gutted.model.Address.new(0))?
+    let pattern = stored_pattern(query, ignore_case, whole_word, wildcard)
+    let rows = Rows { table: .{ columns: ["address", "instruction"], rows: [] }, matching: "", limit, last: "" }
+    let page = new_listing(false)
+    let comparisons: u64 = 67_108_864
+    let output = MAX_STORED_OUTPUT
+    let left = SEARCH_WORK
+    let through: Option<gutted.model.Address> = .None
+    while next is .Some(place) && left > 0 {
+        check_stored_cancelled()?
+        left = left.saturating_sub(64)
+        let .Some(found) = session.program.cover_at(place) else {
+            through = .Some(place)
+            next = cover_after(session, place)
+            continue
+        }
+        let end = found.extent.last()
+        next = gutted.model.next_address(end)
+        let .Code { context, .. } = found.value else { through = .Some(end); continue }
+        // A cover can hold several instructions. A cursor or stronger layer may cut through one.
+        let at = found.begins
+        while at <= end && left > 0 {
+            check_stored_cancelled()?
+            left = left.saturating_sub(LONGEST_INSTRUCTION)
+            page.text.text.clear()
+            page.text.spans.clear()
+            let mode = if context.is_empty() { default_context(session, at) } else { gutted.processors.Context.from_words(context) }
+            let size = print_instruction(session, mut page, at, mode) ?? break
+            if size == 0 || size - 1 > end.offset() - at.offset() { break }
+            if page.text.text.len() > MAX_STORED_ITEM { fail stored_item_limit(at) }
+            left = left.saturating_sub(page.text.text.len())
+            if at >= place {
+                through = .Some(at)
+                if instruction_matches(page.text, kind, pattern, mut comparisons)? {
+                    let label = session.address_text(at)
+                    let bytes = label.len() + page.text.text.len()
+                    if bytes > output && !rows.table.rows.is_empty() {
+                        rows.table.more = .Some(rows.last.clone())
+                        return .Table(move rows.table)
+                    }
+                    output = output.saturating_sub(bytes)
+                    let address = gutted.model.Text {}
+                    address.write(label, .Address, .Some(at), .Some(.Cover(found.extent.start)))
+                    let line = std.mem.replace(mut page.text, gutted.model.Text {})
+                    if !add_row(mut rows, label, [move address, move line]) { return .Table(move rows.table) }
+                }
+            }
+            at = at.plus(size) ?? break
+        }
+        if left > 0 { through = .Some(end) }
+    }
+    if left == 0 {
+        // Never repeat a cursor if a single oversized code run exhausted the budget on its prefix.
+        let last = through ?? fail Refusal.bad_input("The code range is too long to reach the search cursor.", "Start at an earlier instruction.")
+        rows.table.more = .Some(session.address_text(last))
+    }
+    .Table(move rows.table)
+}

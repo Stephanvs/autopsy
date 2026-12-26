@@ -1,0 +1,119 @@
+namespace gutted
+
+test "instruction search returns the same instructions and links as the listing" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = sample()?
+        let .Page(page) = disassemble(session, "gcd", .None, false, false)? else { fail NotFound {} }
+        let table = hits(mut session, .Find { kind: .Instruction, query: "*", wildcard: true, limit: 18, after: .Some("0x1001f3f") })?
+        assert table.columns == ["address", "instruction"] && table.rows.len() == 18
+        assert table.rows[0].cells[1].text == "PUSH RBP" && table.rows[17].cells[1].text == "RET"
+        assert table.more == .Some("0x1001f6d")
+        for row in table.rows {
+            let address = row.cells[0]
+            let line = row.cells[1]
+            let start = page.text.find("${address.text}  ${line.text}")?
+            let instruction = start + address.text.len() + 2
+            assert address.spans[0].at == .Some(session.place(address.text)?)
+            let heading = page.span_at(start) ?? fail NotFound {}
+            assert heading.about == address.spans[0].about
+            for span in line.spans {
+                let expected = gutted.model.Span { from: instruction + span.from, to: instruction + span.to, ..span }
+                assert page.span_at(expected.from) == .Some(expected)
+            }
+        }
+    } }
+}
+
+test "mnemonics and operands search their own rendered field without listing comments" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = sample()?
+        let _ = session.ask(.Rename { place: "gcd", name: "divisor" }, asker("rename"))?
+        let _ = session.ask(.Comment { place: "0x1001f55", text: "comment_only" }, asker("comment"))?
+        let calls = hits(mut session, .Find { kind: .Operand, query: "divisor", whole_word: true })?
+        assert locations(calls) == ["0x1002267"] && calls.rows[0].cells[1].text == "CALL divisor"
+        assert calls.rows[0].cells[1].spans[1].about == .Some(.Name(at(0x1001f40)))
+        assert hits(mut session, .Find { kind: .Mnemonic, query: "divisor" })?.rows.is_empty()
+        assert hits(mut session, .Find { kind: .Operand, query: "CALL", whole_word: true })?.rows.is_empty()
+        assert hits(mut session, .Find { kind: .Instruction, query: "comment_only" })?.rows.is_empty()
+        assert hits(mut session, .Find { kind: .Instruction, query: "used by" })?.rows.is_empty()
+        let division = hits(mut session, .Find { kind: .Mnemonic, query: "d?v", whole_word: true, ignore_case: true, wildcard: true, after: .Some("divisor") })?
+        assert division.rows[0].cells[1].text == "DIV dword ptr [RBP + -0x8]"
+        assert hits(mut session, .Find { kind: .Mnemonic, query: "div", whole_word: true })?.rows.is_empty()
+        let both = hits(mut session, .Find { kind: .Instruction, query: "DIV dword ptr [RBP + -0x8]" })?
+        assert locations(both) == ["0x1001f55"]
+    } }
+}
+
+test "an instruction cursor can point inside a multi-byte instruction" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = sample()?
+        let page = hits(mut session, .Find { kind: .Mnemonic, query: "MOV", limit: 2, after: .Some("0x1001f41") })?
+        assert locations(page) == ["0x1001f44", "0x1001f47"] && page.more == .Some("0x1001f47")
+        let more = hits(mut session, .Find { kind: .Mnemonic, query: "MOV", limit: 2, after: page.more.clone() })?
+        assert locations(more) == ["0x1001f50", "0x1001f58"]
+        let middle = hits(mut session, .Find { kind: .Instruction, query: "*", wildcard: true, limit: 2, after: .Some("0x1001f45") })?
+        assert locations(middle) == ["0x1001f47", "0x1001f4a"]
+        assert (try find(session, .Find { kind: .Instruction, query: "RET", after: .Some("missing_place") })).is_err()
+        provide { Monitor.Stopping } {
+            let refusal = (try find(session, .Find { kind: .Operand, query: "RBP" })).err() ?? fail NotFound {}
+            assert refusal.reason == .Cancelled
+        }
+    } }
+}
+
+test "instruction search excludes hidden bytes, cut instructions and unclaimed executable bytes" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let file = tiny()
+        file.append_copy([0x55, 0x48, 0x89, 0xe5, 0x90, 0xc3, 0x48, 0x89, 0xe5, 0x90])
+        let session = Session.open(move file, Saved {})?
+        let code = gutted.model.Draft.new()
+        code.say(.Region { at: at(0x1000), mapped: .{ name: ".text", access: .{ execute: true }, size: 10, file_offset: 64, file_size: 10 } })
+        code.say(.Cover { at: at(0x1000), cover: .Code { size: 6 } })
+        code.say(.Cover { at: at(0x1006), cover: .Code { size: 3 } })
+        tell(mut session, ASSISTANT, move code)
+        let overlay = gutted.model.Draft.new()
+        overlay.say(.Cover { at: at(0xfff), cover: .Nothing(3) })
+        overlay.say(.Cover { at: at(0x1008), cover: .Nothing(1) })
+        tell(mut session, PERSON, move overlay)
+        let .Table(page) = find(session, .Find { kind: .Instruction, query: "*", wildcard: true })? else { fail NotFound {} }
+        assert locations(page) == ["0x1004", "0x1005"] && page.more.is_none()
+        assert find(session, .Find { kind: .Operand, query: "*", wildcard: true })?.to_text().is_empty()
+    } }
+}
+
+test "instruction search decodes the saved Thumb mode of a code run" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = Session.open(std.sys.Fs.read("samples/bin/linux-arm/control_flow-O2")?, Saved {})?
+        let .Some(processor) = session.knowledge.processor else { fail NotFound {} }
+        let mode = processor.default_context(0x3000)
+        let bit = processor.context_variables().find_index({ variable => variable.name == "TMode" }) ?? fail NotFound {}
+        mode.set(processor.context_variables()[bit], 1)
+        let draft = gutted.model.Draft.new()
+        coverage_region(mut draft, "small", at(0x3000), 4)
+        let bytes: Vec<u8> = [0x01, 0x20, 0x70, 0x47]
+        for i in 0..4 { draft.say(.Byte { at: at(0x3000 + i), value: bytes[i] }) }
+        draft.code(at(0x3000), [2, 2], mode.words())
+        tell(mut session, PERSON, move draft)
+        let .Table(page) = find(session, .Find { kind: .Mnemonic, query: "bx", whole_word: true, ignore_case: true, limit: 1 })? else { fail NotFound {} }
+        assert locations(page) == ["0x3002"] && page.rows[0].cells[1].text == "bx lr"
+        assert disassemble(session, "0x3000", .Some(2), false, false)?.to_text().contains("0x3002  bx lr")
+    } }
+}
+
+test "a work limit inside one long code run never repeats the cursor" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let file = tiny()
+        let size = SEARCH_WORK / LONGEST_INSTRUCTION + 1
+        file.append_copy(Vec.filled(size, 0x90))
+        let session = Session.open(move file, Saved {})?
+        let draft = gutted.model.Draft.new()
+        draft.say(.Region { at: at(0), mapped: .{ name: ".text", access: .{ execute: true }, size, file_offset: 64, file_size: size } })
+        // Normal analysis splits runs every 256 bytes. Deliberately supply one unbroken run.
+        draft.say(.Cover { at: at(0), cover: .Code { size } })
+        tell(mut session, PERSON, move draft)
+        let .Table(page) = find(session, .Find { kind: .Mnemonic, query: "RET" })? else { fail NotFound {} }
+        assert page.rows.is_empty() && page.more.is_some()
+        let refusal = (try find(session, .Find { kind: .Mnemonic, query: "RET", after: page.more.clone() })).err() ?? fail NotFound {}
+        assert refusal.reason == .BadInput && refusal.message.contains("search cursor")
+    } }
+}

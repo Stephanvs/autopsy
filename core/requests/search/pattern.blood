@@ -1,0 +1,186 @@
+namespace gutted
+
+@derive(Copy, Eq, cli.Value, std.Json)
+pub enum TextEncoding { Utf8, Utf16, Utf32, Ascii }
+
+/// A candidate byte matches when its bitwise AND with the mask equals the stored byte.
+@derive(Eq)
+priv struct Pattern {
+    bytes: Vec<u8> = []
+    masks: Vec<u8> = []
+}
+
+priv const MAX_PATTERN_BYTES: u64 = 4096
+
+priv fn pattern_too_long() -> Refusal {
+    Refusal.bad_input("A search pattern can contain at most $MAX_PATTERN_BYTES bytes.", "Shorten the pattern.")
+}
+
+priv fn pattern_byte(mut out: Pattern, value: u8, mask: u8 = 0xff) fails { Refusal } {
+    if out.bytes.len() == MAX_PATTERN_BYTES { fail pattern_too_long() }
+    out.bytes.push(value & mask)
+    out.masks.push(mask)
+}
+
+priv fn nonempty_pattern(move out: Pattern) -> Pattern fails { Refusal } {
+    if out.bytes.is_empty() { fail Refusal.bad_input("The search pattern is empty.", "Supply at least one byte.") }
+    out
+}
+
+priv fn quoted_bytes(query: str, mut i: u64, mut out: Pattern) fails { Refusal } {
+    let quote = query.byte(i)
+    i += 1
+    while i < query.len() {
+        let c = query.byte(i)
+        i += 1
+        if c == quote { return }
+        if c == '\\' {
+            if i == query.len() { break }
+            let escaped = query.byte(i)
+            c = match escaped {
+                '\\' | '"' | '\'' => escaped,
+                'n' => '\n', 'r' => '\r', 't' => '\t', '0' => 0,
+                _ => fail Refusal.bad_input("Unknown escape at byte $i.", "Double a literal backslash or write the byte in hexadecimal outside the quotes."),
+            }
+            i += 1
+        }
+        pattern_byte(mut out, c)?
+    }
+    fail Refusal.bad_input("Unclosed quote in the byte pattern.", "End the literal with the same quote that started it.")
+}
+
+priv fn byte_pattern(query: str, radix: u64 = 16) -> Pattern fails { Refusal } {
+    if !(radix is 2 | 8 | 10 | 16) { fail Refusal.bad_input("Choose byte radix 2, 8, 10 or 16.", "") }
+    let out = Pattern {}
+    let i: u64 = 0
+    while i < query.len() {
+        let first = query.byte(i)
+        if std.text.is_ascii_space(first) { i += 1; continue }
+        if first is '"' | '\'' { quoted_bytes(query, mut i, mut out)?; continue }
+        if radix != 16 {
+            let start = i
+            while i < query.len() && !std.text.is_ascii_space(query.byte(i)) && !(query.byte(i) is '"' | '\'') { i += 1 }
+            let token = query[start..i]
+            if token == "?" || token == "??" { pattern_byte(mut out, 0, 0)?; continue }
+            let number = std.num.parse_u64_radix(token, radix.to_u8()) catch {
+                std.Malformed | std.Overflow => fail Refusal.bad_input("Invalid base $radix byte at position $start.", "Separate the byte values with spaces."),
+            }
+            if number > 255 { fail Refusal.bad_input("Value at byte $start does not fit in one byte.", "") }
+            pattern_byte(mut out, number.to_u8())?
+            continue
+        }
+        let value: u8 = 0
+        let mask: u8 = 0
+        for half in 0..2 {
+            if i == query.len() || std.text.is_ascii_space(query.byte(i)) || query.byte(i) is '"' | '\'' {
+                if first == '?' { break }
+                fail Refusal.bad_input("Missing second hex digit after byte $i.", "Use two digits per byte, such as 0A, A? or ?F.")
+            }
+            let c = query.byte(i)
+            i += 1
+            if c == '?' { continue }
+            let digit = std.enc.hex_nibble(c) ?? fail Refusal.bad_input("Invalid hex digit at byte $i.", "Use hexadecimal bytes, ? for wildcards or quotes for text.")
+            let shift: u8 = if half == 0 { 4 } else { 0 }
+            value |= digit << shift
+            mask |= 15u8 << shift
+        }
+        pattern_byte(mut out, value, mask)?
+    }
+    nonempty_pattern(move out)?
+}
+
+priv fn bit_pattern(query: str) -> Pattern fails { Refusal } {
+    let out = Pattern {}
+    let bit: u8 = 0x80
+    let value: u8 = 0
+    let mask: u8 = 0
+    for i in 0..query.len() {
+        let c = query.byte(i)
+        if std.text.is_ascii_space(c) { continue }
+        if c == '1' { value |= bit }
+        if c is '0' | '1' { mask |= bit }
+        else if c != '?' { fail Refusal.bad_input("Invalid bit at byte ${i + 1}.", "Use 0, 1 or ? for each bit.") }
+        bit >>= 1
+        if bit == 0 {
+            pattern_byte(mut out, value, mask)?
+            bit = 0x80
+            value = 0
+            mask = 0
+        }
+    }
+    if bit != 0x80 { fail Refusal.bad_input("Incomplete byte in the bit pattern.", "Supply a multiple of eight bits.") }
+    nonempty_pattern(move out)?
+}
+
+priv fn pattern_word(mut out: Pattern, value: u64, width: u64, big: bool, ignore_case: bool = false) fails { Refusal } {
+    // Test the whole code unit. Either byte of a non-ASCII character can look like a letter.
+    let fold = ignore_case && value < 128 && std.text.is_ascii_alpha(value.to_u8())
+    for i in 0..width {
+        let index = if big { width - 1 - i } else { i }
+        pattern_byte(mut out, (value >> (index * 8)).to_u8(), if fold && index == 0 { 0xdf } else { 0xff })?
+    }
+}
+
+priv fn number_pattern(query: str, width: u64, big: bool) -> Pattern fails { Refusal } {
+    let text = query.trim()
+    let negative = text.starts_with("-")
+    let from = if negative || text.starts_with("+") { 1u64 } else { 0 }
+    let hex = text[from..].starts_with("0x") || text[from..].starts_with("0X")
+    if hex { from += 2 }
+    let digits = text[from..]
+    if digits.starts_with("+") { fail Refusal.bad_input("Unexpected sign in the integer.", "Put one optional sign before the number.") }
+    let magnitude = std.num.parse_u64_radix(digits, if hex { 16 } else { 10 }) catch {
+        std.Malformed => fail Refusal.bad_input("Invalid integer.", "Use decimal or 0x-prefixed hexadecimal digits, with an optional sign."),
+        std.Overflow => fail Refusal.bad_input("The integer exceeds 64 bits.", "Use a value that fits the chosen width."),
+    }
+    integer_pattern(magnitude, negative, width, big)?
+}
+
+priv fn integer_pattern(magnitude: u64, negative: bool, width: u64, big: bool) -> Pattern fails { Refusal } {
+    if !(width is 1 | 2 | 4 | 8) { fail Refusal.bad_input("Invalid integer width.", "Choose 1, 2, 4 or 8 bytes.") }
+    let bits = width * 8
+    let limit = if negative { 1u64 << (bits - 1) } else { std.u64.MAX >> (64 - bits) }
+    if magnitude > limit { fail Refusal.bad_input("The integer does not fit in $bits bits.", "Choose a wider integer or a smaller value.") }
+    let out = Pattern {}
+    pattern_word(mut out, if negative { 0u64.wrapping_sub(magnitude) } else { magnitude }, width, big)?
+    out
+}
+
+priv fn float_pattern(query: str, width: u64, big: bool) -> Pattern fails { Refusal } {
+    if !(width is 4 | 8) { fail Refusal.bad_input("Invalid floating-point width.", "Choose 4 or 8 bytes.") }
+    let text = query.trim()
+    let bits = if width == 4 {
+        let value = std.num.parse_f32(text) ?? fail Refusal.bad_input("Invalid floating-point number.", "Use a decimal number such as 1.5 or -2e3.")
+        if !value.is_finite() { fail Refusal.bad_input("Expected a finite 32-bit floating-point number.", "") }
+        value.to_bits().to_u64()
+    } else {
+        let value = std.num.parse_f64(text) ?? fail Refusal.bad_input("Invalid floating-point number.", "Use a decimal number such as 1.5 or -2e3.")
+        if !value.is_finite() { fail Refusal.bad_input("Expected a finite 64-bit floating-point number.", "") }
+        value.to_bits()
+    }
+    let out = Pattern {}
+    pattern_word(mut out, bits, width, big)?
+    out
+}
+
+priv fn text_pattern(query: str, encoding: TextEncoding, big: bool, ignore_case: bool) -> Pattern fails { Refusal } {
+    let out = Pattern {}
+    match encoding {
+        .Utf8 | .Ascii => {
+            for i in 0..query.len() {
+                let c = query.byte(i)
+                if encoding == .Ascii && c >= 128 { fail Refusal.bad_input("Non-ASCII character at byte ${i + 1}.", "Use UTF-8, UTF-16 or UTF-32 for this text.") }
+                pattern_word(mut out, c.to_u64(), 1, false, ignore_case)?
+            }
+        },
+        .Utf16 => {
+            // A UTF-16 unit needs at most three input bytes. Bound the temporary conversion too.
+            if query.len() > MAX_PATTERN_BYTES / 2 * 3 { fail pattern_too_long() }
+            for unit in std.utf16.utf8_to_utf16(query) { pattern_word(mut out, unit.to_u64(), 2, big, ignore_case)? }
+        },
+        .Utf32 => {
+            for scalar in query.chars() { pattern_word(mut out, scalar.to_u64(), 4, big, ignore_case)? }
+        },
+    }
+    nonempty_pattern(move out)?
+}

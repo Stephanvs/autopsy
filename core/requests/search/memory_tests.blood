@@ -1,0 +1,174 @@
+namespace gutted
+
+priv fn hits(mut session: Session, request: Request) -> Table needs { gutted.analysis.Monitor, std.tasks.Tasks } fails { Refusal, NotFound } {
+    let reply = session.ask(request, asker("read"))?
+    let .Table(table) = move reply.answer else { fail NotFound {} }
+    table
+}
+
+priv fn locations(table: Table) -> Vec<str> { [row.cells[0].text.clone() for row in table.rows] }
+
+test "memory search finds overlapping matches across the read boundary exactly once" {
+    provide { gutted.model.Library.Empty, Desk } {
+        let session = Session.open(tiny(), Saved {})?
+        let draft = gutted.model.Draft.new()
+        coverage_region(mut draft, "large", at(0x1000), 0x10003)
+        for i in 0..5 { draft.say(.Byte { at: at(0x10ffe + i), value: 'A' }) }
+        tell(mut session, PERSON, move draft)
+        let request = Request.Find { kind: .Text, query: "aaa", ignore_case: true }
+        let answer = session.ask(std.json.decode<Request>(std.json.encode(request))?, asker("view"))?.answer
+        let .Table(table) = std.json.decode<Answer>(std.json.encode(answer))? else { fail NotFound {} }
+        assert table.columns == ["address", "bytes"] && table.more.is_none()
+        assert locations(table) == ["0x10ffe", "0x10fff", "0x11000"]
+        assert table.rows[1].cells[1].text == "414141"
+        assert table.rows[1].cells[1].spans[0].at == .Some(at(0x10fff))
+        let first = hits(mut session, .Find { kind: .Bytes, query: "4? ?? ?1", limit: 2 })?
+        assert locations(first) == ["0x10ffe", "0x10fff"] && first.more == .Some("0x10fff")
+        let rest = hits(mut session, .Find { kind: .Bytes, query: "4? ?? ?1", limit: 2, after: first.more.clone() })?
+        assert locations(rest) == ["0x11000"] && rest.more.is_none()
+        let exact = hits(mut session, .Find { kind: .Text, query: "AAA", align: 2, limit: 2 })?
+        assert locations(exact) == ["0x10ffe", "0x11000"] && exact.more.is_none()
+    }
+}
+
+test "memory search obeys inclusive bounds, region boundaries and unmapped holes" {
+    provide { gutted.model.Library.Empty, Desk } {
+        let session = Session.open(tiny(), Saved {})?
+        let draft = gutted.model.Draft.new()
+        coverage_region(mut draft, "left", at(0x1000), 2)
+        coverage_region(mut draft, "right", at(0x1002), 2)
+        coverage_region(mut draft, "last", at(0x1005), 1)
+        tell(mut session, PERSON, move draft)
+        assert locations(hits(mut session, .Find { kind: .Bytes, query: "0000" })?) == ["0x1000", "0x1001", "0x1002"]
+        assert locations(hits(mut session, .Find { kind: .Bytes, query: "0000", r#region: .Some("left") })?) == ["0x1000"]
+        assert locations(hits(mut session, .Find { kind: .Bytes, query: "?", r#region: .Some("last") })?) == ["0x1005"]
+        let selected = hits(mut session, .Find { kind: .Number, query: "0", width: .Some(2), from: .Some("entry+1"), through: .Some("0x1002") })?
+        assert locations(selected) == ["0x1001"]
+        assert hits(mut session, .Find { kind: .Bytes, query: "0000", from: .Some("0x1003") })?.rows.is_empty()
+        assert hits(mut session, .Find { kind: .Bytes, query: "00", from: .Some("0x1006") })?.rows.is_empty()
+    }
+}
+
+test "memory search sees fixups and edits while file search sees the original bytes" {
+    provide { gutted.model.Library.Empty, Desk } {
+        let session = Session.open(tiny(), Saved {})?
+        let draft = gutted.model.Draft.new()
+        draft.say(.Region { at: at(0x1000), mapped: .{ name: "header", size: 8, access: .{}, file_offset: 0, file_size: 8 } })
+        draft.say(.Fixup { at: at(0x1001), fixup: gutted.model.Fixup.new(b"ABC", .None) ?? fail NotFound {} })
+        draft.say(.Byte { at: at(0x1002), value: 'X' })
+        tell(mut session, PERSON, move draft)
+        assert locations(hits(mut session, .Find { kind: .Text, query: "AXC" })?) == ["0x1001"]
+        assert hits(mut session, .Find { kind: .Text, query: "ELF" })?.rows.is_empty()
+        assert locations(hits(mut session, .Find { kind: .Bytes, query: "7F 'ELF'", file: true })?) == ["file:0x0"]
+        assert locations(hits(mut session, .Find { kind: .Text, query: "ELF", from: .Some("file:0x1") })?) == ["file:0x1"]
+        let table = hits(mut session, .Find { kind: .Bits, query: "0100????", file: true, through: .Some("0x3"), limit: 1 })?
+        assert locations(table) == ["file:0x1"] && table.more == .Some("file:0x1")
+        let rest = hits(mut session, .Find { kind: .Bits, query: "0100????", file: true, after: table.more.clone() })?
+        assert locations(rest) == ["file:0x2", "file:0x3"] && rest.more.is_none()
+    }
+}
+
+test "memory search treats alignment as absolute and never wraps the last address" {
+    provide { gutted.model.Library.Empty, Desk } {
+        let session = Session.open(tiny(), Saved {})?
+        let draft = gutted.model.Draft.new()
+        coverage_region(mut draft, "high", at(std.u64.MAX - 2), 3)
+        tell(mut session, PERSON, move draft)
+        let all = hits(mut session, .Find { kind: .Bytes, query: "00", limit: 2 })?
+        assert locations(all) == ["0xfffffffffffffffd", "0xfffffffffffffffe"]
+        assert all.more == .Some("0xfffffffffffffffe")
+        let rest = hits(mut session, .Find { kind: .Bytes, query: "00", after: all.more.clone() })?
+        assert locations(rest) == ["0xffffffffffffffff"] && rest.more.is_none()
+        assert locations(hits(mut session, .Find { kind: .Bytes, query: "00", align: std.u64.MAX })?) == ["0xffffffffffffffff"]
+        assert hits(mut session, .Find { kind: .Bytes, query: "00", after: .Some("0xffffffffffffffff") })?.rows.is_empty()
+        assert hits(mut session, .Find { kind: .Bytes, query: "00 00 00 00" })?.rows.is_empty()
+    }
+}
+
+test "memory search validates options and previews without reading a mapped region" {
+    provide { gutted.model.Library.Empty, Desk } {
+        let session = Session.open(tiny(), Saved {})?
+        let preview = hits(mut session, .Find { kind: .Number, query: "0x1234", width: .Some(2), order: .Some(.Big), preview: true })?
+        assert preview.columns == ["bytes", "mask"] && locations(preview) == ["1234"]
+        assert preview.rows[0].cells[1].text == std.enc.hex_str([255u8, 255])
+        assert locations(hits(mut session, .Find { kind: .Float, query: "2", preview: true })?) == ["00000040"]
+        assert locations(hits(mut session, .Find { kind: .Text, query: "A", encoding: .Some(.Utf16), order: .Some(.Big), preview: true })?) == ["0041"]
+        for query in [
+            Request.Find { kind: .Bytes, query: "00", align: 0 }
+            .Find { kind: .Bytes, query: "00", limit: 0 }
+            .Find { kind: .Bytes, query: "00", limit: 1001 }
+            .Find { kind: .Text, query: "" }
+            .Find { kind: .Number, query: "3", ignore_case: true }
+            .Find { kind: .Text, query: "a", width: .Some(1) }
+            .Find { kind: .Text, query: "a", order: .Some(.Big) }
+            .Find { kind: .Text, query: "a", whole_word: true }
+            .Find { kind: .Name, query: "a", file: true }
+            .Find { kind: .Bytes, query: "00", from: .Some("0x80"), through: .Some("0x2") }
+            .Find { kind: .Bytes, query: "00", from: .Some("entry"), through: .Some("file:0x8") }
+            .Find { kind: .Bytes, query: "00", file: true, r#region: .Some("text") }
+            .Find { kind: .Bytes, query: "00", from: .Some("external:0x1") }
+            .Find { kind: .Bytes, query: "00", preview: true, after: .Some("0x4") }
+        ] {
+            let refusal = (try session.ask(query, asker("read"))).err() ?? fail NotFound {}
+            assert refusal.reason == .BadInput
+        }
+    }
+}
+
+test "memory search filters every byte of overlapping matches by the visible kind" {
+    provide { gutted.model.Library.Empty, Desk } {
+        let session = Session.open(tiny(), Saved {})?
+        let draft = gutted.model.Draft.new()
+        coverage_region(mut draft, "mixed", at(0x1000), 16)
+        draft.say(.Cover { at: at(0x1002), cover: .Code { size: 2 } })
+        draft.say(.Cover { at: at(0x1004), cover: .Code { size: 3 } })
+        draft.say(.Cover { at: at(0x1007), cover: .Data { size: 3, of: .Unknown(3) } })
+        draft.say(.Cover { at: at(0x100b), cover: .Nothing(2) })
+        tell(mut session, PERSON, move draft)
+        assert locations(hits(mut session, .Find { kind: .Bytes, query: "00 00 00", item: .Some(.Code) })?) == ["0x1002", "0x1003", "0x1004"]
+        assert locations(hits(mut session, .Find { kind: .Bytes, query: "?? ??", item: .Some(.Data) })?) == ["0x1007", "0x1008"]
+        assert locations(hits(mut session, .Find { kind: .Bytes, query: "00 00", item: .Some(.Padding) })?) == ["0x100b"]
+        assert locations(hits(mut session, .Find { kind: .Bytes, query: "00 00", item: .Some(.Undefined) })?) == ["0x1000", "0x100d", "0x100e"]
+        assert !refusal_of(mut session, .Find { kind: .Bytes, query: "00", file: true, item: .Some(.Data) }).is_empty()
+    }
+}
+
+test "memory search accepts byte values in several bases" {
+    provide { gutted.model.Library.Empty, Desk } {
+        let session = Session.open(tiny(), Saved {})?
+        for (radix, pattern) in [(2u64, "1111111 ? 1001100 1000110"), (8, "177 105 114 106"), (10, "127 'EL' 70"), (16, "7f454c46")] {
+            let found = hits(mut session, .Find { kind: .Bytes, query: pattern.clone(), radix: .Some(radix), file: true })?
+            assert locations(found) == ["file:0x0"]
+            assert found.rows[0].cells[1].text == "7f454c46"
+        }
+        for (radix, pattern) in [(2u64, "102"), (8, "400"), (10, "256"), (10, "-1"), (1, "0"), (0, "0")] {
+            assert !refusal_of(mut session, .Find { kind: .Bytes, query: pattern.clone(), radix: .Some(radix), file: true }).is_empty()
+        }
+    }
+}
+
+test "address patterns find the real ELF entry pointer and PE entry RVA in the file headers" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let elf = sample()?
+        let pointer = hits(mut elf, .Find { kind: .Pointer, query: "0x1001cd0", file: true, through: .Some("0x3f") })?
+        assert locations(pointer) == ["file:0x18"] && pointer.rows[0].cells[1].text == "d01c000100000000"
+        assert locations(hits(mut elf, .Find { kind: .Pointer, query: "gcd+4", preview: true })?) == ["441f000100000000"]
+        assert !refusal_of(mut elf, .Find { kind: .Rva, query: "gcd" }).is_empty()
+        assert !refusal_of(mut elf, .Find { kind: .Pointer, query: "file:0x18" }).is_empty()
+        let pe = Session.open(std.sys.Fs.read("samples/bin/windows-x86_64/hello-O2.exe")?, Saved {})?
+        let relative = hits(mut pe, .Find { kind: .Rva, query: "offset:0x800", file: true, through: .Some("0xff") })?
+        assert locations(relative) == ["file:0xa0"] && relative.rows[0].cells[1].text == "00140000"
+        assert locations(hits(mut pe, .Find { kind: .Rva, query: "0x140001400", width: .Some(8), order: .Some(.Big), preview: true })?) == ["0000000000001400"]
+        assert !refusal_of(mut pe, .Find { kind: .Pointer, query: "0x140001400", width: .Some(4) }).is_empty()
+        assert !refusal_of(mut pe, .Find { kind: .Rva, query: "0x140001400", width: .Some(2) }).is_empty()
+        assert !refusal_of(mut pe, .Find { kind: .Rva, query: "0x1000" }).is_empty()
+    } }
+}
+
+test "memory search reports cancellation instead of saying the search found nothing" {
+    provide { gutted.model.Library.Empty, Monitor.Stopping, std.tasks.PoolTasks } {
+        let session = Session.open(tiny(), Saved {})?
+        let refusal = (try session.ask(.Find { kind: .Bytes, query: "00", file: true }, asker("read"))).err() ?? fail NotFound {}
+        assert refusal.reason == .Cancelled
+    }
+}
