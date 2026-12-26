@@ -1,0 +1,316 @@
+namespace gutted.graph
+
+/// `line` counts from 1.
+@derive(Eq, Show)
+pub struct Problem { pub line: u64, pub message: str }
+
+pub struct Reading {
+    pub graph: Graph
+    /// The first hundred problems.
+    pub problems: Vec<Problem>
+    pub problem_count: u64
+}
+
+priv const MAX_PROBLEMS: u64 = 100
+
+@derive(Copy)
+priv enum Owner { Nothing, Title, Node { index: u64 }, Edge { index: u64 }, Group { index: u64 } }
+
+@derive(Eq, Ord)
+priv struct Declaration { name: str, index: u64, line: u64 }
+
+priv struct Reference { line: u64, name: str, from: Owner, role: Role }
+
+@derive(Copy, Eq)
+priv enum Role { From, To, Entry, Within }
+
+priv struct Reader {
+    graph: Graph
+    groups: Vec<Group>
+    problems: Vec<Problem>
+    problem_count: u64
+    node_names: Vec<Declaration>
+    group_names: Vec<Declaration>
+    references: Vec<Reference>
+    owner: Owner
+    line: u64
+    has_text: bool
+}
+
+/// Reads the text format. It skips what it cannot read and reports it.
+///
+/// ```text
+/// graph days_in_month
+/// node a entry
+/// | cmp eax, 12
+/// | ja b
+/// node b return color=#ffeedd size=120x40 key=1001d50 in=g
+/// edge a b branch
+/// entry a
+/// group g closed
+/// | the end
+/// ```
+///
+/// A line that starts with `|` is text for the thing above it, and `#` starts a comment. A name may
+/// appear before the line that declares it. The kind of a node or an edge may be left out. A key is
+/// hexadecimal, as in `1001d50`, or as in `2:1001d50` for another space than 0.
+pub fn Graph.parse(text: str) -> Reading {
+    let r = Reader {
+        graph: Graph {}, groups: [], problems: [], problem_count: 0, node_names: [], group_names: [], references: []
+        owner: .Nothing, line: 0, has_text: false
+    }
+    let lines = std.text.split_views(text, "\n")
+    let has_returns = lines.len() > 0 && lines[0].ends_with("\r")
+    for raw in lines {
+        r.line += 1
+        let line: view str = if has_returns && raw.ends_with("\r") { raw[0..raw.len() - 1] } else { raw }
+        if line.starts_with("|") {
+            r.add_text(if line.starts_with("| ") { line[2..] } else { line[1..] })
+        } else if !line.starts_with("#") {
+            r.read_statement(line)
+        }
+    }
+    r.resolve()
+    Reading { graph: r.graph, problems: r.problems, problem_count: r.problem_count }
+}
+
+priv fn Reader.report(mut r: Reader, line: u64, message: str) {
+    r.problem_count += 1
+    if r.problems.len() < MAX_PROBLEMS { r.problems.push(Problem { line, message: message.clone() }) }
+}
+
+priv fn Reader.add_text(mut r: Reader, line: str) {
+    let separator = if r.has_text { "\n" } else { "" }
+    r.has_text = true
+    match r.owner {
+        .Nothing => r.report(r.line, "text without anything above it"),
+        .Title => {
+            r.graph.title.push(separator)
+            r.graph.title.push(line)
+        },
+        .Node(index) => {
+            r.graph.nodes[index].text.push(separator)
+            r.graph.nodes[index].text.push(line)
+        },
+        .Edge(index) => {
+            r.graph.edges[index].text.push(separator)
+            r.graph.edges[index].text.push(line)
+        },
+        .Group(index) => {
+            r.groups[index].text.push(separator)
+            r.groups[index].text.push(line)
+        },
+    }
+}
+
+priv fn Reader.read_statement(mut r: Reader, line: str) {
+    let words = [word.to_owned() for word in std.text.split_views(line, " ") if !word.is_empty()]
+    if words.is_empty() { return }
+    r.has_text = false
+    let count = words.len()
+    match words[0] {
+        "graph" => {
+            r.owner = .Title
+            r.has_text = true
+            if line.len() > 6 && line.starts_with("graph ") { r.graph.title = line[6..].clone() }
+        },
+        "node" if count > 1 => {
+            let index = r.graph.nodes.len()
+            r.owner = .Node(index)
+            r.node_names.push(Declaration { name: words[1].clone(), index, line: r.line })
+            r.graph.nodes.push(Node {})
+            for word in words[2..count] { r.read_node_word(index, word) }
+        },
+        "edge" if count > 2 => {
+            let index = r.graph.edges.len()
+            r.owner = .Edge(index)
+            r.graph.edges.push(Edge { from: UNRESOLVED, to: UNRESOLVED })
+            r.references.push(Reference { line: r.line, name: words[1].clone(), from: r.owner, role: .From })
+            r.references.push(Reference { line: r.line, name: words[2].clone(), from: r.owner, role: .To })
+            for word in words[3..count] { r.read_edge_word(index, word) }
+        },
+        "group" if count > 1 => {
+            let index = r.groups.len()
+            r.owner = .Group(index)
+            r.group_names.push(Declaration { name: words[1].clone(), index, line: r.line })
+            let group = Group {}
+            for word in words[2..count] {
+                if word == "closed" { group.closed = true } else { r.read_shared_word(word, mut group.color) }
+            }
+            r.groups.push(group)
+        },
+        "entry" if count == 2 => {
+            r.owner = .Nothing
+            r.references.push(Reference { line: r.line, name: words[1].clone(), from: .Nothing, role: .Entry })
+        },
+        _ => {
+            r.owner = .Nothing
+            r.report(r.line, "unknown statement")
+        },
+    }
+}
+
+/// An edge that still has such an end after all names are known is dropped.
+priv const UNRESOLVED: NodeId = NodeId { index: std.u64.MAX }
+
+priv fn Reader.read_node_word(mut r: Reader, index: u64, word: str) {
+    if NodeKind.parse(word) is .Some(kind) {
+        r.graph.nodes[index].kind = kind
+    } else if word.starts_with("size=") {
+        let size = parse_size(word[5..])
+        if size.is_none() { r.report(r.line, "a size looks like 120x40") }
+        r.graph.nodes[index].size = size
+    } else if word.starts_with("key=") {
+        let key = parse_key(word[4..])
+        if key.is_none() { r.report(r.line, "a key looks like 1001d50 or 2:1001d50") }
+        r.graph.nodes[index].key = key
+    } else {
+        let color = r.graph.nodes[index].color
+        r.read_shared_word(word, mut color)
+        r.graph.nodes[index].color = color
+    }
+}
+
+priv fn Reader.read_edge_word(mut r: Reader, index: u64, word: str) {
+    if EdgeKind.parse(word) is .Some(kind) {
+        r.graph.edges[index].kind = kind
+    } else if word.starts_with("key=") {
+        let key = parse_key(word[4..])
+        if key.is_none() { r.report(r.line, "a key looks like 1001d50 or 2:1001d50") }
+        r.graph.edges[index].key = key
+    } else {
+        let color = r.graph.edges[index].color
+        r.read_shared_word(word, mut color)
+        r.graph.edges[index].color = color
+    }
+}
+
+priv fn Reader.read_shared_word(mut r: Reader, word: str, mut color: Option<Color>) {
+    if word.starts_with("color=") {
+        color = Color.parse(word[6..])
+        if color.is_none() { r.report(r.line, "a color looks like #1e90ff") }
+    } else if word.starts_with("in=") && !(r.owner is .Edge(_)) {
+        r.references.push(Reference { line: r.line, name: word[3..].clone(), from: r.owner, role: .Within })
+    } else {
+        r.report(r.line, "unknown word")
+    }
+}
+
+priv fn parse_size(text: str) -> Option<Size> {
+    let parts = text.split("x")
+    if parts.len() != 2 { return .None }
+    let width = std.num.parse_i64(parts[0]) catch { std.Malformed | std.Overflow => return .None }
+    let height = std.num.parse_i64(parts[1]) catch { std.Malformed | std.Overflow => return .None }
+    .Some(Size { width, height })
+}
+
+priv fn parse_key(text: str) -> Option<Key> {
+    let parts = text.split(":")
+    if parts.len() > 2 { return .None }
+    let space = if parts.len() == 2 { std.num.parse_u64_radix(parts[0], 16) catch { std.Malformed | std.Overflow => return .None } } else { 0 }
+    let value = std.num.parse_u64_radix(parts[parts.len() - 1], 16) catch { std.Malformed | std.Overflow => return .None }
+    .Some(Key { space, value })
+}
+
+priv fn Reader.resolve(mut r: Reader) {
+    let group_lines = [one.line for one in r.group_names]
+    r.sort_names()
+    let entries: Vec<NodeId> = []
+    let references = std.mem.take(mut r.references)
+    for reference in references {
+        let is_group = reference.role == .Within
+        let found = if is_group { place_of(r.group_names, reference.name) } else { place_of(r.node_names, reference.name) }
+        let .Some(index) = found else {
+            r.report(reference.line, if is_group { "unknown group" } else { "unknown node" })
+            continue
+        }
+        let node = NodeId { index }
+        let group = GroupId { index }
+        match reference.from {
+            .Edge(edge) => if reference.role == .From { r.graph.edges[edge].from = node } else { r.graph.edges[edge].to = node },
+            .Node(inner) => { r.graph.nodes[inner].group = .Some(group) },
+            .Group(inner) => { r.groups[inner].parent = .Some(group) },
+            _ => entries.push(node),
+        }
+    }
+    for group in move std.mem.take(mut r.groups) { r.graph.groups.push(.Some(group)) }
+    add_entries(mut r.graph, entries)
+    for group in break_group_cycles(mut r.graph) { r.report(group_lines[group.index], "the group lies inside itself") }
+    r.graph.edges.retain { edge => edge.from != UNRESOLVED && edge.to != UNRESOLVED }
+}
+
+/// Sorts the names for `place_of`. The first declaration of a name wins.
+priv fn Reader.sort_names(mut r: Reader) {
+    r.node_names.sort()
+    r.group_names.sort()
+    for i in 1..std.num.max(r.node_names.len(), 1) {
+        if r.node_names[i].name == r.node_names[i - 1].name { r.report(r.node_names[i].line, "another node has this name") }
+    }
+    for i in 1..std.num.max(r.group_names.len(), 1) {
+        if r.group_names[i].name == r.group_names[i - 1].name { r.report(r.group_names[i].line, "another group has this name") }
+    }
+}
+
+priv fn place_of(names: [Declaration], name: str) -> Option<u64> {
+    let at = std.slice.partition_point(names, { one => one.name < name })
+    if at < names.len() && names[at].name == name { .Some(names[at].index) } else { .None }
+}
+
+/// `Graph.parse` gives back an equal graph, except that ids of groups that are gone are used again and
+/// that an entry stands in the list only once.
+pub fn Graph.write_text(graph: Graph, mut out: std.bytes.Bytes) {
+    out.push_str("# A graph for Gutted\n")
+    let title = graph.title[0..graph.title.find("\n") ?? graph.title.len()].clone()
+    out.push_str("graph $title\n")
+    if title.len() < graph.title.len() { push_text_lines(mut out, graph.title[title.len() + 1..]) }
+    for index in 0..graph.groups.len() {
+        if graph.groups[index] is .Some(group) {
+            out.push_str("group g$index")
+            if group.closed { out.push_str(" closed") }
+            push_text_attributes(mut out, group.color, .None, group.parent)
+            if !group.text.is_empty() { push_text_lines(mut out, group.text) }
+        }
+    }
+    for index in 0..graph.nodes.len() {
+        let node = graph.nodes[index]
+        out.push_str("node n$index ${node.kind.name()}")
+        if node.size is .Some(size) { out.push_str(" size=${size.width}x${size.height}") }
+        push_text_attributes(mut out, node.color, node.key, node.group)
+        if !node.text.is_empty() { push_text_lines(mut out, node.text) }
+    }
+    for edge in graph.edges {
+        out.push_str("edge n${edge.from.index} n${edge.to.index} ${edge.kind.name()}")
+        push_text_attributes(mut out, edge.color, edge.key, .None)
+        if !edge.text.is_empty() { push_text_lines(mut out, edge.text) }
+    }
+    for entry in graph.entries { out.push_str("entry n${entry.index}\n") }
+}
+
+priv fn push_text_attributes(mut out: std.bytes.Bytes, color: Option<Color>, key: Option<Key>, group: Option<GroupId>) {
+    if color is .Some(value) {
+        out.push_str(" color=")
+        value.write(mut out)
+    }
+    if key is .Some(value) {
+        out.push_str(" key=")
+        push_key(mut out, value)
+    }
+    if group is .Some(id) { out.push_str(" in=g${id.index}") }
+    out.push_byte('\n')
+}
+
+priv fn push_key(mut out: std.bytes.Bytes, key: Key) {
+    if key.space != 0 {
+        out.push_hex(key.space, 1, .Lower)
+        out.push_byte(':')
+    }
+    out.push_hex(key.value, 1, .Lower)
+}
+
+priv fn push_text_lines(mut out: std.bytes.Bytes, text: str) {
+    for line in std.text.split_views(text, "\n") {
+        out.push_str("| ")
+        out.push_str(line)
+        out.push_byte('\n')
+    }
+}
