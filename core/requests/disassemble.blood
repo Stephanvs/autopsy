@@ -15,6 +15,7 @@ priv const LONGEST_TEXT: u64 = 256
 priv struct ListingFormat {
     bytes: bool = true
     source: bool = true
+    display: ListingDisplay = ListingDisplay {}
     byte_width: u64 = 20
     comment_column: u64 = 60
     marker: str = ";"
@@ -40,25 +41,29 @@ priv fn check_debug_file(session: Session) fails { Refusal } {
 
 priv fn disassemble(
     session: Session, place: str, count: Option<u64>, bytes: bool, source: bool,
+    display: ListingDisplay = ListingDisplay {},
 ) -> Answer needs { gutted.analysis.Monitor } fails { Refusal } {
     let at = code_of(session, session.place(place)?)
     if session.program.region_at(at).is_none() {
         check_debug_file(session)?
         fail Refusal { reason: .NotFound, message: "There are no bytes at ${session.address_text(at)}.", hint: "'gut list regions' shows where the program has some." }
     }
-    let page = formatted_listing(.{ bytes, source })
+    let page = formatted_listing(.{ bytes, source, display: display.clone() })
     if count is .Some(lines) {
         if lines == 0 { fail Refusal.bad_input("The count is 0, so there is nothing to print.", "") }
         page.most = lines
         let _ = print_from(session, mut page, at, .None)?
-    } else if session.program.function_at(at).is_some() {
-        print_parts(session, mut page, body_of(session, at))?
     } else {
-        let owners = session.program.functions_in(gutted.model.Extent.new(at, 1) ?? fail Refusal.not_found(place))
-        if owners.is_empty() {
-            fail Refusal { reason: .NotFound, message: "There is no function at ${session.address_text(at)}.", hint: "Use --count to print lines from any address." }
+        let entry = at
+        if session.program.function_at(at).is_none() {
+            let owners = session.program.functions_in(gutted.model.Extent.new(at, 1) ?? fail Refusal.not_found(place))
+            if owners.is_empty() {
+                fail Refusal { reason: .NotFound, message: "There is no function at ${session.address_text(at)}.", hint: "Use --count to print lines from any address." }
+            }
+            entry = owners[0]
         }
-        print_parts(session, mut page, body_of(session, owners[0]))?
+        page.function = .Some(entry)
+        print_parts(session, mut page, body_of(session, entry))?
     }
     .Page(finish_listing(move page))
 }
@@ -79,6 +84,7 @@ priv struct Listing {
     reader: Reader
     text: gutted.model.Text
     format: ListingFormat
+    function: Option<gutted.model.Address> = .None
     with_source: bool
     last_source: str = ""
     source_bytes: u64 = 0
@@ -292,7 +298,7 @@ priv fn print_users(session: Session, mut page: Listing, users: Vec<(gutted.mode
     for i in 0..std.num.min(users.len(), MOST_USERS) {
         if i > 0 { page.text.write(", ", .Comment, .None, .None) }
         let link = users[i].0
-        page.text.write(session.address_text(link.from), .Address, .Some(link.from), .Some(.Link(link)))
+        page.text.write(listing_address(session, page.format.display, link.from), .Address, .Some(link.from), .Some(.Link(link)))
     }
     if users.len() > MOST_USERS { page.text.write(" and ${users.len() - MOST_USERS} more", .Comment, .None, .None) }
 }
@@ -389,7 +395,7 @@ priv fn print_inside(session: Session, mut page: Listing, at: gutted.model.Addre
             page.truncated = true
             break
         }
-        let line = "${page.format.marker} inside +${hex_text(offset)}: ${comment_preview(known.value)}"
+        let line = "${page.format.marker} inside +${listing_offset(page.format.display, offset)}: ${comment_preview(known.value)}"
         page.text.write(line, .Warning, .Some(remark.at), .Some(.Comment(remark)))
         end_line(mut page)
         shown += 1
@@ -407,7 +413,8 @@ priv fn pad(mut page: Listing, line_start: u64) {
 /// Prints what begins at `at`, and answers how many bytes that takes.
 priv fn print_item(session: Session, mut page: Listing, at: gutted.model.Address) -> u64 {
     let start = page.text.text.len()
-    page.text.write(session.address_text(at), .Address, .Some(at), .Some(.Cover(cover_start(session, at))))
+    let address = listing_address(session, page.format.display, at, page.function)
+    page.text.write(address, .Address, .Some(at), .Some(.Cover(cover_start(session, at))))
     page.text.plain("  ")
     let size = print_known(session, mut page, at)
     let links = session.program.links_from(at)
@@ -501,7 +508,7 @@ priv fn print_instruction(session: Session, mut page: Listing, at: gutted.model.
     page.reader.spans.clear()
     processor.write_spans(mut page.reader.instruction, mut page.reader.text, mut page.reader.spans)
     let line = page.reader.text.to_str() ?? return .None
-    print_bytes(mut page, code[0..size])
+    print_bytes(mut page, code[0..size], true)
     let links = session.program.links_from(at)
     let done: u64 = 0
     for span in page.reader.spans.clone() {
@@ -532,6 +539,10 @@ priv fn print_part(
     let is_known = if target is .Some(to) { session.program.region_at(to).is_some() || session.program.name_at(to).is_some() } else { false }
     if is_known && target is .Some(to) {
         page.text.write(session.name_of(to), .Name, .Some(at), .Some(.Name(to)))
+    } else if ink is .Address && page.format.display.case is .Upper && part.starts_with("0x") {
+        // Keep the processor's spelling of segmented or word-addressed operands.
+        let digits = std.text.ascii_upper_str(part[2..].clone())
+        page.text.write("0x$digits", ink, .Some(at), .None)
     } else {
         page.text.write(part, ink, .Some(at), .None)
     }
@@ -544,9 +555,9 @@ priv fn place_of(session: Session, at: gutted.model.Address, target: gutted.pcod
     gutted.model.Space.of(processor.spaces()[target.space.index].name).at(target.offset)
 }
 
-priv fn print_bytes(mut page: Listing, bytes: [u8]) {
+priv fn print_bytes(mut page: Listing, bytes: [u8], instruction: bool = false) {
     if !page.format.bytes { return }
-    let shown = std.enc.hex_str(bytes[0..std.num.min(bytes.len(), BYTES_IN_LINE)])
+    let shown = listing_bytes(page.format.display, bytes, instruction)
     page.text.write(shown, .Number, .None, .None)
     page.text.plain("  ")
     for _ in shown.len()..page.format.byte_width { page.text.plain(" ") }
@@ -726,8 +737,9 @@ priv fn print_unknown(session: Session, mut page: Listing, at: gutted.model.Addr
         if program.name_at(next).is_some() || !program.links_to(next).is_empty() { break }
         size += 1
     }
-    let shown = [std.enc.hex_str([byte]) for byte in bytes[0..size]]
-    page.text.write(std.text.join(shown, " "), .Number, .Some(at), .None)
+    // These are the contents of the row. Keep every byte aligned with its ASCII character.
+    let shown = listing_bytes(.{ case: page.format.display.case, byte_separator: " " }, bytes[..size])
+    page.text.write(shown, .Number, .Some(at), .None)
     let letters = ""
     for byte in bytes[0..size] { letters.push(if byte >= 0x20 && byte < 0x7F { letter(byte) } else { "." }) }
     page.text.plain("  ")

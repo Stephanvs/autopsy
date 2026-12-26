@@ -1,0 +1,102 @@
+namespace gutted
+
+@derive(Copy, Eq, cli.Value, std.Json)
+pub enum AddressFormat { Absolute, Qualified, Function, File, Rva, Block }
+
+priv struct ListingDisplay {
+    address: AddressFormat = .Absolute
+    address_width: u64 = 1
+    base: Option<gutted.model.Address> = .None
+    case: std.enc.Case = .Lower
+    byte_limit: u64 = BYTES_IN_LINE
+    byte_group: u64 = 1
+    byte_separator: str = ""
+    reverse_bytes: bool = false
+}
+
+priv fn disassemble_request(session: Session, request: Request) -> Answer needs { gutted.analysis.Monitor } fails { Refusal } {
+    let .Disassemble {
+        place, count, bytes, source, address, address_width, uppercase, byte_limit, byte_group, byte_separator, reverse_bytes
+    } = request else { fail Refusal.bad_input("Expected a disassembly request.", "") }
+    let display = ListingDisplay {
+        address, address_width, case: if uppercase { .Upper } else { .Lower }
+        byte_limit: byte_limit ?? BYTES_IN_LINE, byte_group: byte_group ?? 1, reverse_bytes
+    }
+    if address_width < 1 || address_width > 16 { fail Refusal.bad_input("--address-width must be between 1 and 16.", "") }
+    if display.byte_limit < 1 || display.byte_limit > 64 { fail Refusal.bad_input("--byte-limit must be between 1 and 64.", "") }
+    if display.byte_group < 1 || display.byte_group > 64 { fail Refusal.bad_input("--byte-group must be between 1 and 64.", "") }
+    if byte_separator is .Some(separator) {
+        let bad = Refusal.bad_input("--byte-separator accepts up to four printable ASCII characters.", "")
+        if separator.len() > 4 { fail bad }
+        for i in 0..separator.len() {
+            if separator.byte(i) < 0x20 || separator.byte(i) > 0x7e { fail bad }
+        }
+        display.byte_separator = separator.clone()
+    } else if byte_group.is_some() { display.byte_separator = " " }
+    if address is .Rva { display.base = .Some(image_base(session)?) }
+    let show = bytes || byte_limit.is_some() || byte_group.is_some() || byte_separator.is_some() || reverse_bytes
+    disassemble(session, place, count, show, source, display)?
+}
+
+priv fn listing_offset(display: ListingDisplay, value: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("0x")
+    out.push_hex(value, display.address_width, display.case)
+    out.to_str() ?? ""
+}
+
+priv fn absolute_address(session: Session, display: ListingDisplay, at: gutted.model.Address) -> str {
+    if display.address_width == 1 && display.case is .Lower { return session.address_text(at) }
+    let digits = listing_offset(display, at.offset())
+    if session.program.memory(at.space) is .Some(known) { return "${known.value.name}:$digits" }
+    if at.space == gutted.model.Space.main() { digits } else { "${at.space}:$digits" }
+}
+
+/// A whole-function listing knows which owner to use for a shared tail. For an
+/// arbitrary range or an incoming reference, only use an unambiguous owner.
+priv fn listing_owner(session: Session, at: gutted.model.Address) -> Option<gutted.model.Address> {
+    if session.program.function_at(at).is_some() { return .Some(at) }
+    let owners = session.program.functions_in(gutted.model.Extent.new(at, 1)?)
+    if owners.len() == 1 { .Some(owners[0]) } else { .None }
+}
+
+/// Only the spelling changes. The address and slot behind each token stay in program space.
+priv fn listing_address(
+    session: Session, display: ListingDisplay, at: gutted.model.Address, function: Option<gutted.model.Address> = .None,
+) -> str {
+    match display.address {
+        .Absolute => (),
+        .Qualified | .Block => if session.program.region_at(at) is .Some(mapped) && !mapped.value.name.is_empty() {
+            let name = comment_preview(mapped.value.name)
+            if display.address is .Qualified { return "$name:${absolute_address(session, display, at)}" }
+            if at.since(mapped.begins) is .Some(delta) { return "$name+${listing_offset(display, delta)}" }
+        },
+        .Function => {
+            let owner = function
+            if owner.is_none() { owner = listing_owner(session, at) }
+            if owner is .Some(entry) && entry.space == at.space {
+                let name = comment_preview(session.name_of(entry))
+                if at < entry { return "$name-${listing_offset(display, entry.offset() - at.offset())}" }
+                return "$name+${listing_offset(display, at.offset() - entry.offset())}"
+            }
+        },
+        .File => if session.program.file_address(at) is .Some(file) { return "file:${listing_offset(display, file.offset())}" },
+        .Rva => if display.base is .Some(base) && at.since(base) is .Some(delta) { return "rva:${listing_offset(display, delta)}" },
+    }
+    absolute_address(session, display, at)
+}
+
+/// Limit the displayed sequence after choosing its direction. The caller still
+/// advances by the entire decoded item, even if only one byte is visible.
+priv fn listing_bytes(display: ListingDisplay, bytes: [u8], instruction: bool = false) -> str {
+    let count = std.num.min(bytes.len(), display.byte_limit)
+    let reverse = instruction && display.reverse_bytes
+    if !reverse && display.byte_separator.is_empty() && display.case is .Lower { return std.enc.hex_str(bytes[..count]) }
+    let out = std.bytes.Bytes.new()
+    for i in 0..count {
+        if i > 0 && i % display.byte_group == 0 { out.push_str(display.byte_separator) }
+        let index = if reverse { bytes.len() - 1 - i } else { i }
+        out.push_hex(bytes[index].to_u64(), 2, display.case)
+    }
+    out.to_str() ?? ""
+}
