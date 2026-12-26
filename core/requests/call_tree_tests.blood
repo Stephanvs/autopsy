@@ -1,0 +1,153 @@
+namespace gutted
+
+test "call tree links a recursive function once per parent and preserves the project" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = sample()?
+        let command = cli.parse<Request>(["call-tree", "0x10020bf"])?
+        let reply = session.ask(std.json.decode<Request>(std.json.encode(command))?, asker("tree"))?
+        assert reply.additions == Saved {} && std.json.decode<Answer>(std.json.encode(reply.answer))? == reply.answer
+        let .Table(page) = reply.answer else { fail NotFound {} }
+        assert page.columns == ["address", "name", "mark"] && page.more.is_none()
+        assert reply.answer.to_text() == "0x10020a0  fibonacci\n0x10020a0    fibonacci  recursive\n"
+        let entry = at(0x10020a0)
+        let row = page.rows[1].cells
+        assert row[0].spans[0].at == .Some(entry) && row[0].spans[0].about == .Some(.Function(entry))
+        assert row[1].spans[0].at == .Some(entry) && row[1].spans[0].about == .Some(.Name(entry))
+        assert row[1].spans[0].from == 2 && row[1].spans[0].to == 11
+    } }
+}
+
+test "call tree follows callers through import stubs and pages across both paths to main" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = sample()?
+        let command = cli.parse<Request>(["call-tree", "puts", "--callers", "--depth", "2"])?
+        let all = hits(mut session, command)?
+        assert [row.cells[1].text.clone() for row in all.rows] == ["puts", "  countdown", "    main", "  copy_twice", "    main"]
+        assert [row.cells[2].text.clone() for row in all.rows] == ["external", "", "leaf", "", "leaf"]
+        let symbol = gutted.model.Space.external().at(2)
+        assert all.rows[0].cells[0].spans[0].about == .Some(.Import(symbol))
+        assert all.rows[0].cells[1].spans[0].at == .Some(symbol)
+        let page = hits(mut session, .CallTree { function: "puts", callers: true, depth: 2, limit: 2 })?
+        assert page.rows.len() == 2 && page.more.is_some()
+        let rest = hits(mut session, .CallTree { function: "puts", callers: true, depth: 2, after: page.more.clone() })?
+        assert rest.more.is_none()
+        page.rows.append_move(move rest.rows)
+        assert page.rows == all.rows
+
+        let first = cli.parse<Request>("call-tree puts --callers --depth 2 --matching ain --limit 1".split(" "))?
+        let filtered = hits(mut session, first)?
+        let cursor = filtered.more ?? fail NotFound {}
+        let last = cli.parse<Request>("call-tree puts --callers --depth 2 --matching ain --limit 1 --after $cursor".split(" "))?
+        let tail = hits(mut session, last)?
+        assert filtered.rows == [all.rows[2].clone()] && tail.rows == [all.rows[4].clone()] && tail.more.is_none()
+    } }
+}
+
+test "call tree filters names at the requested depth and distinguishes leaves from cuts" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = sample()?
+        let direct = hits(mut session, cli.parse<Request>(["call-tree", "main", "--callees"])?)?
+        assert direct.rows.any({ row => row.cells[1].text == "  gcd" && row.cells[2].text == "leaf" })
+        assert direct.rows.any({ row => row.cells[1].text == "  countdown" && row.cells[2].text == "depth limit" })
+        for text in ["puts", "leaf", "0x1001f40"] {
+            let page = hits(mut session, .CallTree { function: "main", matching: text.clone() })?
+            assert page.rows.is_empty() && page.more.is_none()
+        }
+        let uses = hits(mut session, .CallTree { function: "main", depth: 2, matching: "puts" })?
+        assert locations(uses) == ["external:0x2", "external:0x2"]
+        assert uses.rows.all({ row => row.cells[1].text == "    puts" && row.cells[2].text == "external" })
+        let calls = hits(mut session, .CallTree { function: "copy_twice", depth: 64 })?
+        assert [row.cells[1].text.clone() for row in calls.rows] == ["copy_twice", "  malloc", "  snprintf", "  puts", "  free"]
+        let imported = hits(mut session, .CallTree { function: "puts" })?
+        assert imported.rows.len() == 1 && imported.rows[0].cells[2].text == "external"
+    } }
+}
+
+test "call tree resumes inside indirect recursion and keeps each shared instruction owner" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = sample()?
+        let gcd = session.place("gcd")?
+        let digits = session.place("digits")?
+        let draft = gutted.model.Draft.new()
+        draft.body(session.place("classify")?, gutted.model.Extent.new(digits, 1) ?? fail NotFound {})
+        draft.say(.Link { link: .{ from: gcd, to: digits }, kind: .Call })
+        draft.say(.Link { link: .{ from: digits, to: gcd }, kind: .Call })
+        draft.say(.Link { link: .{ from: digits, to: gcd, operand: 1 }, kind: .Call })
+        draft.say(.Link { link: .{ from: digits, to: session.place("in_box")? }, kind: .Pointer })
+        tell(mut session, PERSON, move draft)
+        let page = hits(mut session, .CallTree { function: "gcd", depth: 64, limit: 2 })?
+        assert [row.cells[1].text.clone() for row in page.rows] == ["gcd", "  digits"] && page.more.is_some()
+        let tail = hits(mut session, .CallTree { function: "gcd", depth: 64, after: page.more.clone() })?
+        assert tail.rows.len() == 1 && tail.more.is_none()
+        assert tail.rows[0].cells[1].text == "    gcd" && tail.rows[0].cells[2].text == "recursive"
+        let owners = hits(mut session, .CallTree { function: "gcd", callers: true })?
+        assert [row.cells[1].text.clone() for row in owners.rows] == ["gcd", "  classify", "  digits", "  main"]
+    } }
+}
+
+test "call tree validates options and paths and respects cancellation" {
+    provide { gutted.model.Library.Empty, Desk } {
+        let session = Session.open(tiny(), Saved {})?
+        let draft = gutted.model.Draft.new()
+        coverage_region(mut draft, "text", at(0x1000), 16)
+        tell(mut session, PERSON, move draft)
+        for args in ["--callers --callees", "--depth 0", "--depth 65", "--limit 0", "--limit 1001",
+            "--after 0", "--after +1", "--after 1.1", "--after 1", "--after bad"] {
+            let command = cli.parse<Request>("call-tree entry $args".split(" "))?
+            assert (try session.ask(command, asker("invalid"))).err() is .Some(why) && why.reason == .BadInput
+        }
+        assert (try session.ask(.CallTree { function: "missing" }, asker("missing"))).err() is .Some(why) && why.reason == .NotFound
+        provide { Monitor.Stopping } {
+            assert (try session.ask(.CallTree { function: "entry" }, asker("cancel"))).err() is .Some(why) && why.reason == .Cancelled
+        }
+    }
+}
+
+test "call tree pages before a wide escaped name without clipping its linked text" {
+    provide { gutted.model.Library.Empty, Desk } {
+        let session = Session.open(tiny(), Saved {})?
+        let draft = gutted.model.Draft.new()
+        let entry = at(0x1000)
+        let child = at(0x1001)
+        coverage_region(mut draft, "text", entry, 2)
+        draft.body(entry, gutted.model.Extent.new(entry, 1) ?? fail NotFound {})
+        draft.say(.Function(child))
+        draft.say(.Name { at: child, name: .{ text: "\t".repeat(1 << 18) } })
+        draft.say(.Link { link: .{ from: entry, to: child }, kind: .Call })
+        tell(mut session, PERSON, move draft)
+        let page = hits(mut session, .CallTree { function: "entry" })?
+        assert locations(page) == ["0x1000"] && page.more.is_some()
+        let tail = hits(mut session, .CallTree { function: "entry", after: page.more.clone() })?
+        assert locations(tail) == ["0x1001"] && tail.more.is_none()
+        let label = tail.rows[0].cells[1]
+        assert label.text.len() == (1 << 18) + 2 && label.spans[0].to == label.text.len()
+    }
+}
+
+layer Monitor.StopTree: gutted.analysis.Monitor {
+    let checks: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    fn progress(report: gutted.analysis.Progress) {}
+    fn cancelled() -> bool { checks.fetch_add(1, .Relaxed) >= 8 }
+}
+
+test "call tree bounds a filtered walk even when a small graph has exponentially many paths" {
+    provide { gutted.model.Library.Empty, Desk } {
+        let session = Session.open(tiny(), Saved {})?
+        let draft = gutted.model.Draft.new()
+        coverage_region(mut draft, "text", at(0x1000), 64)
+        for i in 0u64..32 {
+            let here = at(0x1000 + i)
+            draft.say(.Function(here))
+            draft.body(here, gutted.model.Extent.new(here, 1) ?? fail NotFound {})
+            for step in [1u64, 2] {
+                draft.say(.Link { link: .{ from: here, to: at(0x1000 + i + step) }, kind: .Call })
+            }
+        }
+        tell(mut session, PERSON, move draft)
+        let request = Request.CallTree { function: "entry", depth: 16, matching: "missing" }
+        provide { Monitor.StopTree } {
+            assert (try session.ask(request, asker("cancel"))).err() is .Some(why) && why.reason == .Cancelled
+        }
+        assert refusal_of(mut session, request).contains("work limit")
+    }
+}
