@@ -1,0 +1,177 @@
+namespace gutted
+
+/// The full visible region, even when only part of it falls in the requested range.
+@derive(Eq, std.Json)
+pub struct MapRegion {
+    pub start: gutted.model.Address
+    pub last: gutted.model.Address
+    pub name: str
+    pub access: gutted.model.Access
+}
+
+@derive(Eq, std.Json)
+pub enum MapChange {
+    Added { destination: MapRegion }
+    Removed { source: MapRegion }
+    Changed { source: MapRegion, destination: MapRegion }
+}
+
+/// Inclusive, disjoint ranges split at each visible boundary on either side.
+@derive(Eq, std.Json)
+pub struct MapRow { pub start: gutted.model.Address, pub last: gutted.model.Address, pub change: MapChange }
+
+@derive(Eq, std.Json)
+pub struct MapDiff {
+    pub same: u64 = 0
+    pub changed: u64 = 0
+    pub removed: u64 = 0
+    pub added: u64 = 0
+    pub rows: Vec<MapRow> = []
+    pub more: Option<str> = .None
+}
+
+@derive(Copy)
+priv struct MapView {
+    extent: gutted.model.Extent
+    name: view str
+    access: gutted.model.Access
+}
+
+priv fn MapView.value(part: MapView) -> MapRegion {
+    .{ start: part.extent.start, last: part.extent.last(), name: part.name.to_owned(), access: part.access }
+}
+
+/// Like Program.region_from, but charge and check cancellation even while skipping
+/// denied starts. Only region_at determines visibility, including partially hidden tails.
+priv fn next_map_region(
+    session: Session, from: gutted.model.Address, through: Option<gutted.model.Address>, mut work: u64,
+) -> Option<MapView> from { session } needs { gutted.analysis.Monitor } fails { Refusal } {
+    let at = from
+    while at <= (through ?? at) {
+        check_comparison()?
+        if work == 0 {
+            fail Refusal.bad_input("Memory map comparison reached its work limit.", "Select a smaller address range.")
+        }
+        work -= 1
+        if session.program.region_at(at) is .Some(found) {
+            return .Some(.{ extent: found.extent, name: found.value.name, access: found.value.access })
+        }
+        let next: Option<gutted.model.Address> = .None
+        for id in session.layers {
+            let start = session.program.layer(id).facts.regions.above(at) ?? continue
+            if next is .Some(before) && before <= start { continue }
+            next = .Some(start)
+        }
+        at = next ?? break
+    }
+    .None
+}
+
+/// A pending region either covers the first address or cuts the gap before it short.
+priv fn map_side(pending: Option<MapView>, first: gutted.model.Address, mut end: u64) -> Option<MapView> {
+    let part = pending?
+    if part.extent.start <= first {
+        end = std.num.min(end, part.extent.last().offset())
+        return .Some(part)
+    }
+    if part.extent.start.space == first.space { end = std.num.min(end, part.extent.start.offset() - 1) }
+    .None
+}
+
+priv struct MapScan {
+    page: MapDiff = .{}
+    skip: u64
+    limit: u64
+    left: u64 = MAX_STORED_OUTPUT
+}
+
+priv fn MapScan.record(
+    mut scan: MapScan, first: gutted.model.Address, last: gutted.model.Address, a: Option<MapView>, b: Option<MapView>,
+) fails { Refusal } {
+    if a is .Some(old) && b is .Some(new) && old.extent == new.extent && old.access == new.access && old.name == new.name {
+        scan.page.same += 1
+        return
+    }
+    if a.is_none() { scan.page.added += 1 }
+    else if b.is_none() { scan.page.removed += 1 }
+    else { scan.page.changed += 1 }
+    if scan.page.added + scan.page.removed + scan.page.changed <= scan.skip || scan.page.more.is_some() { return }
+    let size = if a is .Some(old) { old.name.len() } else { 0 }
+    if b is .Some(new) { size += new.name.len() }
+    if scan.page.rows.len() == scan.limit || size > scan.left {
+        if scan.page.rows.is_empty() { fail Refusal.bad_input("The memory map difference at $first exceeds 2 MiB.", "") }
+        scan.page.more = .Some("${scan.skip + scan.page.rows.len()}")
+        return
+    }
+    scan.left -= size
+    let change: MapChange = match (a, b) {
+        (.Some(old), .Some(new)) => .Changed { source: old.value(), destination: new.value() },
+        (.Some(old), .None) => .Removed(old.value()),
+        (.None, .Some(new)) => .Added(new.value()),
+        (.None, .None) => return,
+    }
+    scan.page.rows.push(.{ start: first, last, change: move change })
+}
+
+priv fn diff_map(
+    source: Session, destination: Session, from: Option<str>, through: Option<str>, limit: u64, after: Option<str>,
+) -> Answer needs { gutted.analysis.Monitor } fails { Refusal } {
+    if limit == 0 || limit > 1000 { fail Refusal.bad_input("--limit must be between 1 and 1000.", "") }
+    if after is .Some(raw) && (raw.len() > 20 || raw.starts_with("+")) {
+        fail Refusal.bad_input("The cursor must be a decimal row number.", "")
+    }
+    let skip = row_after(after)?
+    check_processors(source, destination)?
+    let space: Option<gutted.model.Space> = .None
+    let start = search_offset(destination, false, from, mut space)? ?? 0
+    let end = search_offset(destination, false, through, mut space)? ?? std.u64.MAX
+    if end < start { fail Refusal.bad_input("--through precedes --from.", "") }
+    let cursor = (space ?? gutted.model.Space.main()).at(start)
+    let stop: Option<gutted.model.Address> = if space is .Some(selected) { .Some(selected.at(end)) } else { .None }
+    let scan = MapScan { skip, limit }
+    let work: u64 = 4_000_000
+    let a = next_map_region(source, cursor, stop, mut work)?
+    let b = next_map_region(destination, cursor, stop, mut work)?
+    loop {
+        let first = match (a, b) {
+            (.Some(old), .Some(new)) => if old.extent.start < new.extent.start { old.extent.start } else { new.extent.start },
+            (.Some(old), .None) => old.extent.start,
+            (.None, .Some(new)) => new.extent.start,
+            (.None, .None) => break,
+        }
+        if first < cursor { first = cursor }
+        let offset = end
+        let old = map_side(a, first, mut offset)
+        let new = map_side(b, first, mut offset)
+        let last = first.space.at(offset)
+        scan.record(first, last, old, new)?
+        if stop == .Some(last) { break }
+        cursor = gutted.model.next_address(last) ?? break
+        if a is .Some(part) && part.extent.last() == last { a = next_map_region(source, cursor, stop, mut work)? }
+        if b is .Some(part) && part.extent.last() == last { b = next_map_region(destination, cursor, stop, mut work)? }
+    }
+    let count = scan.page.added + scan.page.removed + scan.page.changed
+    if skip > count { fail Refusal.bad_input("There are only $count differences.", "Leave out --after to start again.") }
+    .DiffMap(move scan.page)
+}
+
+priv fn map_region_text(part: MapRegion) -> str {
+    let access = part.access
+    let rights = "${if access.read { "r" } else { "-" }}${if access.write { "w" } else { "-" }}${if access.execute { "x" } else { "-" }}"
+    "${part.start}..=${part.last} $rights ${escape_control_characters(std.json.encode(part.name))}"
+}
+
+priv fn map_diff_text(page: MapDiff) -> str {
+    let out = "${page.same} unchanged, ${page.changed} changed, ${page.removed} removed, ${page.added} added\n"
+    if !page.rows.is_empty() { out.push("\nSource -> destination\n") }
+    for row in page.rows {
+        out.push("${row.start}..=${row.last}  ")
+        match row.change {
+            .Changed { source, destination } => out.push("changed  ${map_region_text(source)} -> ${map_region_text(destination)}\n"),
+            .Removed(source) => out.push("removed  ${map_region_text(source)} -> (none)\n"),
+            .Added(destination) => out.push("added  (none) -> ${map_region_text(destination)}\n"),
+        }
+    }
+    if page.more is .Some(last) { out.push("Continue with --after ${escape_control_characters(last)}\n") }
+    out
+}
