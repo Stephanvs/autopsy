@@ -48,6 +48,13 @@ def verify(folder, executable):
     for address, name, _ in rows:
         check.assertEqual(address["text"], name["spans"][0]["at"])
 
+    sites = json.loads(gut("--json", "call-tree", "copy_twice", "--sites", "--hide", "free",
+                           "--hide", "malloc"))["Table"]["table"]["rows"]
+    check.assertEqual([row["cells"][3]["text"] for row in sites], ["", "0x100214f", "0x100216e", "0x1002177"])
+    calls = json.loads(gut("--json", "calls", "snprintf"))["SourceMatches"]["table"]["rows"]
+    check.assertEqual([row["cells"][3]["spans"][0]["about"]["Link"]["link"]["from"] for row in sites[1:3]],
+                      [row["cells"][0]["text"] for row in calls])
+
     for style, address in (("function", "gcd+0x0015"), ("file", "file:0x0F55"), ("absolute", "0x1001F55")):
         page = json.loads(gut("--json", "disassemble", "gcd+0x15", "--count", "1",
                               "--address", style, "--address-width", "4", "--byte-group", "2",

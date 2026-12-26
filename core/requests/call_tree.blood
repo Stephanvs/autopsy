@@ -1,14 +1,20 @@
 namespace gutted
 
+@derive(Copy)
+priv struct TreeCall {
+    at: gutted.model.Address
+    link: Option<gutted.model.Link> = .None
+}
+
 /// Only ancestors are on the stack. A call back to one of them closes a cycle,
 /// while a function reached along another path gets a fresh subtree.
 priv struct CallBranch {
     at: gutted.model.Address
-    children: Vec<gutted.model.Address>
+    children: Vec<TreeCall>
     next: u64
 }
 
-priv fn next_tree_call(mut path: Vec<CallBranch>) -> Option<gutted.model.Address> {
+priv fn next_tree_call(mut path: Vec<CallBranch>) -> Option<TreeCall> {
     while !path.is_empty() {
         let last = path.len() - 1
         let i = path[last].next
@@ -41,13 +47,20 @@ priv fn tree_cursor(after: Option<str>, depth: u64) -> Vec<u64> fails { Refusal 
     route
 }
 
-/// Keep the first call to each neighbor in instruction order, including all
-/// owners of a shared call. Other references never add branches.
+priv fn tree_function(session: Session, place: str) -> gutted.model.Address fails { Refusal } {
+    let at = session.place(place)?
+    if session.program.import_at(at).is_some() { at } else { function_containing(session, at)? }
+}
+
+/// Keep the first link per neighbor, or per (neighbor, instruction). A shared
+/// instruction has several owners and two operands can describe the same call.
 priv fn tree_children(
     session: Session, mut lens: gutted.model.Lens, links: [(gutted.model.Link, gutted.model.LinkKind)], callers: bool,
-) -> Vec<gutted.model.Address> needs { gutted.analysis.Monitor } fails { Refusal } {
-    let children: Vec<gutted.model.Address> = []
+    sites: bool, hidden: Set<gutted.model.Address>,
+) -> Vec<TreeCall> needs { gutted.analysis.Monitor } fails { Refusal } {
+    let children: Vec<TreeCall> = []
     let seen: Set<gutted.model.Address> = Set.new()
+    let seen_sites: Set<(gutted.model.Address, gutted.model.Address)> = Set.new()
     let previous: Option<gutted.model.Address> = .None
     for i in 0..links.len {
         if i % 256 == 0 { check_listing_cancelled()? }
@@ -55,7 +68,12 @@ priv fn tree_children(
         if kind != .Call || callers && previous == .Some(link.from) { continue }
         previous = .Some(link.from)
         for other in call_neighbors(session, mut lens, link, callers)? {
-            if seen.insert(other) { children.push(other) }
+            if hidden.contains(other) { continue }
+            let fresh = if sites { seen_sites.insert((other, link.from)) } else { seen.insert(other) }
+            if fresh {
+                if children.len() >= MOST_REFERENCE_STEPS { fail call_work_limit() }
+                children.push(.{ at: other, link: .Some(link) })
+            }
         }
     }
     children
@@ -65,13 +83,15 @@ priv struct CallTreePage {
     table: Table = .{ columns: ["address", "name", "mark"], rows: [] }
     address_width: u64 = 0
     name_width: u64 = 0
+    site_width: u64 = 0
 }
 
-priv fn CallTreePage.fits(mut page: CallTreePage, address: str, name: str, level: u64) -> bool fails { Refusal } {
+priv fn CallTreePage.fits(mut page: CallTreePage, address: str, name: str, level: u64, site: str) -> bool fails { Refusal } {
     // The terminal pads every row to the widest address and indented name.
     page.address_width = std.num.max(page.address_width, escape_control_characters(address).len())
     page.name_width = std.num.max(page.name_width, level * 2 + escape_control_characters(name).len())
-    let width = page.address_width + page.name_width + "    depth limit\n".len()
+    if !site.is_empty() { page.site_width = std.num.max(page.site_width, 2 + escape_control_characters(site).len()) }
+    let width = page.address_width + page.name_width + page.site_width + "    depth limit\n".len()
     if width <= MAX_STORED_OUTPUT / (page.table.rows.len() + 1) { return true }
     if page.table.rows.is_empty() { fail Refusal.bad_input("A call tree row exceeds the 2 MiB limit.", "") }
     false
@@ -94,7 +114,7 @@ priv fn tree_row(
 }
 
 priv fn call_tree(session: Session, request: Request) -> Answer needs { gutted.analysis.Monitor } fails { Refusal } {
-    let .CallTree { function, callers, callees, depth, matching, limit, after } = request else {
+    let .CallTree { function, callers, callees, sites, hide, depth, matching, limit, after } = request else {
         fail Refusal.bad_input("Expected a call tree request.", "")
     }
     if callers && callees { fail Refusal.bad_input("Choose either --callers or --callees.", "") }
@@ -102,17 +122,33 @@ priv fn call_tree(session: Session, request: Request) -> Answer needs { gutted.a
     if limit == 0 || limit > 1000 { fail Refusal.bad_input("--limit must be between 1 and 1000.", "") }
     check_listing_cancelled()?
     let route = tree_cursor(after, depth)?
-    let place = session.place(function)?
-    let imported = session.program.import_at(place).is_some()
-    let at = if imported { place } else { function_containing(session, place)? }
+    let root = tree_function(session, function)?
+    let page = CallTreePage {}
+    if sites { page.table.columns.push("site") }
+    // Resolving a name can scan the entire symbol table. Bound that work
+    // separately from the traversal, then prune before assigning child numbers.
+    if hide.len() > 64 { fail Refusal.bad_input("Use --hide at most 64 times.", "") }
+    let hidden: Set<gutted.model.Address> = Set.new()
+    for place in hide {
+        check_listing_cancelled()?
+        let entry = tree_function(session, place)?
+        let _ = hidden.insert(entry)
+        if !callers { let _ = hidden.insert(call_target(session, entry)) }
+    }
+    if hidden.contains(root) {
+        if !route.is_empty() { fail bad_tree_cursor() }
+        return .Table(move page.table)
+    }
+    let imported = session.program.import_at(root).is_some()
     let index = if imported && !callers { ReferenceIndex {} } else { reference_index(session, callers, .None, MOST_CALL_INDEX_ROWS)? }
     let lens = gutted.model.Lens.new(session.program, MOST_REFERENCE_STEPS)
     let remaining = MOST_GRAPH_NAME_BYTES
     let path: Vec<CallBranch> = []
-    let page = CallTreePage {}
+    let current = TreeCall { at: root }
     loop {
         check_listing_cancelled()?
         if !lens.step() { fail call_work_limit() }
+        let at = current.at
         let level = path.len()
         let resume = route.try_pop()
         let name = if resume.is_none() { session.name_of(at) } else { "" }
@@ -120,7 +156,8 @@ priv fn call_tree(session: Session, request: Request) -> Answer needs { gutted.a
         remaining -= name.len()
         let show = resume.is_none() && (matching.is_empty() || name.contains(matching))
         let address = if show { session.address_text(at) } else { "" }
-        if show && (page.table.rows.len() == limit || !page.fits(address, name, level)?) {
+        let site = if show && sites && current.link is .Some(link) { session.address_text(link.from) } else { "" }
+        if show && (page.table.rows.len() == limit || !page.fits(address, name, level, site)?) {
             page.table.more = .Some(std.text.join(["${branch.next}" for branch in path], "."))
             break
         }
@@ -135,15 +172,21 @@ priv fn call_tree(session: Session, request: Request) -> Answer needs { gutted.a
             let mark = if recursive { "recursive" } else if kind == .External { "external" }
                 else if !links.any({ pair => pair.1 == .Call }) { "leaf" }
                 else if level == depth { "depth limit" } else { "" }
-            page.table.rows.push(tree_row(at, kind, address, name, level, mark))
+            let row = tree_row(at, kind, address, name, level, mark)
+            if sites {
+                let origin = gutted.model.Text {}
+                if current.link is .Some(link) { origin.write(site, .Address, .Some(link.from), .Some(.Link(link))) }
+                row.cells.push(move origin)
+            }
+            page.table.rows.push(move row)
         }
         if level < depth {
-            let children = tree_children(session, mut lens, links, callers)?
+            let children = tree_children(session, mut lens, links, callers, sites, hidden)?
             let start = resume ?? 1
             if resume.is_some() && start > children.len() { fail bad_tree_cursor() }
             if !children.is_empty() { path.push(.{ at, children: move children, next: start - 1 }) }
         }
-        at = next_tree_call(mut path) ?? break
+        current = next_tree_call(mut path) ?? break
     }
     check_listing_cancelled()?
     .Table(move page.table)

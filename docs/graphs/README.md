@@ -16,9 +16,12 @@ Run `gut --json metrics --limit 50 > metrics.json` for a page of functions in ad
 gut call-tree puts --callers --depth 2
 gut call-tree main --callees --depth 2 --matching puts
 gut call-tree fibonacci
+gut call-tree copy_twice --sites --hide free --hide malloc
 ```
 
 The first command follows two paths back to `main` on the Linux x86-64 control flow sample. One passes through `countdown`, the other through `copy_twice`. Indentation shows the depth. The last command prints one recursive child even though `fibonacci` calls itself twice. Each parent lists a given neighbor once. A repeated function on another branch gets its own subtree.
+
+Use `--sites` to keep distinct call instructions. The last column links each row to the instruction that made the call. In `copy_twice` this shows both calls to `snprintf`, at `0x100214f` and `0x100216e`. Repeat `--hide` with up to 64 names or addresses to omit functions and their branches. Hiding the root leaves an empty tree.
 
 The default follows callees one level deep. Set `--depth` from 1 to 64. `--matching` filters names by a case-sensitive substring while the walk continues through nonmatching functions. A row can mark a recursive call, an external function, a leaf in the chosen direction or a depth limit. The tree only includes known calls. Select another function as the root to continue from a branch.
 
