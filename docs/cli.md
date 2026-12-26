@@ -88,6 +88,7 @@ The first group makes Gutted useful for reading a program. Each later group open
 | `find KIND QUERY` | Search stored text, instructions, memory or the original file | [search](search/README.md#search-a-project) |
 | **Change what is known** | | |
 | `bookmark PLACE TEXT [ALSO...] [--group NAME]` | Mark one or more places with a description | [search](search/README.md#bookmark-a-place) |
+| `remove bookmark PLACE [ALSO...]` | Remove the selected bookmarks in a single undoable change | [search](search/README.md#bookmark-a-place) |
 | `rename-local FUNCTION VARIABLE NAME` | Rename a parameter or local variable using its current spelling in the pseudocode | [decompiler](decompiler/README.md) |
 | `comment PLACE TEXT [--position KIND] [--append]` | Set a function header or annotate an item before, beside or after it | [comments](disassembly/README.md#annotate-a-program) |
 | `list comments`, `comment-history PLACE` | Read the current notes or inspect past edits to a place | [comments](disassembly/README.md#annotate-a-program) |

@@ -62,7 +62,22 @@ def verify(folder, executable):
         check.assertTrue(page["text"].startswith(f"{address}  F875:F7 "), page["text"])
         span = page["spans"][0]
         check.assertEqual((span["at"], span["about"]["Cover"]["at"]), ("0x1001f55", "0x1001f40"))
-    print("Graph exports, paged callers and three address formats agree on the control flow sample.")
+
+    def bookmarks():
+        return json.loads(gut("--json", "list", "bookmarks"))["Table"]["table"]["rows"]
+
+    gut("bookmark", "gcd+0x15", "Remainder", "--group", "Arithmetic")
+    gut("bookmark", "gcd", "Review parameters", "digits", "--group", "Functions")
+    before = bookmarks()
+    check.assertEqual(len(before), 3)
+    check.assertIn("digits", gut("show", "next-bookmark(gcd, Functions)"))
+    gut("remove", "bookmark", "gcd", "digits")
+    check.assertEqual(bookmarks(), [before[1]])
+    gut("undo")
+    check.assertEqual(bookmarks(), before)
+    gut("redo")
+    check.assertEqual(bookmarks(), [before[1]])
+    print("Verified graph exports, paged callers, three address formats and bookmark replay.")
 
 
 if __name__ == "__main__":
