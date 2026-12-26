@@ -36,7 +36,9 @@ priv fn check_debug_file(session: Session) fails { Refusal } {
     }
 }
 
-priv fn disassemble(session: Session, place: str, count: Option<u64>, bytes: bool, source: bool) -> Answer fails { Refusal } {
+priv fn disassemble(
+    session: Session, place: str, count: Option<u64>, bytes: bool, source: bool,
+) -> Answer needs { gutted.analysis.Monitor } fails { Refusal } {
     let at = code_of(session, session.place(place)?)
     if session.program.region_at(at).is_none() {
         check_debug_file(session)?
@@ -47,19 +49,17 @@ priv fn disassemble(session: Session, place: str, count: Option<u64>, bytes: boo
     if count is .Some(lines) {
         if lines == 0 { fail Refusal.bad_input("The count is 0, so there is nothing to print.", "") }
         page.most = lines
-        print_from(session, mut page, at, .None)
+        let _ = print_from(session, mut page, at, .None)?
     } else if session.program.function_at(at).is_some() {
-        print_function(session, mut page, at)
+        print_parts(session, mut page, body_of(session, at))?
     } else {
         let owners = session.program.functions_in(gutted.model.Extent.new(at, 1) ?? fail Refusal.not_found(place))
         if owners.is_empty() {
             fail Refusal { reason: .NotFound, message: "There is no function at ${session.address_text(at)}.", hint: "Use --count to print lines from any address." }
         }
-        print_function(session, mut page, owners[0])
+        print_parts(session, mut page, body_of(session, owners[0]))?
     }
-    // The last line ends with the page.
-    page.text.text = page.text.text.trim_end()
-    .Page(move page.text)
+    .Page(finish_listing(move page))
 }
 
 /// The first stub that leads to a function in another file, which has no code here. Any other place is
@@ -83,6 +83,9 @@ priv struct Listing {
     source_bytes: u64 = 0
     lines: u64
     most: u64
+    most_bytes: u64 = std.u64.MAX
+    most_spans: u64 = std.u64.MAX
+    truncated: bool = false
 }
 
 priv fn new_listing(with_bytes: bool) -> Listing {
@@ -97,12 +100,37 @@ priv fn item_text(session: Session, at: gutted.model.Address) -> gutted.model.Te
     text
 }
 
-priv fn print_function(session: Session, mut page: Listing, function: gutted.model.Address) {
+priv fn finish_listing(move page: Listing) -> gutted.model.Text {
+    let Listing { text, .. } = move page
+    text.text = text.text.trim_end()
+    // A final comment can contain trailing spaces. Its link ends with the remaining text.
+    while !text.spans.is_empty() {
+        let last = text.spans.len() - 1
+        if text.spans[last].to <= text.text.len() { break }
+        if text.spans[last].from < text.text.len() {
+            text.spans[last].to = text.text.len()
+            break
+        }
+        text.spans.truncate(last)
+    }
+    text
+}
+
+priv fn check_listing_cancelled() needs { gutted.analysis.Monitor } fails { Refusal } {
+    if gutted.analysis.Monitor.cancelled() { fail Refusal { reason: .Cancelled, message: "Listing cancelled." } }
+}
+
+priv fn print_parts(
+    session: Session, mut page: Listing, parts: [gutted.model.Extent],
+) needs { gutted.analysis.Monitor } fails { Refusal } {
     let expected: Option<gutted.model.Address> = .None
-    for extent in body_of(session, function) {
-        if page.lines >= page.most { return }
+    if parts.is_empty() { page.truncated = true }
+    for extent in parts {
+        if page.lines >= page.most { page.truncated = true; return }
+        check_listing_cancelled()?
         if page.lines > 0 && expected != .Some(extent.start) { end_line(mut page) }
-        expected = print_from(session, mut page, extent.start, .Some(extent.last()))
+        expected = print_from(session, mut page, extent.start, .Some(extent.last()))?
+        if expected is .Some(next) && next <= extent.last() { page.truncated = true }
     }
 }
 
@@ -117,14 +145,22 @@ pub fn body_of(session: Session, function: gutted.model.Address) -> Vec<gutted.m
     }
     parts.sort_by { a, b => a.start.cmp(b.start) }
     let out: Vec<gutted.model.Extent> = []
-    for part in parts {
-        let .Some(before) = out.try_pop() else { out.push(part); continue }
-        let touches = part.start <= before.last() || before.last().plus(1) == .Some(part.start)
-        let end = if touches && part.last() > before.last() { part.last() } else { before.last() }
-        out.push(gutted.model.Extent.new(before.start, (end.since(before.start) ?? 0) + 1) ?? before)
-        if !touches { out.push(part) }
-    }
+    for part in parts { append_body_part(mut out, part) }
     out
+}
+
+priv fn append_body_part(mut out: Vec<gutted.model.Extent>, part: gutted.model.Extent) {
+    if !out.is_empty() {
+        let last = out.len() - 1
+        let before = out[last]
+        if part.start <= before.last() || before.last().plus(1) == .Some(part.start) {
+            if part.last() > before.last() {
+                out[last] = gutted.model.Extent.new(before.start, (part.last().since(before.start) ?? 0) + 1) ?? before
+            }
+            return
+        }
+    }
+    out.push(part)
 }
 
 /// Where the program has text, in order.
@@ -168,13 +204,25 @@ priv fn text_width(program: gutted.model.Program, of: gutted.model.Type, size: u
 }
 
 /// Prints lines from `at` on, up to `last` or to the end of the bytes. It answers what comes next.
-priv fn print_from(session: Session, mut page: Listing, at: gutted.model.Address, last: Option<gutted.model.Address>) -> Option<gutted.model.Address> {
+priv fn print_from(
+    session: Session, mut page: Listing, at: gutted.model.Address, last: Option<gutted.model.Address>,
+) -> Option<gutted.model.Address> needs { gutted.analysis.Monitor } fails { Refusal } {
     let next: Option<gutted.model.Address> = .Some(at)
     while page.lines < page.most && next is .Some(place) {
         if last is .Some(end) && place > end || session.program.region_at(place).is_none() { return next }
+        if page.lines % 256 == 0 { check_listing_cancelled()? }
+        let (bytes, spans) = (page.text.text.len(), page.text.spans.len())
         print_heading(session, mut page, place)
         if page.with_source { print_source(session, mut page, place) }
-        next = place.plus(print_item(session, mut page, place))
+        let size = print_item(session, mut page, place)
+        if size == 0 || page.lines >= page.most || page.text.text.len() > page.most_bytes || page.text.spans.len() > page.most_spans {
+            page.text.text = page.text.text[..bytes].clone()
+            page.text.spans.truncate(spans)
+            page.most = page.lines
+            page.truncated = true
+            return next
+        }
+        next = place.plus(size)
         page.lines += 1
     }
     next
@@ -246,7 +294,14 @@ priv fn print_users(session: Session, mut page: Listing, users: Vec<(gutted.mode
 priv fn print_remark(session: Session, mut page: Listing, at: gutted.model.Address, where: gutted.model.Place) {
     let remark = gutted.model.Remark { at, place: where }
     let .Some(known) = session.program.comment_at(remark) else { return }
-    for line in known.value.lines() {
+    // A single comment can have more lines than the page can hold.
+    if known.value.len() > page.most_bytes.saturating_sub(page.text.text.len()) { page.most = page.lines; return }
+    let start: u64 = 0
+    while start < known.value.len() {
+        if page.text.spans.len() >= page.most_spans || page.text.text.len() >= page.most_bytes { page.most = page.lines; return }
+        let from = start
+        let end = std.bytes.next_line(known.value, mut start)
+        let line: view str = known.value[from..end]
         page.text.write("; $line", .Comment, .Some(at), .Some(.Comment(remark)))
         end_line(mut page)
     }
@@ -269,6 +324,7 @@ priv fn print_item(session: Session, mut page: Listing, at: gutted.model.Address
     let remark = gutted.model.Remark { at, place: .Beside }
     if session.program.comment_at(remark) is .Some(known) {
         pad(mut page, start)
+        if known.value.len() > page.most_bytes.saturating_sub(page.text.text.len()) { return 0 }
         let text = known.value.to_owned()
         page.text.write("; ${text.replace("\n", " ")}", .Comment, .Some(at), .Some(.Comment(remark)))
     }
@@ -343,7 +399,7 @@ priv fn print_instruction(session: Session, mut page: Listing, at: gutted.model.
     let count = session.program.read(at, mut code)
     if (try processor.decode(code[0..count], at.offset(), context, mut page.reader.instruction)).is_err() { return .None }
     let size = page.reader.instruction.length().to_u64()
-    if size > count { return .None }
+    if size == 0 || size > count { return .None }
     page.reader.text.clear()
     page.reader.spans.clear()
     processor.write_spans(mut page.reader.instruction, mut page.reader.text, mut page.reader.spans)
@@ -554,6 +610,7 @@ priv fn print_unknown(session: Session, mut page: Listing, at: gutted.model.Addr
     let program = session.program
     let bytes: Vec<u8> = Vec.filled(BYTES_IN_LINE, 0)
     let count = program.read(at, mut bytes)
+    if count == 0 { return 0 }
     let size: u64 = 1
     let covered = program.cover_at(at)
     while size < count && at.plus(size) is .Some(next) {
