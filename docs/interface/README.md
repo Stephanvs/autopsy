@@ -224,6 +224,10 @@ The filter accepts a name, library, ordinal, version, address or calling functio
 
 Run `gut export html --coverage > coverage.html` on the optimized x86-64 control flow sample. Select **Coverage**. The report counts 1,904 bytes in executable regions. Functions account for 1,693 bytes and padding accounts for 135. The remaining 76 bytes fall in seven ranges in `.plt`.
 
+To see why Gutted identified a particular function, select `main` in the listing, open **Coverage** and expand **Function entry evidence**. The constants pass found a pointer at `0x100194d` and recorded `main` at `0x1001cc0`. Follow the pointer link to the startup code. Reopen **Coverage** to inspect the function you just reached. References outside the export appear as plain addresses.
+
+The heading and incoming references follow the current function. The counts cover all its incoming calls and pointers, including rows omitted from the report. An analysis unit can record several references and one entry claim. The report includes up to 20 rows per function and 1,000 across all functions. If the list is incomplete, use the displayed [entry-evidence command](../analysis/README.md#explain-a-function-entry) in the original project to continue. An unavailable result means the analysis or reference scan could not supply a complete count.
+
 Expand `.plt` and select **Preview instructions** for the first range, `0x1002030` through `0x100203f`. It decodes as `PUSH`, `JMP` and `NOP`. The report identifies a computed jump at `0x1002036`. The preview continues in byte order, so the following `NOP` need not execute. Follow the link at `0x1002040` to see the next listed function.
 
 The leftover code pass skips procedure linkage tables such as `.plt`. Other passes can still find functions there. The preview counts direct references to the first byte and shows up to eight sites. Select a linked site to open its instruction. Sites outside the export appear as plain addresses. When the lookup reaches its work limit, the report leaves the count unknown.

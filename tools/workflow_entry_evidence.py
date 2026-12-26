@@ -1,4 +1,4 @@
-"""Verify function entry claims against references, visible facts and discovery decisions."""
+"""Verify function entry claims against project facts, discovery decisions and offline reports."""
 
 import argparse
 import json
@@ -9,6 +9,7 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 
 ROOT = Path(__file__).resolve().parents[1]
+DATA = '<script id="data" type="application/json">'
 check = TestCase()
 
 
@@ -28,6 +29,30 @@ def verify(folder, executable, sample, place):
     def evidence(entry, *options, cached=True):
         return json.loads(gut("--json", "entry-evidence", entry, *options, cached=cached))["EntryEvidence"]["page"]
 
+    def check_reports(*pages, check_plain=False):
+        addresses = [page["at"] for page in pages]
+        command = ("export", "html", *addresses)
+        if check_plain:
+            plain = json.loads(gut("--json", *command))["Report"]["report"]
+            check.assertIsNone(plain.get("coverage"))
+            check.assertEqual([item["listing"]["at"] for item in plain["functions"]], addresses)
+            for item in plain["functions"]:
+                check.assertIsNone(item.get("evidence"))
+
+        # Reopening a cached project must give the same evidence as fresh analysis.
+        command += ("--coverage",)
+        fresh = json.loads(gut("--json", *command, cached=False))["Report"]["report"]
+        cached = json.loads(gut("--json", *command))["Report"]["report"]
+        for report in (fresh, cached):
+            check.assertIsNotNone(report["coverage"])
+            check.assertEqual([item["listing"]["at"] for item in report["functions"]], addresses)
+            check.assertEqual([item.get("evidence") for item in report["functions"]], list(pages))
+
+        html = gut(*command)
+        check.assertEqual(html.count(DATA), 1)
+        embedded = json.loads(html.split(DATA, 1)[1].split("</script>", 1)[0])
+        check.assertEqual(embedded, cached)
+
     def table(*args):
         result = json.loads(gut("--json", *args))["Table"]["table"]
         check.assertIsNone(result["more"])
@@ -43,7 +68,7 @@ def verify(folder, executable, sample, place):
     before = files()
     check.assertTrue(before)
     check.assertFalse(cache.exists())
-    page = evidence(place)
+    page = evidence(place, "--limit", "20")
     packed = cached_files()
     check.assertTrue(packed)
     check.assertEqual(evidence(place), page)
@@ -74,6 +99,7 @@ def verify(folder, executable, sample, place):
 
     if place == "gcd":
         compare(page, "0x1001f40", "elf", False)
+        check_reports(page, check_plain=True)
         check.assertEqual([row["from"] for row in page["rows"]], ["0x1002267"])
         text = gut("entry-evidence", place)
         check.assertIn("Function 0x1001f40 recorded by elf", text)
@@ -87,12 +113,16 @@ def verify(folder, executable, sample, place):
         gut("remove", "function", "main")
         changed = files()
         check.assertNotEqual(changed, before)
-        check.assertEqual(evidence(place), dict(page, rows=[], total=0))
+        removed = evidence(place, "--limit", "20")
+        check.assertEqual(removed, dict(page, rows=[], total=0))
+        check_reports(removed)
         check.assertEqual(table("references", place), [])
         check.assertEqual(files(), changed)
         gut("undo")
         before = files()
-        check.assertEqual(evidence(place), page)
+        restored = evidence(place, "--limit", "20")
+        check.assertEqual(restored, page)
+        check_reports(restored)
         check.assertEqual(evidence(place, cached=False), page)
     elif place == "main":
         compare(page, "0x1001cc0", "constants", True)
@@ -100,8 +130,9 @@ def verify(folder, executable, sample, place):
         check.assertIn("also claimed entry", gut("entry-evidence", place))
         # The optimized build includes a tail jump to puts as well as direct calls.
         stub = "0x1002040"
-        calls = evidence(stub)
+        calls = evidence(stub, "--limit", "20")
         compare(calls, stub, "flow", True)
+        check_reports(page, calls, check_plain=True)
         check.assertEqual(calls["claims"], 13)
         check.assertNotIn("0x1001a46", [r["from"] for r in calls["rows"]])
         cursor = ()
@@ -116,11 +147,12 @@ def verify(folder, executable, sample, place):
         gut("--json", "entry-evidence", "0x1001b60", refusal="NotFound")
     else:
         compare(page, "0x100001aec", "leftover code", False)
+        check_reports(page, check_plain=True)
         check.assertEqual(page["total"], 0)
         check.assertTrue(page["decision"]["accepted"])
         check.assertIn(page["decision"]["reason"], gut("entry-evidence", place))
     check.assertEqual(files(), before)
-    print(f"{sample} verified entry sources, recorded decisions and read-only project access.")
+    print(f"{sample} verified entry sources, recorded decisions, offline reports and read-only project access.")
 
 
 if __name__ == "__main__":

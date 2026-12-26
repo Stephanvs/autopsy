@@ -134,6 +134,8 @@ In O0 the ELF file already identifies `gcd`. The call at `0x1002267` appears as 
 
 The heading names the source of the visible function entry. Each row names the source of a visible call or pointer. **Also claimed entry** means the same unit of work supplied both the reference and a function claim at the destination. Several references can support one claim. This records the current evidence and cannot establish which reference was found first. For entries visited by the leftover code pass, the command also prints its recorded decision.
 
+Export with `--coverage` to include the first page of evidence for each exported function. In the [offline report](../interface/README.md#inspect-unexplained-bytes), select the function and open **Coverage** → **Function entry evidence**.
+
 In JSON, `EntryEvidence.page.total` counts incoming calls and pointers, and `claims` counts rows with `claims_entry` set. Both cover every page. The O2 stub at `0x1002040` has 13 calls. Continue with the returned `--after` value. The command refuses an incomplete analysis or a scan over 65,536 incoming reference records. Recheck after edits. For example, removing the O0 caller `main` withdraws its reference to `gcd` and undo restores it.
 
 ## Terms
