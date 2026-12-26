@@ -1,0 +1,130 @@
+namespace gutted
+
+@derive(Copy, Eq, cli.Value, std.Json)
+pub enum TransferKind { Name, Comment, Bookmark }
+
+@derive(Eq, std.Json)
+pub enum Annotation {
+    Name { text: str }
+    Comment { text: str }
+    Bookmark { bookmark: gutted.model.Bookmark }
+}
+
+@derive(Eq, std.Json)
+pub struct TransferPreview {
+    pub source: ComparedFunction
+    pub destination: ComparedFunction
+    pub current: Option<Annotation>
+    pub proposed: Annotation
+    pub suggestion: bool
+    pub token: str = ""
+}
+
+priv fn annotation_at(
+    session: Session, at: gutted.model.Address, kind: TransferKind, person_only: bool,
+) -> Option<Annotation> fails { Refusal } {
+    let (author, value) = match kind {
+        .Name => {
+            let item = session.program.name_at(at)?
+            if item.value.text.len() > LONGEST_NAME { fail Refusal.bad_input("The name exceeds $LONGEST_NAME bytes.", "") }
+            (item.by, Annotation.Name(item.value.text.clone()))
+        }
+        .Comment => {
+            let item = session.program.comment_at(.{ at, place: .Beside })?
+            if item.value.len() > 65536 { fail Refusal.bad_input("The comment exceeds 65536 bytes.", "") }
+            (item.by, Annotation.Comment(item.value.to_owned()))
+        }
+        .Bookmark => {
+            let item = session.program.bookmark_at(at)?
+            if item.value.text.len() > 4096 || item.value.group.len() > 256 { fail Refusal.bad_input("The bookmark exceeds the project limits.", "") }
+            (item.by, Annotation.Bookmark(item.value.to_owned()))
+        }
+    }
+    if person_only && session.program.layer(author).author != PERSON { return .None }
+    .Some(move value)
+}
+
+priv fn unique_destination(
+    source: Session, destination: Session, at: gutted.model.Address,
+) -> gutted.model.Address needs { gutted.analysis.Monitor } fails { Refusal } {
+    if source.program.function_at(at).is_none() || is_import(at) {
+        fail Refusal.bad_input("$at is not a local function entry.", "Use the source entry from 'gut compare'.")
+    }
+    let comparison = compare_functions(source, destination, .Bytes)?
+    for group in comparison.groups {
+        if !group.source.contains(at) { continue }
+        if !group.unique() {
+            fail Refusal { reason: .Ambiguous, message: "Several functions have the same bytes as $at.", hint: "Review the candidates with 'gut compare'." }
+        }
+        let target = group.destination[0]
+        if source.program.thunk_at(at).is_some() || destination.program.thunk_at(target).is_some() {
+            fail Refusal.bad_input("Cannot transfer an annotation to or from a stub.", "Identical jumps can lead to different functions.")
+        }
+        return target
+    }
+    fail Refusal { reason: .NotFound, message: "No complete byte match for $at.", hint: "Check 'gut compare' and 'gut list problems' in both projects." }
+}
+
+/// Bind the review to both input snapshots, the proposed replacement and the journal receiving it.
+priv fn transfer_token(source: Session, destination: Session, preview: TransferPreview) -> str {
+    let key = std.hash.Blake3.new()
+    key.update(std.hash.blake3(source.program.file))
+    key.update(std.hash.blake3(destination.program.file))
+    key.update(std.hash.blake3(source.saved.journal))
+    key.update(std.hash.blake3(source.saved.suggestions))
+    key.update(std.hash.blake3(destination.saved.journal))
+    key.update(std.hash.blake3(destination.saved.suggestions))
+    key.update(std.hash.blake3(source.symbol_key))
+    key.update(std.hash.blake3(destination.symbol_key))
+    key.update(std.json.encode(preview))
+    std.enc.hex_str(key.finish()[..16])
+}
+
+priv fn transfer(
+    mut destination: Session, source: Session, author: Asker, kind: TransferKind, place: str, apply: Option<str>,
+) -> Reply needs { gutted.analysis.Monitor, std.tasks.Tasks } fails { Refusal } {
+    let at = source.place(place)?
+    let target = unique_destination(source, destination, at)?
+    let proposed = annotation_at(source, at, kind, true)? ?? fail Refusal {
+        reason: .NotFound, message: "No personal annotation of this kind at $at.", hint: "Review source edits with 'gut show' or accept a suggestion first."
+    }
+    let current = annotation_at(destination, target, kind, false)?
+    if current is .Some(old) && old == proposed { fail Refusal.bad_input("The destination already has this annotation.", "") }
+    let preview = TransferPreview {
+        source: compared(source, at)?, destination: compared(destination, target)?
+        current: move current, proposed: move proposed, suggestion: author.role == .Assistant
+    }
+    let token = transfer_token(source, destination, preview)
+    let .Some(reviewed) = apply else {
+        preview.token = move token
+        return Reply { answer: .Transfer(move preview) }
+    }
+    if reviewed != token {
+        fail Refusal.bad_input("The review token does not match this transfer.", "Run the command without --apply to review the current values.")
+    }
+    check_comparison()?
+    let address = destination.address_text(target)
+    match preview.proposed {
+        .Name(text) => rename(mut destination, author, address, text)?,
+        .Comment(text) => comment(mut destination, author, address, text)?,
+        .Bookmark(mark) => bookmark(mut destination, author, address, mark.text, [], .Some(mark.group.clone()))?,
+    }
+}
+
+priv fn annotation_text(annotation: Annotation) -> str {
+    match annotation {
+        .Name(text) => "name ${escape_control_characters(std.json.encode(text))}",
+        .Comment(text) => "comment ${escape_control_characters(std.json.encode(text))}",
+        .Bookmark(mark) => "bookmark ${escape_control_characters(std.json.encode(mark.text))} in group ${escape_control_characters(std.json.encode(mark.group))}",
+    }
+}
+
+priv fn transfer_text(preview: TransferPreview) -> str {
+    let current = if preview.current is .Some(value) { annotation_text(value) } else { "none" }
+    let action = if preview.suggestion { "suggestion" } else { "edit" }
+    let out = "Unique byte match  ${compared_place(preview.source)} -> ${compared_place(preview.destination)}\n"
+    out.push("Current   $current\nProposed  ${annotation_text(preview.proposed)}\n")
+    out.push("Check the call targets. Identical bytes can refer to different addresses.\n")
+    out.push("To record this $action, repeat the command with --apply ${escape_control_characters(preview.token)}\n")
+    out
+}

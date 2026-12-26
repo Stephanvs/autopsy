@@ -28,6 +28,29 @@ Use `--limit 5` and continue with the returned `--after` value, keeping both pro
 
 Run `python tools/check_compare.py PATH_TO_GUT` to check the results against disassembly on x86-64 and AArch64.
 
+## Review and copy an annotation
+
+With the two projects above, add a comment at the old function entry and preview its transfer.
+
+```sh
+gut --project control_flow-O0 comment 0x10023a0 "Runtime cleanup"
+gut --project control_flow-O2 transfer control_flow-O0 comment 0x10023a0
+```
+
+Check the source and destination addresses, the previous value and the proposed replacement. The preview leaves both projects unchanged. To copy the comment, repeat the second command with `--apply TOKEN`, substituting the token from the preview. Changing either journal, either input file, the symbol files or the receiving role invalidates the review. Run the preview again if it expires.
+
+```sh
+gut --project control_flow-O2 show 0x1002020
+gut --project control_flow-O2 undo
+gut --project control_flow-O2 redo
+```
+
+Each transfer records a single edit in the destination. You can also choose `name` or `bookmark` in place of `comment`. A bookmark includes its group. Use `--suggest` on both preview and apply to write to the separate suggestions journal.
+
+The source must have a personal annotation at the function entry. Accept a source suggestion first if you want to use it. A transfer requires a unique byte match and excludes stubs. The command replaces the selected annotation only. It cannot infer whether a call reaches the same code in both projects. Review the instructions first.
+
+Run `python tools/check_transfer.py PATH_TO_GUT` to test transfers, stale reviews and journal history.
+
 ## What it covers
 
 - **Matching two versions.** Algorithms pair the functions and data of two programs. Some need identical bytes. Others compare names, shared references, or the behavior that the decompiler recovered.
