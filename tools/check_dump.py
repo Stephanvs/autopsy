@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import struct
 import subprocess
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -33,13 +34,22 @@ def ascii_column(data):
     return "".join(chr(b) if 32 <= b < 127 else "." for b in data)
 
 
-def check_numbers(dump, file, start, group, order, radix, signed):
+def check_formats(dump, file, start, group, order):
     # Leave 19 positions blank, then fill a short first row, one full row and a short last row.
-    args = ["--columns", "64", "--offset", "19", "--count", "127", "--marks",
-            "--group", str(group), "--order", order, "--radix", str(radix)]
-    if signed:
-        args.append("--signed")
-    rows = dump(f"file:{start:#x}", *args)
+    args = [f"file:{start:#x}", "--columns", "64", "--offset", "19", "--count", "127",
+            "--marks", "--group", str(group), "--order", order]
+    formats = {"signed": (10, True), "hex": (16, False), "decimal": (10, False),
+               "binary": (2, False), "octal": (8, False)}
+    together = dump(*args, "--formats", ",".join(formats))
+    for column, (radix, signed) in enumerate(formats.values(), 1):
+        rows = dump(*args, "--radix", str(radix), *(["--signed"] if signed else []))
+        check_numbers(rows, file, start, group, order, radix, signed)
+        for row, combined in zip(rows, together, strict=True):
+            cells = combined["cells"]
+            check.assertEqual([cells[0], cells[column], *cells[-2:]], row["cells"])
+
+
+def check_numbers(rows, file, start, group, order, radix, signed):
     check.assertEqual(len(rows), 3)
     for row, size, offset in zip(rows, (45, 64, 18), (19, 0, 0)):
         address, numbers, text, marks = row["cells"]
@@ -70,6 +80,14 @@ def verify(folder, executable):
     start = len(data)
     data += b"\xff" * 16 + (1 << 127).to_bytes(16, "little") + (1 << 127).to_bytes(16, "big")
     data += bytes(range(16)) + bytes(range(238, 256)) + b"\0\0"
+    floats = []
+    for group, code, smallest in [(4, "f", "1e-45"), (8, "d", "5e-324")]:
+        for order, prefix in [("little", "<"), ("big", ">")]:
+            long_value = "-1.2345679e-20" if group == 4 else "-1.2345678912345678e-101"
+            expected = ["1.5", "-0.0", "inf", "-inf", "NaN", long_value, smallest]
+            floats.append((len(data), group, order, expected))
+            data += struct.pack(f"{prefix}{len(expected)}{code}", *map(float, expected))
+            data += (0x1234).to_bytes(group // 2, order)
     texts = []
     for encoding, order, codec in [
         ("utf8", "native", "utf-8"), ("utf16", "little", "utf-16-le"),
@@ -100,7 +118,8 @@ def verify(folder, executable):
 
     def dump(place, *args):
         table = gut("dump", place, *args)["Table"]["table"]
-        check.assertEqual(table["columns"], ["address", "values", "text"] + (["marks"] if "--marks" in args else []))
+        numbers = args[args.index("--formats") + 1].split(",") if "--formats" in args else ["values"]
+        check.assertEqual(table["columns"], ["address", *numbers, "text"] + (["marks"] if "--marks" in args else []))
         check.assertIsNone(table["more"])
         return table["rows"]
 
@@ -112,9 +131,14 @@ def verify(folder, executable):
     check.assertTrue(all(before.values()))
     for group in (1, 2, 4, 8, 16):
         for order in ("little", "big"):
-            for radix in (2, 8, 10, 16):
-                check_numbers(dump, data, start - 45, group, order, radix, False)
-            check_numbers(dump, data, start - 45, group, order, 10, True)
+            check_formats(dump, data, start - 45, group, order)
+
+    for at, group, order, expected in floats:
+        rows = dump(f"file:{at:#x}", "--formats", "hex,float", "--group", str(group),
+                    "--order", order, "--count", str(len(expected) * group + group // 2))
+        actual = [token for row in rows for token in tokens(row["cells"][2], "Number")]
+        partial = "0x1234" if group == 4 else "0x00001234"
+        check.assertEqual(actual, [(f"file:{at+i*group:#x}", text) for i, text in enumerate([*expected, partial])])
 
     for at, encoding, order, glyphs in texts:
         rows = dump(f"file:{at:#x}", "--columns", "3", "--count", str(len(glyphs)),
@@ -141,14 +165,18 @@ def verify(folder, executable):
                           [{"Cover": {"at": hex(at)}} if at else None for at in covers])
     check.assertEqual(gut("dump", "file-offset(gcd)", "--count", "4", "--offset", "1",
                           "--group", "2", "--marks", plain=True), ["file:0xf40    55 8948 e5   UH..   FFFF"])
+    check.assertEqual(gut("dump", "gcd", "--count", "4", "--group", "2", "--formats", "hex,signed",
+                          "--marks", plain=True), ["0x1001f40  4855 e589   18517  -6775  UH..  CCCC"])
     check.assertEqual(len(dump("file:0x0", "--count", "4096", "--columns", "64")), 64)
     last, = dump(f"file:{len(data)-1:#x}")
     check.assertEqual(last["cells"][1]["text"], "00")
     gut("dump", f"file:{len(data):#x}", reason="NotFound")
     for args in ["--count 0", "--count 4097", "--columns 0", "--columns 65", "--offset 16",
-                 "--group 3", "--group 4 --columns 6", "--radix 3", "--signed"]:
+                 "--group 3", "--group 4 --columns 6", "--radix 3", "--signed",
+                 "--formats hex,", "--formats hex,hex", "--formats binary,unknown",
+                 "--formats float --group 2", "--formats hex,decimal --signed"]:
         gut("dump", "gcd", *args.split(), reason="BadInput")
-    print("50 numeric formats, five Unicode layouts, mapped covers, bounds and read-only journals passed.")
+    print("50 integer layouts, side-by-side columns, IEEE floats, Unicode, covers, bounds and read-only journals passed.")
 
 
 if __name__ == "__main__":

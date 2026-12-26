@@ -1,31 +1,62 @@
 namespace gutted
 
 @derive(Copy)
+priv enum DumpNumber { Integer { radix: u64, signed: bool = false }, Float }
+
 priv struct DumpFormat {
     columns: u64
     group: u64
-    radix: u64
-    signed: bool
+    numbers: Vec<(str, DumpNumber)>
     big: bool
     encoding: TextEncoding
     marks: bool
 }
 
+priv fn dump_formats(formats: Option<str>, group: u64, radix: u64, signed: bool) -> Vec<(str, DumpNumber)> fails { Refusal } {
+    let .Some(list) = formats else {
+        if !(radix is 2 | 8 | 10 | 16) { fail Refusal.bad_input("--radix must be 2, 8, 10 or 16.", "") }
+        if signed && radix != 10 { fail Refusal.bad_input("--signed requires --radix 10.", "") }
+        return [("values", .Integer { radix, signed })]
+    }
+    if signed || radix != 16 {
+        fail Refusal.bad_input("--formats replaces --radix and --signed.", "Use --formats hex,decimal,signed for example.")
+    }
+    let bad = Refusal.bad_input("Invalid --formats selection.", "Choose each of hex, decimal, signed, octal, binary and float at most once.")
+    if list.is_empty() || list.len() > 64 { fail bad }
+    let numbers: Vec<(str, DumpNumber)> = []
+    for name in list.split(",") {
+        let number: DumpNumber = match name {
+            "hex" => .Integer { radix: 16 },
+            "decimal" => .Integer { radix: 10 },
+            "signed" => .Integer { radix: 10, signed: true },
+            "octal" => .Integer { radix: 8 },
+            "binary" => .Integer { radix: 2 },
+            "float" if group is 4 | 8 => .Float,
+            "float" => fail Refusal.bad_input("The float format requires --group 4 or --group 8.", ""),
+            _ => fail bad,
+        }
+        for (prior, _) in numbers { if prior == name { fail bad } }
+        numbers.push((name.clone(), number))
+    }
+    numbers
+}
+
 priv fn dump(session: Session, request: Request) -> Answer needs { gutted.analysis.Monitor } fails { Refusal } {
-    let .Dump { place, count, columns, group, radix, signed, order, offset, encoding, marks } = request
+    let .Dump { place, count, columns, group, radix, signed, formats, order, offset, encoding, marks } = request
         else { fail Refusal.bad_input("Expected a byte dump.", "") }
     if count == 0 || count > 4096 { fail Refusal.bad_input("--count must be between 1 and 4096 bytes.", "") }
     if columns == 0 || columns > 64 { fail Refusal.bad_input("--columns must be between 1 and 64 bytes.", "") }
     if !(group is 1 | 2 | 4 | 8 | 16) || columns % group != 0 {
         fail Refusal.bad_input("--group must be 1, 2, 4, 8 or 16 and divide --columns evenly.", "")
     }
-    if !(radix is 2 | 8 | 10 | 16) { fail Refusal.bad_input("--radix must be 2, 8, 10 or 16.", "") }
-    if signed && radix != 10 { fail Refusal.bad_input("--signed requires --radix 10.", "") }
+    let numbers = dump_formats(formats, group, radix, signed)?
     if offset >= columns { fail Refusal.bad_input("--offset must be smaller than --columns.", "") }
     let big = match order { .Native => session.target.big_endian, .Big => true, .Little => false }
-    let format = DumpFormat { columns, group, radix, signed, big, encoding, marks }
+    let format = DumpFormat { columns, group, numbers: move numbers, big, encoding, marks }
     let start = session.place(place)?
-    let table = Table { columns: ["address", "values", "text"], rows: [] }
+    let table = Table { columns: ["address"], rows: [] }
+    for (name, _) in format.numbers { table.columns.push(name.clone()) }
+    table.columns.push("text")
     if marks { table.columns.push("marks") }
     let file = start.space == gutted.model.Space.file()
     if !file { check_debug_file(session)? }
@@ -88,7 +119,8 @@ priv fn dump_rows(
         let start = first.plus(i) ?? break
         let address = gutted.model.Text {}
         address.write(session.address_text(start), .Address, .Some(start), block)
-        let values = dump_values(format, start, bytes[i..end], skip)
+        let cells: Vec<gutted.model.Text> = [move address]
+        for (_, number) in format.numbers { cells.push(dump_values(format, number, start, bytes[i..end], skip)) }
         let text = gutted.model.Text { text: " ".repeat(skip) }
         let marks = gutted.model.Text { text: " ".repeat(skip) }
         for index in i..end {
@@ -106,7 +138,7 @@ priv fn dump_rows(
                 }
             }
         }
-        let cells: Vec<gutted.model.Text> = [move address, move values, move text]
+        cells.push(move text)
         if format.marks { cells.push(move marks) }
         if another {
             let marker = gutted.model.Text {}
@@ -132,30 +164,32 @@ priv fn dump_character(format: DumpFormat, at: gutted.model.Address, bytes: [u8]
     out
 }
 
-priv fn dump_width(format: DumpFormat, size: u64) -> u64 {
-    match format.radix {
-        2 => size * 8,
-        8 => (size * 8 + 2) / 3,
-        10 => {
+priv fn dump_width(number: DumpNumber, size: u64) -> u64 {
+    match number {
+        .Integer { radix: 2, .. } => size * 8,
+        .Integer { radix: 8, .. } => (size * 8 + 2) / 3,
+        .Integer { radix: 10, signed } => {
             // Decimal digits in up to 128 bits, plus an optional sign.
-            let sign = if format.signed { 1u64 } else { 0u64 }
+            let sign = if signed { 1u64 } else { 0u64 }
             ((size * 8 - sign) * 30103 + 99999) / 100000 + sign
         },
-        _ => size * 2,
+        .Integer { .. } => size * 2,
+        // Allow for a sign, all significant digits and a signed exponent.
+        .Float => if size == 4 { 16 } else { 24 },
     }
 }
 
-priv fn dump_values(format: DumpFormat, start: gutted.model.Address, bytes: [u8], skip: u64) -> gutted.model.Text {
-    let width = dump_width(format, format.group)
+priv fn dump_values(format: DumpFormat, number: DumpNumber, start: gutted.model.Address, bytes: [u8], skip: u64) -> gutted.model.Text {
+    let width = dump_width(number, format.group)
     let values = gutted.model.Text { text: " ".repeat((width + 1) * (skip / format.group)) }
     let i: u64 = 0
     while i < bytes.len() {
         let room = format.group - (skip + i) % format.group
         let size = std.num.min(bytes.len() - i, room)
-        let digits = dump_number(format, bytes[i..i + size])
+        let digits = dump_number(number, bytes[i..i + size], format.group, format.big)
         if i > 0 { values.plain(" ") }
-        let padding = width - dump_width(format, room)
-        if format.radix == 10 { padding += dump_width(format, size) - digits.len() }
+        let padding = if number is .Float { width - digits.len() } else { width - dump_width(number, room) }
+        if number is .Integer { radix: 10, .. } { padding += dump_width(number, size) - digits.len() }
         if padding > 0 { values.plain(" ".repeat(padding)) }
         values.write(digits, .Number, start.plus(i), .None)
         i += size
@@ -163,32 +197,41 @@ priv fn dump_values(format: DumpFormat, start: gutted.model.Address, bytes: [u8]
     values
 }
 
-/// Keep wide groups exact even for a 16-byte word. Accumulate base-256 digits into the requested radix.
-priv fn dump_number(format: DumpFormat, bytes: [u8]) -> str {
-    if format.radix == 16 {
-        if format.big || bytes.len() == 1 { return std.enc.hex_str(bytes) }
-        let reversed = bytes.to_vec()
-        reversed.reverse()
-        return std.enc.hex_str(reversed)
+priv fn dump_hex(bytes: [u8], big: bool) -> str {
+    if big || bytes.len() == 1 { return std.enc.hex_str(bytes) }
+    let reversed = bytes.to_vec()
+    reversed.reverse()
+    std.enc.hex_str(reversed)
+}
+
+priv fn dump_number(number: DumpNumber, bytes: [u8], group: u64, big: bool) -> str {
+    let .Integer { radix, signed } = number else {
+        // A fragment of a double is never a single. Show only the bits we have.
+        if bytes.len() != group { return "0x${dump_hex(bytes, big)}" }
+        let bits = number_of(bytes, big)
+        if group == 4 { return "${std.f32.from_bits(bits.to_u32())}" }
+        return "${std.f64.from_bits(bits)}"
     }
-    let negative = format.signed && bytes[if format.big { 0 } else { bytes.len() - 1 }] >= 128
+    if radix == 16 { return dump_hex(bytes, big) }
+    // Keep wide groups exact even for a 16-byte word. Accumulate base-256 digits into the requested radix.
+    let negative = signed && bytes[if big { 0 } else { bytes.len() - 1 }] >= 128
     let digits: Vec<u64> = [0]
     for i in 0..bytes.len() {
-        let byte = bytes[if format.big { i } else { bytes.len() - 1 - i }].to_u64()
+        let byte = bytes[if big { i } else { bytes.len() - 1 - i }].to_u64()
         let carry = if negative { 255 - byte } else { byte }
         if negative && i + 1 == bytes.len() { carry += 1 }
         for digit in mut digits {
             let next = digit * 256 + carry
-            digit = next % format.radix
-            carry = next / format.radix
+            digit = next % radix
+            carry = next / radix
         }
         while carry > 0 {
-            digits.push(carry % format.radix)
-            carry /= format.radix
+            digits.push(carry % radix)
+            carry /= radix
         }
     }
     let out = if negative { "-" } else { "" }
-    if format.radix != 10 { out.push("0".repeat(dump_width(format, bytes.len()) - digits.len())) }
+    if radix != 10 { out.push("0".repeat(dump_width(number, bytes.len()) - digits.len())) }
     while digits.try_pop() is .Some(digit) { out.push_char(std.text.Char(48 + digit.to_u32())) }
     out
 }
