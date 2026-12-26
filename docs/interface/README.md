@@ -42,6 +42,14 @@ Drag to select part of a line. Hold Alt and drag in either pane to select whole 
 
 Use Alt with the wheel over a code pane to scroll sideways. Pseudocode line numbers start at 1 for each function and continue across pages. To hide them, clear **Pseudocode line numbers** under **Settings** → **Reading code**, then choose **Apply**.
 
+### Pin highlights on names
+
+Click the parameter `a` in `gcd` and press Alt+H. Choose a color and select **Pin**. Repeat for `b`. Both colors stay visible after you clear the selection. The viewer distinguishes locals by function, storage and defining instruction, so pinning `a` in `gcd` leaves `a` in `main` unchanged.
+
+To follow a symbol across functions, open **Pinned highlights** and filter for `gcd`. Pin the symbol at `0x1001f40`. Its definition and the calls in `main` now share a color in both code panes. The picker searches all pages of the current function. It lists names with a recorded identity and skips register names.
+
+Choose **Update** to change a color. The list below the picker lets you **Remove** one pin or **Clear all**, even after you switch functions. The tab holds up to 64 pins in six colors. Reloading or closing the report clears them.
+
 ### Copy code
 
 Select text in one pane and press Alt+C to preview it. To copy a single identifier, click a local variable or use Tab to focus a linked name before pressing Alt+C. Choose **Function pseudocode** to include every page of the current function without line numbers.
@@ -99,6 +107,7 @@ Press **Alt+F** in `gcd` and type `a % b;`. The match spans several syntax token
 | Find in code | Alt+F, then Enter or Shift+Enter to cycle through matches |
 | Switch panels | F6 and Shift+F6 cycle through visible panels. Alt+1, Alt+2 and Alt+3 focus results, pseudocode and assembly. Alt+4 returns to the previous panel. |
 | Follow a bracket | Alt+M goes to the matching bracket and Alt+U to the enclosing pair |
+| Manage pinned highlights | Alt+H opens the picker for the selected name or focused link |
 | Copy code | Alt+C previews the copy. Alt+R repeats the last format. |
 | Open the syntax tree | Alt+T in a report exported with `--syntax` |
 | Toggle full screen | Alt+G or the **Full screen** button in the header, when supported by the browser |
@@ -121,7 +130,7 @@ Use **Export theme** to save colors and text settings. Preview and line number o
 }
 ```
 
-Only `version` is required. Omitted values come from the built-in defaults. Colors can use `#RRGGBB` or refer to another color in the same palette with `$`. Valid names are `Keyword`, `Type`, `Text`, `Number`, `Comment` and `Address`. A linked color follows its target until you edit it directly. Circular and unknown references reject the whole file. Views are `source`, `assembly` and `functions`. Each accepts a font from the menu, a size from 10 to 28 and spacing of 4, 10 or 16. The file contains appearance settings only.
+Only `version` is required. Omitted values come from the built-in defaults. Colors can use `#RRGGBB` or refer to another color in the same palette with `$`. Valid names are `Keyword`, `Type`, `Text`, `Number`, `Comment`, `Address`, `Variable`, `Parameter` and `Global`. The **Local** color in **Settings** uses the key `Variable`. A linked color follows its target until you edit it directly. Circular and unknown references reject the whole file. Views are `source`, `assembly` and `functions`. Each accepts a font from the menu, a size from 10 to 28 and spacing of 4, 10 or 16. The file contains appearance settings only.
 
 ### Follow a string to its users
 

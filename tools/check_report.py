@@ -16,6 +16,7 @@ import report_commands
 import report_copy
 import report_filters
 import report_find
+import report_highlights
 import report_lines
 import report_preview
 import report_settings
@@ -593,6 +594,8 @@ def with_coverage_pages(page):
 # even when --only lists them in reverse, so the retype and second project come last.
 PROBES = {
     "functions": ("functions", BROWSE),
+    "highlights": ("functions", report_highlights.CHECKS),
+    "highlights-narrow": ("functions", report_highlights.CHECKS, "390,844"),
     "copy": ("functions", report_copy.CHECKS),
     "copy-narrow": ("functions", report_copy.CHECKS, "390,844"),
     "syntax": ("syntax", report_syntax.CHECKS),
