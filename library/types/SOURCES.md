@@ -20,7 +20,10 @@ callbacks and records, and omit source-only qualifiers. The one-based format
 and buffer-length annotations describe the API contract where known. They were
 added during normalization. The `_Noreturn` annotations come from declarations.
 
-* `c.tsv` and `posix.tsv` use musl's `generic-musl` headers under the MIT license.
+* The `__snprintf_chk` row in `posix.tsv` describes the fortified libc call in
+  the macOS control flow sample. It adds the check flag and object size before
+  the format argument.
+* The other rows in `c.tsv` and `posix.tsv` use musl's `generic-musl` headers under the MIT license.
   The public header exception in musl's COPYRIGHT permits omission of the
   copyright and permission notices. The headers are `ctype.h`, `dlfcn.h`,
   `fcntl.h`, `math.h`, `pthread.h`, `stdio.h`, `stdlib.h`, `string.h`, `strings.h`,
