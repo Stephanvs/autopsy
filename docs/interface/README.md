@@ -42,6 +42,21 @@ Drag to select part of a line. Hold Alt and drag in either pane to select whole 
 
 Use Alt with the wheel over a code pane to scroll sideways. Pseudocode line numbers start at 1 for each function and continue across pages. To hide them, clear **Pseudocode line numbers** under **Settings** → **Reading code**, then choose **Apply**.
 
+### Copy code
+
+Select text in one pane and press Alt+C to preview it. To copy a single identifier, click a local variable or use Tab to focus a linked name before pressing Alt+C. Choose **Function pseudocode** to include every page of the current function without line numbers.
+
+To copy the first two instructions of `gcd`, select their assembly lines. Open **Copy** and choose **Bare instructions**. With **Only selected assembly lines** checked, the preview shows two lines.
+
+```text
+PUSH RBP
+MOV RBP,RSP
+```
+
+Bare instructions keep symbolic operands but omit labels, addresses, bytes and comments. Choose **Instructions with addresses** to include the address of each instruction. **Instruction byte column (hex)** gives up to 16 bytes per instruction, one instruction per line. Clear **Only selected assembly lines** to include every instruction in the exported listing. Check the preview for a truncation warning.
+
+Choose **Copy** in the dialog to write the preview to the clipboard. If the browser denies access, press Ctrl+C or ⌘C to copy the selected preview. Copies are limited to 8 MiB. After a successful copy, Alt+R repeats the format on the current selection or function. A selection-only copy still requires a selection.
+
 ### Trace an expression through the syntax tree
 
 In a report exported with `--syntax`, click `%` in `gcd` and choose **Tree** or press Alt+T. Find `Binary % [unsigned] @ 0x1001f55` in the selected node. Its children show the operands. Each variable keeps the same number throughout the tree. Choose **Assembly** to see `DIV` at that address. Open **Tree** again and choose **Pseudocode** to return to the expression.
@@ -84,7 +99,9 @@ Press **Alt+F** in `gcd` and type `a % b;`. The match spans several syntax token
 | Find in code | Alt+F, then Enter or Shift+Enter to cycle through matches |
 | Switch panels | F6 and Shift+F6 cycle through visible panels. Alt+1, Alt+2 and Alt+3 focus results, pseudocode and assembly. Alt+4 returns to the previous panel. |
 | Follow a bracket | Alt+M goes to the matching bracket and Alt+U to the enclosing pair |
+| Copy code | Alt+C previews the copy. Alt+R repeats the last format. |
 | Open the syntax tree | Alt+T in a report exported with `--syntax` |
+| Toggle full screen | Alt+G or the **Full screen** button in the header, when supported by the browser |
 | Change the focused view's text size | Alt+= increases, Alt+− decreases and Alt+0 resets |
 | Dismiss a preview, dialog or Find | Escape. Outside those controls it clears the quick search and selection. Column rules stay in effect. |
 

@@ -13,6 +13,7 @@ from tempfile import TemporaryDirectory
 from threading import current_thread
 
 import report_commands
+import report_copy
 import report_filters
 import report_find
 import report_lines
@@ -592,6 +593,8 @@ def with_coverage_pages(page):
 # even when --only lists them in reverse, so the retype and second project come last.
 PROBES = {
     "functions": ("functions", BROWSE),
+    "copy": ("functions", report_copy.CHECKS),
+    "copy-narrow": ("functions", report_copy.CHECKS, "390,844"),
     "syntax": ("syntax", report_syntax.CHECKS),
     "syntax-narrow": ("syntax", report_syntax.CHECKS, "390,844"),
     "lines": ("functions", report_lines.CHECKS),
