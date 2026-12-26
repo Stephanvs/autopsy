@@ -76,4 +76,43 @@ click('#jump-clear');
 check(el('jump-clear').disabled && !one('#jump-list strong') && rows().length > 10, 'clear recent jumps');
 click('#jump-close');
 check(!picker.open && one('#assembly .active').textContent.includes('XOR'), 'cancel leaves selection intact');
+click('#source [data-line="2"] .fold');
+click('#address');
+type('gcd::next');
+check(rows().length === 1 && chosen().textContent.includes('Variable in gcd') &&
+      el('jump-preview').textContent.includes('unsigned next ='), 'preview a local inside one function');
+await navigate(go);
+check(one('#source .active .marked')?.textContent === 'next' && one('#source .active').offsetHeight,
+      'a source jump opens the enclosing fold');
+press('g');
+type('unsigned');
+check(rows().filter(b => b.textContent.includes('Type in gcd')).length === 1,
+      'one match per function using a type');
+await navigate(go);
+check(one('#source .active .marked')?.textContent === 'unsigned', 'highlight a type without an instruction address');
+await navigate(() => press('[',true));
+check(one('#source .active .marked')?.textContent === 'next', 'history restores a source token by UTF-8 offset');
 """
+
+REGION = r"""
+press('g');
+el('jump-field').value = '.text';
+el('jump-field').dispatchEvent(new Event('input'));
+check(one('#jump-list button')?.textContent.includes('Region in gcd') &&
+      el('jump-preview').textContent.includes('unsigned gcd('), 'region points to the first included function');
+await navigate(() => click('#jump-list button'));
+check(location.hash === '#0x1001f40' && el('name').textContent === 'gcd', 'stay within a partial export');
+"""
+
+COMMENT = r"""
+press('g');
+el('jump-field').value = '測試';
+el('jump-field').dispatchEvent(new Event('input'));
+const result = one('#jump-list button');
+check(result?.textContent.includes('Comment in gcd') && result.textContent.includes('🦀') &&
+      !one('#jump-list script') && !window.accidental, 'Unicode comment rendered as plain text');
+await navigate(() => result.click());
+check(one('#assembly .active')?.textContent.includes('PUSH'), 'header comment opens the first instruction');
+"""
+
+EXTRA_PROBES = {"jump-region": ("coverage-selected", REGION, "390,844"), "jump-comment": ("unicode", COMMENT)}
