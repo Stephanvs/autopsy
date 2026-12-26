@@ -132,12 +132,12 @@ def verify_stale_and_refused(p):
     check.assertEqual(p.annotations(DESTINATION, GCD)["comment"], ("Edited after review", "person"))
     p.transfer("comment", GCD, target=SOURCE, refused=True)
     p.transfer("comment", GCD, target=OPTIMIZED, refused=True)
-    p.gut("--project", SOURCE, "comment", "common_divisor+0x15", "Inside the function")
-    p.transfer("comment", "common_divisor+0x15", refused=True)
+    p.gut("--project", SOURCE, "comment", "common_divisor+0x16", "Inside an instruction")
+    p.transfer("comment", "common_divisor+0x16", refused=True)
     # These identical instructions jump to different imports in O0 and O2.
     p.gut("--project", SOURCE, "comment", STUB, "Entry for snprintf")
     p.transfer("comment", STUB, target=OPTIMIZED, refused=True)
-    print("Stale, same-project, unmatched, interior-address and thunk refusals passed.")
+    print("Stale, same-project, unmatched, mid-instruction and thunk refusals passed.")
 
 
 def verify_relocation(p):
@@ -147,11 +147,38 @@ def verify_relocation(p):
     preview = p.transfer("comment", source, target=OPTIMIZED)
     check.assertEqual(preview["source"]["at"], source)
     check.assertEqual(preview["destination"]["at"], destination)
+    check.assertIsNone(preview["instruction"])
     p.transfer("comment", source, target=OPTIMIZED, token=preview["token"], request_id="relocated")
     check.assertEqual(p.annotations(OPTIMIZED, destination), before | {"comment": ("Runtime cleanup", "person")})
     p.gut("--project", OPTIMIZED, "undo")
     check.assertEqual(p.annotations(OPTIMIZED, destination), before)
     print("Transfer to a relocated function in the optimized build passed.")
+
+
+def verify_interior(p):
+    source, destination = "0x10023a4", "0x1002024"
+    p.gut("--project", SOURCE, "comment", source, "Restore the frame pointer")
+    p.gut("--project", SOURCE, "bookmark", source, "Epilogue", "--group", "Cleanup")
+    p.gut("--project", OPTIMIZED, "comment", destination, "Old note")
+    entry = p.annotations(OPTIMIZED, "0x1002020")
+    original = p.annotations(SOURCE, source)
+    for kind, fields in [("comment", ["comment"]), ("bookmark", ["bookmark", "group"])]:
+        before = p.annotations(OPTIMIZED, destination)
+        preview = p.transfer(kind, source, target=OPTIMIZED)
+        check.assertEqual(preview["source"]["at"], "0x10023a0")
+        check.assertEqual(preview["destination"]["at"], "0x1002020")
+        for side, at in (("source", source), ("destination", destination)):
+            check.assertEqual(preview["instruction"][side], dict(at=at, bytes="5d", mnemonic="POP", text="POP RBP"))
+        p.transfer(kind, source, target=OPTIMIZED, token=preview["token"], request_id="inside-" + kind)
+        expected = before | {field: original[field] for field in fields}
+        check.assertEqual(p.annotations(OPTIMIZED, destination), expected)
+        check.assertEqual(p.annotations(OPTIMIZED, "0x1002020"), entry)
+        check.assertEqual(p.annotations(SOURCE, source), original)
+        p.gut("--project", OPTIMIZED, "undo")
+        check.assertEqual(p.annotations(OPTIMIZED, destination), before)
+        p.gut("--project", OPTIMIZED, "redo")
+        check.assertEqual(p.annotations(OPTIMIZED, destination), expected)
+    print("Interior annotation transfers followed the relocated POP instruction.")
 
 
 def verify_suggestions(p):
@@ -185,6 +212,7 @@ def main():
         verify_review(projects)
         verify_stale_and_refused(projects)
         verify_relocation(projects)
+        verify_interior(projects)
         verify_suggestions(projects)
 
 

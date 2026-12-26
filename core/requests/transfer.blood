@@ -11,9 +11,16 @@ pub enum Annotation {
 }
 
 @derive(Eq, std.Json)
+pub struct TransferInstructionPair {
+    pub source: ComparedInstruction
+    pub destination: ComparedInstruction
+}
+
+@derive(Eq, std.Json)
 pub struct TransferPreview {
     pub source: ComparedFunction
     pub destination: ComparedFunction
+    pub instruction: Option<TransferInstructionPair> = .None
     pub current: Option<Annotation>
     pub proposed: Annotation
     pub suggestion: bool
@@ -65,6 +72,36 @@ priv fn unique_destination(
     fail Refusal { reason: .NotFound, message: "No complete byte match for $at.", hint: "Check 'gut compare' and 'gut list problems' in both projects." }
 }
 
+priv fn transfer_owner(session: Session, at: gutted.model.Address) -> gutted.model.Address fails { Refusal } {
+    let owners = session.program.functions_in(gutted.model.Extent.new(at, 1) ?? fail Refusal.not_found("$at"))
+    if owners.len() > 1 {
+        fail Refusal { reason: .Ambiguous, message: "Several functions share the instruction at $at.", hint: "Copy the annotation manually after checking each function." }
+    }
+    owners.get_cloned(0) ?? fail Refusal { reason: .NotFound, message: "No function body contains $at.", hint: "Choose an instruction from 'gut disassemble'." }
+}
+
+/// Body parts can move separately. Compare the whole decoded sequence before using an instruction's index.
+priv fn transfer_instruction(
+    source: Session, destination: Session, entry: gutted.model.Address, matched: gutted.model.Address, at: gutted.model.Address,
+) -> TransferInstructionPair needs { gutted.analysis.Monitor } fails { Refusal } {
+    let left = comparison_instructions(source, entry)?
+    let index = left.find_index({ line => line.at == at }) ?? fail Refusal.bad_input("$at is not an instruction start.", "Choose an address from 'gut disassemble $entry'.")
+    let right = comparison_instructions(destination, matched)?
+    let mismatch = Refusal.bad_input("The matched bytes decode differently.", "Check the instruction boundaries, mnemonics and function entries.")
+    if left.len() != right.len() { fail mismatch }
+    for i in 0..left.len() {
+        check_comparison()?
+        if left[i].bytes != right[i].bytes || left[i].mnemonic != right[i].mnemonic || (left[i].at == entry) != (right[i].at == matched) {
+            fail mismatch
+        }
+    }
+    let target = right[index].at
+    if transfer_owner(destination, target)? != matched || destination.program.function_at(target).is_some() {
+        fail Refusal.bad_input("The instruction at $target belongs to another function.", "Check the destination with 'gut show $target'.")
+    }
+    TransferInstructionPair { source: left[index].clone(), destination: right[index].clone() }
+}
+
 /// Bind the review to both input snapshots, the proposed replacement and the journal receiving it.
 priv fn transfer_token(source: Session, destination: Session, preview: TransferPreview) -> str {
     let key = std.hash.Blake3.new()
@@ -84,14 +121,17 @@ priv fn transfer(
     mut destination: Session, source: Session, author: Asker, kind: TransferKind, place: str, apply: Option<str>,
 ) -> Reply needs { gutted.analysis.Monitor, std.tasks.Tasks } fails { Refusal } {
     let at = source.place(place)?
-    let target = unique_destination(source, destination, at)?
+    let entry = if kind == .Name || source.program.function_at(at).is_some() { at } else { transfer_owner(source, at)? }
+    let matched = unique_destination(source, destination, entry)?
+    let instruction: Option<TransferInstructionPair> = if at == entry { .None } else { .Some(transfer_instruction(source, destination, entry, matched, at)?) }
+    let target = if instruction is .Some(pair) { pair.destination.at } else { matched }
     let proposed = annotation_at(source, at, kind, true)? ?? fail Refusal {
         reason: .NotFound, message: "No personal annotation of this kind at $at.", hint: "Review source edits with 'gut show' or accept a suggestion first."
     }
     let current = annotation_at(destination, target, kind, false)?
     if current is .Some(old) && old == proposed { fail Refusal.bad_input("The destination already has this annotation.", "") }
     let preview = TransferPreview {
-        source: compared(source, at)?, destination: compared(destination, target)?
+        source: compared(source, entry)?, destination: compared(destination, matched)?, instruction: move instruction
         current: move current, proposed: move proposed, suggestion: author.role == .Assistant
     }
     let token = transfer_token(source, destination, preview)
@@ -123,6 +163,10 @@ priv fn transfer_text(preview: TransferPreview) -> str {
     let current = if preview.current is .Some(value) { annotation_text(value) } else { "none" }
     let action = if preview.suggestion { "suggestion" } else { "edit" }
     let out = "Unique byte match  ${compared_place(preview.source)} -> ${compared_place(preview.destination)}\n"
+    if preview.instruction is .Some(pair) {
+        out.push("Source       ${pair.source.at}  ${escape_control_characters(pair.source.text)}\n")
+        out.push("Destination  ${pair.destination.at}  ${escape_control_characters(pair.destination.text)}\n")
+    }
     out.push("Current   $current\nProposed  ${annotation_text(preview.proposed)}\n")
     out.push("Check the call targets. Identical bytes can refer to different addresses.\n")
     out.push("To record this $action, repeat the command with --apply ${escape_control_characters(preview.token)}\n")
