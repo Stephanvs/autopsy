@@ -203,4 +203,96 @@ setting('theme','light');
 check(getComputedStyle(keyword).color === light && !swatch('Keyword').title, 'reset the entire linked palette');
 click('#settings-apply');
 check(source.textContent === before && el('name').textContent === 'gcd', 'settings preserve the code and location');
+
+const root = document.documentElement;
+const overlay = el('settings-overlay');
+const fontOf = node => getComputedStyle(node).fontFamily;
+const item = () => one('#functions .item');
+check(!root.hasAttribute('data-cursor-focused') && !root.hasAttribute('data-cursor-unfocused'),
+      'default cursor appearance is untouched');
+click('#settings');
+setting('query','unfocused cursor','input');
+check(swatch('CursorUnfocused').offsetWidth && !swatch('CursorFocused').offsetWidth, 'find a cursor setting');
+setting('query','','input');
+setting('color-CursorFocused','#001122','input');
+setting('color-CursorUnfocused','#ffeedd','input');
+const samples = all('#settings-dialog .cursor-sample');
+check(getComputedStyle(samples[0]).color === 'rgb(255, 255, 255)' &&
+      getComputedStyle(samples[1]).color === 'rgb(0, 0, 0)', 'choose a legible foreground for each cursor');
+setting('theme','dark');
+check(!root.hasAttribute('data-cursor-focused') && !root.hasAttribute('data-cursor-unfocused'),
+      'cursor overrides are independent between palettes');
+setting('theme','light');
+setting('source-font','Cascadia Mono');
+setting('assembly-font','$source.font');
+setting('functions-font','Menlo');
+setting('functions-size','16');
+setting('imports-font','Courier New');
+setting('imports-spacing','4');
+check(fontOf(asm).includes('Cascadia Mono') && fontOf(source).includes('Cascadia Mono') &&
+      fontOf(item()).includes('Menlo'), 'link one property without affecting unrelated views');
+setting('source-font','$assembly.font');
+check(el('settings-type-status').textContent.includes('Circular') && fontOf(asm).includes('Cascadia Mono') &&
+      el('settings-source-font').value === 'Cascadia Mono', 'reject a circular link in the dialog');
+setting('source-font','JetBrains Mono');
+check(fontOf(asm).includes('JetBrains Mono') && !el('settings-type-status').textContent,
+      'editing a target updates its followers and clears the error');
+click('#settings-apply');
+source.focus();
+source.dispatchEvent(new KeyboardEvent('keydown',{key:'Home',bubbles:true}));
+const cursorStyle = () => getComputedStyle(one('#source .row'),'::highlight(code-cursor)');
+check(CSS.highlights.has('code-cursor') && cursorStyle().backgroundColor === 'rgb(0, 17, 34)' &&
+      cursorStyle().color === 'rgb(255, 255, 255)', 'paint the focused code cursor');
+asm.focus();
+check(cursorStyle().backgroundColor === 'rgb(255, 238, 221)' && cursorStyle().color === 'rgb(0, 0, 0)',
+      'switch to the inactive cursor when focus moves');
+click('#strings');
+check(fontOf(item()).includes('Menlo') && size(item()) === 16, 'string uses inherit results by default');
+item().focus();
+press('=',true);
+check(size(item()) === 17, 'zoom the active list');
+click('#imports');
+check(fontOf(item()).includes('Courier New') && size(item()) === 16 && getComputedStyle(item()).paddingTop === '4px',
+      'import list keeps independent font and spacing and inherits the base size');
+click('#names');
+check(size(item()) === 16 && fontOf(item()).includes('Menlo'), 'results stay unchanged after zooming strings');
+click('#settings');
+check(!overlay.checked, 'layering is opt-in');
+overlay.checked = true;
+await importText(JSON.stringify({version:1,light:{CursorUnfocused:'$Number',Number:'#ff9900'},
+    views:{strings:{font:'$assembly.font'},imports:{size:'$strings.size',spacing:'$source.spacing'}}}));
+check(theme() === 'light' && swatch('CursorFocused').value === '#001122' &&
+      swatch('CursorUnfocused').value === '#ff9900' && fontOf(asm).includes('JetBrains Mono'),
+      'layer sparse overrides on the current palette and view values');
+check(one('#settings-dialog .content').scrollWidth <= one('#settings-dialog .content').clientWidth,
+      'longer view choices and cursor previews fit the dialog');
+click('#settings-export');
+const layered = JSON.parse(await blob.text());
+check(layered.light.CursorUnfocused === '$Number' && layered.views.strings.font === '$assembly.font' &&
+      layered.views.strings.size === 17 && layered.views.imports.size === '$strings.size' &&
+      layered.views.imports.font === 'Courier New' && layered.views.imports.spacing === '$source.spacing',
+      'export a standalone merged theme without flattening the references');
+for (const invalid of [{light:{Number:'$CursorUnfocused'}},{views:{source:{font:'$strings.font'}}},
+    {views:{assembly:{size:'$source.font'}}},{views:{source:{font:'$missing.font'}}}]) {
+    await importText(JSON.stringify({version:1,mode:'dark',...invalid}));
+    check(fileStatus.textContent.includes('unchanged') && theme() === 'light' &&
+          swatch('CursorUnfocused').value === '#ff9900', 'reject invalid or circular overlays atomically');
+}
+click('#settings-cancel');
+click('#settings');
+check(!overlay.checked && swatch('CursorUnfocused').value === '#ffeedd', 'cancel the layered preview');
+await importText(JSON.stringify(layered));
+setting('color-Number','#334455','input');
+check(swatch('CursorUnfocused').value === '#334455', 'cursor reference survives standalone reimport');
+click('#settings-apply');
+click('#strings');
+check(fontOf(item()).includes('JetBrains Mono') && size(item()) === 17, 'follow the font through an intermediate view');
+click('#imports');
+check(size(item()) === 17 && fontOf(item()).includes('Courier New'), 'follow a size without linking the font');
+click('#settings');
+click('#settings-reset-theme');
+click('#settings-reset-type');
+click('#settings-apply');
+check(size(item()) === defaultResultSize && !root.hasAttribute('data-cursor-unfocused'),
+      'group resets remove linked view values and restore the usual cursor');
 """

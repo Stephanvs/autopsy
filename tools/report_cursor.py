@@ -14,6 +14,7 @@ function within(target,box=code) {
 }
 const original = entries[0].source.Recovered.text.text;
 const ctrl = {ctrlKey:true};
+const alt = {altKey:true};
 press('2',true);
 check(document.activeElement === code && key('ArrowDown') && position() === 1,
     'start at the first visible line of the focused pane');
@@ -53,6 +54,10 @@ press('3',true);
 key('Home',ctrl);
 key('ArrowDown');
 check(document.activeElement === asm && one('#assembly .active').dataset.line === '2', 'move in the assembly pane');
+const address = reportHistory.currentAddress(), instruction = one('#assembly .active');
+check(key('ArrowDown',alt) && key('PageUp',alt) && key('5',alt) &&
+    reportHistory.currentAddress() === address && one('#assembly .active') === instruction,
+    'panning assembly keeps the selected instruction and address');
 key('a',ctrl);
 check(selection.toString().includes('MOV RBP,RSP') && !selection.toString().includes('4889e5') &&
     !selection.toString().includes('a % b'), 'assembly page selection respects hidden bytes');
@@ -101,6 +106,92 @@ check(bottom > page && within(character()) && code.scrollTop === start, 'jump to
 key('ArrowUp',ctrl);
 check(position() > 1 && position() < bottom && within(character()) && code.scrollTop === start,
     'jump to the upper visible edge without scrolling');
+
+at(90).click();
+key('Home');
+key('ArrowRight');
+const cursor = character(), detail = el('status').textContent;
+const height = at(90).getBoundingClientRect().height;
+const offset = n => at(n).getBoundingClientRect().top-code.getBoundingClientRect().top;
+const centered = () => Math.abs(offset(90)+(height-code.clientHeight)/2) <= 1;
+function currentVisit() {
+    press('v',true);
+    const visit = one('#history-list [aria-current=location]').dataset.visit;
+    click('#history-close');
+    return visit;
+}
+const visit = currentVisit();
+check(key('5',alt) && centered(), 'center the cursor vertically');
+const center = code.scrollTop;
+check(key('ArrowDown',alt) && Math.abs(code.scrollTop-center-height) <= 1 &&
+    key('ArrowUp',alt) && code.scrollTop === center, 'pan one line at a time in either direction');
+check(key('PageDown',alt) && code.scrollTop > center+height && key('PageUp',alt) && code.scrollTop === center,
+    'pan a screen at a time without advancing the cursor');
+selection.setBaseAndExtent(at(89),0,at(90),at(90).childNodes.length);
+const selected = selection.toString();
+check(key('PageDown',alt) && selected && selection.toString() === selected,
+    'pan without dropping a native text selection');
+selection.removeAllRanges();
+click('#commands');
+all('#commands-list button').find(node => node.textContent.startsWith('Center code on cursor')).click();
+check(centered() && document.activeElement === code && character() === cursor && position() === 90 &&
+    el('status').textContent === detail && currentVisit() === visit,
+    'center from Commands without replacing the cursor or appending history');
+el('query').focus();
+check(!key('5',alt) && !key('PageDown',alt) && code.scrollTop === center, 'keep pan shortcuts inside code');
+code.focus();
+
+const margin = el('settings-scroll-margin');
+function marginSettings() {
+    click('#settings');
+    el('settings-query').value = 'scroll margin';
+    el('settings-query').dispatchEvent(new Event('input'));
+}
+marginSettings();
+check(margin.value === '0' && margin.offsetWidth && one('#settings-dialog .content').scrollWidth <=
+    el('settings-dialog').clientWidth, 'find the zero-line default in a narrow settings dialog');
+margin.value = '2';
+click('#settings-cancel');
+marginSettings();
+check(margin.value === '0', 'cancel leaves the scroll margin unchanged');
+margin.value = '2';
+click('#settings-apply');
+// The narrow split pane can fit just four lines. Give the requested
+// two lines on either side of the cursor room before testing the clamp.
+click('[data-layout=source]');
+code.focus();
+code.scrollTop += offset(90)-height;
+key('ArrowUp');
+check(position() === 89 && Math.abs(offset(89)-2*height) <= 1 && within(character()),
+    'move the view before the cursor reaches the top');
+code.scrollTop += offset(89)+2*height-code.clientHeight;
+key('ArrowDown');
+check(position() === 90 && Math.abs(code.clientHeight-offset(90)-3*height) <= 1 && within(character()),
+    'keep two lines below a descending cursor');
+const anchored = code.scrollTop;
+key('ArrowDown',ctrl);
+check(code.scrollTop === anchored && position() > 90, 'explicit window-edge navigation still preserves the view');
+click('[data-layout=both]');
+marginSettings();
+check(margin.value === '2', 'show the applied value when reopened');
+margin.value = '12';
+click('#settings-apply');
+code.style.maxHeight = '120px';
+code.focus();
+key('ArrowDown');
+const room = Math.floor((code.clientHeight/height-1)/2);
+check(room < 12 && within(character()) && offset(position()) >= room*height-1 &&
+    code.clientHeight-offset(position()) >= (room+1)*height-1, 'reduce a large margin to fit a short pane');
+code.style.maxHeight = '';
+marginSettings();
+click('#settings-reset-scroll');
+check(margin.value === '0', 'reset scrolling independently');
+click('#settings-apply');
+code.focus();
+code.scrollTop += offset(position())-height;
+const resetTop = code.scrollTop;
+key('ArrowUp');
+check(code.scrollTop === resetTop && within(character()), 'zero margin scrolls only past the edge');
 at(400).click();
 key('ArrowDown');
 check(position() === 401 && panes[0].start === 400 && document.activeElement === code && within(character()),
