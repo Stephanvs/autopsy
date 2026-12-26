@@ -91,6 +91,35 @@ Gutted pairs visible references by instruction or data address and operand. If e
 
 The optional inclusive bounds resolve in the destination and select the addresses where references start. Use the returned `--after` value to continue. JSON stores the rows in `DiffReferences.page.rows`. A page holds at most 1,000 differences. The scan considers up to four million entries across both projects and up to 65,536 per starting address in each project.
 
+## Compare project records
+
+Use the [two Linux builds](#compare-two-builds) to check which imports and saved addresses changed.
+
+```sh
+gut --project control_flow-O2 diff-records control_flow-O0 --kind import
+gut --project control_flow-O2 diff-records control_flow-O0 --kind property
+gut --project control_flow-O2 diff-records control_flow-O0 --kind relocation --limit 2
+gut --project control_flow-O2 diff-records control_flow-O0 --kind name --kind mode --from main --through main+0x40
+```
+
+In the first comparison, six imports stay the same. The symbol at `external:0x6` changes from `atoi` to `strtol` and the import at `external:0x8` disappears. The second comparison shows the `C main` property changing from `0x10021a0` to `0x1001cc0`. The third finds eight removed and seven added relocations. Use `--after 2` with that command to see the next two differences.
+
+Repeat `--kind` to combine categories. Without a filter, the comparison visits all seven categories in the following order. A symbol can contribute both an import or export record and a name record.
+
+| Kind | What corresponds across the two projects | What to check |
+|---|---|---|
+| `import` | External address | Stored name, library, ordinal and version. An ordinal can stand alone. |
+| `export` | Address of a primary export | Exported name |
+| `relocation` | Start address | Recorded bytes and target address, including its address space |
+| `problem` | Address, author, cause and subject | A different report at the same address produces a removal and an addition. |
+| `property` | Program-wide property name | Saved value |
+| `name` | Primary at an address, then aliases by spelling at that address | Full spelling, role and author. The old primary can remain visible as an alias after a rename. |
+| `mode` | Address and processor variable | Saved value at that point. This does not infer a range of instructions that use the value. |
+
+Both projects must use the same processor variant. The optional inclusive bounds `--from` and `--through` accept addresses or names in the destination. Either bound selects a single address space and excludes program-wide properties. Generated display names do not participate. These comparisons use addresses as stored, so a moved item can appear as a removal and an addition.
+
+In JSON, `DiffRecords.page` counts all selected records. Only differences appear in `rows`. A missing side is `null`. Keep both projects and filters unchanged when passing `more` to `--after`. Each page holds at most 1,000 differences and 2 MiB of row output. The shared scan budget covers one million entries and 64 MiB of text. Hidden records can use part of that budget.
+
 ## Compare two functions
 
 Use `diff` when you know which functions to compare, even if `compare` found no exact match. Give the source project, its function and then the function in the current project. Each function can be an entry name or address.

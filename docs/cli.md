@@ -207,6 +207,7 @@ The planned MCP server will read the same `Request` from a message. A graphical 
 | `symbols`, `find-types` | [Find names and aliases](symbols/README.md#browse-the-symbol-table) and [search type declarations](types/README.md#find-a-type) |
 | `diff-notes` | [Compare stored annotations](comparison/README.md#compare-annotations-by-address) without editing either project |
 | `diff-references` | [Compare reference types and targets](comparison/README.md#compare-references) at each address and operand |
+| `diff-records` | [Compare imports, exports, relocations, problems, properties, names and processor modes](comparison/README.md#compare-project-records) |
 | `diff-types` | [Compare saved declarations and members](comparison/README.md#compare-saved-types) by name |
 | `compare`, `diff`, `diff-map` | [Match functions](comparison/README.md#compare-two-builds), align instructions or [compare memory maps](comparison/README.md#compare-memory-maps) |
 | `comment`, `remove comment`, `list comments`, `comment-history` | [Edit positioned comments and review their history](disassembly/README.md#annotate-a-program) |
