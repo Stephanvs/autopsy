@@ -1,4 +1,4 @@
-"""Verify temporary word highlights and movement through the offline listing."""
+"""Verify exact name, number and operator highlights in the offline listing."""
 
 CHECKS = r"""
 const bar = el('occurrences'), position = el('occurrence-count'), next = el('occurrence-next');
@@ -60,6 +60,26 @@ const link = named('#source','gcd').find(node => node.href);
 await navigate(() => link.click());
 check(el('name').textContent === 'gcd' && bar.hidden && !words().length, 'ordinary symbol links still navigate');
 
+const signs = text => all('#source .Punctuation').filter(node => node.textContent === text);
+const assignments = signs('=');
+signs('!=')[0].click();
+check(words().length === 1 && currentWord().textContent === '!=' && next.disabled &&
+      one('#assembly .active').textContent.includes('CMP'), 'a comparison is one linked operator');
+assignments[0].click();
+check(assignments.length === 3 && words().length === 3 && words().every(node => assignments.includes(node)) &&
+      position.textContent === '1 / 3', 'include the initializer and both assignments, excluding the comparison');
+press('n',true);
+check(currentWord() === assignments[1] && currentWord().closest('.row').dataset.line === '4',
+      'step from a declaration into the loop body');
+press('b',true);
+check(currentWord() === assignments[0] && one('#source .code').textContent === original,
+      'return to the same operator without changing the source text');
+signs('%')[0].click();
+check(words().length === 1 && currentWord().dataset.at === '0x1001f55' &&
+      one('#assembly .active').textContent.includes('DIV'), 'preserve the precise remainder origin');
+click('#source [data-bracket]');
+check(bar.hidden && one('.picked') && one('.partner'), 'bracket clicks still navigate pairs');
+
 // Equal spelling can represent another local, a literal, or a differently typed token.
 const local = JSON.parse(named('#source','a')[0].dataset.local);
 const sample = {text:'',spans:[]};
@@ -97,4 +117,40 @@ click('#occurrence-prev');
 check(currentWord() === words()[1] && position.textContent === '2 / 3', 'previous rebuilds the earlier page');
 click('#source .paging button:last-child');
 check(bar.hidden && !words().length, 'manual paging clears the old selection');
+
+sample.text = '';
+sample.spans = [];
+emit('/* 測試 >>= += != */','Comment');
+emit('"🦀 >>= += !="','Text');
+emit('>>=','Comment');
+emit('>>=','Text');
+for (const sign of ['>>','>>=','>','>=','=','>>=','+=','++','+','!=','!','==',';']) emit(sign,'Punctuation');
+sample.text += '\n'.repeat(401);
+emit('>>=','Punctuation');
+const snapshot = JSON.stringify(sample);
+panes[0] = pane('source',sample,'');
+const shifts = signs('>>=');
+shifts[0].click();
+check(words().length === 2 && words().every(node => shifts.includes(node)) && position.textContent === '1 / 3',
+      'ignore comment and string contents, including a literal with identical spelling');
+click('#occurrence-next');
+check(currentWord() === shifts[1], 'distinguish two shift assignments on the same row');
+press('n',true);
+check(currentWord().closest('.row').dataset.line === '402' && currentWord().textContent === '>>=',
+      'find the exact compound operator on another page');
+press('b',true);
+check(currentWord() === signs('>>=')[1] && JSON.stringify(sample) === snapshot &&
+      all('#source .row').map(row => row.textContent).join('\n') === sample.text.split('\n').slice(0,400).join('\n'),
+      'page back without mutating UTF-8 byte offsets, text or token boundaries');
+for (const sign of ['>','>>','=','+','++','+=','!','!=','==']) {
+    const token = signs(sign)[0];
+    token.click();
+    check(words().length === 1 && currentWord() === token && next.disabled, 'whole operator ' + sign);
+}
+signs(';')[0].click();
+check(bar.hidden && !words().length, 'ignore punctuation delimiters');
+click('#source .Comment');
+check(bar.hidden && !words().length, 'a comment does not select an operator');
+click('#source .Text');
+check(bar.hidden && !words().length, 'a string does not select an operator');
 """
