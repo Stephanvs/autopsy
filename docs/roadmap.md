@@ -47,9 +47,11 @@ Add processor and format support alongside these tasks when a sample exposes a g
 
 ### Prioritize by sample results
 
-Run `python -B tools/check_cli.py PATH_TO_GUT --only ir_corpus` before choosing a missing operation to implement. The first run across 16 sample builds verified the graph structure of 858 functions. The decompiler still issued 700 warnings in 172 functions, including 676 for floating-point arithmetic and conversions. Windows x86-64 contributed 659 warnings, so these counts reflect the mix of code in the fixtures.
+Run `python -B tools/check_cli.py PATH_TO_GUT --only ir_corpus ir_float float_source` to check the graphs and [floating-point output](decompiler/README.md#read-floating-point-arithmetic). Across 858 functions in 16 builds, scalar floating-point recovery reduced warnings from 700 in 172 functions to 320 in 52. Of those remaining, 296 concern floating-point operations and conversions. These counts reflect the mix of code in the samples.
 
-Start with `FLOAT_ADD` and `INT2FLOAT` in `push` from the Linux x86-64 `data_types-O0` sample. Check the operand types and result against the source, including rounding and special values. Keep a diagnostic wherever Gutted still uses a placeholder. A drop in warnings alone cannot establish that the generated code is correct.
+With Clang or GCC installed, the last check compiles six recovered copies of `average_temperature` at two optimization levels. It compares each result bit for bit with the original C for 79 lists, including the empty list. It also checks the types and layout in `push` without executing its absolute-address write.
+
+Next, trace the ten-byte x87 input to `FLOAT_ABS` at `0x140006936` in the Windows x86-64 `data_types-O0.exe` sample. Verify the precision and register stack against the instructions. Keep a diagnostic wherever Gutted still uses a placeholder.
 
 ## Work in parallel
 

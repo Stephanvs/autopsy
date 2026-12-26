@@ -5,7 +5,7 @@ Gutted is a reverse engineering toolkit written in [Blood](https://github.com/an
 The goal is to do everything that Ghidra and IDA Pro do. That means loading any executable, disassembling it, finding its functions and data types, and turning the machine code back into code that a person can read.
 
 > [!NOTE]
-> Gutted is under development. The command loads ELF, PE and Mach-O programs, finds functions and prints disassembly. The first [decompiler](docs/decompiler/README.md) handles integer and pointer code on x86-64 and AArch64. Check unfamiliar results against the instructions. The [feature scoreboard](docs/features.md) tracks coverage.
+> Gutted is under development. The command loads ELF, PE and Mach-O programs, finds functions and prints disassembly. The [decompiler](docs/decompiler/README.md) handles integers, pointers and [scalar floating-point arithmetic](docs/decompiler/README.md#read-floating-point-arithmetic) on x86-64 and AArch64. Check unfamiliar results against the instructions. The [feature scoreboard](docs/features.md) tracks coverage.
 
 ## Try it
 

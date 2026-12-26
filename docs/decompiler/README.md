@@ -28,6 +28,25 @@ For known `printf` family prototypes, a literal format can tell Gutted how many 
 
 The decompiler refuses known signatures with unsupported values, including floating-point parameters and structures passed by value. Pointers to unsupported types can appear as `void *`. Missing declarations, unusual stack layouts and many vector operations can give incomplete results. A function without warnings can still contain mistakes. Use `gut disassemble NAME` to check a result.
 
+## Read floating-point arithmetic
+
+Try the linked list in [data_types.c](../../samples/src/data_types.c).
+
+```sh
+gut open samples/bin/linux-x86_64/data_types-O0
+gut decompile push
+gut decompile average_temperature
+gut export ir average_temperature
+```
+
+In `push`, the conversion to `double` and the addition of `4.5` supply the value at offset 40. The constant comes from a read-only pool. The C text shows the number and the IR retains the load. In `average_temperature`, follow `field_48` to the next node. An empty list returns `0.0`. Otherwise the function divides the sum by the count converted to `double`. The division at `0x1001ec2` appears as `float_div` in the graph.
+
+Gutted keeps single and double precision arithmetic, comparisons and conversions in instruction order. It prints finite constants with enough digits to recover the same bits, including the sign of zero. The `f` suffix marks single precision. A sign-bit flip or clear feeding a floating-point operation can appear as negation or `fabs`. A mask shared with integer code can remain explicit.
+
+Some names in the output describe operations in pseudocode. `float_from_bits` and `double_from_bits` read a bit pattern without changing its representation. `float_bits` and `double_bits` give the integer bits back. These helpers preserve nonfinite constants and make mixed uses visible. `pcode_round` and `pcode_roundf` break ties toward positive infinity. `pcode_trunc_iN` truncates toward zero, clamps to signed 64-bit range, treats NaN as zero and keeps the low N bits. Provide definitions for any such helpers before compiling the output.
+
+For a function with no calls or declared result, Gutted checks the scalar return register on every returning path. Conflicting widths, stores or a plausible integer result can prevent recovery. Floating-point parameters, mixed calling conventions, fused arithmetic and extended precision still need work.
+
 ## Trace a constant to an instruction
 
 Open the Linux x86-64 `control_flow-O0` sample. The call to `gcd` in `main` uses the number 84. To check where that value came from, inspect the intermediate representation (IR) produced by translating the instructions.
@@ -109,7 +128,9 @@ For example, the optimized `gcd` has four blocks and seven operations. The remai
 
 Omit function names to export the project in address order. Pass `more` back as `--after` until it is `null`. On the unoptimized sample the first two functions are `_start` and `classify`, so the next page starts with `days_in_month`. Each page holds up to 1,000 functions, 8 MiB of JSON and 500,000 graph items. An explicit selection, including any callees, must fit on one page.
 
-Check each function's `warnings` and `refusal` before using its graph. For example, on the Linux x86-64 `data_types-O0` sample, `gut export ir average_temperature` preserves `FLOAT_DIV` as a named operation at `0x1001ec2` and reports a warning. A function that fails recovery has a refusal and empty block and operation lists. Other functions remain available.
+A function's `float_result_bytes` is 4 for a recovered single-precision return or 8 for double precision. It is `null` when no floating-point result was recovered. In `average_temperature` above, the field is 8 and both return paths supply eight-byte values.
+
+Check each function's `warnings` and `refusal` before using its graph. On the Windows x86-64 `data_types-O0.exe` sample, `gut export ir 0x140006900` preserves `FLOAT_ABS` at `0x140006936` as a named operation and reports a warning. A ten-byte x87 value occupies a 16-byte IR register here. A function that fails recovery has a refusal and empty block and operation lists. Other functions remain available.
 
 ## Inspect a syntax tree
 
@@ -148,7 +169,7 @@ gut export html main --callees --syntax --hide-casts --show-convention --line-co
 | `--align-assignments` | Align adjacent assignment signs, including compound assignments. |
 | `--width N` | Wrap at spaces near columns 20 through 256. The default, 0, leaves lines intact. Long tokens, comments and quoted strings can exceed the margin. |
 | `--single-line-prototype` | Exempt the function declaration from wrapping. |
-| `--hide-casts` | Omit casts for reading only. Keep the parentheses needed to group the operands. |
+| `--hide-casts` | Hide integer and pointer casts for reading. Keep conversions to floating-point types and the parentheses needed to group operands. |
 | `--numbers MODE` | Choose `natural` (default), `decimal`, `hex`, `octal`, `binary` or `char`. Binary literals use the C23 `0b` prefix. |
 | `--case-labels MODE` | Use any of the same modes for all `case` labels in this request. By default they follow `--numbers`. |
 | `--literal N=MODE` | In `decompile`, override `--numbers` and `--case-labels` for the Nth printed integer token. Count from 1. Use any mode accepted by `--numbers`. |
