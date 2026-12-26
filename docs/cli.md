@@ -6,10 +6,12 @@ This is the plan for the `gut` command. The table under [What exists today](#wha
 
 ```sh
 gut open samples/bin/linux-x86_64/control_flow-O0
+gut overview
 gut list functions
 gut list coverage
 gut list strings --matching "%s%s"
 gut find operand snprintf
+gut find mnemonic DIV --function gcd
 gut show "next-function(gcd)"
 gut disassemble gcd
 gut graph flow gcd --format svg > gcd.svg
@@ -18,6 +20,11 @@ gut graph neighborhood copy_twice --depth 2 --format svg > calls.svg
 gut decompile gcd
 gut find local b --function gcd
 gut export c gcd classify > selected.c
+gut emulate gcd 48 18
+gut bookmark gcd+0x15 "Remainder" --group Arithmetic
+gut list bookmarks
+gut export listing gcd > gcd.lst
+gut export html gcd main --callees --bookmarks > control-flow.html
 gut rename-local gcd b divisor
 gut rename gcd greatest_divisor
 gut --json decompile greatest_divisor
@@ -54,6 +61,7 @@ The first group makes Gutted useful for reading a program. Each later group open
 | **Read a program** | | |
 | `identify FILE...` | Say which format each file has | [loading](loading/README.md) |
 | `open FILE` | Make a project, load the file and analyze it | [loading](loading/README.md) |
+| `overview` | Summarize the file, address range, processor and analysis results | [loading](loading/README.md#inspect-a-project) |
 | `list KIND` | List functions, strings, imports, exports, regions, symbols, types or problems | [symbols](symbols/README.md), [search](search/README.md) |
 | `show PLACE` | Say what is known at a place, and who says it | [disassembly](disassembly/README.md) |
 | `disassemble PLACE` | Print instructions and data | [processors](processors/README.md), [disassembly](disassembly/README.md) |
@@ -61,6 +69,7 @@ The first group makes Gutted useful for reading a program. Each later group open
 | `references PLACE` | List what uses a place, or what a place uses | [search](search/README.md) |
 | `find KIND QUERY` | Search stored text, instructions, memory or the original file | [search](search/README.md#search-a-project) |
 | **Change what is known** | | |
+| `bookmark PLACE TEXT [ALSO...] [--group NAME]` | Mark one or more places with a description | [search](search/README.md#bookmark-a-place) |
 | `rename-local FUNCTION VARIABLE NAME` | Rename a parameter or local variable using its current spelling in the pseudocode | [decompiler](decompiler/README.md) |
 | `rename`, `retype`, `comment`, `tag` | Give a place a name, a type, a comment or a tag | [types](types/README.md), [symbols](symbols/README.md) |
 | `define KIND PLACE`, `remove KIND PLACE` | Say that a function, code or data is there, or is not | [disassembly](disassembly/README.md) |
@@ -75,7 +84,7 @@ The first group makes Gutted useful for reading a program. Each later group open
 | **Take it further** | | |
 | `graph KIND PLACE` | Write a call graph, a flow graph or a reference graph as DOT, SVG or JSON | [graphs](graphs/README.md) |
 | `export KIND` | Write a listing, C code, a header, the patched program or the whole project | [loading](loading/README.md) |
-| `emulate FUNCTION` | Run code without the machine it was made for | [emulation](emulation/README.md) |
+| `emulate FUNCTION [ARGUMENTS...] [--steps N]` | Evaluate an integer function in isolated memory | [emulation](emulation/README.md) |
 | `debug PROGRAM` | Run a program, or attach to one, with the same names and types | [debugging](debugging/README.md) |
 | `unpack`, `triage` | Look into packed and hostile files | [malware](malware/README.md) |
 | `run SCRIPT` | Run a script against a project | [scripting](scripting/README.md) |
@@ -86,6 +95,8 @@ Recovery that depends on the source language, such as C++ classes or Go types, h
 ## Output
 
 Without options, a command prints text for a person. `--json` prints the same answer for a program. Long lists stop after 1,000 rows and say how to continue.
+
+Redirect exports to a file in a shell that preserves UTF-8. On Windows, PowerShell 7.4 and later preserve the bytes written by `gut.exe`. In Windows PowerShell 5.1 use `cmd.exe` for redirection.
 
 | Exit code | Meaning |
 |---|---|
@@ -111,6 +122,9 @@ The planned MCP server will read the same `Request` from a message. A graphical 
 | Command | State |
 |---|---|
 | `identify`, `open`, `analyze` | Identify files, make a project and repeat the full analysis |
+| `overview` | Report file and memory properties, counts and analysis problems |
+| `bookmark`, `list bookmarks`, `remove bookmark` | Save, find and remove [project bookmarks](search/README.md#bookmark-a-place) |
+| `emulate` | [Evaluate a function](emulation/README.md) on supported Linux ELF targets and report its return value or stop reason |
 | `list`, `show`, `references`, `disassemble` | Inspect project facts, references and instructions |
 | `find` | Search [names, comments and instructions](search/README.md#names-comments-and-instructions) or [bytes, encoded text and numbers](search/README.md#bytes-and-numbers). Use `--preview` to check a byte pattern. |
 | `find pseudocode`, `find local` | [Search recovered lines](decompiler/README.md#search-pseudocode) and follow a local variable through a function |
@@ -119,6 +133,7 @@ The planned MCP server will read the same `Request` from a message. A graphical 
 | `import symbols`, `show type`, `disassemble --source` | Read [debug information](symbols/README.md#use-debug-information) and inspect types and source locations |
 | `decompile` | Recover [C-like pseudocode](decompiler/README.md) on x86-64 and AArch64 |
 | `export c` | Write [selected functions or a page of project pseudocode](decompiler/README.md#export-pseudocode) to standard output. Add `--callees` to follow calls from selected functions. |
+| `export listing`, `export html` | Save a [text listing](loading/README.md#export-assembly) or a [standalone code browser](interface/README.md#browse-an-offline-report) with assembly and pseudocode |
 | `graph flow`, `graph calls`, `graph callers`, `graph neighborhood` | Export [basic blocks and call sites](graphs/README.md#draw-a-graph) in nine formats. Use `--depth` to follow calls through several functions. |
 | `graph refs-from`, `graph refs-to` | Trace references from or to an exact address. Use `--depth` to follow more than one link. |
 | `rename`, `rename-local`, `comment`, `remove`, `accept`, `undo`, `redo` | Edit the project and review suggestions |

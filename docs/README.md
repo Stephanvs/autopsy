@@ -2,6 +2,8 @@
 
 This folder lists what Gutted has to do to match Ghidra 12.2 and IDA Pro 9.5. The [scoreboard](features.md) counts the features and shows how many of them Gutted has.
 
+The [implementation order](roadmap.md) explains which tasks come first and how to check each one.
+
 ## One folder for each area
 
 Every folder holds the same three files:

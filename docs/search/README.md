@@ -2,6 +2,22 @@
 
 A program can hold millions of instructions, and only a few of them matter for the question at hand. This area is about reaching those few. It covers searches for bytes, text, numbers, and instructions, the references that connect one address to another, and the ways to move, mark, and select. For a person who is studying a binary, it answers two questions: "where is this?" and "who uses it?"
 
+## Bookmark a place
+
+```sh
+gut bookmark gcd+0x15 "Remainder" --group Arithmetic
+gut bookmark gcd "Review parameters" digits --group Functions
+gut list bookmarks --matching Arithmetic
+gut show "next-bookmark(gcd)"
+gut disassemble "previous-bookmark(digits)" --count 1
+gut remove bookmark gcd
+gut undo
+```
+
+Each address has one bookmark. Repeat `gut bookmark` to change its description. Omitting `--group` keeps the existing group. An empty group clears it. Add more places after the description to mark them in one undoable change. Gutted checks every place before saving and ignores duplicates. One request accepts up to 1,000 places, 4,096 bytes of description and 256 bytes of group name.
+
+Bookmarks survive renames and reanalysis. `gut list bookmarks` shows the current name, address, group, description and author. Use `--limit` and `--after` to page through them. Navigation skips the starting address, stays in the same address space and considers every group. The [offline report](../interface/README.md#browse-an-offline-report) can include selected bookmarks.
+
 ## Search a project
 
 Open the Linux sample and find the format string that `copy_twice` passes to `snprintf`.
@@ -26,6 +42,8 @@ The first search returns `0x1000988  string  %s%s`. The second finds the same fo
 | `gut find mnemonic call --ignore-case --whole-word` | The instruction name alone |
 | `gut find operand puts` | Operands as printed, including resolved names |
 | `gut find instruction "CALL*puts" --wildcard` | The mnemonic and operands together |
+
+Use `gut find mnemonic DIV --function gcd` to search one function, including any disjoint pieces. For a specific interval, use `gut find mnemonic DIV --from gcd --through gcd+0x2d`. Both commands find the division at `0x1001f55`. Bounds apply to instruction starts. Starting inside an instruction skips it. An instruction that starts at the final address is included. Choose either a function or an address interval and keep that choice when continuing with `--after`.
 
 These six searches match a substring by default. `--wildcard` gives `?` the meaning of one Unicode character and `*` the meaning of any sequence, including an empty one. `--whole-word` treats Unicode letters, numbers and underscores as part of a word. `--ignore-case` folds ASCII letters. Instruction searches use the code and processor mode known to the disassembler. They skip data, unclaimed bytes and listing comments.
 

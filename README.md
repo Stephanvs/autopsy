@@ -30,6 +30,7 @@ Open the control flow sample from the repository root and compare a function wit
 
 ```sh
 ./gut open samples/bin/linux-x86_64/control_flow-O0
+./gut overview
 ./gut disassemble gcd
 ./gut graph flow gcd --format svg > gcd.svg
 ./gut decompile gcd
@@ -48,6 +49,16 @@ unsigned gcd(unsigned a, unsigned b) {
 
 The project is saved in `control_flow-O0.gut` in the current folder. Open `gcd.svg` to see the four blocks of the loop. Run `./gut --json decompile gcd` to get the text, the addresses behind it and any warnings separately.
 
+Check the result and save a [code browser](docs/interface/README.md#browse-an-offline-report) that works offline.
+
+```sh
+./gut emulate gcd 48 18
+./gut bookmark gcd+0x15 "Remainder" --group Arithmetic
+./gut export html gcd main --callees --bookmarks > control-flow.html
+```
+
+The [emulator](docs/emulation/README.md) returns `6` for these arguments. Open `control-flow.html` and click `%` to see the `DIV` instruction that implements the remainder. Select `main` to follow the call back to `gcd`. The report includes only the selected functions and their local callees. Bookmarks stay in the project unless you include `--bookmarks`.
+
 Use `./gut export c gcd classify > selected.c` to save two functions together. The [export guide](docs/decompiler/README.md#export-pseudocode) covers whole projects, paging and incomplete results.
 
 Try `./gut find string "%s%s"` to find a format string, then `./gut find operand snprintf` to see the calls that use this library function. Run `./gut decompile copy_twice` to read the surrounding code. The [search guide](docs/search/README.md#search-a-project) also covers byte patterns, numbers and addresses. You can [supply your own declarations](docs/types/README.md#import-a-c-header) with `./gut import types FILE`.
@@ -55,6 +66,8 @@ Try `./gut find string "%s%s"` to find a format string, then `./gut find operand
 The [sample programs](samples/README.md) include source code so you can check what the decompiler recovered.
 
 ## The plan
+
+The [implementation order](docs/roadmap.md) starts with complete tasks you can try on the samples. The [scoreboard](docs/features.md) tracks individual capabilities.
 
 We listed what the toolkit has to do before we started on the engine. The [feature index](docs/README.md) names almost 4,000 distinct features of Ghidra 12.2 and IDA Pro 9.5 in 19 areas. Every row cites the plugin, the menu action or the page of documentation that it comes from, and [a program](tools/index.blood) checks that nothing in the inventory is unaccounted for.
 

@@ -2,6 +2,24 @@
 
 Loading turns a file into a program that the other areas can study. A loader recognizes the format, decides which bytes go to which address, and records what the file says about itself: the processor, the entry points, the imports, and the values that change when the image moves. This area answers the question "what is this file, and what would it look like in memory?" It also covers the way back, which is writing bytes, listings and whole analyses to files.
 
+## Inspect a project
+
+Run `gut overview` after `gut open FILE`. It lists the format, processor, pointer width, byte order, file size, entry point and image base. The memory bounds give the first and last mapped byte in the main address space. Use `gut list regions` to see any gaps between mappings.
+
+The counts describe the current project, including edits. Instructions count only complete instructions in recognized code. Symbols count primary names. The summary marks lower bounds and unknown values when it reaches a work limit, lacks a processor or cannot decode a run. Use `gut list problems` for the diagnostics and `gut list coverage` to see how much executable memory belongs to functions.
+
+## Export assembly
+
+```sh
+gut export listing gcd classify > selected.lst
+gut export listing main --callees > calls.lst
+gut export listing --limit 25 > page.lst
+```
+
+Each function starts with its name and address. The body includes instruction bytes, labels, comments and available source locations. The text uses fixed columns and semicolons for comments. `gut --json export listing` returns the linked text and a `truncated` flag for each function.
+
+The [HTML report](../interface/README.md#browse-an-offline-report) and [C export](../decompiler/README.md#export-pseudocode) take the same function selection. For a whole project, pass the last address printed by one page to `--after` on the next. Use `--limit` from 1 to 1,000. The listing budget is 8 MiB and 500,000 spans per page. A single function can stop at an instruction boundary with a truncation notice. A named selection that exceeds the batch budget must be split.
+
 ## Choose an architecture or archive member
 
 Run `gut identify FILE` to see the architectures in a universal Mach-O file or the members of an archive. Use the names it prints, including any escapes. A repeated name gets a suffix such as `#2`. Quote the argument if your shell treats any part of it specially.
