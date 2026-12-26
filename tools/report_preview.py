@@ -1,4 +1,4 @@
-"""Verify exact integer, IEEE 754 and linked-code previews on an offline export."""
+"""Verify exact integer, IEEE 754, packed color and linked-code previews on an offline export."""
 
 CHECKS = r"""
 const tip = el('code-preview');
@@ -107,6 +107,58 @@ function inspect(encoded) {
     scalar.textContent = encoded;
     scalar.focus();
 }
+const colors = () => all('.packed-colors code').map(node => node.textContent);
+const formats = () => all('.packed-colors b').map(node => node.textContent);
+const colorFits = () => one('.packed-colors').getBoundingClientRect().bottom <= tip.getBoundingClientRect().bottom;
+const page = key => scalar.dispatchEvent(new KeyboardEvent('keydown',{key,bubbles:true,cancelable:true}));
+for (const theme of ['light','dark']) {
+    click('#settings');
+    const palette = el('settings-theme');
+    palette.value = theme;
+    palette.dispatchEvent(new Event('change',{bubbles:true}));
+    click('#settings-apply');
+    inspect('0x478da003');
+    check(document.documentElement.dataset.theme === theme && fitsNumber() && colorFits() &&
+          formats().join() === 'RGB565*,RGB24*,RGBA32,BGRA32' &&
+          colors().join() === '#A50018,#8DA003,#478DA003,#A08D4703',
+          theme + ' packed colors preserve alpha and use the least significant bytes');
+    const samples = all('.packed-colors [role=img]');
+    check(scalar.getAttribute('aria-describedby') === tip.id && document.activeElement === scalar &&
+          !tip.querySelector('[tabindex]') && one('.packed-colors strong').textContent.includes('high bits first') &&
+          samples[1].getAttribute('aria-label') === 'RGB24, low 24 bits only, #8DA003' &&
+          samples[3].getAttribute('aria-label') === 'BGRA32, #A08D4703', 'read order, truncation and colors without sight');
+    const chips = all('.packed-colors .swatch');
+    check(chips.length === 4 && chips.every(chip => chip.offsetWidth && chip.offsetHeight) &&
+          getComputedStyle(chips[0],'::before').backgroundColor === 'rgb(165, 0, 24)' &&
+          getComputedStyle(chips[3]).backgroundImage.includes('conic-gradient') &&
+          getComputedStyle(chips[3],'::before').backgroundColor.startsWith('rgba(160, 141, 71, 0.'),
+          theme + ' renders an opaque swatch and a translucent overlay on a checkerboard');
+}
+for (const [encoded,rgb] of [['0xf800','#FF0000'],['0x07e0','#00FF00'],['0x001f','#0000FF'],
+                             ['0x478d','#42F36B'],['0x8d47','#8CAA39'],['-1','#FFFFFF']]) {
+    inspect(encoded);
+    check(colors()[0] === rgb && formats()[0] === 'RGB565', 'expand five and six bits for ' + encoded);
+}
+inspect('-4');
+check(colors().join() === '#FFFFE7,#FFFFFC,#FFFFFFFC,#FFFFFFFC' && !formats().join().includes('*'),
+      'small negative literals preserve sign bits at every color width');
+inspect('-8388608');
+check(formats().join() === 'RGB565*,RGB24,RGBA32,BGRA32' && colors()[1] === '#800000',
+      'the signed 24-bit minimum fits');
+inspect('-8388609');
+check(formats()[1] === 'RGB24*' && colors()[1] === '#7FFFFF', 'negative 24-bit overflow');
+inspect('0xffffff');
+check(formats()[1] === 'RGB24' && colors()[2] === '#00FFFFFF', 'unsigned 24-bit limit and leading zeros');
+inspect('0x1000000');
+check(formats()[1] === 'RGB24*' && colors().join() === '#000000,#000000,#01000000,#00000100',
+      '24-bit overflow and zero alpha');
+inspect('0x' + '1'.repeat(140) + '478da003');
+check(colors().join() === '#A50018,#8DA003,#478DA003,#A08D4703' && formats().every(s => s.endsWith('*')) &&
+      fitsNumber() && !page('PageDown') && tip.scrollTop > 0 && document.activeElement === scalar,
+      'long integers keep exact low bits and let keyboard users scroll inside the preview');
+check(!page('PageUp') && tip.scrollTop === 0, 'return to the top without moving the code cursor');
+press('Escape');
+check(tip.hidden && !scalar.hasAttribute('aria-describedby'), 'dismiss packed colors with Escape');
 inspect('0x41424344');
 check(widthValues(0).join() === '1*,68,68,0x44,BE D,LE D' &&
     widthValues(1).join() === '2*,17220,17220,0x4344,BE CD,LE DC' &&
