@@ -27,6 +27,16 @@ The default follows callees one level deep. Set `--depth` from 1 to 64. `--match
 
 Use `--json` for linked addresses and names. `--limit` accepts 1 to 1,000 rows. Pass the returned `more` cursor to `--after` with the same tree options. Narrow the depth if the walk exceeds its work limit.
 
+### Explore calls in an offline report
+
+Run `gut export html main --callees > calls.html` on the control flow sample. Open the file, select `main` and press **Alt+L** or choose **Calls** in the code pane. Switch between **Callers** and **Callees**. Each row represents one call instruction to a destination. Expand `fibonacci` to see both recursive calls, or expand `copy_twice` to see where it calls `snprintf` twice.
+
+The tree follows the function you visit. Clear **Follow code** to hold the root still while navigating. **Use as root** pins the selected function instead. On an import, it opens the incoming calls. **Full names** shows recovered prototypes or library names when available.
+
+Use the up and down arrows to select a row. Right opens a branch or enters its first child. Left closes a branch or returns to its parent. **Enter** opens the selected function, **Shift+Enter** goes to the call instruction and **Target** opens the function receiving the call. For example, in the callers of `gcd`, selecting `main` lets you open `main`, visit its instruction at `0x1002267` or return to `gcd`.
+
+The tree includes confirmed calls from exported instructions to functions and imports in the same report. An import has no local body. A row marked *none in export* may have other callers or callees outside this file. The report supports 65,536 distinct calls. The tree shows 100 rows per page and expands up to 64 levels or 65,537 rows including the root. Collapse another branch or choose a new root to continue.
+
 ## Draw a graph
 
 Open the [sample project](../cli.md#what-it-looks-like) and choose a function by name or by an address inside it.
