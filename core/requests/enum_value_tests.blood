@@ -1,0 +1,93 @@
+namespace gutted
+
+priv fn enum_fixture() -> Session needs { gutted.model.Library, gutted.analysis.Monitor, std.tasks.Tasks } fails { Refusal } {
+    let session = Session.open(tiny(), Saved {})?
+    let header: Vec<gutted.types.Source> = [.{ name: "flags.h", text: """
+        enum Access : unsigned char { None = 0, Read = 1, Fetch = 1, Write = 2, Both = 3, Execute = 4 };
+        typedef enum Access Mode;
+        typedef const Mode Settings;
+        enum Overlap : unsigned char { AB = 3, BC = 6, Extra = 16 };
+        enum Status : signed char { Bad = -1, Bottom = -128, Good = 1 };
+        enum Wide : int64_t { Minimum = 0x8000000000000000, One = 1 };
+        enum Full : uint64_t { All = 0xffffffffffffffff };
+        typedef int Counter;
+        """ }]
+    let imported = session.ask_with_sources(.Import { kind: .Types, file: "flags.h" }, asker("import"), header)?
+    Session.open(tiny(), imported.additions)?
+}
+
+test "enum value resolves aliases and preserves separate member and remainder spans without edits" {
+    provide { gutted.model.Library.Empty, Desk } {
+        let session = enum_fixture()?
+        let saved = session.saved.clone()
+        let request = cli.parse<Request>(["enum-value", "Settings", "0x85"])?
+        let reply = session.ask(std.json.decode<Request>(std.json.encode(request))?, asker("view"))?
+        let .Table(page) = std.json.decode<Answer>(std.json.encode(reply.answer))? else { fail NotFound {} }
+        assert page.columns == ["enum", "bytes", "value", "bits", "expression"]
+        assert coverage_cells(page) == [["enum Access", "1", "133", "0x85", "Read | Execute | 0x80"]]
+        let spans = page.rows[0].cells[4].spans
+        let about = gutted.model.Slot.Type(gutted.model.TypeId.of("enum Access"))
+        assert spans.len() == 3 && spans[0].about == .Some(about) && spans[1].about == .Some(about)
+        assert spans[0].ink == .Name && spans[1].ink == .Name && spans[2].ink == .Number && spans[2].about.is_none()
+        assert reply.additions == Saved {} && session.saved == saved
+    }
+}
+
+test "enum value prefers exact names, removes redundant terms and preserves overlapping and unknown bits" {
+    provide { gutted.model.Library.Empty, Desk } {
+        let session = enum_fixture()?
+        for (name, value, expected) in [
+            ("enum Access", "0", "None"), ("Access", "1", "Read"), ("Mode", "3", "Both"),
+            ("Mode", "7", "Read | Write | Execute"), ("Access", "0x80", "0x80"),
+            ("Overlap", "0", "0x0"), ("Overlap", "1", "0x1"), ("Overlap", "0xf", "AB | BC | 0x8"),
+        ] {
+            let page = hits(mut session, .EnumValue { name: name.clone(), value: value.clone() })?
+            assert page.rows[0].cells[4].text == expected
+        }
+    }
+}
+
+test "enum value treats hexadecimal as raw bits and decimal as signed or unsigned at the stored width" {
+    provide { gutted.model.Library.Empty, Desk } {
+        let session = enum_fixture()?
+        for value in ["-1", "-0x1", "0xff"] {
+            let page = hits(mut session, .EnumValue { name: "Status", value: value.clone() })?
+            assert coverage_cells(page) == [["enum Status", "1", "-1", "0xff", "Bad"]]
+        }
+        let minimum = hits(mut session, .EnumValue { name: "Wide", value: "-9223372036854775808" })?
+        assert coverage_cells(minimum) == [["enum Wide", "8", "-9223372036854775808", "0x8000000000000000", "Minimum"]]
+        let full = hits(mut session, .EnumValue { name: "Full", value: "18446744073709551615" })?
+        assert coverage_cells(full) == [["enum Full", "8", "18446744073709551615", "0xffffffffffffffff", "All"]]
+        for (name, value) in [
+            ("Access", "-1"), ("Access", "256"), ("Access", "0x100"), ("Status", "128"), ("Status", "-129"),
+            ("Wide", "-9223372036854775809"), ("Full", "18446744073709551616"), ("Mode", ""), ("Mode", "0x"),
+            ("Mode", "8x"), ("Counter", "1"),
+        ] {
+            assert (try enum_value(session, name, value)).err() is .Some(why) && why.reason == .BadInput
+        }
+        assert (try enum_value(session, "Missing", "1")).err() is .Some(why) && why.reason == .NotFound
+        provide { Monitor.Stopping } {
+            assert (try enum_value(session, "Access", "3")).err() is .Some(why) && why.reason == .Cancelled
+        }
+    }
+}
+
+test "enum value avoids contradictory names, invalid widths and alias cycles" {
+    provide { gutted.model.Library.Empty, Desk } {
+        let session = Session.open(tiny(), Saved {})?
+        let draft = gutted.model.Draft.new()
+        draft.say(.Type(.{ name: "Conflicts", shape: .Enum { size: 1, members: [
+            .{ name: "Twice", value: 1 }, .{ name: "Twice", value: 2 },
+            .{ name: "First", value: 1 }, .{ name: "First", value: 1 },
+        ] } }))
+        draft.say(.Type(.{ name: "Cycle", shape: .Alias(.Named(gutted.model.TypeId.of("Cycle"))) }))
+        draft.say(.Type(.{ name: "TooWide", shape: .Enum { size: 16, members: [] } }))
+        draft.say(.Type(.{ name: "NoSize", shape: .Enum { size: 0, members: [] } }))
+        tell(mut session, PERSON, move draft)
+        let page = hits(mut session, .EnumValue { name: "Conflicts", value: "3" })?
+        assert page.rows[0].cells[4].text == "First | 0x2"
+        for name in ["Cycle", "TooWide", "NoSize"] {
+            assert (try enum_value(session, name, "1")).err() is .Some(why) && why.reason == .BadInput
+        }
+    }
+}
