@@ -49,8 +49,10 @@ Use the same options with `decompile`, `export c` and the pseudocode pane of `ex
 
 ```sh
 gut decompile gcd --indent 2 --braces next,loop=same --align-assignments
+gut decompile days_in_month --numbers decimal --case-labels hex
+gut decompile digits --numbers binary --integer-suffixes
 gut export c gcd main --width 80 --single-line-prototype --numbers hex > selected.c
-gut export html main --callees --syntax --show-convention --line-comments --comments header,before > main.html
+gut export html main --callees --syntax --hide-casts --show-convention --line-comments --comments header,before > main.html
 ```
 
 | Option | Effect |
@@ -62,11 +64,20 @@ gut export html main --callees --syntax --show-convention --line-comments --comm
 | `--align-assignments` | Align adjacent assignment signs, including compound assignments. |
 | `--width N` | Wrap at spaces near columns 20 through 256. The default, 0, leaves lines intact. Long tokens, comments and quoted strings can exceed the margin. |
 | `--single-line-prototype` | Exempt the function declaration from wrapping. |
-| `--numbers MODE` | Choose `natural` (default), `decimal` or `hex`. Preserve the sign and C suffixes required by the recovered type. |
+| `--hide-casts` | Omit casts for reading only. Keep the parentheses needed to group the operands. |
+| `--numbers MODE` | Choose `natural` (default), `decimal`, `hex`, `octal`, `binary` or `char`. Binary literals use the C23 `0b` prefix. |
+| `--case-labels MODE` | Use any of the same modes for all `case` labels in this request. By default they follow `--numbers`. |
+| `--integer-suffixes` | Show `u` on unsigned 32-bit literals and `ll` or `ull` on 64-bit integers, even for small values. |
 | `--show-convention` | Add a C comment with the calling convention from the prototype or the compiler specification's default name. An unknown convention stays blank. This label does not change how a C compiler passes arguments. |
 | `--comments KINDS` | Select `all` (default), `none` or a comma-separated list of `header`, `before`, `beside` and `after`. The assembly pane still includes listing comments. |
 | `--line-comments` | Print project comments with `//`. Comments that would hide a control statement's brace move above the statement. |
 | `--comment-indent N` | Start project comments at or beyond this zero-based column, from 0 to 256. |
+
+In the Linux x86-64 control flow sample, the two number options above give `case 0xc:` and `return 31;` in `days_in_month`. The loop in `digits` divides by `0b1010u`. The `char` mode quotes printable ASCII, escaping single quotes and backslashes. It falls back to decimal for other values and when a width or suffix would be lost. These options apply to the whole request. You cannot override a single literal or select enum names for a switch.
+
+**Hidden casts can change the meaning of C code.** In `main`, `((int64_t *)local_40)[3]` reads as `local_40[3]` with `--hide-casts`. The hidden pointer type determines how many bytes the index skips. Omit the option to see the casts again, particularly before reusing exported C. Declarations, compound literals, `NULL` and recovery warnings remain visible. The syntax tree in `gut tree` and `export html --syntax` keeps the recovered types and casts.
+
+Run `python tools/workflow_style.py PATH_TO_GUT` to check the display options and instruction links on the x86-64 and AArch64 control flow samples.
 
 ## Review a recovered prototype
 
