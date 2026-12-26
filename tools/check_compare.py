@@ -63,21 +63,23 @@ def read_project(gut, sample):
     return bodies
 
 
-def expected(bodies, by):
+def expected(bodies, by, minimum=1, bounds=(None, None)):
     def index(functions):
         groups = defaultdict(list)
         for function, body in functions:
-            if body is not None:
+            if body is not None and len(body[by]) >= minimum:
                 groups[body[by]].append(function)
         return groups
 
     source, destination = map(index, bodies)
-    summary = dict(by=by.title(), unique=0, ambiguous=0)
+    scope = dict(source=bounds[0], destination=bounds[1], minimum_length=minimum)
+    summary = dict(by=by.title(), unique=0, ambiguous=0, scope=scope)
     matches, unmatched = [], []
     for side, functions, other in zip(SIDES, bodies, (destination, source)):
-        alone = [f for f, body in functions if body is not None and body[by] not in other]
+        alone = [f for f, body in functions if body is not None and len(body[by]) >= minimum and body[by] not in other]
         incomplete = sum(body is None for _, body in functions)
-        summary[side.lower()] = dict(total=len(functions), incomplete=incomplete, unmatched=len(alone))
+        short = sum(body is not None and len(body[by]) < minimum for _, body in functions)
+        summary[side.lower()] = dict(total=len(functions), incomplete=incomplete, unmatched=len(alone), too_short=short)
         unmatched.extend({"Unmatched": dict(side=side, function=f)} for f in alone)
 
     # list functions gives address order. The first source entry names the group.
@@ -105,7 +107,7 @@ def verify(gut, source, destination, bodies, by):
     check.assertGreater(summary["unique" if by == "bytes" else "ambiguous"], 0)
     if by == "bytes":
         check.assertEqual(compare(), dict(summary, rows=matches, more=None))
-    for flags, rows in [((), matches), (("--unmatched",), unmatched)]:
+    for flags, rows in [((), matches), (("--unmatched",), unmatched), (("--unique",), [r for r in matches if "Unique" in r])]:
         options = ("--by", by, *flags)
         check.assertEqual(compare(*options), dict(summary, rows=rows, more=None))
         # Five rows split even the smallest duplicate group in these samples.
@@ -116,6 +118,15 @@ def verify(gut, source, destination, bodies, by):
             check.assertEqual(page, dict(summary, rows=rows[start:start + 5], more=more))
             if more is not None:
                 after = ("--after", page["more"])
+    selected = [bodies[0][:-2], bodies[1][1:]]
+    bounds = [dict(first=items[0][0]["at"], last=items[-1][0]["at"]) for items in selected]
+    minimum = 7 if by == "bytes" else 2
+    scoped, pairs, missing = expected(selected, by, minimum, bounds)
+    limits = ("--source-from", "first_O0", "--source-through", bounds[0]["last"],
+              "--destination-from", bounds[1]["first"], "--destination-through", bounds[1]["last"],
+              "--minimum-length", str(minimum), "--by", by)
+    check.assertEqual(compare(*limits), dict(scoped, rows=pairs, more=None))
+    check.assertEqual(compare(*limits, "--unmatched"), dict(scoped, rows=missing, more=None))
     print(f"{by}  unique pairs={summary['unique']}  ambiguous groups={summary['ambiguous']}  "
           f"unmatched={len(unmatched)}")
 
