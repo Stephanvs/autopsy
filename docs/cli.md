@@ -107,5 +107,6 @@ The planned MCP server will read the same `Request` from a message. A graphical 
 | `import symbols`, `show type`, `disassemble --source` | Read [debug information](symbols/README.md#use-debug-information) and inspect types and source locations |
 | `decompile` | Recover [C-like pseudocode](decompiler/README.md) on x86-64 and AArch64 |
 | `graph flow`, `graph calls`, `graph callers`, `graph neighborhood` | Export [basic blocks and call sites](graphs/README.md#draw-a-graph) in nine formats. Use `--depth` to follow calls through several functions. |
+| `graph refs-from`, `graph refs-to` | Trace references from or to an exact address. Use `--depth` to follow more than one link. |
 | `rename`, `rename-local`, `comment`, `remove`, `accept`, `undo`, `redo` | Edit the project and review suggestions |
 | Other commands above | Planned |
