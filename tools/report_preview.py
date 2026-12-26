@@ -1,4 +1,4 @@
-"""Verify exact integer and linked-code previews on an offline export."""
+"""Verify exact integer, IEEE 754 and linked-code previews on an offline export."""
 
 CHECKS = r"""
 const tip = el('code-preview');
@@ -20,6 +20,8 @@ const widthValues = index => {
     return Array.from(group.querySelectorAll('tr:first-child > *, .bytes-text span'),node => node.textContent);
 };
 const fitsNumber = () => fits() && tip.scrollWidth <= tip.clientWidth;
+const floats = () => all('#code-preview .float-bits span').map(node => node.textContent);
+const floatFits = () => one('#code-preview .float-bits').getBoundingClientRect().bottom <= tip.getBoundingClientRect().bottom;
 const original = one('#assembly .code').textContent;
 const caller = all('#assembly a').find(node => node.textContent === '0x1002267');
 const branch = all('#assembly a').find(node => node.textContent === 'place_1001f69');
@@ -51,6 +53,8 @@ check(values().join() === '-4,-0x4,-0o4,-0b100', 'negative integer uses sign and
 check(widthValues(0).join() === '1,-4,252,0xfc,BE ·,LE ·' &&
     widthValues(3).slice(0,4).join() === '8,-4,18446744073709551612,0xfffffffffffffffc' &&
     !tip.textContent.includes('Low bytes only') && fitsNumber(), 'sign extend negative constants at all widths');
+check(floats().join() === 'NaN,NaN' && !one('.float-bits').textContent.includes('low'),
+      'reinterpret a signed instruction displacement at both widths');
 check(one('#assembly .code').textContent === original, 'all disassembly text preserved');
 signed.blur();
 check(tip.hidden, 'close a preview when focus moves');
@@ -120,6 +124,7 @@ check(widthValues(0).slice(0,4).join() === '1*,127,127,0x7f' && widthValues(1)[0
 inspect('INT64_MIN');
 check(widthValues(3).slice(0,4).join() === '8,-9223372036854775808,9223372036854775808,0x8000000000000000' &&
       fitsNumber(), 'signed minimum at full precision inside the viewport');
+check(floats().join() === '0.0,-0.0', 'keep the sign of binary64 zero');
 inspect('0xffffffffffffffffull');
 check(widthValues(3).slice(0,4).join() === '8,-1,18446744073709551615,0xffffffffffffffff' &&
       fitsNumber(), 'unsigned maximum is not truncated at eight bytes');
@@ -127,6 +132,28 @@ inspect('(unsigned __int128)0x10000000000000041');
 check(values()[0] === '18446744073709551681' &&
       widthValues(3).join() === '8*,65,65,0x0000000000000041,BE ·······A,LE A·······' &&
       fitsNumber(), 'wider constants retain their exact value above truncated readings');
+inspect('(unsigned __int128)0x13ff0000000000001');
+check(floats().join() === '1e-45,1.0000000000000002' && widthValues(2)[0] === '4*' &&
+      widthValues(3)[0] === '8*' && one('.float-bits').textContent.includes('low 32 bits') &&
+      one('.float-bits').textContent.includes('low 64 bits') && fitsNumber() && floatFits(),
+      'retain the low bit beyond JS integer precision and explain 32- and 64-bit truncation');
+for (const [encoded,single,double] of [
+    ['0x3fc00000','1.5','5.28426686e-315'],
+    ['0x3ff8000000000000','0.0','1.5'],
+    ['0x3f8ccccd','1.1','5.26768877e-315'],
+    ['1','1e-45','5e-324'],
+    ['0x80000000','-0.0','1.0609978955e-314'],
+    ['0x7ff0000000000000','0.0','inf'],
+    ['0xfff0000000000000','0.0','-inf'],
+    ['0x7ff000007f800000','inf','NaN'],
+    ['0xfff00000ff800000','-inf','NaN'],
+    ['0x7fc01234','NaN','1.0589279363e-314'],
+    ['0x7fefffffffffffff','NaN','1.7976931348623157e+308']
+]) {
+    inspect(encoded);
+    check(floats().join() === single + ',' + double && fitsNumber() && floatFits() && tip.scrollTop === 0,
+          'IEEE 754 bits ' + encoded + ' read as ' + floats().join());
+}
 for (const [encoded,decimal] of [
     ['0xffffffffffffffffull','18446744073709551615'], ['INT64_MIN','-9223372036854775808'],
     ['077','63'], ['0b101','5'], ["'Z'",'90'], ['(unsigned __int128)0xfull','15'],
