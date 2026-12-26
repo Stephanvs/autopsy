@@ -1,0 +1,107 @@
+namespace gutted
+
+priv fn gap_fixture(bytes: Vec<u8>, size: u64, backed: u64) -> Session needs { gutted.model.Library } fails { Refusal } {
+    let file = tiny()
+    file.append_copy(bytes)
+    let session = Session.open(move file, Saved {})?
+    let draft = gutted.model.Draft.new()
+    draft.say(.Region { at: at(0x3000), mapped: .{ name: ".code", access: .{ execute: true }, size, file_offset: 64, file_size: backed } })
+    tell(mut session, ASSISTANT, move draft)
+    session
+}
+
+test "gap inspection keeps file bytes and a code marking without a processor" {
+    provide { gutted.model.Library.Empty, Desk } {
+        let session = gap_fixture([0x55, 0x48, 0x89, 0xe5], 4, 4)?
+        let draft = gutted.model.Draft.new()
+        draft.say(.Cover { at: at(0x3000), cover: .Code { size: 4 } })
+        tell(mut session, PERSON, move draft)
+        let report = report_coverage(session)?
+        let gap = report.regions[0].gaps[0]
+        assert gap.preview == "554889e5"
+        assert gap.inspection == GapInspection { known_code: true, stop: "No processor definition." }
+    }
+}
+
+test "gap inspection reports a possible prologue and stops at four instructions without adding code" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = gap_fixture([0x90, 0x48, 0x89, 0xe5, 0x90, 0x90, 0xc3], 7, 7)?
+        let draft = gutted.model.Draft.new()
+        draft.say(.Byte { at: at(0x3000), value: 0x55 })
+        tell(mut session, PERSON, move draft)
+        let report = report_coverage(session)?
+        let gap = report.regions[0].gaps[0]
+        assert gap.preview == "554889e59090c3"
+        assert gap.inspection == GapInspection { known_code: false, prologue: .Some(true), stop: "Four-instruction preview limit.", instructions: [
+            .{ at: at(0x3000), bytes: "55", text: "PUSH RBP" }
+            .{ at: at(0x3001), bytes: "4889e5", text: "MOV RBP,RSP" }
+            .{ at: at(0x3004), bytes: "90", text: "NOP" }
+            .{ at: at(0x3005), bytes: "90", text: "NOP" }
+        ] }
+        assert session.program.cover_at(at(0x3000)).is_none() && session.program.function_at(at(0x3000)).is_none()
+    } }
+}
+
+test "gap inspection cannot complete instructions using virtual bytes or bytes beyond the file" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        for backed in [3u64, 10] {
+            let session = gap_fixture([0x90, 0xb8, 1], 10, backed)?
+            let report = report_coverage(session)?
+            let gap = report.regions[0].gaps[0]
+            assert gap.bytes == "10" && gap.preview == "90b801"
+            assert gap.inspection.instructions == [GapInstruction { at: at(0x3000), bytes: "90", text: "NOP" }]
+            assert gap.inspection.stop == "Incomplete instruction at 0x3001. End of file-backed bytes."
+        }
+        let session = gap_fixture([0x90, 0xb8, 1, 0, 0, 0], 6, 1)?
+        let report = report_coverage(session)?
+        assert report.regions[0].gaps[0].preview == "90"
+        assert report.regions[0].gaps[0].inspection.stop == "End of file-backed bytes."
+    } }
+}
+
+test "gap inspection does not borrow prologue or instruction bytes from known code or a function" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = gap_fixture([0x55, 0x48, 0x89, 0xe5], 4, 4)?
+        let draft = gutted.model.Draft.new()
+        draft.say(.Cover { at: at(0x3001), cover: .Code { size: 3 } })
+        tell(mut session, PERSON, move draft)
+        let before = report_coverage(session)?
+        let first = before.regions[0].gaps[0]
+        assert first.preview == "554889e5" && first.inspection.prologue == .Some(false)
+        assert first.inspection.instructions.len() == 1 && first.inspection.stop == "Start of a known code run."
+        let body = gutted.model.Draft.new()
+        body.body(at(0x3002), gutted.model.Extent.new(at(0x3002), 2) ?? fail NotFound {})
+        tell(mut session, PERSON, move body)
+        let after = report_coverage(session)?
+        let part = after.regions[0].gaps[0]
+        assert part.preview == "5548" && part.inspection.prologue == .Some(false)
+        assert part.inspection.instructions.len() == 1 && part.inspection.stop.contains("0x3001")
+    } }
+}
+
+test "gap inspection respects the saved Thumb context and a mode change inside a gap" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let file = std.sys.Fs.read("samples/bin/linux-arm/control_flow-O2")?
+        let offset = file.len()
+        file.append_copy([0x01, 0x20, 0x70, 0x47])
+        let session = Session.open(move file, Saved {})?
+        let .Some(processor) = session.knowledge.processor else { fail NotFound {} }
+        let bit = processor.context_variables().find_index({ variable => variable.name == "TMode" }) ?? fail NotFound {}
+        let context = processor.default_context(0x3000)
+        context.set(processor.context_variables()[bit], 1)
+        let draft = gutted.model.Draft.new()
+        draft.say(.Region { at: at(0x3000), mapped: .{ name: ".thumb", access: .{ execute: true }, size: 4, file_offset: offset, file_size: 4 } })
+        draft.code(at(0x3000), [2, 2], context.words())
+        tell(mut session, ASSISTANT, move draft)
+        let report = report_coverage(session)?
+        let i = report.regions.find_index({ area => area.name == ".thumb" }) ?? fail NotFound {}
+        let first = report.regions[i].gaps[0].inspection
+        assert first.known_code && first.instructions.len() == 2 && first.instructions[1].text == "bx lr"
+        let change = gutted.model.Draft.new()
+        change.say(.Mode { at: at(0x3002), mode: .{ variable: "TMode", value: 0 } })
+        tell(mut session, PERSON, move change)
+        let changed = report_coverage(session)?
+        let preview = changed.regions[i].gaps[0].inspection
+        assert preview.instructions == [first.instructions[0].clone()] && preview.stop == "Processor mode change."
+    } }
+}

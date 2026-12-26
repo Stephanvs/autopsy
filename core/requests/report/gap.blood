@@ -1,0 +1,108 @@
+namespace gutted
+
+priv const GAP_BYTES: u64 = 64
+priv const GAP_INSTRUCTIONS: u64 = 4
+
+@derive(Eq, std.Json)
+pub struct GapInstruction {
+    pub at: gutted.model.Address
+    pub bytes: str
+    pub text: str
+}
+
+/// A linear reading of the first bytes. None of these guesses become program facts.
+@derive(Eq, std.Json)
+pub struct GapInspection {
+    pub instructions: Vec<GapInstruction> = []
+    pub known_code: bool
+    pub prologue: Option<bool> = .None
+    pub stop: str
+}
+
+priv fn report_gap(
+    session: Session, mapped: gutted.model.Visible<gutted.model.Region>, gap: gutted.model.Extent, mut reader: Reader,
+) -> ReportGap needs { gutted.analysis.Monitor } fails { Refusal } {
+    check_listing_cancelled()?
+    let last = gap.last()
+    let size = (last.since(gap.start) ?? 0).saturating_add(1)
+    // Program.read includes virtual zero fill. Clip to the original mapping, even if a stronger layer hides its start.
+    let backed = std.num.min(mapped.value.file_size, session.program.file.len().saturating_sub(mapped.value.file_offset))
+    let left = backed.saturating_sub(gap.start.since(mapped.begins) ?? std.u64.MAX)
+    let bytes: Vec<u8> = Vec.filled(std.num.min(GAP_BYTES, std.num.min(size, left)), 0)
+    let read = session.program.read(gap.start, mut bytes)
+    ReportGap {
+        start: gap.start, last, bytes: "$size", after: last.plus(1)
+        preview: std.enc.hex_str(bytes[..std.num.min(read, 16)])
+        inspection: inspect_gap(session, gap.start, size, bytes[..read], mut reader)?
+    }
+}
+
+priv fn gap_context(session: Session, start: gutted.model.Address) -> gutted.processors.Context {
+    if session.program.cover_at(start) is .Some(run) && run.value is .Code { context, .. } && !context.is_empty() {
+        return gutted.processors.Context.from_words(context)
+    }
+    let context = default_context(session, start)
+    let .Some(processor) = session.knowledge.processor else { return context }
+    for (mode, _) in session.program.modes_at(start) {
+        let variables = processor.context_variables()
+        if variables.find_index({ variable => variable.name == mode.variable }) is .Some(index) { context.set(variables[index], mode.value) }
+    }
+    context
+}
+
+priv fn inspect_gap(
+    session: Session, start: gutted.model.Address, size: u64, bytes: [u8], mut reader: Reader,
+) -> GapInspection needs { gutted.analysis.Monitor } fails { Refusal } {
+    let cover = session.program.cover_at(start)
+    let out = GapInspection { known_code: cover is .Some(found) && found.value is .Code { .. }, stop: "End of range." }
+    if bytes.is_empty() { out.stop = "No file-backed bytes at the start of the range."; return out }
+    let .Some(processor) = session.knowledge.processor else { out.stop = "No processor definition."; return out }
+    let end = bytes.len()
+    if end < size { out.stop = if end == GAP_BYTES { "$GAP_BYTES-byte preview limit." } else { "End of file-backed bytes." } }
+    let context = gap_context(session, start)
+    if cover is .Some(run) {
+        let length = (run.extent.last().since(start) ?? 0).saturating_add(1)
+        if length < end { end = length; out.stop = "End of the known code run." }
+    } else if cover_after(session, start) is .Some(next) {
+        let length = next.since(start) ?? end
+        if length < end { end = length; out.stop = "Start of a known code run." }
+    }
+    if start.plus(1) is .Some(second) {
+        if session.program.mode_from(second) is .Some(change) {
+            let distance = change.since(start) ?? end
+            if distance < end { end = distance; out.stop = "Processor mode change." }
+        }
+    }
+    if !session.knowledge.prologues.is_empty() {
+        out.prologue = .Some(gutted.analysis.matches_prologue(session.knowledge.prologues, bytes[..end]))
+    }
+    let offset: u64 = 0
+    while offset < end {
+        check_listing_cancelled()?
+        if out.instructions.len() == GAP_INSTRUCTIONS { out.stop = "Four-instruction preview limit."; break }
+        let at = start.plus(offset) ?? break
+        if offset != 0 { processor.follow_flow(mut context, at.offset()) }
+        if (try processor.decode(bytes[offset..end], at.offset(), context, mut reader.instruction)).is_err() {
+            out.stop = "Cannot decode an instruction at $at."
+            break
+        }
+        let length = reader.instruction.length().to_u64()
+        if length == 0 || length > end - offset { out.stop = "Incomplete instruction at $at. ${out.stop}"; break }
+        reader.text.clear()
+        processor.write_text(mut reader.instruction, mut reader.text)
+        if reader.text.len() > MOST_SOURCE_BYTES / MOST_COVERAGE_DETAILS / GAP_INSTRUCTIONS {
+            out.stop = "Instruction text at $at exceeds the preview limit."
+            break
+        }
+        let text = reader.text.to_str() ?? ""
+        if text.is_empty() || text.starts_with("UNKNOWN") { out.stop = "No instruction text at $at."; break }
+        out.instructions.push(.{ at, bytes: std.enc.hex_str(bytes[offset..offset + length]), text: move text })
+        offset += length
+        for change in reader.instruction.changes() {
+            if change.address < start.offset() { continue }
+            let distance = change.address - start.offset()
+            if distance >= offset && distance < end { end = distance; out.stop = "Processor mode change." }
+        }
+    }
+    out
+}

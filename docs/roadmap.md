@@ -21,7 +21,7 @@ The overview should count 21 functions. In the [report](interface/README.md#brow
 
 In the report, open **Strings** and filter for `%s%s`. The result leads to `copy_twice` at the instruction listed by the command. The [stripped sample](interface/README.md#follow-a-string-to-its-users) shows how the same process works when local function names are gone.
 
-In **Imports**, select `snprintf` to see its callers. **Coverage** shows unexplained bytes across the project. Next, [compare builds](comparison/README.md#compare-two-builds) and review a comment transfer to a relocated function. Undo the transfer and verify that the source project still has the comment.
+In **Imports**, select `snprintf` to see its callers. In **Coverage**, [preview the instructions](interface/README.md#inspect-unexplained-bytes) in an unexplained range. Next, [compare two functions](comparison/README.md#compare-two-functions) and review a comment transfer to a relocated instruction. Undo the transfer and verify that the source project still has the comment.
 
 ## What comes next
 
@@ -30,9 +30,9 @@ Finish the smallest change that lets someone complete the next task. A wrong ans
 | Order | Task | Work and acceptance check |
 |---|---|---|
 | 1 | Trust a result on optimized code | Improve [decompiler](decompiler/README.md) origin tracking, parameters and return types. Compare the same functions on both optimization levels and architectures. Every unsupported operation should have a visible diagnostic. |
-| 2 | Read an unfamiliar stripped file | Connect unexplained ranges to [function discovery](analysis/README.md). Select a range in the report, inspect its instructions and see what evidence supports treating it as code. |
+| 2 | Read an unfamiliar stripped file | Extend the coverage preview with [function discovery](analysis/README.md) evidence from incoming references and control flow. Show why the analysis accepted or rejected a candidate entry. |
 | 3 | Refine the analysis and resume | Extend [types](types/README.md), local-variable edits and bookmarks. Reopen a project, verify the same names and types in every view, then undo an edit without losing unrelated work. |
-| 4 | Compare two builds | Extend [comparison](comparison/README.md) to align instructions inside a matched function. Review an interior comment alongside its destination and save decisions about ambiguous matches. |
+| 4 | Compare two builds | Save decisions about ambiguous [matches](comparison/README.md). Reopen both projects and verify which pairs were accepted, rejected or left for review. |
 | 5 | Automate a repeatable review | Expose the tested requests through [scripting](scripting/README.md) and a local [MCP interface](assistants/README.md). Check that clients receive the same rows, links, warnings and continuation cursors as the CLI. |
 | 6 | Work in a live desktop project | Build the editable [interface](interface/README.md) around the shared request API. Open, navigate, edit, save and reopen the same project from either client. |
 

@@ -341,8 +341,33 @@ check(gaps[0].querySelector('small').textContent === 'ff 35 ca 11 00 00 ff 25 cc
       'byte preview and inspection command');
 check(!gaps.at(-1).querySelector('a') && gaps[0].querySelector('a').textContent.includes('puts'),
       'adjacent links only for listed instructions');
+const inspection = JSON.parse(el('data').textContent).coverage.regions[2].gaps[0].inspection;
+const expected = [
+    ['0x1002030', 'ff35ca110000', 'PUSH qword ptr [0x01003200]'],
+    ['0x1002036', 'ff25cc110000', 'JMP qword ptr [0x01003208]'],
+    ['0x100203c', '0f1f4000', 'NOP dword ptr [RAX]']
+];
+const decoded = inspection.instructions.map(({at, bytes, text}) => [at, bytes, text]);
+check(JSON.stringify(decoded) === JSON.stringify(expected), 'decode only the bytes before puts');
+const inspect = gaps[0].querySelector('button.inspect'), panel = gaps[0].querySelector('.inspection');
+check(inspect.getAttribute('aria-expanded') === 'false' && el(inspect.getAttribute('aria-controls')) === panel &&
+      panel.hidden, 'each range has a collapsed preview');
+inspect.click();
+check(inspect.getAttribute('aria-expanded') === 'true' && panel.offsetHeight &&
+      all('#regions .inspection:not([hidden])').length === 1, 'open only the selected range');
+const displayed = Array.from(panel.querySelectorAll('tbody tr'), row => Array.from(row.cells, c => c.textContent));
+check(JSON.stringify(displayed) === JSON.stringify(expected), 'show addresses, encodings and raw operands');
+const evidence = panel.querySelector('.evidence').textContent;
+check(inspection.known_code === false && inspection.prologue === false &&
+      evidence.includes('No code marking') && evidence.includes('No function start pattern match'),
+      'distinguish decoded instructions from evidence of a function');
+check(inspection.stop.trim() && panel.querySelector('.stop').textContent.includes(inspection.stop) &&
+      panel.querySelector('.caution').textContent.includes('by chance'), 'explain the stop and uncertainty');
 press('j');
 check(!location.hash, 'modal keeps keyboard focus');
+inspect.click();
+check(panel.hidden && inspect.getAttribute('aria-expanded') === 'false' && !location.hash,
+      'collapse without changing the address');
 await navigate(() => gaps[0].querySelector('a').click());
 check(!el('coverage-dialog').open && el('name').textContent === 'puts' && el('assembly').offsetHeight &&
       el('status').textContent === '0x1002040' && one('#assembly .active')?.textContent.includes('JMP'),
@@ -351,6 +376,8 @@ click('#coverage');
 check(region.open, 'return to expanded region');
 click('#close-coverage');
 check(!el('coverage-dialog').open && el('name').textContent === 'puts', 'dismiss coverage without moving');
+await navigate(() => press('j'));
+check(el('name').textContent === 'malloc', 'resume keyboard navigation after closing coverage');
 """
 
 SELECTED_COVERAGE = """
@@ -359,6 +386,9 @@ check(el('scope').textContent.includes('1 function.') && el('project-counts').te
       'project coverage in a single-function export');
 all('#regions summary')[2].click();
 check(all('#regions .gap code').length === 8 && !one('#regions a'), 'no dead links to omitted stubs');
+click('#regions .gap button.inspect');
+check(all('#regions .inspection tbody tr').length === 3 && one('#regions .inspection').offsetHeight,
+      'inspect a gap even when its adjacent function was omitted');
 const modal = el('coverage-dialog');
 check(modal.scrollWidth <= modal.clientWidth && modal.getBoundingClientRect().right <= window.innerWidth,
       'coverage fits a narrow viewport');
@@ -372,9 +402,19 @@ click('#regions > .paging button:last-child');
 check(all('#regions details').length === 1, 'last region page');
 click('#regions summary');
 check(one('#regions .limited').textContent.includes('26 of 27'), 'explicitly limited unknown ranges');
+click('#regions .gap button.inspect');
+check(one('#regions .inspection tbody').textContent.includes('測試 <img>') && !one('#regions img'),
+      'render instruction text literally');
+check(one('#regions .evidence').textContent.includes('Function start pattern matches'), 'matching pattern');
 click('#regions details .paging button:last-child');
 check(all('#regions .gap').length === 1 && one('#regions .gap b').textContent.includes('0x1002096'),
       'last range page');
+click('#regions .gap button.inspect');
+const evidence = one('#regions .evidence').textContent;
+check(evidence.includes('Marked as code') && evidence.includes('Function start pattern unavailable'),
+      'distinguish unavailable patterns from a failed match');
+check(!one('#regions table') && one('#regions .stop').textContent.includes('No file bytes'),
+      'explain an empty preview after paging');
 """
 
 UNICODE = """
@@ -499,6 +539,10 @@ def with_coverage_pages(page):
     coverage = report["coverage"]
     first, _, last = coverage["regions"]
     first["name"] = "測試 <img>"
+    preview = last["gaps"][0]["inspection"]
+    preview["instructions"][0]["text"] = "測試 <img>"
+    preview["prologue"] = True
+    last["gaps"][-1]["inspection"] = dict(known_code=True, prologue=None, instructions=[], stop="No file bytes")
     last["gaps"] = [last["gaps"][0]] * 25 + [last["gaps"][-1]]
     last["gap_count"] = 27
     coverage["regions"] = [first] * 25 + [last]
@@ -537,6 +581,18 @@ def verify(folder, executable, browser):
                         for label, c in counts]
             if reported != actual:
                 raise RuntimeError(f"{name} disagrees with gut list coverage")
+            for region in coverage["regions"]:
+                for gap in region["gaps"]:
+                    lines = gap["inspection"]["instructions"]
+                    start = at = int(gap["start"], 16)
+                    end = min(start + 64, int(gap["last"], 16) + 1)
+                    if len(lines) > 4:
+                        raise RuntimeError(f"{name} has more than four preview instructions at {start:#x}")
+                    for line in lines:
+                        size = len(bytes.fromhex(line["bytes"]))
+                        if line["at"] != hex(at) or not size or at + size > end:
+                            raise RuntimeError(f"{name} has a broken instruction range at {at:#x}")
+                        at += size
         comparisons += 1
         return page
 

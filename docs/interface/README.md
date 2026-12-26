@@ -43,9 +43,13 @@ The filter accepts a name, library, ordinal, version, address or calling functio
 
 Run `gut export html --coverage > coverage.html` on the optimized x86-64 control flow sample. Select **Coverage**. The report counts 1,904 bytes in executable regions. Functions account for 1,693 bytes and padding accounts for 135. The remaining 76 bytes fall in seven ranges in `.plt`.
 
-Expand `.plt` to see the first range from `0x1002030` through `0x100203f`. Inspect the bytes with `gut disassemble 0x1002030 --bytes --count 1` or follow the link to the next listed instruction at `0x1002040`. Unknown bytes can contain instructions outside any recovered function.
+Expand `.plt` and select **Preview instructions** for the first range, `0x1002030` through `0x100203f`. It decodes as `PUSH`, `JMP` and `NOP`. The report reads the bytes in order, even after a jump. Follow the link at `0x1002040` to see the next listed function.
 
-Coverage always describes the whole project, even in a report that shows just one function. It uses the same counts as `gut list coverage`. Each range includes up to 16 preview bytes. The viewer reports omissions beyond 1,000 regions or 1,000 ranges. Omit `--coverage` to keep these details out of the report.
+The preview shows whether analysis marked the first byte as code and whether the bytes match a known function start pattern. In this example neither check finds evidence of a function. Data can also decode as instructions. Opening the preview leaves the analysis unchanged.
+
+Each preview reads up to four instructions from the first 64 file-backed bytes. It stops at a change in processor mode or code marking and explains why it stopped. To inspect the start of the range in the terminal, run `gut disassemble 0x1002030 --bytes --count 1`.
+
+Coverage describes the whole project, even in a report that shows just one function. It uses the same counts as `gut list coverage`. Each collapsed range shows up to 16 file-backed bytes. The viewer reports omissions beyond 1,000 regions or 1,000 ranges. Omit `--coverage` to keep these details out of the report.
 
 ## What it covers
 
