@@ -13,6 +13,7 @@ priv struct Candidate {
     /// It saves registers of its caller or makes room on the stack.
     has_prologue: bool
     matches_pattern: bool = false
+    returns: bool = false
     /// It calls a function that others know, or ends in one.
     knows_others: bool
     /// Where it reads numbers that lie between its own instructions or right behind them.
@@ -66,13 +67,15 @@ priv const POOL_REACH: u64 = 4096
 /// Judges the code at `entry`, without a word about where it begins. When `is_quick`, nothing runs. `neighbour` is the function before it,
 /// which others may not know yet.
 priv fn judge(mut work: Work, entry: gutted.model.Address, context: gutted.processors.Context, neighbour: Neighbour, is_quick: bool) -> Candidate {
-    let walk = new_walk(mut work.lens, entry, context.clone())
+    let walk = new_walk(entry, context.clone(), .None)
     walk.stops_at_starts = true
     let out = Candidate { walk: move walk, end: entry, verdict: .Sound, has_prologue: false, knows_others: false, pool: std.BTreeSet.new() }
     let start = work.lens.spent()
+    // ARM may need a second trial in Thumb mode at the same address.
+    let budget = if work.knowledge.processor is .Some(processor) && processor.id.starts_with("ARM:") { STEPS_TO_JUDGE / 2 } else { STEPS_TO_JUDGE }
     let seen: u64 = 0
     let is_going = true
-    while is_going && work.lens.spent() - start < STEPS_TO_JUDGE && !work.lens.is_exhausted() {
+    while is_going && work.lens.spent() - start < budget && !work.lens.is_exhausted() {
         walk_on(mut work, mut out.walk, STEPS_AT_ONCE) { mut work, move at =>
             let extent = if work.scratch.executable is .Some(near) && near.contains(at) { near } else {
                 let found = executable_bytes(mut work.lens, at)?
@@ -83,7 +86,7 @@ priv fn judge(mut work: Work, entry: gutted.model.Address, context: gutted.proce
             if step.size > 0 && step.size - 1 <= extent.last().since(at)? { .Some(move step) } else { .None }
         }
         // A case of a `switch` soon leads to the large function around it, which nobody has to walk through again.
-        out.verdict = verdict_on_targets(mut work.lens, work.scratch.starts, mut out, seen, neighbour)
+        out.verdict = verdict_on_targets(mut work, mut out, seen, neighbour)
         seen = out.walk.entered.len()
         if !(out.verdict is .Sound) || has_nonsense(out.walk) { break }
         is_going = !out.walk.waiting.is_empty()
@@ -104,7 +107,7 @@ priv fn judge(mut work: Work, entry: gutted.model.Address, context: gutted.proce
         // Retry at the next gap. Restarting at each alignment would visit the same long run thousands of times.
         out.verdict = .PartOfAnother
     } else if !out.walk.has_way_back { out.verdict = .Unsound }
-    if out.verdict is .Sound && runs_into_another(mut work.lens, work.scratch.starts, mut out, neighbour) { out.verdict = .PartOfAnother }
+    if out.verdict is .Sound && runs_into_another(mut work, mut out, neighbour) { out.verdict = .PartOfAnother }
     if out.verdict is .Sound && !is_quick && !work.knowledge.prologues.is_empty() {
         let first = look_at(mut work.scratch.window, mut work.lens, entry, 64)
         let bytes = work.scratch.window.bytes.view_of()[first..work.scratch.window.count]
@@ -118,7 +121,7 @@ priv fn judge(mut work: Work, entry: gutted.model.Address, context: gutted.proce
 /// A walk into virtual zero fill or a non-executable region cannot establish an entry.
 priv fn executable_bytes(mut lens: gutted.model.Lens, at: gutted.model.Address) -> Option<gutted.model.Extent> {
     let mapped = lens.region_at(at)?
-    if !mapped.value.access.execute { return .None }
+    if !program_code(mapped.value) { return .None }
     let bytes = gutted.model.Extent.new(mapped.extent.start, std.num.min(mapped.value.size, mapped.value.file_size))?
     if bytes.contains(at) { .Some(bytes) } else { .None }
 }
@@ -144,26 +147,28 @@ priv fn end_of_piece(mut walk: Reached) -> gutted.model.Address {
 priv enum Owner { Nobody, Start, Middle }
 
 priv fn owner_of(
-    mut lens: gutted.model.Lens, starts: std.BTreeSet<gutted.model.Address>, at: gutted.model.Address, entry: gutted.model.Address, neighbour: Neighbour,
+    mut work: Work, at: gutted.model.Address, entry: gutted.model.Address, neighbour: Neighbour,
 ) -> Owner {
-    if starts.contains(at) || lens.given_function_at(at) { return .Start }
+    if work.scratch.starts.contains(at) || work.lens.given_function_at(at) { return .Start }
     if has_place(neighbour.places, at) { return if at == neighbour.entry || neighbour.last_jumps.contains(at) { .Start } else { .Middle } }
-    for owner in lens.functions_in(gutted.model.Extent.new(at, 1) ?? return .Nobody) { if owner != entry && lens.given_function_at(owner) { return .Middle } }
+    // A guessed Thumb mode can change the body even of a function named by the file.
+    if work.scratch.tries_thumb { return .Nobody }
+    for owner in work.lens.functions_in(gutted.model.Extent.new(at, 1) ?? return .Nobody) { if owner != entry && work.lens.given_function_at(owner) { return .Middle } }
     .Nobody
 }
 
 /// Looks at the targets of jumps and calls, from number `first` on.
 priv fn verdict_on_targets(
-    mut lens: gutted.model.Lens, starts: std.BTreeSet<gutted.model.Address>, mut candidate: Candidate, first: u64, neighbour: Neighbour,
+    mut work: Work, mut candidate: Candidate, first: u64, neighbour: Neighbour,
 ) -> Verdict {
     let entry = candidate.walk.entry
     for i in first..candidate.walk.entered.len() {
         let to = candidate.walk.entered[i].0
         if to == entry || number_at(mut candidate.walk.places, to).is_some() && !candidate.walk.functions.contains(to) { continue }
-        match owner_of(mut lens, starts, to, entry, neighbour) {
+        match owner_of(mut work, to, entry, neighbour) {
             .Start => candidate.knows_others = true,
             .Middle => return if candidate.walk.functions.contains(to) { .Unsound } else { .PartOfAnother },
-            .Nobody => if to.space == entry.space && lens.region_at(to).is_none() { return .Unsound },
+            .Nobody => if to.space == entry.space && work.lens.region_at(to).is_none() { return .Unsound },
         }
     }
     .Sound
@@ -171,7 +176,7 @@ priv fn verdict_on_targets(
 
 /// Whether the code goes on in the middle of another function without a jump.
 priv fn runs_into_another(
-    mut lens: gutted.model.Lens, starts: std.BTreeSet<gutted.model.Address>, mut candidate: Candidate, neighbour: Neighbour,
+    mut work: Work, mut candidate: Candidate, neighbour: Neighbour,
 ) -> bool {
     let entry = candidate.walk.entry
     let last = entry
@@ -180,7 +185,7 @@ priv fn runs_into_another(
         if next == candidate.end { break }
         last = next
     }
-    last != entry && owner_of(mut lens, starts, last, entry, neighbour) is .Middle
+    last != entry && owner_of(mut work, last, entry, neighbour) is .Middle
 }
 
 /// Registers that every function may read: they say where to return to, or belong to the whole program.
@@ -218,7 +223,10 @@ priv fn runs_soundly(knowledge: Knowledge, mut lens: gutted.model.Lens, mut scra
             for used in effects.uses {
                 if used.kind is .Read && used.to >= node.at && (used.to.since(node.at) ?? POOL_REACH) < POOL_REACH { let _ = candidate.pool.insert(used.to) }
             }
-            if effects.returns && !gives_stack_back(convention, scratch.state) { return false }
+            if effects.returns {
+                if !gives_stack_back(convention, scratch.state) { return false }
+                candidate.returns = true
+            }
             let first = node.first_successor.to_u64()
             let last = first + node.successor_count.to_u64()
             if effects.calls && !candidate.walk.successors.view_of()[first..last].any({ to => effects.callee == .Some(to) }) { forget_after_call(knowledge, mut scratch.state) }
@@ -250,9 +258,12 @@ priv fn use_of_registers(
             let index = overlapping(preserved, inputs[i]) ?? continue
             if is_set[index] || is_same_for_every_value(op.opcode, inputs) { continue }
             let is_copy_for_memory = op.opcode is .Copy && if op.output is .Some(out) { !(processor.spaces()[out.space.index].kind is .Register) } else { false }
-            if op.opcode is .Store && i == 2 || is_copy_for_memory { found = .Saves } else if !(op.opcode is .Return) { return .Takes }
+            if op.opcode is .Store && i == 2 || is_copy_for_memory {
+                found = .Saves
+                is_set[index] = true
+            } else if !(op.opcode is .Return) { return .Takes }
         }
-        if op.output is .Some(out) && overlapping(preserved, out) is .Some(index) { is_set[index] = true }
+        if op.output is .Some(out) && overlapping(preserved, out) is .Some(index) && !is_set[index] { return .Takes }
     }
     found
 }

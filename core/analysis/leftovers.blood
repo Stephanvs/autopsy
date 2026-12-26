@@ -22,6 +22,7 @@ priv struct Search {
     /// There was padding right before `at`.
     is_padded: bool
     is_collecting: bool
+    known_entries: u64 = 0
 }
 
 /// How far ahead of its piece a unit begins. Code that is read from a wrong place falls into step after a
@@ -32,7 +33,7 @@ priv fn leftovers_run(mut work: Work) {
     let .Place(piece) = work.unit else { return }
     if work.knowledge.processor.is_none() { return }
     let mapped = work.lens.region_at(piece) ?? return
-    if !mapped.value.access.execute || mapped.value.name.starts_with(".plt") || mapped.value.name == ".iplt" || mapped.value.name == ".MIPS.stubs" { return }
+    if !program_code(mapped.value) || mapped.value.name.starts_with(".plt") || mapped.value.name == ".iplt" { return }
     let extent = gutted.model.Extent.new(piece, piece_size(piece, mapped)) ?? return
     search_region(mut work, piece, extent.last(), mapped.extent.start)
 }
@@ -43,15 +44,24 @@ priv fn search_region(mut work: Work, first: gutted.model.Address, last: gutted.
     // The first time, it only collects what the code calls. A function that ends in a call of one that never
     // comes back would otherwise go on in the next function.
     work.scratch.starts.clear()
+    // A guessed Thumb mode can change the body of an existing ARM function. Decode those
+    // entries independently, just as we do for the rest of the block.
+    work.scratch.tries_thumb = if work.knowledge.processor is .Some(processor) { processor.id.starts_with("ARM:") } else { false }
+    let known_entries: u64 = 0
     for is_collecting in [true, false] {
         let search = Search {
             at: start, first, before: no_neighbour(start != beginning), context: work.knowledge.default_context(start)
-            is_lost: false, is_padded: start == beginning, is_collecting
+            is_lost: false, is_padded: start == beginning, is_collecting, known_entries
         }
         while search.at <= last && work.lens.step() {
-            let next = if work.lens.given_function_at(search.at) || work.lens.given_cover_at(search.at).is_some() { pass_given(mut work, mut search) } else { pass_candidate(mut work, mut search) }
+            let known = work.lens.given_function_at(search.at)
+            if known && is_collecting { search.known_entries += 1 }
+            let next = if known && !work.scratch.tries_thumb || work.lens.given_cover_at(search.at).is_some() {
+                pass_given(mut work, mut search)
+            } else { pass_candidate(mut work, mut search, known) }
             if next.is_none() { break }
         }
+        known_entries = search.known_entries
     }
 }
 
@@ -71,13 +81,15 @@ priv fn pass_given(mut work: Work, mut search: Search) -> Option<gutted.model.Ad
 }
 
 /// Looks at what begins at `search.at`, and goes behind it. `None` ends the search.
-priv fn pass_candidate(mut work: Work, mut search: Search) -> Option<gutted.model.Address> {
+priv fn pass_candidate(mut work: Work, mut search: Search, known: bool) -> Option<gutted.model.Address> {
     let at = search.at
-    if search.before.pool.contains(at) || has_place(search.before.places, at) && !begins_after_jump(search, at) {
+    let after_padding = search.is_padded && at.offset() % USUAL_ALIGNMENT == 0
+    if search.before.pool.contains(at) || has_place(search.before.places, at) && !after_padding && !begins_after_jump(search, at) {
+        search.is_padded = false
         search.at = at.plus(unit_of_code(work.knowledge))?
         return .Some(search.at)
     }
-    if size_of_filler(mut work, at, search.context) is .Some(size) {
+    if !known && size_of_filler(mut work, at, search.context) is .Some(size) {
         let count = size
         while count < 256 && at.plus(count) is .Some(next) && next.offset() / PIECE == at.offset() / PIECE
             && work.lens.step() && !work.lens.given_function_at(next) && work.lens.given_cover_at(next).is_none() {
@@ -89,7 +101,9 @@ priv fn pass_candidate(mut work: Work, mut search: Search) -> Option<gutted.mode
         return .Some(search.at)
     }
     let context = search.context.clone()
-    let _ = set_modes(work.knowledge, mut context, work.lens.modes_at(at))
+    // A conditional tail call can lead over the return and the alignment padding.
+    if after_padding && has_place(search.before.places, at) { search.before = no_neighbour(true) }
+    let spent = work.lens.spent()
     let candidate = judge(mut work, at, context, search.before, search.is_collecting)
     if !(candidate.verdict is .Sound) && other_mode(work.knowledge, context) is .Some(other) {
         let again = judge(mut work, at, other, search.before, search.is_collecting)
@@ -101,8 +115,8 @@ priv fn pass_candidate(mut work: Work, mut search: Search) -> Option<gutted.mode
     if !(candidate.verdict is .Unsound) { search.context = context.clone() }
     if search.is_collecting {
         if !(candidate.verdict is .Unsound) { candidate.walk.functions.for_each { called => { let _ = work.scratch.starts.insert(called) } } }
-    } else if candidate.verdict is .Sound && at >= search.first && is_convincing(work.knowledge, search, candidate) {
-        work.draft.say(.Function(at))
+    } else if candidate.verdict is .Sound && at >= search.first && (known || is_convincing(work.knowledge, search, candidate)) {
+        if !known { work.draft.say(.Function(at)) }
         say_modes(work.knowledge, mut work.draft, at, context)
     }
     search.is_lost = candidate.verdict is .Unsound
@@ -112,6 +126,8 @@ priv fn pass_candidate(mut work: Work, mut search: Search) -> Option<gutted.mode
     } else if (candidate.end.since(at) ?? 0) > 256 {
         // A bad instruction after a long straight run would otherwise be retried from every alignment.
         next_start(work.knowledge, at.space.at(candidate.end.offset() - 64))?
+    } else if work.lens.spent() - spent >= STEPS_TO_JUDGE / 16 {
+        at.plus(USUAL_ALIGNMENT - at.offset() % USUAL_ALIGNMENT)?
     } else { next_start(work.knowledge, at)? }
     match candidate.verdict {
         .Sound => {
@@ -134,7 +150,7 @@ priv fn pass_candidate(mut work: Work, mut search: Search) -> Option<gutted.mode
 /// Whether code of the function before looks like another function that it ends in. No compiler jumps to the
 /// very next instruction, or over padding, to go on with the same function.
 priv fn begins_after_jump(search: Search, at: gutted.model.Address) -> bool {
-    search.before.last_jumps.contains(at) && (search.is_padded && at.offset() % USUAL_ALIGNMENT == 0 || at == search.before.end)
+    search.before.last_jumps.contains(at) && at == search.before.end
 }
 
 priv fn no_neighbour(is_open: bool) -> Neighbour {
@@ -149,8 +165,15 @@ priv fn is_convincing(knowledge: Knowledge, search: Search, candidate: Candidate
     // A chain of short unaligned blocks ending in jumps is often a switch dispatch.
     if knowledge.processor is .Some(processor) && processor.id.starts_with("x86:") && at.offset() % USUAL_ALIGNMENT != 0
         && !candidate.matches_pattern && !(search.is_padded && at.offset() % 4 == 0) { return false }
+    // Among entries identified by unwind records, short blocks between them are often exception handlers.
+    if search.known_entries > 1 && !candidate.has_prologue && !is_placed && knowledge.processor is .Some(processor)
+        && (processor.id.starts_with("AARCH64:") || processor.id.starts_with("MIPS:") || processor.id.starts_with("ARM:") && !candidate.returns) { return false }
+    if !is_placed && !candidate.has_prologue && candidate.walk.jumps.any({ jump => jump.0 == at }) { return false }
     // After bytes that made no sense, the next ones can make sense by chance.
-    if search.is_lost { return is_placed && (candidate.has_prologue || candidate.knows_others) }
+    if search.is_lost {
+        if at.offset() % USUAL_ALIGNMENT != 0 { return false }
+        return candidate.matches_pattern || candidate.has_prologue && candidate.knows_others || is_placed && (candidate.has_prologue || candidate.knows_others)
+    }
     if candidate.walk.instructions.len() == 1 && !candidate.knows_others && !is_placed { return false }
     // A case of a `switch` can return by itself. Behind a function that no walk has seen as a whole, it looks
     // like the next function.
