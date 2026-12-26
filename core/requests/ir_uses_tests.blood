@@ -1,0 +1,113 @@
+namespace gutted
+
+test "IR uses follow the listed literal to its call and back without changing the project" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = sample()?
+        let .Ir { at: entry, constants, .. } = ir_listing(session, "main", false)? else { fail NotFound {} }
+        let literal = constants[constants.find_index({ c => c.number == 84 }) ?? fail NotFound {}]
+        let command = cli.parse<Request>(["ir-uses", "0x1002267", "v${literal.value}"])?
+        let reply = session.ask(std.json.decode<Request>(std.json.encode(command))?, asker("ir-uses"))?
+        assert reply.additions == Saved {} && std.json.decode<Answer>(std.json.encode(reply.answer))? == reply.answer
+        assert session.ask(.IrUses { place: "main", value: "${literal.value}" }, asker("decimal"))?.answer == reply.answer
+        let .IrUses { at: start, definition, inputs, users, warnings } = reply.answer else { fail NotFound {} }
+        assert start == entry && warnings.is_empty() && inputs.is_empty() && users.len() == 1
+        assert definition.id == literal.value && definition.op == "constant" && definition.width == literal.width
+        assert definition.number == .Some(84) && definition.at == literal.at && definition.at == .Some(at(0x1002262))
+        let .Operand { index, value: call, predecessor } = users[0] else { fail NotFound {} }
+        assert index == 1 && predecessor.is_none() && call.op == "call"
+        assert call.target == .Some(session.place("gcd")?) && call.at == .Some(at(0x1002267))
+        let .IrUses { definition: consumer, inputs: arguments, .. } = ir_uses(session, "main", "v${call.id}")? else { fail NotFound {} }
+        assert call == consumer && arguments[index].value == definition && arguments[index].index == index
+        let text = reply.answer.to_text()
+        assert text.contains("v${literal.value}:8 = constant 0x54 @0x1002262")
+        assert text.contains("v${call.id}:8 = call 0x1001f40 @0x1002267") && text.contains("operand 1")
+    } }
+}
+
+test "IR uses retain every slot, phi predecessor and terminator, excluding dead users" {
+    provide { gutted.analysis.Monitor.Silent } {
+        let f = gutted.ir.Function.new(0)
+        let one = f.literal(1, 1, f.one_origin(0))
+        let dead = f.push(.Sub, 1, [one, one], 0, gutted.ir.NOWHERE)
+        let sum = f.push(.Add, 1, [one, one], 0, f.one_origin(4))
+        let phi = f.push(.Phi, 1, [one, one], 0, gutted.ir.NOWHERE)
+        let unused = f.push(.Phi, 1, [dead, one], 0, gutted.ir.NOWHERE)
+        let load = f.push(.Load, 1, [unused], 0, f.one_origin(16))
+        let left = gutted.ir.BlockId { index: 1 }
+        let join = gutted.ir.BlockId { index: 2 }
+        f.tables.push(.{ values: [1], targets: [join] })
+        f.blocks.push(.{ end: .Branch { condition: one, yes: left, no: join }, end_origin: f.one_origin(8) })
+        f.blocks.push(.{ before: [gutted.ir.ENTRY], end: .Switch { index: one, table: 0, other: .{ index: 3 } }, end_origin: f.one_origin(12) })
+        f.blocks.push(.{ before: [gutted.ir.ENTRY, left], phis: [phi, unused], effects: [load], end: .Return { value: .Some(phi) } })
+        f.blocks.push(.{ before: [left], end: .Return { value: .Some(sum) } })
+        assert f.faults().is_empty()
+        let result = ir_neighbors(at(0), f, one, [])?
+        let .IrUses { definition, users, .. } = result else { fail NotFound {} }
+        assert definition.at == .Some(at(0)) && users.len() == 6
+        for i in 0u32..2 {
+            let .Operand { index, value, predecessor } = users[i] else { fail NotFound {} }
+            assert index == i && value.id == sum.index && value.op == "add" && predecessor.is_none()
+            let .Operand { index: slot, value: merge, predecessor: from } = users[i + 2] else { fail NotFound {} }
+            assert slot == i && merge.id == phi.index && merge.block == .Some(2) && from == .Some(i)
+        }
+        assert users[4] == .Branch { block: 0, at: .Some(at(8)) } && users[5] == .Switch { block: 1, at: .Some(at(12)) }
+        let .IrUses { inputs, users: ends, .. } = ir_neighbors(at(0), f, phi, [])? else { fail NotFound {} }
+        assert inputs.len() == 2 && inputs[0].value == definition && inputs[1].value == definition
+        assert inputs[0].predecessor == .Some(0) && inputs[1].predecessor == .Some(1)
+        assert ends == [IrUser.Return { block: 2, at: .None }]
+        for id in [dead, unused, load] {
+            let why = (try ir_neighbors(at(0), f, id, [])).err() ?? fail NotFound {}
+            assert why.reason == .NotFound && why.message.contains("is dead")
+        }
+    }
+}
+
+test "IR uses leave synthesized and merged origins unknown and preserve warnings" {
+    provide { gutted.analysis.Monitor.Silent } {
+        let f = gutted.ir.Function.new(0x100)
+        let site = f.one_origin(0x110)
+        let mask = f.push(.Constant, 4, [], 255, site)
+        let merged = f.literal(4, 255, f.join_origins(site, f.one_origin(0x120)))
+        let source = f.input(.StackPointer, 8)
+        f.names.push("sample")
+        let effect = f.push(.Named, 0, [source, mask, merged], 0, site)
+        f.blocks.push(.{ effects: [effect] })
+        assert f.faults().is_empty()
+        let answer = ir_neighbors(at(0x100), f, effect, [.{ at: 0x120, what: "missing code" }])?
+        let .IrUses { inputs, users, definition, warnings, .. } = answer else { fail NotFound {} }
+        assert users.is_empty() && definition.width == 0 && definition.name == .Some("sample") && definition.at == .Some(at(0x110))
+        assert inputs[0].value.location == .Some("Input.StackPointer") && inputs[0].value.at.is_none()
+        assert inputs[1].value.id != inputs[2].value.id && inputs[1].value.at.is_none() && inputs[2].value.at.is_none()
+        assert warnings.len() == 1 && answer.to_text().starts_with("// Incomplete at 0x120: missing code\n")
+        assert answer.to_text().contains("constant 0xff @?") && answer.to_text().ends_with("Users (0)\n")
+    }
+}
+
+test "IR uses refuse invalid, absent and dead IDs and respect cancellation" {
+    for invalid in ["", "v", "V1", "vv1", " 1", "1 ", "+1", "-1", "v+1", "0x10", "1_2", "v١", "v4294967296", "18446744073709551616"] {
+        assert (try ir_value_id(invalid)).err() is .Some(why) && why.reason == .BadInput
+    }
+    assert ir_value_id("v0")?.index == 0 && ir_value_id("4294967295")?.index == std.u32.MAX
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = sample()?
+        let missing = (try ir_uses(session, "gcd", "4294967295")).err() ?? fail NotFound {}
+        assert missing.reason == .NotFound && missing.message.contains("No IR value v4294967295")
+        assert refusal_of(mut session, .IrUses { place: "puts", value: "0" }).contains("imports puts")
+        provide { Monitor.Stopping } {
+            assert (try session.ask(.IrUses { place: "gcd", value: "0" }, asker("stop"))).err() is .Some(why) && why.reason == .Cancelled
+        }
+    } }
+}
+
+test "IR uses refuse oversized input and user lists instead of returning a prefix" {
+    provide { gutted.analysis.Monitor.Silent } {
+        let f = gutted.ir.Function.new(0)
+        let input = f.input(.Register(7), 4)
+        f.names.push("many")
+        let many = f.push(.Named, 0, Vec.filled(MOST_IR_EDGES + 1, input), 0, gutted.ir.NOWHERE)
+        f.blocks.push(.{ effects: [many] })
+        for id in [many, input] {
+            assert (try ir_neighbors(at(0), f, id, [])).err() is .Some(why) && why.reason == .BadInput && why.message.contains("inputs and uses")
+        }
+    }
+}
