@@ -103,7 +103,7 @@ The library cannot open files, use the network or start programs. Its package as
 | [`core/`](core), [`cli/`](cli) | The library and the command |
 | [`docs/`](docs) | The feature index, with a folder for each area |
 | [`samples/`](samples) | Small programs, compiled for ten systems |
-| [`tools/`](tools) | Programs that check the index, compile the samples and compare the processor engine with Ghidra |
+| [`tools/`](tools) | Programs that check the index, compile samples, draw graphs, decode names and compare the processor engine with Ghidra |
 | [`library/`](library) | Processor definitions, corrections and calling conventions |
 
 Before you send a change, run the checks that CI runs:

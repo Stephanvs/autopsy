@@ -80,6 +80,7 @@ AI assistants get a journal and a layer of their own. A person sees their sugges
 | `gutted.ir` | One function as operations on values |
 | `gutted.pcode` | Address spaces, values and the operations of p-code |
 | `gutted.processors` | Processor definitions, decoding, and what each instruction does |
+| `gutted.demangle` | Names that compilers encode, as text and as parts |
 | `gutted.load` | File formats |
 | `gutted.debuginfo` | DWARF and PDB symbols, types and source locations |
 | `gutted.analysis` | The engine and the analyses |
