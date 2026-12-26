@@ -19,6 +19,8 @@ gut emulate gcd 48 18
 
 The overview should count 21 functions. In the [report](interface/README.md#browse-an-offline-report), select `Remainder` and check that `%` and `DIV` share address `0x1001f55`. The [emulated call](emulation/README.md) should return `6`. The [source](../samples/src/control_flow.c) gives an independent check. Run `gut list bookmarks` in a new terminal in the same folder to pick up where you left off.
 
+Run `gut prototype first_pair_with_sum` to [review the inferred signature](decompiler/README.md#review-a-recovered-prototype). After saving it, compare `gut decompile main --argument-names` with the original caller. Try the [void correction](decompiler/README.md#correct-a-false-return-value) on `countdown` and check that every call to `puts` survives.
+
 In the report, open **Strings** and filter for `%s%s`. The result leads to `copy_twice` at the instruction listed by the command. The [stripped sample](interface/README.md#follow-a-string-to-its-users) shows how the same process works when local function names are gone.
 
 In **Imports**, select `snprintf` to see its callers. In **Coverage**, [preview the instructions](interface/README.md#inspect-unexplained-bytes) in an unexplained range. Next, [compare two functions](comparison/README.md#compare-two-functions) and review a comment transfer to a relocated instruction. Undo the transfer and verify that the source project still has the comment.

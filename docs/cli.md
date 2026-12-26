@@ -66,7 +66,7 @@ The first group makes Gutted useful for reading a program. Each later group open
 | `show PLACE` | Say what is known at a place, and who says it | [disassembly](disassembly/README.md) |
 | `disassemble PLACE` | Print instructions and data | [processors](processors/README.md), [disassembly](disassembly/README.md) |
 | `decompile FUNCTION [--argument-names]` | Print pseudocode and optionally label arguments at direct calls | [decompiler](decompiler/README.md#label-call-arguments) |
-| `prototype FUNCTION [--apply TOKEN]` | Review the inferred declaration or save it for callers | [decompiler](decompiler/README.md#review-a-recovered-prototype) |
+| `prototype FUNCTION [--void-result] [--apply TOKEN]` | Review the inferred declaration, optionally discard the return value, or save the reviewed declaration | [decompiler](decompiler/README.md#review-a-recovered-prototype) |
 | `references PLACE` | List what uses a place, or what a place uses | [search](search/README.md) |
 | `find KIND QUERY` | Search stored text, instructions, memory or the original file | [search](search/README.md#search-a-project) |
 | **Change what is known** | | |

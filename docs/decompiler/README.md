@@ -50,11 +50,26 @@ gut undo
 
 After the edit, `main` passes `(int *)local_40` as the first argument. Undo restores the previous call. Saving a prototype leaves the function name and comments alone. Use `--suggest` on both commands to put the edit in the suggestions journal.
 
-The preview expires if the program, symbol inputs, either journal, the receiving role or the proposed declaration changes. Identical project copies share the same token even in different folders. Run the preview again after an edit. In JSON, `Prototype.preview` contains the function address, declaration, structured prototype, suggestion flag and token.
+The preview expires if the program, symbol inputs, either journal, the receiving role or the proposed declaration changes. Identical project copies share the same token even in different folders. Run the preview again after an edit. In JSON, `Prototype.preview` contains the function address, declaration, structured prototype, suggestion flag, `void_result` option and token.
 
 Gutted refuses to save a guess for a stub, an incomplete function or a decompilation with warnings. It also refuses types it cannot describe in the project, such as a structure without a declaration. Use `gut retype` to supply a known signature or replace an existing declaration.
 
 Run `python tools/check_prototype.py PATH_TO_GUT` to check the saved facts, caller output and edit history on x86-64 and AArch64. The macOS examples also check that the fortified `__snprintf_chk` call keeps the string argument passed on the stack.
+
+### Correct a false return value
+
+A function can leave a value in the return register even when the source declares it `void`. For example, `countdown` in [control_flow.c](../../samples/src/control_flow.c) calls `puts` and ignores its result. On Linux x86-64 at `-O0`, Gutted can mistake that status for the result of `countdown`.
+
+```sh
+gut references countdown
+gut decompile main
+gut prototype countdown --void-result
+gut prototype countdown --void-result --apply TOKEN
+gut decompile countdown
+gut undo
+```
+
+Check the source or calling convention before applying the edit. A caller can ignore a real return value. Use the token from the preview with `--void-result` and repeat the option when applying it. The saved declaration keeps the recovered parameters and all seven calls to `puts` remain in the pseudocode. In [data_types.c](../../samples/src/data_types.c), the same correction removes a spurious `return d;` from `split_seconds` and preserves all three stores.
 
 ## Label call arguments
 
