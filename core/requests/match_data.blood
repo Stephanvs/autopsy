@@ -1,0 +1,214 @@
+namespace gutted
+
+/// One possible pairing out of all source × destination combinations. Keep
+/// the fraction exact even when the group has millions of possible pairs.
+@derive(Copy, Eq, std.Json)
+pub struct DataConfidence { pub numerator: u64 = 1, pub denominator: u64 }
+
+@derive(Copy, Eq, std.Json)
+pub enum DataMatchRow {
+    Unique { source: gutted.model.Address, destination: gutted.model.Address, length: u64, confidence: DataConfidence }
+    /// The first source address identifies the group, including on later pages.
+    Duplicate {
+        group: gutted.model.Address, side: ComparisonSide, at: gutted.model.Address, length: u64
+        source_count: u64, destination_count: u64, confidence: DataConfidence
+    }
+}
+
+@derive(Eq, std.Json)
+pub struct DataMatches {
+    pub minimum_length: u64
+    pub source: ComparisonCounts
+    pub destination: ComparisonCounts
+    pub unique: u64 = 0
+    pub duplicate: u64 = 0
+    pub rows: Vec<DataMatchRow> = []
+    pub more: Option<str> = .None
+}
+
+priv struct DataGroup {
+    length: u64
+    source: Vec<gutted.model.Address>
+    destination: Vec<gutted.model.Address> = []
+}
+
+/// Index the source first, in address order. The keys are complete byte
+/// sequences, so neither the declared type nor a hash decides equality.
+priv struct DataIndex {
+    by_bytes: std.BTreeMap<Vec<u8>, u64> = std.BTreeMap.new()
+    groups: Vec<DataGroup> = []
+}
+
+priv struct DataWork {
+    steps: u64 = 4_000_000
+    bytes: u64 = 67_108_864
+}
+
+priv fn data_match_limit() -> Refusal {
+    Refusal.bad_input("Data matching reached its work limit.", "Choose smaller programs.")
+}
+
+priv fn DataWork.step(mut work: DataWork) needs { gutted.analysis.Monitor } fails { Refusal } {
+    check_comparison()?
+    if work.steps == 0 { fail data_match_limit() }
+    work.steps -= 1
+}
+
+/// Program.read synthesizes zeros past the file-backed part of a region.
+/// A visible patch or fixup can still provide that byte, including an explicit zero.
+priv fn supplied_byte(session: Session, layers: [gutted.model.LayerId], at: gutted.model.Address) -> bool {
+    for id in layers {
+        let facts = session.program.layer(id).facts
+        if facts.bytes.find(at, .{}).is_some() { return true }
+        if facts.denials.find(.Byte(at), .{}).is_some() { break }
+    }
+    let one = gutted.model.Extent.new(at, 1) ?? return false
+    !session.program.fixups_in(one).is_empty()
+}
+
+priv fn data_bytes(
+    session: Session, layers: [gutted.model.LayerId], start: gutted.model.Address, size: u64, mut work: DataWork,
+) -> Option<Vec<u8>> needs { gutted.analysis.Monitor } fails { Refusal } {
+    if size > work.bytes { fail data_match_limit() }
+    work.bytes -= size
+    let program = session.program
+    let offset: u64 = 0
+    while offset < size && start.space != gutted.model.Space.file() {
+        work.step()?
+        let at = start.plus(offset) ?? return .None
+        if program.region_at(at) is .Some(mapped) {
+            let backed = std.num.min(mapped.value.file_size, program.file.len().saturating_sub(mapped.value.file_offset))
+            let left = backed.saturating_sub(at.offset() - mapped.begins.offset())
+            if left > 0 {
+                let visible = (mapped.extent.last().offset() - at.offset()).saturating_add(1)
+                offset += std.num.min(size - offset, std.num.min(left, visible))
+                continue
+            }
+        } else if program.file_address(at).is_some() {
+            // An overlay can switch back to its own mapping at the next byte.
+            offset += 1
+            continue
+        }
+        if !supplied_byte(session, layers, program.resolve(at)) { return .None }
+        offset += 1
+    }
+    let bytes: Vec<u8> = Vec.filled(size, 0)
+    offset = 0
+    while offset < size {
+        work.step()?
+        let at = start.plus(offset) ?? return .None
+        let end = std.num.min(offset + 65_536, size)
+        if program.read(at, mut bytes[offset..end]) != end - offset { return .None }
+        offset = end
+    }
+    .Some(move bytes)
+}
+
+priv fn collect_data(
+    session: Session, side: ComparisonSide, minimum: u64, mut index: DataIndex,
+) -> ComparisonCounts needs { gutted.analysis.Monitor } fails { Refusal } {
+    let work = DataWork {}
+    let counts = ComparisonCounts {}
+    // Layer ids follow program precedence. Check for byte denials in that order.
+    let layers = session.layers.clone()
+    layers.sort()
+    // Bound the index and the work of looking through hidden claims as well.
+    let left: u64 = 1_048_576
+    for id in layers {
+        let facts = session.program.layer(id).facts
+        for size in [facts.cover.len(), facts.regions.len(), facts.bytes.len(), facts.fixups.len()] {
+            if size > left { fail data_match_limit() }
+            left -= size
+        }
+    }
+    let next = Option.Some(gutted.model.Address.new(0))
+    while next is .Some(at) {
+        work.step()?
+        next = cover_after(session, at)
+        let found = session.program.cover_at(at) ?? continue
+        let .Data { size, .. } = found.value else { continue }
+        if found.begins != at || is_import(at) || size == 0 { continue }
+        counts.total += 1
+        if found.extent.last().since(at) != .Some(size - 1) { counts.incomplete += 1; continue }
+        let .Some(bytes) = data_bytes(session, layers, at, size, mut work)? else { counts.incomplete += 1; continue }
+        if size < minimum { counts.too_short += 1; continue }
+        if index.by_bytes.get_cloned(bytes) is .Some(i) {
+            if side == .Source { index.groups[i].source.push(at) }
+            else { index.groups[i].destination.push(at) }
+        } else if side == .Source {
+            index.by_bytes.insert(move bytes, index.groups.len())
+            index.groups.push(.{ length: size, source: [at] })
+        } else { counts.unmatched += 1 }
+    }
+    counts
+}
+
+priv fn match_data(
+    source: Session, destination: Session, unique: bool, minimum: u64, limit: u64, after: Option<str>,
+) -> Answer needs { gutted.analysis.Monitor } fails { Refusal } {
+    let skip = comparison_cursor(limit, after)?
+    if minimum == 0 { fail Refusal.bad_input("--minimum-length must be at least 1.", "") }
+    check_processors(source, destination)?
+    let index = DataIndex {}
+    let left = collect_data(source, .Source, minimum, mut index)?
+    let right = collect_data(destination, .Destination, minimum, mut index)?
+    let page = DataMatches { minimum_length: minimum, source: left, destination: right }
+    let count: u64 = 0
+    for group in index.groups {
+        check_comparison()?
+        let a = group.source.len()
+        let b = group.destination.len()
+        if b == 0 { page.source.unmatched += a; continue }
+        let confidence = DataConfidence { denominator: a * b }
+        if a == 1 && b == 1 {
+            page.unique += 1
+            count += 1
+            if count > skip && page.rows.len() < limit {
+                page.rows.push(.Unique { source: group.source[0], destination: group.destination[0], length: group.length, confidence })
+            }
+            continue
+        }
+        page.duplicate += 1
+        if unique { continue }
+        // Emit each member once, never a Cartesian product. Both counts travel
+        // with each member so a page can start in the middle of a group.
+        let first = skip.saturating_sub(count)
+        count += a + b
+        if first >= a + b || page.rows.len() == limit { continue }
+        for i in first..std.num.min(a + b, first + (limit - page.rows.len())) {
+            check_comparison()?
+            page.rows.push(.Duplicate {
+                group: group.source[0], side: if i < a { .Source } else { .Destination }
+                at: if i < a { group.source[i] } else { group.destination[i - a] }
+                length: group.length, source_count: a, destination_count: b, confidence
+            })
+        }
+    }
+    check_comparison()?
+    if skip > count { fail Refusal.bad_input("There are only $count rows in this comparison.", "Leave out --after to start again.") }
+    let through = skip + page.rows.len()
+    if through < count { page.more = .Some("$through") }
+    .MatchData(move page)
+}
+
+priv fn data_counts_text(counts: ComparisonCounts) -> str {
+    "${counted(counts.total, "data item")}, ${counts.unmatched} unmatched, ${counts.incomplete} incomplete, ${counts.too_short} too short\n"
+}
+
+priv fn data_matches_text(page: DataMatches) -> str {
+    let out = "Identical data, ${counted(page.unique, "unique pair")} and ${counted(page.duplicate, "duplicate group")}.\n"
+    out.push("Minimum ${counted(page.minimum_length, "byte")}. Confidence = 1 / (source copies * destination copies).\n")
+    out.push("Source       ${data_counts_text(page.source)}Destination  ${data_counts_text(page.destination)}")
+    for row in page.rows {
+        match row {
+            .Unique { source, destination, length, confidence } =>
+                out.push("unique  $source -> $destination  (${counted(length, "byte")}, confidence ${confidence.numerator}/${confidence.denominator})\n"),
+            .Duplicate { group, side, at, length, source_count, destination_count, confidence } => {
+                out.push("duplicate $group  ${comparison_side(side)}  $at  (${counted(length, "byte")}, ")
+                out.push("$source_count x $destination_count, confidence ${confidence.numerator}/${confidence.denominator})\n")
+            },
+        }
+    }
+    if page.more is .Some(last) { out.push("Continue with --after ${escape_control_characters(last)}\n") }
+    out
+}

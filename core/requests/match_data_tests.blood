@@ -1,0 +1,193 @@
+namespace gutted
+
+priv fn data_mapping(mut draft: gutted.model.Draft, start: gutted.model.Address, size: u64, offset: u64, backed: u64) {
+    draft.say(.Region { at: start, mapped: .{ name: ".data", size, access: .{}, file_offset: offset, file_size: backed } })
+}
+
+priv fn data_definition(mut draft: gutted.model.Draft, start: gutted.model.Address, size: u64) {
+    draft.say(.Cover { at: start, cover: .Data { size, of: .Unknown(size.to_u32()) } })
+}
+
+priv fn data_sample(bytes: Vec<u8>, lengths: Vec<u64>) -> Session needs { gutted.model.Library } fails { Refusal } {
+    let file = tiny()
+    file.append_copy(bytes)
+    let session = Session.open(move file, Saved {})?
+    let draft = gutted.model.Draft.new()
+    data_mapping(mut draft, at(0x3000), bytes.len(), 64, bytes.len())
+    let offset: u64 = 0
+    for size in lengths {
+        data_definition(mut draft, at(0x3000 + offset), size)
+        offset += size
+    }
+    tell(mut session, ASSISTANT, move draft)
+    session
+}
+
+test "match data groups whole sequences in source order and keeps confidence across page boundaries" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let source = data_sample([5,6, 8,0, 8,0, 9,0, 9,0, 9,0, 5,6,0, 5], [2,2,2,2,2,2,3,1])?
+        let destination = data_sample([5, 8,0, 5,6, 9,0, 9,0, 5,6,1], [1,2,2,2,2,3])?
+        let other = Option.Some(move source)
+        let request = cli.parse<Request>(["match-data", "older", "--limit", "3"])?
+        let reply = destination.ask_with_inputs(std.json.decode<Request>(std.json.encode(request))?, asker("read"), [], other)?
+        assert reply.additions == Saved {} && std.json.decode<Answer>(std.json.encode(reply.answer))? == reply.answer
+        let .MatchData(page) = reply.answer else { fail NotFound {} }
+        assert page.unique == 2 && page.duplicate == 2 && page.minimum_length == 1
+        assert page.source == ComparisonCounts { total: 8, unmatched: 1 }
+        assert page.destination == ComparisonCounts { total: 6, unmatched: 1 }
+        assert page.rows.len() == 3 && page.more == .Some("3")
+        assert page.rows[0] == .Unique { source: at(0x3000), destination: at(0x3003), length: 2, confidence: .{ denominator: 1 } }
+        for i in 1u64..3 {
+            assert page.rows[i] == .Duplicate { group: at(0x3002), side: .Source, at: at(0x3000 + i * 2), length: 2,
+                source_count: 2, destination_count: 1, confidence: .{ denominator: 2 } }
+        }
+        assert reply.answer.to_text().contains("confidence 1/2") && reply.answer.to_text().contains("Continue with --after 3")
+        let next = Request.MatchData { source: "older", after: page.more.clone() }
+        let .MatchData(last) = destination.ask_with_inputs(next, asker("next"), [], other)?.answer else { fail NotFound {} }
+        assert last.rows.len() == 7 && last.more.is_none() && last.source == page.source && last.destination == page.destination
+        assert last.rows[0] == .Duplicate { group: at(0x3002), side: .Destination, at: at(0x3001), length: 2,
+            source_count: 2, destination_count: 1, confidence: .{ denominator: 2 } }
+        for i in 1u64..6 {
+            let .Duplicate { group, side, at: member, source_count: 3, destination_count: 2, confidence, .. } = last.rows[i]
+                else { fail NotFound {} }
+            assert group == at(0x3006) && confidence == DataConfidence { denominator: 6 }
+            if i <= 3 { assert side == .Source && member == at(0x3004 + 2 * i) }
+            else { assert side == .Destination && member == at(0x3005 + 2 * (i - 4)) }
+        }
+        assert last.rows[6] == .Unique { source: at(0x300f), destination: at(0x3000), length: 1, confidence: .{ denominator: 1 } }
+        let filter = cli.parse<Request>(["match-data", "older", "--unique", "--minimum-length", "2"])?
+        let .MatchData(only) = destination.ask_with_inputs(filter, asker("only"), [], other)?.answer else { fail NotFound {} }
+        assert only.unique == 1 && only.duplicate == 2 && only.rows == [page.rows[0]] && only.more.is_none()
+        assert only.minimum_length == 2 && only.source.too_short == 1 && only.destination.too_short == 1
+    } }
+}
+
+test "match data uses winning covers and visible bytes, never hidden starts or clipped fragments" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let source = data_sample([1,2, 3,4, 5,6, 7,8, 9,10, 11,12], [2,2,2,2,2,2])?
+        let destination = data_sample([9, 31,33, 1,21, 3,4, 5,6, 7,8, 9,10], [1,2,2,2,2,2,2])?
+        let strong = gutted.model.Draft.new()
+        strong.say(.Cover { at: at(0x3000), cover: .Data { size: 2, of: .Integer { size: 2, signed: true } } })
+        strong.say(.Byte { at: at(0x3001), value: 21 })
+        strong.deny(.Cover(at(0x3002)))
+        strong.say(.Cover { at: at(0x3005), cover: .Nothing(1) })
+        strong.say(.Cover { at: at(0x3006), cover: .Code { size: 2 } })
+        data_definition(mut strong, at(0x3008), 1)
+        strong.say(.Fixup { at: at(0x300a), fixup: gutted.model.Fixup.new([31,32], .None) ?? fail NotFound {} })
+        strong.say(.Byte { at: at(0x300b), value: 33 })
+        tell(mut source, PERSON, move strong)
+        let .MatchData(page) = match_data(source, destination, false, 1, 1000, .None)? else { fail NotFound {} }
+        assert page.source == ComparisonCounts { total: 4, incomplete: 1 }
+        assert page.destination == ComparisonCounts { total: 7, unmatched: 4 }
+        assert page.unique == 3 && page.duplicate == 0
+        assert page.rows == [
+            .Unique { source: at(0x3000), destination: at(0x3003), length: 2, confidence: .{ denominator: 1 } }
+            .Unique { source: at(0x3008), destination: at(0x3000), length: 1, confidence: .{ denominator: 1 } }
+            .Unique { source: at(0x300a), destination: at(0x3001), length: 2, confidence: .{ denominator: 1 } }
+        ]
+    } }
+}
+
+test "match data distinguishes real zero bytes, patches and fixups from holes and virtual fill" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let source = data_sample([0,0,1,2], [2])?
+        let destination = data_sample([0,0, 1,2, 3,4, 0,0,0, 2,0], [2,2,2,3,2])?
+        let draft = gutted.model.Draft.new()
+        data_mapping(mut draft, at(0x3010), 1, 66, 1)
+        data_mapping(mut draft, at(0x3011), 1, 67, 1)
+        data_definition(mut draft, at(0x3010), 2)
+        // A virtual tail, a truncated file mapping, and a hole between two backed bytes.
+        data_mapping(mut draft, at(0x3020), 2, 64, 1)
+        data_mapping(mut draft, at(0x3030), 2, 67, 2)
+        data_mapping(mut draft, at(0x3040), 1, 64, 1)
+        data_mapping(mut draft, at(0x3042), 1, 65, 1)
+        data_definition(mut draft, at(0x3040), 3)
+        data_mapping(mut draft, at(0x3050), 2, 0, 0)
+        draft.say(.Fixup { at: at(0x3050), fixup: gutted.model.Fixup.new([3,5], .None) ?? fail NotFound {} })
+        draft.say(.Byte { at: at(0x3051), value: 4 })
+        data_mapping(mut draft, at(0x3060), 2, 0, 0)
+        draft.say(.Byte { at: at(0x3060), value: 0 })
+        draft.say(.Byte { at: at(0x3061), value: 0 })
+        for place in [0x3020u64, 0x3030, 0x3050, 0x3060, 0x3070] { data_definition(mut draft, at(place), 2) }
+        tell(mut source, PERSON, move draft)
+        let .MatchData(page) = match_data(destination, source, false, 1, 1000, .None)? else { fail NotFound {} }
+        assert page.destination == ComparisonCounts { total: 8, incomplete: 4 }
+        assert page.source == ComparisonCounts { total: 5, unmatched: 2 }
+        assert page.unique == 2 && page.duplicate == 1 && page.rows.len() == 5
+        assert page.rows[2] is .Duplicate { at: member, source_count: 1, destination_count: 2, .. } && member == at(0x3060)
+        let .MatchData(filtered) = match_data(destination, source, false, 3, 1000, .None)? else { fail NotFound {} }
+        assert filtered.destination == ComparisonCounts { total: 8, incomplete: 4, too_short: 4 }
+        assert filtered.rows.is_empty()
+    } }
+}
+
+test "match data follows overlays and rejects a denied patch and an item wrapping past the last address" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let source = data_sample([1,2,3,4], [])?
+        let destination = data_sample([3, 1,4,3, 0], [1,3,1])?
+        let bank = gutted.model.Space.of("bank")
+        let final = gutted.model.Address.parse("#ffffffff:0xffffffffffffffff") ?? fail NotFound {}
+        let draft = gutted.model.Draft.new()
+        data_mapping(mut draft, at(0x3000), 4, 64, 4)
+        draft.say(.Space(.{ name: "bank", covers: .Some(gutted.model.Space.main()) }))
+        data_mapping(mut draft, bank.at(0x3001), 1, 67, 1)
+        data_definition(mut draft, bank.at(0x3000), 3)
+        data_mapping(mut draft, at(0x4000), 1, 0, 0)
+        draft.say(.Byte { at: at(0x4000), value: 0 })
+        data_definition(mut draft, at(0x4000), 1)
+        data_definition(mut draft, at(std.u64.MAX), 2)
+        data_mapping(mut draft, final, 1, 66, 1)
+        data_definition(mut draft, final, 1)
+        tell(mut source, ASSISTANT, move draft)
+        let stronger = gutted.model.Draft.new()
+        stronger.deny(.Byte(at(0x4000)))
+        tell(mut source, PERSON, move stronger)
+        let .MatchData(page) = match_data(source, destination, false, 1, 1000, .None)? else { fail NotFound {} }
+        assert page.source == ComparisonCounts { total: 4, incomplete: 2 }
+        assert page.destination == ComparisonCounts { total: 3, unmatched: 1 }
+        assert page.rows == [
+            .Unique { source: bank.at(0x3000), destination: at(0x3001), length: 3, confidence: .{ denominator: 1 } }
+            .Unique { source: final, destination: at(0x3000), length: 1, confidence: .{ denominator: 1 } }
+        ]
+    } }
+}
+
+test "match data pages a million possible pairings as individual copies with an exact score" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = data_sample(Vec.filled(1001, 0), Vec.filled(1001, 1))?
+        let .MatchData(page) = match_data(session, session, false, 1, 1000, .Some("1000"))? else { fail NotFound {} }
+        assert page.duplicate == 1 && page.unique == 0 && page.rows.len() == 1000 && page.more == .Some("2000")
+        assert page.rows[0] == .Duplicate { group: at(0x3000), side: .Source, at: at(0x3000 + 1000), length: 1,
+            source_count: 1001, destination_count: 1001, confidence: .{ denominator: 1_002_001 } }
+        let .MatchData(last) = match_data(session, session, false, 1, 1000, page.more)? else { fail NotFound {} }
+        assert last.rows.len() == 2 && last.more.is_none()
+        assert last.rows[1] is .Duplicate { group, side: .Destination, at: member, .. } && group == at(0x3000) && member == at(0x3000 + 1000)
+        assert (try match_data(session, session, false, 1, 1, .Some("2003"))).is_err()
+    } }
+}
+
+test "match data validates requests, requires compatible complete analyses and stops on cancellation or work limits" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let source = Session.open(tiny(), Saved {})?
+        let destination = Session.open(tiny(), Saved {})?
+        let all = Request.MatchData { source: "older" }
+        assert (try destination.ask(all, asker("missing"))).is_err()
+        let arm = Session.open(std.sys.Fs.read("samples/bin/linux-aarch64/control_flow-O2")?, Saved {})?
+        assert (try match_data(source, arm, false, 1, 1, .None)).err() is .Some(why) && why.message.contains("different processors")
+        let other = Option.Some(move source)
+        for invalid in ["--limit 0", "--limit 1001", "--minimum-length 0", "--after +1", "--after 1", "--after invalid",
+                        "--after 18446744073709551615", "--after 18446744073709551616", "--after 000000000000000000000"] {
+            let bad = cli.parse<Request>("match-data older $invalid".split(" "))?
+            assert (try destination.ask_with_inputs(bad, asker("bad"), [], other)).err() is .Some(why) && why.reason == .BadInput
+        }
+        provide { Monitor.Stopping } {
+            assert (try destination.ask_with_inputs(all, asker("stop"), [], other)).err() is .Some(why) && why.reason == .Cancelled
+            assert destination.analyze() == .Cancelled
+        }
+        let stopped = (try destination.ask_with_inputs(all, asker("unfinished"), [], other)).err() ?? fail NotFound {}
+        assert stopped.reason == .BadInput && stopped.message.contains("before it finished")
+        let large = data_sample([1,2], [2, 1 << 30])?
+        let refusal = (try match_data(large, large, false, 1, 1, .None)).err() ?? fail NotFound {}
+        assert refusal.reason == .BadInput && refusal.message.contains("work limit")
+    } }
+}
