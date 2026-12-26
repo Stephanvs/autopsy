@@ -73,42 +73,50 @@ def check(root, revision, test_args, workflows=None):
         raise FileNotFoundError("Cannot find blood on PATH")
     blood = Path(executable).absolute()
     with TemporaryDirectory(prefix="gut-test-") as temp:
-        folder = Path(temp).resolve() / "native"
+        folder = Path(temp).resolve() / ("workflows" if test_args is None else "native")
         snapshot(root, commit, folder)
-        native = [[blood, "test", *test_args]]
-        if workflows is None:
-            run_suite(folder, commit, blood, native)
-        else:
-            # Copy only the tracked files, before either compiler can create a store.
-            cli = folder.with_name("workflows")
-            shutil.copytree(folder, cli)
+        suites = {}
+        if test_args is not None:
+            suites[folder] = [[blood, "test", *test_args]]
+        if workflows is not None:
+            cli = folder
+            if suites:
+                # Copy only tracked files, before either compiler can create a store.
+                cli = shutil.copytree(folder, folder.with_name("workflows"))
             (cli / "build").mkdir()
-            commands = [
+            suites[cli] = [
                 [blood, "check"], [blood, "lint"],
                 [blood, "build", "gutted.cli.main", "-o", "build/gut.exe"],
                 [sys.executable, "-B", "tools/check_cli.py", "build/gut.exe", *workflows],
             ]
-            with ThreadPoolExecutor(max_workers=2) as pool:
-                tasks = [pool.submit(run_suite, folder, commit, blood, native),
-                         pool.submit(run_suite, cli, commit, blood, commands)]
-                for task in as_completed(tasks):
-                    task.result()
+        with ThreadPoolExecutor(max_workers=len(suites)) as pool:
+            tasks = [pool.submit(run_suite, path, commit, blood, steps) for path, steps in suites.items()]
+            for task in as_completed(tasks):
+                task.result()
     print(f"Passed snapshot check for {commit}", flush=True)
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, epilog='Example: %(prog)s --rev HEAD -- -k "call site snippets"')
     parser.add_argument("--rev", default="HEAD", help="local commit to archive (default HEAD)")
-    parser.add_argument("--workflows", action="store_true", help="also check, lint, build and test the CLI in parallel")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--workflows", action="store_true", help="also check, lint, build and test the CLI in parallel")
+    modes.add_argument("--workflows-only", action="store_true", help="check, lint, build and test the CLI without native tests")
     parser.add_argument("--browser", type=Path, help="Chromium executable for offline report checks")
     parser.add_argument("--jobs", type=int, help="maximum concurrent CLI workflows")
     parser.add_argument("--only", metavar="NAME", nargs="+", action="extend", help="select CLI workflows (repeatable)")
+    parser.add_argument("--report-only", metavar="NAME", nargs="+", action="extend", help="select browser probes (repeatable)")
     parser.add_argument("tests", nargs=argparse.REMAINDER, help="pass test options after --")
     args = parser.parse_args(argv)
     if args.tests and args.tests[0] != "--":
         parser.error("put blood test arguments after --")
-    if not args.workflows and (args.browser or args.jobs is not None or args.only):
-        parser.error("--browser, --jobs and --only require --workflows")
+    if args.workflows_only and args.tests:
+        parser.error("--workflows-only cannot be combined with native test arguments")
+    run_cli = args.workflows or args.workflows_only
+    if not run_cli and (args.browser or args.jobs is not None or args.only or args.report_only):
+        parser.error("CLI and browser options require --workflows or --workflows-only")
+    if args.report_only and not args.browser:
+        parser.error("--report-only requires --browser")
     options = []
     if args.browser:
         if not args.browser.is_file():
@@ -120,8 +128,10 @@ def main(argv=None):
         options += ["--jobs", str(args.jobs)]
     if args.only:
         options += ["--only", *args.only]
+    if args.report_only:
+        options += ["--report-only", *args.report_only]
     try:
-        check(ROOT, args.rev, args.tests[1:], options if args.workflows else None)
+        check(ROOT, args.rev, None if args.workflows_only else args.tests[1:], options if run_cli else None)
     except subprocess.CalledProcessError as error:
         print(f"Snapshot check failed, {error}", file=sys.stderr)
         return error.returncode

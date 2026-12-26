@@ -172,6 +172,12 @@ python -B tools/check_snapshot.py --workflows --only discovery diff_records -- -
 
 `--jobs` limits concurrent CLI workflows. `--only` selects CLI checks. Arguments after `--` go to `blood test`. The first line tests every workflow and the offline reports. The second runs a focused selection in both suites.
 
+If another worker already covers native tests for the same commit, use `--workflows-only` for a single isolated CLI build. Add `--report-only` with a browser to exercise just the affected report views. Use `--rev` with the same commit ID on both workers.
+
+```sh
+python -B tools/check_snapshot.py --rev HEAD --workflows-only --only entry_evidence --browser PATH_TO_CHROMIUM --report-only coverage-view coverage-view-narrow coverage-entry-limits
+```
+
 Add an independent CLI check in `tools/workflow_NAME.py`. The runner passes the absolute path to the executable as the only argument. Create a temporary project and set its own `GUT_CACHE`, as in [the navigation checks](tools/check_navigation.py). Run `python -B tools/check_cli.py --list` to see the available workflows or `python -B tools/check_cli.py PATH_TO_GUT --only NAME` to run just yours. CI discovers new workflows automatically.
 
 For a report change, run `python -B tools/check_report.py --list` to see the available checks. For example, `python -B tools/check_report.py PATH_TO_GUT PATH_TO_CHROMIUM --only commands commands-narrow` checks keyboard control at two widths with one export. Independent browser workers each use a private profile. Pass `--jobs 1` to run one browser at a time.
@@ -191,6 +197,8 @@ For a new module, use `--overlay-new NAME` with its matching `tools/report_NAME.
 To compare decompiled functions with their [C source](tools/roundtrip/functions.c), run `blood run gutted.tools.roundtrip.main`. This extra check needs Clang with x86-64 and AArch64 support, LLD, and a working native C toolchain. See [how the comparison works](docs/design/decompiler.md#10-tests).
 
 Run `python tools/check_optimized.py PATH_TO_GUT` with Clang on your path to recompile the optimized x86-64 and AArch64 `main` functions. This checks their output and return values using the sample's original C helpers and lookup tables.
+
+Run `python -B tools/check_cli.py PATH_TO_GUT --only ir_corpus` to check optimized IR across the 16 bundled x86-64 and AArch64 builds of `control_flow` and `data_types`. This compares exported entries to the function list, checks block and value references, and reports common warnings with example instructions. Use the round-trip tests above to check program behavior.
 
 When a feature works and a test proves it, change its `status` in `docs/<area>/features.tsv` to `done`. Then update the scoreboard with `blood run gutted.tools.index.main -- --write`.
 

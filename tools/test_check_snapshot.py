@@ -133,6 +133,27 @@ class SnapshotTests(unittest.TestCase):
         start = cli.index("--only") + 1
         self.assertEqual(cli[start:start + 3], ["dump", "reading", "navigation"])
 
+    def test_workflows_only_uses_one_store_and_selects_browser_probes(self):
+        browser = str(Path(__file__).resolve())
+        with patch("check_snapshot.shutil.copytree") as copy:
+            status, output = self.invoke("--workflows-only", "--browser", browser, "--only", "entry_evidence",
+                                         "--report-only", "coverage-view", "--report-only", "coverage-entry-limits")
+        self.assertEqual(status, 0, output)
+        copy.assert_not_called()
+        self.assertEqual(len(self.folders), 1)
+        self.assertEqual([cmd[0] for cmd in self.runs], ["pkg", "check", "lint", "build", "-B"])
+        self.assertEqual(self.runs[-1][3:], ["--browser", browser, "--only", "entry_evidence",
+                                             "--report-only", "coverage-view", "coverage-entry-limits"])
+
+    def test_workflows_only_propagates_failures_and_checks_the_lock(self):
+        status, output = self.invoke("--workflows-only", fail="-B")
+        self.assertEqual(status, 17, output)
+        self.assertNotIn("Passed snapshot check", output)
+        status, output = self.invoke("--workflows-only", rewrite="lint")
+        self.assertEqual(status, 1, output)
+        self.assertIn("changed package.lock", output)
+        self.assertEqual(self.runs[-1], ["lint"])
+
     def test_workflows_without_filters_runs_all_checks(self):
         status, output = self.invoke("--workflows")
         self.assertEqual(status, 0, output)
@@ -145,6 +166,9 @@ class SnapshotTests(unittest.TestCase):
             ["--browser", sys.executable], ["--jobs", "1"], ["--only", "dump"],
             ["--workflows", "--jobs", "0"], ["--workflows", "--jobs", "-2"],
             ["--workflows", "--browser", missing],
+            ["--workflows", "--workflows-only"], ["--workflows-only", "--", "-k", "entry"],
+            ["--report-only", "coverage-view"], ["--workflows", "--report-only", "coverage-view"],
+            ["--workflows-only", "--report-only", "coverage-view"],
         ]:
             with self.subTest(args=args), redirect_stderr(StringIO()) as errors, \
                     patch("check_snapshot.subprocess.check_output", side_effect=AssertionError("unexpected Git call")):
