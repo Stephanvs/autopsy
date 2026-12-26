@@ -32,6 +32,10 @@ def verify_push(steps):
     chain = [(value, args) for value, args in steps if value["at"] in sites]
     check.assertEqual([(v["at"], v["op"], v["width"]) for v, _ in chain],
                       list(zip(sites, ("float_from_int", "load", "float_add", "store"), (8, 8, 8, 0))))
+    for value, args in chain:
+        check.assertIsNone(value["float_widths"])
+        for arg in args:
+            check.assertIsNone(arg["float_widths"])
     (convert, integer), (load, address), (add, operands), (_, stored) = chain
     check.assertEqual([(v["op"], v["width"]) for v in integer], [("zero_extend", 8)])
     check.assertEqual([v["number"] for v in address], [0x10008E8])
@@ -45,6 +49,7 @@ def linux(gut):
     match = re.search(r"^  v(\d+):8 = float_add v\d+ v\d+$", lifted["text"], re.M)
     check.assertIsNotNone(match, lifted["warnings"])
     uses = gut("ir-uses", "push", match[1])["IrUses"]
+    check.assertIsNone(uses["definition"]["float_widths"])
     check.assertEqual([arg["value"]["at"] for arg in uses["inputs"]], ["0x1001dc6", "0x1001dc1"])
     block = gut("ir-block", "push", str(uses["definition"]["block"]))["IrBlock"]["page"]
     verify_push((op["definition"], [arg["value"] for arg in op["inputs"]])
@@ -68,6 +73,8 @@ def linux(gut):
     for function in (push, average):
         check.assertEqual(function["warnings"], [])
         check.assertFalse(any(op["value"]["op"] == "named" for op in function["operations"]))
+        for op in function["operations"]:
+            check.assertIsNone(op["value"]["float_widths"])
     source = gut("export", "c", *names)["Source"]["functions"]
     push_c, average_c = [f["body"]["Recovered"]["text"] for f in source]
     check.assertNotRegex(push_c["text"] + average_c["text"], r"\b(?:INT2FLOAT|FLOAT_ADD|FLOAT_DIV)\b")
@@ -94,14 +101,30 @@ def windows(gut):
     check.assertEqual([(v["op"], v["width"], [a["width"] for a in args]) for v, args in tests],
                       [("float_is_nan", 1, [4]), ("float_is_nan", 1, [4]),
                        ("float_equal", 1, [4, 4]), ("float_less", 1, [4, 4])])
+    for value, _ in tests:
+        check.assertIsNone(value["float_widths"])
     comparison = gut("decompile", "0x140007490")["Pseudocode"]["text"]["text"]
     check.assertIn("isnan(", comparison)
     check.assertNotRegex(comparison, r"FLOAT_(?:NAN|EQUAL|LESS)\(")
-    # An x87 comparison has one-byte results too, but its inputs are extended precision.
-    extended = [(v["name"], v["op"], [a["width"] for a in args]) for v, args in effects(wide)
-                if v["at"] == "0x14000693e"]
-    check.assertIn(("FLOAT_LESS", "named", [16, 16]), extended)
+    # Check the whole x87 comparison, including the two separate NaN tests.
+    extended = [(v["name"], v["op"], v["width"], [a["width"] for a in args], v["float_widths"])
+                for v, args in effects(wide) if v["at"] == "0x14000693e" and v["op"] == "named"]
+    check.assertCountEqual(extended, [
+        ("FLOAT_NAN", "named", 1, [16], {"inputs": [10], "output": 1}),
+        ("FLOAT_NAN", "named", 1, [16], {"inputs": [10], "output": 1}),
+        ("FLOAT_EQUAL", "named", 1, [16, 16], {"inputs": [10, 10], "output": 1}),
+        ("FLOAT_LESS", "named", 1, [16, 16], {"inputs": [10, 10], "output": 1}),
+    ])
     check.assertIn(0x14000693E, [w["at"] for w in wide["warnings"] if "FLOAT_LESS" in w["what"]])
+    # The source widths of widening conversions must survive independently of the x87 result.
+    sources = set()
+    for value, args in effects(wide):
+        if value["name"] in ("FLOAT2FLOAT", "INT2FLOAT"):
+            source, = args
+            sources.add((value["name"], source["width"]))
+            check.assertEqual(value["width"], 16)
+            check.assertEqual(value["float_widths"], {"inputs": [source["width"]], "output": 10})
+    check.assertTrue({("FLOAT2FLOAT", 4), ("FLOAT2FLOAT", 8), ("INT2FLOAT", 4)} <= sources, sources)
 
 
 def verify(folder, executable):

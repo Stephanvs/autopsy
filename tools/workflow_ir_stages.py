@@ -98,33 +98,68 @@ def verify_stages(gut):
 
 
 def verify_diagnostics(gut):
-    # This x87 FABS operates on an extended register outside scalar float support.
+    # x87 inputs occupy sixteen-byte IR values even when the result is a one-byte predicate.
     name = "0x140006900"
+    expected = {
+        "FLOAT_ABS": ("0x140006936", 16, {"inputs": [10], "output": 10}),
+        "FLOAT_LESS": ("0x14000693e", 1, {"inputs": [10, 10], "output": 1}),
+    }
     function, = gut("export", "ir", name)["IrExport"]["page"]["functions"]
+    exported = {op["value"]["id"]: op for op in function["operations"]}
     warnings = function["warnings"]
-    check.assertIn(0x140006936, [w["at"] for w in warnings if "FLOAT_ABS" in w["what"]])
-    check.assertEqual(gut("ir", name)["Ir"]["warnings"], warnings)
-    value, = [op["value"] for op in function["operations"] if op["value"]["at"] == "0x140006936"
-              and op["value"]["name"] == "FLOAT_ABS"]
-    check.assertEqual((value["op"], value["width"]), ("named", 16))
-    check.assertEqual(gut("ir", name, "--stage", "optimized")["Ir"]["warnings"], warnings)
-    uses = gut("ir-uses", name, str(value["id"]), "--stage", "optimized")["IrUses"]
-    check.assertEqual(uses["warnings"], warnings)
-    check.assertEqual([arg["value"]["width"] for arg in uses["inputs"]], [16])
-    block = gut("ir-block", name, str(value["block"]), "--stage", "optimized")["IrBlock"]["page"]
-    check.assertEqual(block["warnings"], warnings)
+    for op, (at, _, _) in expected.items():
+        check.assertIn(int(at, 16), [w["at"] for w in warnings if op in w["what"]])
+    check.assertCountEqual(gut("ir", name)["Ir"]["warnings"], warnings)
+    for stage in STAGES:
+        ir = gut("ir", name, "--stage", stage)["Ir"]
+        check.assertCountEqual(ir["warnings"], warnings, stage)
+        # Find IDs anew after every rewrite. Both the block and its values can move.
+        ids = re.findall(r"^  v(\d+):\d+ = named (FLOAT_ABS|FLOAT_LESS)\b", ir["text"], re.M)
+        check.assertCountEqual([op for _, op in ids], expected, stage)
+        blocks = {}
+        for number, op in ids:
+            at, width, original = expected[op]
+            query = ("ir-uses", name, number, "--stage", stage)
+            uses = gut(*query)["IrUses"]
+            check.assertCountEqual(uses["warnings"], warnings, stage)
+            value = uses["definition"]
+            check.assertEqual((value["id"], value["op"], value["name"], value["at"], value["width"]),
+                              (int(number), "named", op, at, width), stage)
+            check.assertEqual(value["float_widths"], original, stage)
+            inputs = [arg["value"] for arg in uses["inputs"]]
+            check.assertEqual([arg["width"] for arg in inputs], [16] * len(original["inputs"]), stage)
+            signature = "[p-code bytes 10 -> 10]" if op == "FLOAT_ABS" else "[p-code bytes 10, 10 -> 1]"
+            prefix = f"v{number}:{width} = named {op}"
+            operands = " ".join(f"v{arg['id']}" for arg in inputs)
+            check.assertIn(f"  {prefix} {operands} {signature}\n", ir["text"], stage)
+            block = value["block"]
+            if block not in blocks:
+                page = gut("ir-block", name, str(block), "--stage", stage)["IrBlock"]["page"]
+                check.assertCountEqual(page["warnings"], warnings, stage)
+                blocks[block] = {row["definition"]["id"]: row for row in page["operations"] if row["live"]}
+            row = blocks[block][value["id"]]
+            check.assertEqual(row["definition"], value, stage)
+            check.assertEqual(row["inputs"], uses["inputs"], stage)
+            if stage == "optimized":
+                record = exported[value["id"]]
+                check.assertEqual(record["value"], value)
+                check.assertEqual([exported[key]["value"] for key in record["operands"]], inputs)
+                line = f"{prefix} {signature} @{at} in block {block}"
+                check.assertIn(line, gut(*query, plain=True))
+                check.assertIn(line, gut("ir-block", name, str(block), "--stage", stage, plain=True))
 
 
 def verify(folder, executable):
     env = {**os.environ, "GUT_LIBRARY": str(ROOT / "library"), "GUT_CACHE": str(folder / "cache")}
 
-    def gut(*args, status=0):
-        run = subprocess.run([executable, "--json", *args], cwd=project, env=env, capture_output=True, timeout=60)
+    def gut(*args, status=0, plain=False):
+        flags = [] if plain else ["--json"]
+        run = subprocess.run([executable, *flags, *args], cwd=project, env=env, capture_output=True, timeout=60)
         check.assertEqual(run.returncode, status, (args, run.stderr))
         if status:
             check.assertFalse(run.stdout)
             return run.stderr.decode("utf-8-sig")
-        return json.loads(run.stdout)
+        return run.stdout.decode("utf-8-sig") if plain else json.loads(run.stdout)
 
     def files():
         return {p: p.read_bytes() for p in project.glob("*.gut/**/*") if p.is_file()}

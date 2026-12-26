@@ -30,13 +30,35 @@ def samples():
                 yield f"{target}/{program}-{level}{suffix}"
 
 
+def slot_width(size):
+    """The lifter rounds each source width up to a power of two and caps it at 16 bytes."""
+    check.assertIs(type(size), int)
+    check.assertGreater(size, 0)
+    return 1 << (min(size, 16) - 1).bit_length()
+
+
 def verify_graph(function):
     graph(function)
     # Check the reverse direction too. Every value naming a block must occur there.
     homes = {oid: block["id"] for block in function["blocks"] for oid in block["phis"] + block["effects"]}
+    slots = {op["value"]["id"]: op["value"]["width"] for op in function["operations"]}
+    signatures = Counter()
     for op in function["operations"]:
         value = op["value"]
         check.assertEqual(value["block"], homes.get(value["id"]), value["id"])
+        # A processor-defined operation can share a name with a floating-point opcode.
+        widths = value["float_widths"]
+        if widths is None:
+            continue
+        check.assertEqual(value["op"], "named", value["id"])
+        check.assertIsInstance(widths, dict)
+        inputs, output = widths["inputs"], widths["output"]
+        check.assertIsInstance(inputs, list)
+        check.assertIn(len(inputs), (1, 2), value["id"])
+        check.assertEqual([slot_width(n) for n in inputs], [slots[i] for i in op["operands"]], value["id"])
+        check.assertEqual(slot_width(output), value["width"], value["id"])
+        signatures[tuple(inputs), output] += 1
+    return signatures
 
 
 def verify(executable, sample):
@@ -66,7 +88,7 @@ def verify(executable, sample):
             check.assertEqual([f["at"] for f in functions], expected[start:start + len(functions)], sample)
             for function in functions:
                 try:
-                    verify_graph(function)
+                    counts.update(verify_graph(function))
                 except (AssertionError, KeyError) as error:
                     raise AssertionError(f"{sample} {function['name']} at {function['at']}") from error
                 counts["graphs"] += 1
@@ -102,6 +124,11 @@ def main():
     print(f"{sum(reasons.values())} warnings in {totals['warned']} functions.")
     for reason, count in reasons.most_common(3):
         print(f"  {count} {reason} warnings, including {examples[reason]}")
+    # Warnings are deduplicated by name within a function. Count live operations individually.
+    signatures = Counter({key: count for key, count in totals.items() if isinstance(key, tuple)})
+    print(f"{sum(signatures.values())} floating-point fallback operations by source width in bytes (inputs -> output).")
+    for (inputs, output), count in signatures.most_common():
+        print(f"  {count:5}  {', '.join(map(str, inputs))} -> {output}")
 
 
 if __name__ == "__main__":
