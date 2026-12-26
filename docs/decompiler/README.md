@@ -28,6 +28,20 @@ For known `printf` family prototypes, a literal format can tell Gutted how many 
 
 The decompiler refuses known signatures with unsupported values, including floating-point parameters and structures passed by value. Pointers to unsupported types can appear as `void *`. Missing declarations, unusual stack layouts and many vector operations can give incomplete results. A function without warnings can still contain mistakes. Use `gut disassemble NAME` to check a result.
 
+## Trace a constant to an instruction
+
+Open the Linux x86-64 `control_flow-O0` sample. The call to `gcd` in `main` uses the number 84. To check where that value came from, inspect the intermediate representation (IR) produced by translating the instructions.
+
+```sh
+gut ir main --constant-origins
+gut disassemble main
+gut --json ir days_in_month --constant-origins
+```
+
+In the call operands, `0x54@0x1002262` links 84 to the earlier `MOV ESI,0x54`. The call itself is at `0x1002267`. In `days_in_month`, seven occurrences of 31 come from seven different instructions. Equal numbers alone cannot tell you which instruction supplied a value.
+
+An `@?` suffix means the translator could not attribute the value to one instruction. Examples include masks synthesized during translation and values with merged origins. Omit `--constant-origins` for a shorter listing. In either form, `Ir.constants` in JSON records each occurrence with its function-local value ID, width in bytes, number and optional instruction address. The half-open range from `from` to `to` selects the literal in the UTF-8 bytes of `Ir.text`. These IDs apply to the lifted function before optimization.
+
 ## Inspect a syntax tree
 
 Run `gut tree gcd` or `gut --json tree gcd+0x15` on the Linux x86-64 control flow sample. The declaration of `next` contains the remainder expression. Its operands refer to the same numbered variables as the parameters.

@@ -41,6 +41,30 @@ The second command compares two six-byte bodies. Each range selects entries, so 
 
 Gutted groups matches after restricting both sets of entries. A pair can be unique in the selection and ambiguous in the full program. Check the unrestricted result before transferring an annotation. The `transfer` command always checks the full projects. In JSON, `Comparison.page.scope` records the ranges and minimum length. `--unique` and `--unmatched` select different rows and cannot be combined.
 
+### Match symbols or defined data
+
+Use the same two Linux projects to find items that moved. Both commands are read-only and require completed analyses for the same processor variant.
+
+```sh
+gut --project control_flow-O2 match-symbols control_flow-O0
+gut --project control_flow-O2 match-data control_flow-O0 --limit 5
+gut --project control_flow-O2 match-data control_flow-O0 --minimum-length 9 --unique
+```
+
+`match-symbols` finds six unique imported functions in the unedited samples. It matches case-sensitive names within each kind, keeping functions, imported functions and data separate. It skips section names, standalone labels, automatic names and names borrowed by unnamed stubs.
+
+Visible aliases participate even without a primary name. Each address counts once per matching name and kind, with the primary spelling preferred. The comparison accepts up to one million candidate names across both projects.
+
+The symbol workflow renames `gcd` to `divisor` in O0. Its `gcd` alias still matches `gcd_01001AD0` at `0x1001ad0` in O2. Gutted strips a final hexadecimal address suffix only when it equals the symbol’s own offset. The suffix needs at least four digits after `_` or a prefix of `_0x`. External names keep their suffixes.
+
+`match-data` compares every byte of each complete, visible data item, including patches and fixups. Types may differ. Clipped items, unreadable bytes and gaps filled with synthetic zeros count as incomplete. The minimum length defaults to one byte. The data workflow retypes the same four bytes at `0x1000988` and `0x100054f` as unsigned and signed integers. It finds 24 unique pairs and one duplicate group.
+
+Both commands calculate confidence as `1 / (source count × destination count)`. A unique pair scores `1/1`. In the data workflow, eight source slots and seven destination slots hold the same eight zero bytes. This counts as one group with 15 member rows and confidence `1/56`. Check the surrounding code before inferring a shared purpose.
+
+Both commands accept `--unique` to hide ambiguous rows while keeping group totals. Use `--limit` from 1 to 1,000 and continue with the returned `--after` value and the same filters. A group can span pages. JSON returns `SymbolMatches.page` or `MatchData.page`.
+
+Run `python tools/workflow_match_symbols.py PATH_TO_GUT` and `python tools/workflow_match_data.py PATH_TO_GUT` to reproduce the edits and checks in temporary projects.
+
 ## Compare memory maps
 
 ```sh

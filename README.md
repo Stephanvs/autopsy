@@ -58,6 +58,8 @@ Run `./gut prototype gcd` to [review the inferred return type and parameters](do
 
 Use `./gut calls gcd` to see which arguments the caller passes. Run `./gut metrics gcd` to count blocks, edges and callers, or `./gut diagnose --problems` to list incomplete decompilations across the project.
 
+Run `./gut ir main --constant-origins` to [trace the argument 84](docs/decompiler/README.md#trace-a-constant-to-an-instruction) back to the instruction that supplied it.
+
 Try `./gut call-tree puts --callers --depth 2` to follow two paths back to `main`. Add `--sites` to see each call instruction. Use [listing formats](docs/disassembly/README.md#format-a-listing) to switch between program addresses, function offsets and file offsets.
 
 Check the result and save a [code browser](docs/interface/README.md#browse-an-offline-report) that works offline.
@@ -85,6 +87,10 @@ Open the optimized build to [compare both projects](docs/comparison/README.md#co
 ./gut --project control_flow-O2 compare control_flow-O0
 ./gut --project control_flow-O2 compare control_flow-O0 --by mnemonics
 ./gut --project control_flow-O2 compare control_flow-O0 --unmatched
+./gut --project control_flow-O2 match-symbols control_flow-O0
+./gut --project control_flow-O2 match-data control_flow-O0 --unique
+./gut --project control_flow-O2 diff-records control_flow-O0 --kind import
+./gut --project control_flow-O2 discovery --outcome rejected
 ./gut --project control_flow-O2 diff control_flow-O0 gcd function_1001ad0
 ```
 

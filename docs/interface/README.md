@@ -230,6 +230,8 @@ The leftover code pass skips procedure linkage tables such as `.plt`. Other pass
 
 The preview shows whether analysis marked the first byte as code and whether the bytes match a known function start pattern. In this example neither check finds evidence of a function. Data can also decode as instructions. Opening the preview leaves the analysis unchanged.
 
+Expand **Leftover code decisions** to see [recorded trials](../analysis/README.md#review-function-entry-decisions) across the entire project. In this sample, the pass rejected `0x1001b60` because that code belongs to another function. An entry can lie outside every gap. When a trial starts exactly at a gap, its preview also shows the decision. Addresses link to instructions included in the export. If the list is partial, its counts describe only the decisions shown.
+
 Each preview reads up to four instructions from the first 64 file-backed bytes. It stops at a change in processor mode or code marking and explains why it stopped. To inspect the start of the range in the terminal, run `gut disassemble 0x1002030 --bytes --count 1`.
 
 Coverage describes the whole project, even in a report that shows just one function. It uses the same counts as `gut list coverage`. Each collapsed range shows up to 16 file-backed bytes. The viewer reports omissions beyond 1,000 regions or 1,000 ranges. Omit `--coverage` to keep these details out of the report.

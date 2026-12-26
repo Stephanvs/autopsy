@@ -102,6 +102,24 @@ These guesses can miss a function that shares its last instructions with another
 
 For the data that instructions use, see [strings and typed data](../disassembly/README.md#strings-and-typed-data-in-gutted).
 
+### Review function entry decisions
+
+The leftover code pass records its final decision each time it tries a possible entry. Run these commands from a checkout without an existing `control_flow-O2.gut` project, or open the macOS sample by its full path in a fresh directory.
+
+```sh
+gut open samples/bin/macos-aarch64/control_flow-O2
+gut discovery --outcome accepted
+gut show 0x100001aec
+gut discovery --outcome rejected --limit 5
+gut --json discovery --from 0x1000004b0 --through 0x1000004b0
+```
+
+The macOS sample has one accepted trial and 187 rejected trials. The pass found a function at `0x100001aec`, the start of `__TEXT,__stub_helper`. The trial at `0x1000004b0` found an isolated instruction without enough evidence for another entry. On ARM, an accepted trial can instead confirm the processor mode at a known function.
+
+The list covers the final trials in the current analysis. It excludes the preliminary scan, alignment padding and addresses skipped because the file or a person already supplied code or data. An unlisted address has no recorded outcome. Other passes can still find functions there. The [offline report](../interface/README.md#inspect-unexplained-bytes) shows the same reasons in **Coverage**.
+
+Both address bounds are inclusive and can use names. Use `--limit` and the returned `--after` value to page through one selection. In JSON, `Discovery.page.accepted` and `rejected` count all recorded trials in the range before the outcome filter. The engine retains at most 256 trials per analysis unit and 65,536 per project. Check `truncated` before using the counts. Reports include up to 1,000 decisions. An incomplete analysis can make the record unavailable.
+
 ## Terms
 
 - **Basic block.** A run of instructions with one entry at the top and one exit at the bottom.
