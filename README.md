@@ -31,6 +31,7 @@ Open the control flow sample from the repository root and compare a function wit
 ```sh
 ./gut open samples/bin/linux-x86_64/control_flow-O0
 ./gut overview
+./gut dump gcd --count 16 --marks
 ./gut disassemble gcd
 ./gut graph flow gcd --format svg > gcd.svg
 ./gut decompile gcd
@@ -60,6 +61,8 @@ Check the result and save a [code browser](docs/interface/README.md#browse-an-of
 ```
 
 The [emulator](docs/emulation/README.md) returns `6` for these arguments. Open `control-flow.html` and click `%` to see the `DIV` instruction that implements the remainder. Select `main` to follow the call back to `gcd`. The report includes only the selected functions and their local callees. Bookmarks stay in the project unless you include `--bookmarks`.
+
+Press **Alt+F** to find text across the code and assembly, or **Alt+P** to search the report's commands. You can [filter and sort the results](docs/interface/README.md#filter-sort-and-share-results), copy one column or download a CSV. Use [`gut dump`](docs/cli.md#inspect-program-and-file-bytes) to check the underlying bytes against the original file.
 
 Use `./gut export c gcd classify > selected.c` to save two functions together. The [export guide](docs/decompiler/README.md#export-pseudocode) covers whole projects, paging and incomplete results.
 
@@ -133,6 +136,8 @@ blood run gutted.tools.samples.main -- --check
 ```
 
 Run `python -B tools/check_cli.py PATH_TO_GUT` after building the CLI. The checks use separate temporary projects and caches. Add `--browser PATH_TO_CHROMIUM` to exercise offline reports too. Use `--only compare transfer` for a focused run or `--jobs 1` to run serially. CI runs native tests and CLI workflows on separate runners for each operating system.
+
+For a report change, run `python -B tools/check_report.py --list` to see the available checks. For example, `python -B tools/check_report.py PATH_TO_GUT PATH_TO_CHROMIUM --only commands commands-narrow` checks keyboard control at two widths with one export. Independent browser workers each use a private profile. Pass `--jobs 1` to run one browser at a time.
 
 To compare decompiled functions with their [C source](tools/roundtrip/functions.c), run `blood run gutted.tools.roundtrip.main`. This extra check needs Clang with x86-64 and AArch64 support, LLD, and a working native C toolchain. See [how the comparison works](docs/design/decompiler.md#10-tests).
 

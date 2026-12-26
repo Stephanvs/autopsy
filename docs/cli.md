@@ -13,6 +13,7 @@ gut list strings --matching "%s%s"
 gut find operand snprintf
 gut find mnemonic DIV --function gcd
 gut show "next-function(gcd)"
+gut dump gcd --count 16 --marks
 gut disassemble gcd
 gut graph flow gcd --format svg > gcd.svg
 gut graph callers gcd --format json
@@ -64,6 +65,7 @@ The first group makes Gutted useful for reading a program. Each later group open
 | `overview` | Summarize the file, address range, processor and analysis results | [loading](loading/README.md#inspect-a-project) |
 | `list KIND` | List functions, strings, imports, exports, regions, symbols, types or problems | [symbols](symbols/README.md), [search](search/README.md) |
 | `show PLACE` | Say what is known at a place, and who says it | [disassembly](disassembly/README.md) |
+| `dump PLACE` | Show bytes as numbers and text | [program and file bytes](#inspect-program-and-file-bytes) |
 | `disassemble PLACE` | Print instructions and data | [processors](processors/README.md), [disassembly](disassembly/README.md) |
 | `decompile FUNCTION [--argument-names]` | Print pseudocode and optionally label arguments at direct calls | [decompiler](decompiler/README.md#label-call-arguments) |
 | `prototype FUNCTION [--void-result] [--apply TOKEN]` | Review the inferred declaration, optionally discard the return value, or save the reviewed declaration | [decompiler](decompiler/README.md#review-a-recovered-prototype) |
@@ -94,6 +96,37 @@ The first group makes Gutted useful for reading a program. Each later group open
 | `serve` | Offer the same requests to AI agents over MCP | [assistants](assistants/README.md) |
 
 Recovery that depends on the source language, such as C++ classes or Go types, has no command of its own. It runs as part of `analyze` and shows up in the other commands. The [languages](languages/README.md) area describes it.
+
+## Inspect program and file bytes
+
+`gut dump PLACE` reads memory at a name or address, including fixups and patches. Use `file:0x0` for the start of the original file or `"file-offset(gcd)"` for the file bytes at `gcd`. The command leaves the project unchanged.
+
+The first four bytes of the Linux sample identify an ELF file.
+
+```console
+$ gut dump file:0x0 --count 4 --marks
+file:0x0  7f 45 4c 46  .ELF  FFFF
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--count` | `128` | Range length in bytes, 1 to 4096, including unmapped addresses |
+| `--columns` | `16` | Bytes per row, 1 to 64 |
+| `--offset` | `0` | Blank byte positions before the first byte. Must be less than `--columns`. |
+| `--group` | `1` | Bytes per number. Choose 1, 2, 4, 8 or 16. The group size must divide `--columns` evenly. |
+| `--radix` | `16` | Number base, 2, 8, 10 or 16 |
+| `--signed` | Off | Show signed integers. Requires `--radix 10`. |
+| `--order` | `native` | Byte order for numbers, UTF-16 and UTF-32. Use the program's order (`native`), `little` or `big`. |
+| `--encoding` | `ascii` | Text encoding, `ascii`, `utf8`, `utf16` or `utf32` |
+| `--marks` | Off | Add one mark per byte. `C` means code, `D` data, `-` padding, `?` unknown and `F` original file. |
+
+For example, `gut dump gcd --group 4 --order little --radix 10 --signed` reads signed 32-bit little-endian integers.
+
+Each row starts with the address of its first byte. Gutted skips holes, leaves blank positions to preserve alignment and marks each subsequent region with `new region`. A partial group uses only the available bytes. Numbers and characters stop at region boundaries. The dump stops at the end of the file or address space. If the range contains no readable bytes, the command returns `NotFound`.
+
+The text column shows `.` for invalid bytes and control characters. A character can span rows. Each continuation byte shows as `·`. UTF-16 and UTF-32 characters start at addresses divisible by 2 and 4 respectively. Wide glyphs can shift later columns in the terminal.
+
+`gut --json dump gcd --marks` returns `Table.table`. Its `columns` are `address`, `values`, `text`, optional `marks` and, for multiple regions, `region`. Each entry in `rows[].cells[]` has `text` and `spans`. A span gives the token kind (`ink`), its first source address (`at`) and any related region or coverage fact (`about`). The offsets `from` (inclusive) and `to` (exclusive) count UTF-8 bytes within the cell.
 
 ## Output
 
@@ -129,6 +162,7 @@ The planned MCP server will read the same `Request` from a message. A graphical 
 | `bookmark`, `list bookmarks`, `remove bookmark` | Save, find and remove [project bookmarks](search/README.md#bookmark-a-place) |
 | `emulate` | [Evaluate a function](emulation/README.md) on supported Linux ELF targets and report its return value or stop reason |
 | `list`, `show`, `references`, `disassemble` | Inspect project facts, references and instructions |
+| `dump` | [Inspect program and file bytes](#inspect-program-and-file-bytes) as numbers and text, with optional coverage marks |
 | `find` | Search [names, comments and instructions](search/README.md#names-comments-and-instructions) or [bytes, encoded text and numbers](search/README.md#bytes-and-numbers). Use `--preview` to check a byte pattern. |
 | `find pseudocode`, `find local` | [Search recovered lines](decompiler/README.md#search-pseudocode) and follow a local variable through a function |
 | `list strings`, `list coverage` | Find [strings and their uses](disassembly/README.md#strings-and-typed-data-in-gutted) and check [how many executable bytes belong to functions](analysis/README.md#function-discovery-and-coverage) |

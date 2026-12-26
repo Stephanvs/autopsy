@@ -9,6 +9,7 @@ Run these commands from the repository root with `gut` on your path.
 ```sh
 gut open samples/bin/linux-x86_64/control_flow-O0
 gut overview
+gut dump gcd --count 16 --marks
 gut list strings --function main --callees --matching "%s%s"
 gut list imports --function main --callees --matching snprintf
 gut find mnemonic DIV --function gcd
@@ -23,7 +24,7 @@ Run `gut prototype first_pair_with_sum` to [review the inferred signature](decom
 
 In the report, open **Strings** and filter for `%s%s`. The result leads to `copy_twice` at the instruction listed by the command. The [stripped sample](interface/README.md#follow-a-string-to-its-users) shows how the same process works when local function names are gone.
 
-In **Imports**, select `snprintf` to see its callers. In **Coverage**, [preview the instructions](interface/README.md#inspect-unexplained-bytes) in an unexplained range. Next, [compare two functions](comparison/README.md#compare-two-functions) and review a comment transfer to a relocated instruction. Undo the transfer and verify that the source project still has the comment.
+In **Imports**, select `snprintf` to see its callers. [Filter by the caller](interface/README.md#filter-sort-and-share-results), sort by use address and copy the matching rows. In **Coverage**, [preview the instructions](interface/README.md#inspect-unexplained-bytes) in an unexplained range. Next, [compare two functions](comparison/README.md#compare-two-functions) and review a comment transfer to a relocated instruction. Undo the transfer and verify that the source project still has the comment.
 
 ## What comes next
 
@@ -39,3 +40,9 @@ Finish the smallest change that lets someone complete the next task. A wrong ans
 | 6 | Work in a live desktop project | Build the editable [interface](interface/README.md) around the shared request API. Open, navigate, edit, save and reopen the same project from either client. |
 
 Add processor and format support alongside these tasks when a sample exposes a gap. The [scoreboard](features.md) tracks all 19 areas, including work outside this sequence. A partial row still needs work even if one sample passes.
+
+## Work in parallel
+
+Group related rows around a shared operation and a sample that proves it works. For example, one set of result columns supplies the report's filter rules, sort keys, clipboard values and CSV headings. A new list can reuse all four.
+
+Give each contributor a separate implementation and its tests. Agree on the request, result fields and example first. Keep registration, shared fixtures and the generated scoreboard with the person integrating the batch. Build once, run [focused checks](../README.md#work-on-gutted) during development, then run all sample workflows alongside native tests. A change to a shared result must pass the checks for every consumer.

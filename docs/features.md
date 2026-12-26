@@ -20,17 +20,17 @@ Each area links to an explanation. Each total links to the table of features.
 | [Disassembly](disassembly/README.md) | [202](disassembly/features.tsv) | 132 | 45 | 25 | 0 | 12 |
 | [Emulation](emulation/README.md) | [149](emulation/features.tsv) | 57 | 53 | 39 | 6 | 3 |
 | [Graphs](graphs/README.md) | [202](graphs/features.tsv) | 99 | 64 | 39 | 29 | 39 |
-| [Interface](interface/README.md) | [162](interface/features.tsv) | 98 | 43 | 21 | 2 | 2 |
+| [Interface](interface/README.md) | [162](interface/features.tsv) | 98 | 43 | 21 | 48 | 7 |
 | [Languages and runtimes](languages/README.md) | [175](languages/features.tsv) | 94 | 23 | 58 | 0 | 0 |
 | [Loading](loading/README.md) | [376](loading/features.tsv) | 167 | 102 | 107 | 31 | 21 |
 | [Malware](malware/README.md) | [90](malware/features.tsv) | 6 | 2 | 82 | 0 | 0 |
 | [Processors](processors/README.md) | [314](processors/features.tsv) | 142 | 74 | 98 | 22 | 135 |
 | [Scripting and extensions](scripting/README.md) | [256](scripting/features.tsv) | 169 | 47 | 40 | 0 | 0 |
-| [Search and navigation](search/README.md) | [159](search/features.tsv) | 83 | 67 | 9 | 41 | 15 |
+| [Search and navigation](search/README.md) | [159](search/features.tsv) | 83 | 67 | 9 | 43 | 17 |
 | [Signatures](signatures/README.md) | [184](signatures/features.tsv) | 77 | 52 | 55 | 0 | 0 |
 | [Symbols](symbols/README.md) | [193](symbols/features.tsv) | 96 | 64 | 33 | 19 | 21 |
 | [Types](types/README.md) | [252](types/features.tsv) | 147 | 51 | 54 | 23 | 35 |
-| **Total** | 3950 | 1967 | 931 | 1052 | 229 | 390 |
+| **Total** | 3950 | 1967 | 931 | 1052 | 277 | 397 |
 
 ## By layer
 
@@ -38,7 +38,7 @@ The layer is the lowest part of Gutted that has to implement the feature.
 
 | Layer | Features | In both | Ghidra only | IDA Pro only | Done | Partial |
 |---|---:|---:|---:|---:|---:|---:|
-| Core library | 3262 | 1679 | 779 | 804 | 224 | 366 |
+| Core library | 3262 | 1679 | 779 | 804 | 248 | 367 |
 | Command line | 78 | 34 | 17 | 27 | 1 | 4 |
-| Graphical interface | 414 | 219 | 113 | 82 | 4 | 20 |
+| Graphical interface | 414 | 219 | 113 | 82 | 28 | 26 |
 | Server or network service | 196 | 35 | 22 | 139 | 0 | 0 |
