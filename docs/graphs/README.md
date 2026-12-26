@@ -4,6 +4,34 @@ A graph shows a program as boxes joined by lines. The boxes are pieces of the pr
 
 The full list is in [features.tsv](features.tsv), and the evidence for each row is in [sources.tsv](sources.tsv).
 
+## Draw a graph
+
+Open the [sample project](../cli.md#what-it-looks-like) and choose a function by name or by an address inside it.
+
+```sh
+gut graph flow gcd --format svg > gcd.svg
+gut graph flow countdown --format json --layout layered
+gut graph calls countdown
+gut graph callers puts --format csv
+gut graph neighborhood copy_twice --depth 2 --format svg > calls.svg
+gut graph refs-from 0x1001e43 --depth 2 --format json
+gut graph refs-to puts --depth 2 --format svg > references.svg
+```
+
+`flow` groups instructions into basic blocks. A returning call normally stays inside its block. Add `--split-calls` to start another block at the next instruction. An unresolved computed jump gets an explicit unknown target. The command reports an error for instructions with delay slots.
+
+`calls` follows calls out of a function. `callers` traces them back to the functions that made them. `neighborhood` does both, starting each walk at the selected function. Use `--depth N` to follow 1 to 64 levels in each direction. The default is one level. For example, `gut graph callers puts --depth 2` includes `main` because it calls `countdown`, which calls `puts`.
+
+Each edge carries the address of the call instruction. Recursive calls can lead back to the same node. Calls through an import stub normally point to the imported function. An unresolved branch or indirect call can leave a call site out of the graph.
+
+`refs-from` starts at one instruction or data item and follows the addresses it uses. `refs-to` follows incoming references while keeping the arrows in their original direction. Both accept the same depth range as call graphs. In the example, the call at `0x1001e43` reaches a stub. A second step shows the data slot the stub reads and its jump to `puts`. Edges keep separate operands and distinguish calls, jumps, reads, writes and pointers.
+
+Call and reference graphs allow up to 10,000 edges and 65,536 lookup steps. Call graphs allow 4 MiB for node and edge labels together and scan at most 1,048,576 body parts or stubs per direction. If a graph reaches a limit, use `gut references` to read the links in pages.
+
+The command writes DOT by default. Choose `--format svg` for an image, `json` for nodes and edges, `csv` for an edge list, or `adjacency` for one CSV row per node. The other formats are `graphml`, `gml`, `gdl` and Gutted's own `text` format.
+
+`--layout` accepts `layered`, `tree`, `radial`, `circle` or `force`. SVG uses the layered layout by default. JSON includes coordinates and routes only when you request a layout. Use `--format json` to get the graph itself. The global `--json` option wraps the exported text in a normal command response.
+
 ## What it covers
 
 - **Blocks and control flow.** Splitting code into basic blocks, joining them into a control flow graph, and labeling each edge with the kind of flow that it stands for.

@@ -1,0 +1,716 @@
+namespace gutted.analysis
+
+pub service Monitor default Monitor.Silent {
+    fn progress(report: Progress) -> ();
+    fn cancelled() -> bool;
+}
+
+pub layer Monitor.Silent: Monitor {
+    fn progress(report: Progress) {}
+    fn cancelled() -> bool { false }
+}
+
+@derive(Copy)
+pub struct Progress {
+    pub phase: Phase
+    pub finished: u64
+    pub waiting: u64
+}
+
+/// Runs the analyses of the roster `R` until they agree.
+///
+/// After an edit, remove affected answers before deriving them again. An old answer can rely on a
+/// missing fact, or on another answer that it kept alive. Looking only at older facts cannot prove
+/// that either dependency still holds. Within a run, a unit can confirm its earlier words by age.
+pub struct Engine<R: Roster> {
+    priv passes: Vec<Pass>
+    /// For each pass, what its units asked about, and what made the engine look at them. Workers read
+    /// both, and the function pointers of a pass cannot cross threads.
+    priv reads: Vec<gutted.model.Reads>
+    priv callers: Vec<gutted.model.Callers>
+    /// What changed since the last run, which hears of it first.
+    priv news: Vec<gutted.model.Change>
+    /// Units that read something which is lost.
+    priv in_doubt: std.BTreeSet<Job>
+    /// Units that read something which a growing unit took back or replaced. That can wait until the units
+    /// of their phase are done, and by then another one often says it instead.
+    priv in_doubt_later: std.BTreeSet<Job>
+    priv waiting: std.BTreeSet<Job>
+    /// During a rerun, each affected unit loses its old words once, even when the change was an addition.
+    priv revisiting: bool = false
+    priv renewed: std.BTreeSet<Job> = std.BTreeSet.new()
+    priv stale: std.BTreeSet<Job> = std.BTreeSet.new()
+    /// How often each unit took back something that it had said, without being in doubt.
+    priv turns_since_news: std.BTreeMap<Job, u32>
+    priv cost_since_news: u64
+    priv stopped: bool = false
+    /// Unpublished prefix of a cancelled round. A packed engine can replay it from the same snapshot.
+    priv pending: Vec<Result> = []
+    priv resume_from: u64 = 0
+    priv finished: u64
+    /// The cost of all runs.
+    priv cost: u64
+    /// A unit reached its limit or stopped notifying its readers.
+    priv has_silenced: bool
+    /// What `unpack` got, for the reads that are still asleep in it.
+    priv packed: Vec<u8>
+    /// Whether that is something that `pack` did not write.
+    priv is_damaged: bool
+}
+
+@derive(Copy, Eq, Ord, bind.Pack)
+priv struct Job {
+    phase: Phase
+    pass: u32
+    unit: gutted.model.Unit
+}
+
+/// Jobs that run at the same time and read the same program.
+priv struct Round {
+    jobs: Vec<Job>
+    is_doubt: bool
+    erase: bool = false
+    /// Units that took back their words too often. Nobody listens to them any more.
+    restless: std.BTreeSet<Job>
+}
+
+priv struct Result {
+    report: gutted.model.Prepared
+    asked: gutted.model.Asked
+    cost: u64
+    is_called: bool
+    limited: bool = false
+    blocked: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum Outcome {
+    Finished
+    /// The front end asked to stop. Run again to go on.
+    Cancelled
+    /// The work grew out of proportion to the file. What was found so far is there, and units still
+    /// wait. They get another chance after the next news.
+    GaveUp
+    /// The engine came out of damaged bytes and can do nothing. Start again with the file.
+    Damaged
+}
+
+/// The result may not depend on the machine, so this does not depend on the number of threads. A round
+/// waits for its slowest unit, so many small rounds leave most threads idle.
+priv const MOST_JOBS_PER_ROUND: u64 = 8192
+/// Workers share the remaining budget in fixed batches. Threads affect only who runs each job.
+priv const JOBS_PER_BATCH: u64 = 16
+priv const JOBS_PER_SHARE: u64 = 2
+/// Publish a prefix before holding more drafts. One last batch can still add to this.
+priv const PUBLISH_AFTER: u64 = 16_000_000
+
+/// A unit runs again whenever there is more to read, and a large one can do that hundreds of times. One
+/// that takes back its words this often is chasing its own tail.
+priv const MOST_TURNS_PER_UNIT: u32 = 32
+priv const MOST_STEPS_PER_UNIT: u64 = 4_000_000
+
+/// What a run and a fact cost, in steps. Both take memory, also when a unit asks for nothing.
+priv const COST_OF_RUN: u64 = 256
+priv const COST_OF_FACT: u64 = 256
+priv const MIN_JOB_COST: u64 = COST_OF_RUN + COST_OF_FACT + 1
+/// A small batch can spend the whole draft allowance on a few large functions.
+priv const DRAFT_BUDGET: u64 = 64_000_000
+priv const FULL_SHARE: u64 = COST_OF_RUN + MOST_STEPS_PER_UNIT + DRAFT_BUDGET / JOBS_PER_BATCH
+
+/// A hostile file can make every unit reach the same code, which costs units times code.
+priv const COST_PER_BYTE: u64 = 1024
+priv const FREE_COST: u64 = 64_000_000
+
+pub fn Engine.new<R: Roster>() -> Engine<R> {
+    let passes = Roster.passes<R>()
+    let reads: Vec<gutted.model.Reads> = [gutted.model.Reads.new() for _ in passes]
+    let callers: Vec<gutted.model.Callers> = [gutted.model.Callers.new() for _ in passes]
+    Engine {
+        passes: move passes, reads: move reads, callers: move callers, news: [], in_doubt: std.BTreeSet.new(), in_doubt_later: std.BTreeSet.new()
+        waiting: std.BTreeSet.new(), turns_since_news: std.BTreeMap.new(), cost_since_news: 0, finished: 0, cost: 0, has_silenced: false, packed: [], is_damaged: false
+    }
+}
+
+/// The layers that the passes write, for `Program.new`.
+pub fn Engine.authors<R: Roster>(engine: Engine<R>) -> Vec<(str, gutted.model.Strength)> {
+    [(pass.name.clone(), pass.strength) for pass in engine.passes]
+}
+
+/// Takes in what a loader, a person or a debugger changed.
+pub fn Engine.notice<R: Roster>(mut engine: Engine<R>, changes: Vec<gutted.model.Change>) {
+    if changes.is_empty() { return }
+    engine.turns_since_news.clear()
+    engine.cost_since_news = 0
+    for change in changes { engine.news.push(change) }
+}
+
+/// Only the program knows how many of the mapped bytes are in the file. The first unit already
+/// waits because of `each_region`. A file can map the same bytes more than once.
+priv fn queue_pieces<R: Roster>(mut engine: Engine<R>, program: gutted.model.Program, news: [(u32, gutted.model.Change)]) -> bool {
+    if !engine.passes.any({ pass => pass.scans_regions }) { return true }
+    let regions: std.BTreeSet<gutted.model.Address> = std.BTreeSet.new()
+    for (_, change) in news { if change.slot is .Region(at) { let _ = regions.insert(at) } }
+    let left = 1024 + 8 * (program.file.len() / PIECE)
+    while regions.first_cloned() is .Some(at) {
+        let _ = regions.remove(at)
+        let .Some(mapped) = program.region_at(at) else { continue }
+        if mapped.begins != at { continue }
+        let size = std.num.min(mapped.value.file_size, program.file.len().saturating_sub(mapped.value.file_offset))
+        let skipped = PIECE - at.offset() % PIECE
+        while skipped < size && at.plus(skipped) is .Some(start) && mapped.extent.contains(start) {
+            if left == 0 { return false }
+            left -= 1
+            for i in 0..engine.passes.len() {
+                if !engine.passes[i].scans_regions { continue }
+                let unit = gutted.model.Unit.Place(start)
+                let job = Job { phase: engine.passes[i].phase, pass: i.to_u32(), unit }
+                if engine.revisiting { revisit(mut engine, program, job) }
+                engine.callers[i].add(unit, .Region(at))
+                let _ = engine.waiting.insert(job)
+            }
+            skipped += PIECE
+        }
+    }
+    true
+}
+
+/// Where changes come from.
+@derive(Copy)
+priv enum Origin {
+    News
+    /// A unit that ran because there is more to read now.
+    Growth { job: Job }
+    Doubt { job: Job }
+    /// A unit that nobody listens to any more.
+    Restless { job: Job }
+}
+
+/// What some changes mean for the analyses.
+priv struct Echo {
+    doubts: Vec<Job>
+    doubts_for_later: Vec<Job>
+    works: Vec<Job>
+    /// Units that are there because of a slot, with their passes.
+    calls: Vec<(u32, gutted.model.Unit, gutted.model.Slot)>
+}
+
+priv const CHANGES_PER_SHARE: u64 = 1024
+
+/// Finds the units that have to look at some changes. Each change has the number of its origin.
+priv fn echo_of(
+    passes: Vec<Pass>, reads: Vec<gutted.model.Reads>, changes: Vec<(u32, gutted.model.Change)>, origins: Vec<Origin>, start: u64,
+) -> Echo {
+    let echo = Echo { doubts: [], doubts_for_later: [], works: [], calls: [] }
+    for index in 0..passes.len() {
+        let pass = index.to_u32()
+        let phase = passes[index].phase
+        for i in start..std.num.min(start + CHANGES_PER_SHARE, changes.len()) {
+            let (number, change) = changes[i]
+            let origin = origins[number]
+            let own_unit: Option<gutted.model.Unit> = match origin {
+                .News => .None,
+                .Growth(job) | .Doubt(job) | .Restless(job) => if job.pass == pass { .Some(job.unit) } else { .None },
+            }
+            if origin is .Restless(_) {
+                // A new function must still get all of its analyses.
+                if change.slot is .Function(_) {
+                    for unit in called_units(passes[index], change.slot) {
+                        if unit is .Function(_) && own_unit != .Some(unit) { echo.works.push(Job { phase, pass, unit }) }
+                    }
+                }
+                continue
+            }
+            for unit in readers_of(reads[index], change, own_unit) {
+                let job = Job { phase, pass, unit }
+                match origin {
+                    .Growth(_) => if change.takes_back() { echo.doubts_for_later.push(job) } else { echo.works.push(job) }
+                    _ => if change.effect is .Added { echo.works.push(job) } else { echo.doubts.push(job) }
+                }
+            }
+            if passes[index].wakes_from is .Some(author) {
+                match origin {
+                    .Growth(job) | .Doubt(job) => if passes[job.pass].name != author { continue },
+                    _ => (),
+                }
+            }
+            for unit in called_units(passes[index], change.slot) {
+                if !(unit is .Function(_)) { echo.calls.push((pass, unit, change.slot)) }
+                if own_unit != .Some(unit) { echo.works.push(Job { phase, pass, unit }) }
+            }
+        }
+    }
+    // Neighbouring changes often reach the same unit.
+    once_each(mut echo.doubts)
+    once_each(mut echo.doubts_for_later)
+    once_each(mut echo.works)
+    echo
+}
+
+priv fn once_each(mut jobs: Vec<Job>) {
+    jobs.sort()
+    jobs.dedup()
+}
+
+priv fn revisit<R: Roster>(mut engine: Engine<R>, program: gutted.model.Program, job: Job) {
+    if !engine.renewed.insert(job) { return }
+    let layer = program.layer_of(engine.passes[job.pass].name) ?? return
+    if program.has_words(layer, job.unit) { let _ = engine.stale.insert(job) }
+}
+
+priv fn hear<R: Roster>(mut engine: Engine<R>, program: gutted.model.Program, echo: Echo) {
+    if engine.revisiting {
+        for jobs in [echo.doubts.view_of(), echo.doubts_for_later.view_of(), echo.works.view_of()] {
+            for job in jobs { revisit(mut engine, program, job) }
+        }
+    }
+    for job in echo.doubts { let _ = engine.in_doubt.insert(job) }
+    for job in echo.doubts_for_later { let _ = engine.in_doubt_later.insert(job) }
+    for job in echo.works { let _ = engine.waiting.insert(job) }
+    for (pass, unit, slot) in echo.calls { engine.callers[pass].add(unit, slot) }
+}
+
+/// Queues the units that have to look at what a round changed.
+priv fn spread<R: Roster>(mut engine: Engine<R>, program: gutted.model.Program, changes: Vec<(u32, gutted.model.Change)>, origins: Vec<Origin>) needs { std.tasks.Tasks } {
+    if !engine.packed.is_empty() {
+        let topics = gutted.model.topics_of(changes)
+        for pass in 0..engine.passes.len() { wake(mut engine, pass, .Some(topics.clone())) }
+    }
+    for echo in echoes_of<R>(engine.reads, changes, origins) { hear(mut engine, program, echo) }
+}
+
+priv fn echoes_of<R: Roster>(
+    reads: Vec<gutted.model.Reads>, changes: Vec<(u32, gutted.model.Change)>, origins: Vec<Origin>,
+) -> Vec<Echo> needs { std.tasks.Tasks } {
+    // Starting threads takes longer than a few changes.
+    if changes.len() <= CHANGES_PER_SHARE { return [echo_of(Roster.passes<R>(), reads, changes, origins, 0)] }
+    let starts = [i * CHANGES_PER_SHARE for i in 0..(changes.len() + CHANGES_PER_SHARE - 1) / CHANGES_PER_SHARE]
+    std.tasks.par_map_dynamic(starts, 1, { start => echo_of(Roster.passes<R>(), reads, changes, origins, start) })
+}
+
+/// `own_unit` is the unit that made the change, when it belongs to this pass. It does not read its own
+/// words, and units of one pass do not see each other's extents.
+priv fn readers_of(reads: gutted.model.Reads, change: gutted.model.Change, own_unit: Option<gutted.model.Unit>) -> Vec<gutted.model.Unit> {
+    let units: Vec<gutted.model.Unit> = []
+    if own_unit.is_some() && change.slot.is_extent() { return units }
+    change.for_each_area { area => reads.collect(area, mut units) }
+    if own_unit is .Some(own) { units.retain { unit => unit != own } }
+    units
+}
+
+priv fn called_units(pass: Pass, slot: gutted.model.Slot) -> Vec<gutted.model.Unit> {
+    let units: Vec<gutted.model.Unit> = []
+    let wakes = pass.wakes
+    wakes(slot, mut units)
+    units
+}
+
+/// A cancelled run retains its unpublished batch. An edit that encounters a limit gets the same
+/// budget and job order as a fresh run, so a saved session cannot change which partial answers survive.
+pub fn Engine.run<R: Roster>(
+    mut engine: Engine<R>,
+    mut program: gutted.model.Program,
+    knowledge: Knowledge,
+) -> Outcome needs { Monitor, std.tasks.Tasks } {
+    if !engine.news.is_empty() && (engine.finished > 0 || engine.stopped || !settled(engine)) {
+        if engine.depends_on_order() || !settled(engine) {
+            restart(mut engine, mut program)
+        } else {
+            engine.revisiting = true
+        }
+    }
+    let outcome = run_to_stop(mut engine, mut program, knowledge)
+    if outcome is .Cancelled | .Damaged { return outcome }
+    if engine.revisiting && engine.depends_on_order() {
+        restart(mut engine, mut program)
+        return run_to_stop(mut engine, mut program, knowledge)
+    }
+    engine.renewed.clear()
+    engine.revisiting = false
+    outcome
+}
+
+priv fn restart<R: Roster>(mut engine: Engine<R>, mut program: gutted.model.Program) {
+    engine.reads = [gutted.model.Reads.new() for _ in engine.passes]
+    engine.callers = [gutted.model.Callers.new() for _ in engine.passes]
+    engine.stale.clear()
+    engine.renewed.clear()
+    engine.waiting.clear()
+    engine.in_doubt.clear()
+    engine.in_doubt_later.clear()
+    engine.turns_since_news.clear()
+    engine.packed = []
+    engine.revisiting = false
+    engine.has_silenced = false
+    engine.stopped = false
+    engine.resume_from = 0
+    engine.pending = []
+    engine.cost_since_news = 0
+    engine.news = program.restart_analysis()
+}
+
+priv fn run_to_stop<R: Roster>(
+    mut engine: Engine<R>, mut program: gutted.model.Program, knowledge: Knowledge,
+) -> Outcome needs { Monitor, std.tasks.Tasks } {
+    let layers: Vec<gutted.model.LayerId> = []
+    for pass in engine.passes { layers.push(program.layer_of(pass.name) ?? return .GaveUp) }
+    if engine.stopped { return .GaveUp }
+    let news = [(0u32, change) for change in std.mem.replace(mut engine.news, [])]
+    spread(mut engine, program, news, [.News])
+    if !queue_pieces(mut engine, program, news) {
+        engine.stopped = true
+        return .GaveUp
+    }
+    while !settled(engine) {
+        if Monitor.cancelled() { return .Cancelled }
+        let available = (FREE_COST + program.file.len() * COST_PER_BYTE).saturating_sub(engine.cost_since_news)
+        if available < MIN_JOB_COST {
+            engine.stopped = true
+            return .GaveUp
+        }
+        let round = next_round(mut engine)
+        // A unit without any words has nothing to confirm. Its ordinary run is already waiting.
+        if round.is_doubt && !round.erase {
+            round.jobs.retain { job => program.has_words(layers[job.pass], job.unit) }
+        }
+        if round.jobs.is_empty() { continue }
+        if !round.erase { round.restless = restless_ones(engine, round.jobs, program.function_claims()) }
+        for job in round.jobs { wake(mut engine, job.pass.to_u64(), .None) }
+        if engine.is_damaged { return .Damaged }
+        Monitor.progress(Progress { phase: round.jobs[0].phase, finished: engine.finished, waiting: engine.in_doubt.len() + engine.in_doubt_later.len() + engine.waiting.len() })
+        let batch = run_round<R>(
+            program, knowledge, layers, engine.reads, engine.callers, round, available,
+            std.mem.replace(mut engine.pending, []), engine.resume_from,
+        )
+        if batch.cancelled {
+            engine.resume_from = batch.results.len()
+            engine.pending = move batch.results
+            put_back(mut engine, round, 0)
+            return .Cancelled
+        }
+        engine.resume_from = 0
+        let Batch { results, refused, .. } = move batch
+        put_back(mut engine, round, results.len())
+        round.jobs.truncate(results.len())
+        if refused > 0 {
+            engine.stopped = true
+            engine.cost += refused
+            engine.cost_since_news += refused
+        }
+        if results.is_empty() { return .GaveUp }
+        note_reads(mut engine, round, mut results)
+        engine.finished += round.jobs.len()
+        engine.has_silenced = engine.has_silenced || !round.restless.is_empty()
+        commit(mut engine, mut program, round, move results)
+        if engine.stopped { return .GaveUp }
+    }
+    if engine.is_damaged { .Damaged } else { .Finished }
+}
+
+priv fn settled<R: Roster>(engine: Engine<R>) -> bool {
+    engine.stale.is_empty() && engine.in_doubt.is_empty() && engine.in_doubt_later.is_empty() && engine.waiting.is_empty()
+}
+
+/// Before anybody looks for rows of `Reads`.
+priv fn wake<R: Roster>(mut engine: Engine<R>, pass: u64, topics: Option<Vec<gutted.model.Topic>>) needs { std.tasks.Tasks } {
+    if engine.packed.is_empty() { return }
+    if (try engine.reads[pass].wake(engine.packed, topics)).is_err() { engine.is_damaged = true }
+    let is_asleep = false
+    for reads in engine.reads { is_asleep = is_asleep || reads.is_asleep() }
+    if !is_asleep { engine.packed = [] }
+}
+
+priv fn put_back<R: Roster>(mut engine: Engine<R>, round: Round, from: u64) {
+    for i in from..round.jobs.len() {
+        let job = round.jobs[i]
+        if round.erase { let _ = engine.stale.insert(job) }
+        else if round.is_doubt { let _ = engine.in_doubt.insert(job) }
+        else { let _ = engine.waiting.insert(job) }
+    }
+}
+
+/// Settles every loss before anything new runs, so that nothing new rests on words that are about to go.
+priv fn next_round<R: Roster>(mut engine: Engine<R>) -> Round {
+    if !engine.stale.is_empty() {
+        let jobs = take_jobs(mut engine.stale)
+        for job in jobs {
+            let _ = engine.in_doubt.remove(job)
+            let _ = engine.in_doubt_later.remove(job)
+            let _ = engine.waiting.insert(job)
+        }
+        return Round { jobs: move jobs, is_doubt: true, erase: true, restless: std.BTreeSet.new() }
+    }
+    if !engine.in_doubt.is_empty() { return doubt_round(mut engine, take_jobs(mut engine.in_doubt)) }
+    let doubt = engine.in_doubt_later.first_cloned()
+    let next = engine.waiting.first_cloned()
+    let is_doubt = if doubt is .Some(job) { if next is .Some(other) { job.phase < other.phase } else { true } } else { false }
+    if is_doubt { return doubt_round(mut engine, take_jobs(mut engine.in_doubt_later)) }
+    let jobs = take_jobs(mut engine.waiting)
+    Round { restless: std.BTreeSet.new(), jobs: move jobs, is_doubt }
+}
+
+/// A unit in doubt only confirms what it said. Whatever else there is to say comes with its next run.
+priv fn doubt_round<R: Roster>(mut engine: Engine<R>, move jobs: Vec<Job>) -> Round {
+    for job in jobs { let _ = engine.waiting.insert(job) }
+    Round { restless: std.BTreeSet.new(), jobs: move jobs, is_doubt: true }
+}
+
+priv fn restless_ones<R: Roster>(engine: Engine<R>, jobs: Vec<Job>, functions: u64) -> std.BTreeSet<Job> {
+    let out: std.BTreeSet<Job> = std.BTreeSet.new()
+    let limit = MOST_TURNS_PER_UNIT + std.num.min(functions, 1024).to_u32()
+    for job in jobs { if (engine.turns_since_news.get_cloned(job) ?? 0) >= limit { let _ = out.insert(job) } }
+    out
+}
+
+/// Takes jobs of the lowest phase that has any.
+priv fn take_jobs(mut queue: std.BTreeSet<Job>) -> Vec<Job> {
+    let jobs: Vec<Job> = []
+    while jobs.len() < MOST_JOBS_PER_ROUND && queue.first_cloned() is .Some(job) && (jobs.is_empty() || job.phase == jobs[0].phase) {
+        let _ = queue.remove(job)
+        jobs.push(job)
+    }
+    jobs
+}
+
+/// This has to come before the first draft of the round is written, or a unit would miss what the
+/// others in its round changed.
+priv fn note_reads<R: Roster>(
+    mut engine: Engine<R>, round: Round, mut results: Vec<Result>,
+) needs { std.tasks.Tasks } {
+    for pass in 0..engine.passes.len() {
+        let numbers = [i for i in 0..round.jobs.len() if round.jobs[i].pass.to_u64() == pass]
+        if numbers.is_empty() { continue }
+        engine.reads[pass].write_all([round.jobs[i].unit for i in numbers], [std.mem.replace(mut results[i].asked, gutted.model.Asked.nothing()) for i in numbers])
+    }
+}
+
+priv struct Batch {
+    results: Vec<Result> = []
+    cancelled: bool = false
+    /// Cost of a batch that reached its budget and could not publish complete drafts.
+    refused: u64 = 0
+}
+
+priv fn run_round<R: Roster>(
+    program: gutted.model.Program,
+    knowledge: Knowledge,
+    layers: Vec<gutted.model.LayerId>,
+    reads: Vec<gutted.model.Reads>,
+    callers: Vec<gutted.model.Callers>,
+    round: Round,
+    available: u64,
+    move pending: Vec<Result>,
+    resume_from: u64,
+) -> Batch needs { Monitor, std.tasks.Tasks } {
+    let batch = Batch { results: move pending }
+    let stride = if Roster.passes<R>()[round.jobs[0].pass].scans_regions { 1u64 } else { JOBS_PER_SHARE }
+    let left = available
+    for result in batch.results { left -= result.cost }
+    while batch.results.len() < round.jobs.len() && left >= MIN_JOB_COST && available - left < PUBLISH_AFTER {
+        let first = batch.results.len()
+        if first > resume_from && Monitor.cancelled() {
+            batch.cancelled = true
+            return batch
+        }
+        let width = std.num.clamp(left / FULL_SHARE, 1, JOBS_PER_BATCH)
+        let count = std.num.min(round.jobs.len() - first, width)
+        let allowance = std.num.min(left / count, COST_OF_RUN + MOST_STEPS_PER_UNIT + DRAFT_BUDGET / count)
+        let end = first + count
+        let shares: Vec<Vec<Result>> = if count <= stride {
+            [run_share<R>(program, knowledge, layers, reads, callers, round, first, end, allowance)]
+        } else {
+            let starts = [first + i * stride for i in 0..(count + stride - 1) / stride]
+            std.tasks.par_map_dynamic(starts, 1, { start =>
+                run_share<R>(program, knowledge, layers, reads, callers, round, start, std.num.min(start + stride, end), allowance)
+            })
+        }
+        let cost: u64 = 0
+        let blocked = false
+        for share in shares {
+            for result in share {
+                cost += result.cost
+                blocked = blocked || result.blocked
+            }
+        }
+        if blocked {
+            batch.refused = cost
+            break
+        }
+        left -= cost
+        for share in move shares { batch.results.append_move(move share) }
+    }
+    batch
+}
+
+priv fn run_share<R: Roster>(
+    program: gutted.model.Program,
+    knowledge: Knowledge,
+    layers: Vec<gutted.model.LayerId>,
+    reads: Vec<gutted.model.Reads>,
+    callers: Vec<gutted.model.Callers>,
+    round: Round,
+    start: u64,
+    end: u64,
+    allowance: u64,
+) -> Vec<Result> {
+    let passes = Roster.passes<R>()
+    let results: Vec<Result> = Vec.with_capacity(end - start)
+    let scratch = new_scratch()
+    let budget = allowance - COST_OF_RUN
+    let steps = std.num.min(MOST_STEPS_PER_UNIT, std.num.min(budget / 2, budget - COST_OF_FACT))
+    let facts = (budget - steps) / COST_OF_FACT
+    for i in start..end {
+        let job = round.jobs[i]
+        if round.erase {
+            let report = program.prepare(gutted.model.Report { layer: layers[job.pass], unit: job.unit, words: .Anew(gutted.model.Draft.new()) })
+            results.push(Result { report: move report, asked: reads[job.pass].prepare(job.unit, [], false), cost: COST_OF_RUN, is_called: false })
+            continue
+        }
+        let ages: Vec<Option<gutted.model.Ages>> = if round.is_doubt { [.Some(range) for range in program.ages_of(layers[job.pass], job.unit)] } else { [.None] }
+        let looks: Vec<(gutted.model.Ages, gutted.model.Draft)> = []
+        let drafts: Vec<gutted.model.Draft> = []
+        let areas: Vec<gutted.model.Area> = []
+        let (spent, written, is_exhausted, is_called, blocked) = (0u64, 0u64, false, false, false)
+        for range in ages {
+            let lens = if range is .Some(known) {
+                gutted.model.Lens.for_look(program, layers[job.pass], job.unit, steps - spent, known)
+            } else {
+                gutted.model.Lens.for_unit(program, layers[job.pass], job.unit, steps - spent)
+            }
+            let work = Work { unit: job.unit, lens: move lens, draft: gutted.model.Draft.limited(facts - written), knowledge, scratch: for_next_unit(move scratch) }
+            if work.lens.is_called(callers[job.pass]) {
+                is_called = true
+                let run = passes[job.pass].run
+                run(mut work)
+            }
+            let Work { lens: used, draft, scratch: back, .. } = move work
+            scratch = move back
+            spent += used.spent()
+            written += draft.len()
+            is_exhausted = used.was_limited()
+            blocked = draft.was_cut() || is_exhausted && steps < MOST_STEPS_PER_UNIT
+            areas.append_move(used.asked())
+            if range is .Some(known) { looks.push((known, move draft)) } else { drafts.push(move draft) }
+            if blocked || is_exhausted { break }
+        }
+        // Words that stay can rest on answers from an earlier run.
+        let keeps = !round.is_doubt && program.has_words(layers[job.pass], job.unit)
+        let cost = COST_OF_RUN + spent + COST_OF_FACT * written
+        let words: gutted.model.Saying = if drafts.try_pop() is .Some(draft) {
+            if is_exhausted { draft.say(problem_at(job.unit, .GaveUp, passes[job.pass].name)) }
+            if round.restless.contains(job) { draft.say(problem_at(job.unit, .Unstable, passes[job.pass].name)) }
+            blocked = blocked || draft.was_cut()
+            cost += COST_OF_FACT * (draft.len() - written)
+            .Anew(move draft)
+        } else {
+            .Confirmed(move looks)
+        }
+        let report = program.prepare(gutted.model.Report { layer: layers[job.pass], unit: job.unit, words: move words })
+        results.push(Result { report: move report, asked: reads[job.pass].prepare(job.unit, areas, keeps), cost, is_called, limited: is_exhausted, blocked })
+    }
+    results
+}
+
+/// Writes what the round found, and queues who has to hear of it.
+priv fn commit<R: Roster>(
+    mut engine: Engine<R>, mut program: gutted.model.Program, round: Round, move results: Vec<Result>,
+) needs { std.tasks.Tasks } {
+    let reports: Vec<gutted.model.Prepared> = Vec.with_capacity(round.jobs.len())
+    let origins: Vec<Origin> = Vec.with_capacity(round.jobs.len())
+    for result in move results {
+        let job = round.jobs[reports.len()]
+        let Result { report, cost, is_called, limited, .. } = move result
+        engine.has_silenced = engine.has_silenced || limited
+        engine.cost_since_news += cost
+        engine.cost += cost
+        if !is_called && !round.is_doubt { engine.callers[job.pass].forget(job.unit) }
+        origins.push(if round.restless.contains(job) { .Restless(job) } else if round.is_doubt { .Doubt(job) } else { .Growth(job) })
+        reports.push(move report)
+    }
+    let changes = program.absorb_round(move reports)
+    if !round.is_doubt { count_turns(mut engine, round, changes) }
+    spread(mut engine, program, changes, origins)
+}
+
+/// The changes of one unit come from several tables, and count as one turn.
+priv fn count_turns<R: Roster>(mut engine: Engine<R>, round: Round, changes: Vec<(u32, gutted.model.Change)>) {
+    let turned: Vec<bool> = Vec.filled(round.jobs.len(), false)
+    for row in changes { if row.1.takes_back() { turned[row.0] = true } }
+    for i in 0..turned.len() {
+        if !turned[i] { continue }
+        let turns = (engine.turns_since_news.get_cloned(round.jobs[i]) ?? 0) + 1
+        engine.turns_since_news.insert(round.jobs[i], turns)
+    }
+}
+
+priv fn problem_at(unit: gutted.model.Unit, cause: gutted.model.Cause, pass: str) -> gutted.model.Fact {
+    let at = match unit {
+        .Whole => gutted.model.Address.new(0),
+        .Function(at) | .Place(at) => at,
+    }
+    .Problem { at, problem: .{ cause, subject: pass.clone() } }
+}
+
+/// What all runs cost so far, in the same steps on every computer.
+pub fn Engine.cost<R: Roster>(engine: Engine<R>) -> u64 { engine.cost }
+
+/// Whether the same facts can lead to another result when they come in another order.
+pub fn Engine.depends_on_order<R: Roster>(engine: Engine<R>) -> bool { engine.has_silenced || engine.stopped }
+
+/// Adds everything that the engine needs to go on to `out`.
+pub fn Engine.pack<R: Roster>(engine: Engine<R>, mut out: Vec<u8>) needs { std.tasks.Tasks } {
+    bind.Pack.pack(engine.passes.len(), mut out.items)
+    for one in engine.reads { one.pack(engine.packed, mut out) }
+    for one in engine.callers { one.pack(mut out) }
+    bind.Pack.pack(engine.news, mut out.items)
+    for queue in [engine.in_doubt.to_vec_cloned(), engine.in_doubt_later.to_vec_cloned(), engine.waiting.to_vec_cloned()] { bind.Pack.pack(queue, mut out.items) }
+    bind.Pack.pack(engine.turns_since_news.entries_cloned(), mut out.items)
+    bind.Pack.pack(engine.cost_since_news, mut out.items)
+    bind.Pack.pack(engine.finished, mut out.items)
+    bind.Pack.pack(engine.cost, mut out.items)
+    bind.Pack.pack(engine.has_silenced, mut out.items)
+    bind.Pack.pack(engine.stopped, mut out.items)
+    bind.Pack.pack(engine.resume_from, mut out.items)
+    bind.Pack.pack(engine.revisiting, mut out.items)
+    bind.Pack.pack(engine.renewed.to_vec_cloned(), mut out.items)
+    bind.Pack.pack(engine.stale.to_vec_cloned(), mut out.items)
+}
+
+/// The engine that `pack` added to `bytes` from `start` on, as the last thing in there. It goes on as that one
+/// would, with the same roster and program.
+///
+/// What the units read stays packed until it is needed, because most of the time nothing changes. So damage
+/// there only shows later, as `Outcome.Damaged`.
+pub fn Engine.unpack<R: Roster>(move bytes: Vec<u8>, start: u64) -> Engine<R> needs { std.tasks.Tasks } fails { Malformed } {
+    let engine = Engine.new<R>()
+    let r = (try bind.reader_with_limit(bytes, bytes.len())).ok() ?? fail Malformed { at: start }
+    r.at = start
+    let count: u64 = bind.Pack.unpack(bytes, mut r)?
+    if count != engine.passes.len() { fail Malformed { at: r.at } }
+    for i in 0..count { engine.reads[i] = gutted.model.Reads.unpack(bytes, mut r)? }
+    for i in 0..count { engine.callers[i] = gutted.model.Callers.unpack(bytes, mut r)? }
+    engine.news = bind.Pack.unpack(bytes, mut r)?
+    for job in unpack_jobs(bytes, mut r, count)? { let _ = engine.in_doubt.insert(job) }
+    for job in unpack_jobs(bytes, mut r, count)? { let _ = engine.in_doubt_later.insert(job) }
+    for job in unpack_jobs(bytes, mut r, count)? { let _ = engine.waiting.insert(job) }
+    let turns: Vec<(Job, u32)> = bind.Pack.unpack(bytes, mut r)?
+    for (job, turned) in turns { engine.turns_since_news.insert(job, turned) }
+    engine.cost_since_news = bind.Pack.unpack(bytes, mut r)?
+    engine.finished = bind.Pack.unpack(bytes, mut r)?
+    engine.cost = bind.Pack.unpack(bytes, mut r)?
+    engine.has_silenced = bind.Pack.unpack(bytes, mut r)?
+    engine.stopped = bind.Pack.unpack(bytes, mut r)?
+    engine.resume_from = bind.Pack.unpack(bytes, mut r)?
+    if engine.resume_from > MOST_JOBS_PER_ROUND { fail Malformed { at: r.at } }
+    engine.revisiting = bind.Pack.unpack(bytes, mut r)?
+    for job in unpack_jobs(bytes, mut r, count)? { let _ = engine.renewed.insert(job) }
+    for job in unpack_jobs(bytes, mut r, count)? { let _ = engine.stale.insert(job) }
+    if r.at != bytes.len() { fail Malformed { at: r.at } }
+    engine.packed = move bytes
+    engine
+}
+
+priv fn unpack_jobs(bytes: [u8], mut r: bind.Reader, passes: u64) -> Vec<Job> fails { Malformed } {
+    let jobs: Vec<Job> = bind.Pack.unpack(bytes, mut r)?
+    for job in jobs { if job.pass.to_u64() >= passes { fail Malformed { at: r.at } } }
+    jobs
+}

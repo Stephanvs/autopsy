@@ -1,0 +1,148 @@
+namespace gutted.load.elf
+
+priv const FOLDER: str = "core/load/elf/testdata"
+
+test "relocations of object files write what a linker writes" {
+    for name in [
+        "aarch64", "aarch64_be", "arm", "armeb", "thumb", "avr", "hexagon", "loongarch64", "mips", "mips64el", "msp430", "powerpc", "powerpc64le", "riscv32", "riscv64", "sparc64"
+        "x86", "x86_64", "kinds_aarch64", "kinds_arm", "kinds_avr", "kinds_loongarch64", "kinds_powerpc", "kinds_powerpc64le", "kinds_riscv64", "kinds_sparc64", "kinds_x86", "kinds_x86_64",
+    ] {
+        let (file, expected) = provide { std.sys.SystemFs } { (std.sys.Fs.read("$FOLDER/$name.elf")?, std.sys.Fs.read_text("$FOLDER/$name.tsv")?) }
+        let program = program_of(file)
+        let different: Vec<str> = []
+        for line in expected.lines() {
+            let cells = line.split("\t")
+            let at = gutted.model.Address.parse(cells[0]) ?? fail NotFound {}
+            let bytes: Vec<u8> = Vec.filled(cells[1].len() / 2, 0)
+            let _ = program.read(at, mut bytes)
+            if std.enc.hex_str(bytes) != cells[1] { different.push("$name $line ${std.enc.hex_str(bytes)}") }
+        }
+        assert std.text.join(different, ", ") == ""
+        assert !expected.is_empty()
+        assert problems_of(program).is_empty()
+    }
+}
+
+test "an object file gets a place for each variable that a linker would place" {
+    let file = provide { std.sys.SystemFs } { std.sys.Fs.read("$FOLDER/places.elf")? }
+    let loaded = load_elf(file)
+    let thread = "${thread_space()}"
+    assert told(loaded) == [
+        "0x100000 function", "0x100011 function", "external:0x8 from  -", "0x100000 export of_thread", "0x100011 export all_of_them", "0x100040 export common_text"
+        "0x1000a4 export common_number", "external:0x8 import thread_far", "$thread:0x0 export thread_number", "$thread:0x4 export thread_text"
+        // The data of a thread takes 8 bytes and ends where the thread pointer points to.
+        "0x10000c = f8ffffff to $thread:0x0"
+        // The third character of a text at 0x100040, which the processor counts from the next instruction.
+        "0x100014 = 2a000000 to 0x100042", "0x10001a = 86000000 to 0x1000a4", "0x100023 = fdffffff to $thread:0x5"
+        // The distance of a variable in another file is in the global offset table.
+        "0x1000b0 = 0000000000000000 to external:0x8", "0x10002c = 80000000 to 0x1000b0",
+    ]
+    assert regions_of(program_of(file)) == [
+        "0x100000 to 0x100033 .text from 64", "0x100034 to 0x100037 .tdata from 116", "0x100040 to 0x1000a7 common from 0"
+        "0x1000b0 to 0x1000b7 global offset table from 0", "$thread:0x0 to $thread:0x3 .tdata from 116", "$thread:0x4 to $thread:0x6 .tbss from 0",
+    ]
+}
+
+test "sections of an object file keep their rights" {
+    let rights: Vec<str> = []
+    for fact in load_elf(provide { std.sys.SystemFs } { std.sys.Fs.read("$FOLDER/x86_64.elf")? }).draft.facts() {
+        if fact is .Region { mapped, .. } { rights.push("${mapped.name}${if mapped.access.write { " write" } else { "" }}${if mapped.access.execute { " execute" } else { "" }}") }
+    }
+    assert rights == [".text execute", ".rodata", ".data write", ".rodata.str1.1", ".bss write"]
+}
+
+test "relocations for a section that does not exist change nothing" {
+    let file = provide { std.sys.SystemFs } { std.sys.Fs.read("$FOLDER/places.elf")? }
+    // Section 3 has the relocations of `.text`, and there are nine sections.
+    put(mut file, 0x270 + 3 * 64 + 44, 4, 9)
+    assert load_elf(file).draft.fixups().is_empty()
+}
+
+test "an import that the program can do without is weak" {
+    let program = program_of(provide { std.sys.SystemFs } { std.sys.Fs.read("$FOLDER/x86_64.elf")? })
+    let versions: Vec<str> = []
+    for name in ["far", "far_data", "maybe"] {
+        for found in program.find_names(name) { if program.import_at(found.at) is .Some(known) { versions.push("$name ${known.value.version ?? "-"}") } }
+    }
+    assert versions == ["far -", "far_data -", "maybe weak"]
+}
+
+test "a section that is too large or badly aligned leaves room for the others" {
+    let file = provide { std.sys.SystemFs } { std.sys.Fs.read("$FOLDER/places.elf")? }
+    // The size of `.tbss`, the alignment of `.text` and the size of `.tdata`.
+    let headers = 0x270
+    put(mut file, headers + 5 * 64 + 32, 8, std.u64.MAX - 5)
+    put(mut file, headers + 2 * 64 + 48, 8, 1 << 63)
+    put(mut file, headers + 4 * 64 + 32, 8, 5000)
+    let program = program_of(file)
+    assert problems_of(program) == ["file:0x370 out of range bytes of section 4", "file:0x3b0 out of range size of section 5"]
+    assert regions_of(program)[1] == "0x100034 to 0x1013bb .tdata from 116"
+}
+
+test "a symbol finds a section whose number needs a table of its own" {
+    let file = provide { std.sys.SystemFs } { std.sys.Fs.read("$FOLDER/places.elf")? }
+    // Section 6 becomes the table of numbers, behind the rest of the file, and symbol 2 asks for it.
+    let (table, headers): (u64, u64) = (file.len(), 0x270)
+    file.resize_u8(table + 36, 0)
+    put(mut file, table + 8, 4, 2)
+    for (at, size, value) in [(4u64, 4u64, SECTION_NUMBERS), (24, 8, table), (32, 8, 36), (40, 4, 8)] { put(mut file, headers + 6 * 64 + at, size, value) }
+    put(mut file, 0x78 + 2 * 24 + 6, 2, NUMBER_ELSEWHERE)
+    assert told(load_elf(file))[3] == "0x100000 export of_thread"
+}
+
+test "no damage to an object file makes the loader trap" (seed: u64) {
+    let state = seed * 31 + 7
+    let names = ["arm", "avr", "hexagon", "loongarch64", "mips", "mips64el", "msp430", "powerpc64le", "riscv64", "sparc64", "thumb", "x86_64"]
+    let files = provide { std.sys.SystemFs } { [std.sys.Fs.read("$FOLDER/$name.elf")? for name in names] }
+    let fixups: u64 = 0
+    for round in 0..120 {
+        let bad = files[round % files.len()].clone()
+        for _ in 0..1 + state % 6 {
+            state = (state * 48271 + 11) % 2_147_483_647
+            // The section headers are at the end, and everything else hangs on them.
+            let at = if state % 3 == 0 { state / 7 % bad.len() } else { bad.len() - 1 - state / 7 % 700 }
+            bad[at] = match state / 512 % 4 { 0 => 0xFF, 1 => 0, _ => (state >> 12).to_u8() }
+        }
+        let loaded = load_elf(bad)
+        assert loaded.draft.len() < 4 * bad.len()
+        fixups += loaded.draft.fixups().len()
+    }
+    assert fixups > 1000
+}
+
+test "marks for code and data give modes and no names" {
+    let read = provide { std.sys.SystemFs } { [std.sys.Fs.read("$FOLDER/$name.elf")? for name in ["arm", "thumb", "aarch64", "riscv64"]] }
+    let modes: Vec<str> = []
+    for file in read {
+        let ones: u64 = 0
+        let zeros: u64 = 0
+        for fact in load_elf(file).draft.facts() {
+            match fact {
+                .Mode { mode, .. } => if mode.value == 1 { ones += 1 } else { zeros += 1 },
+                .Name { name, .. } => { assert !name.text.starts_with("$$") }
+                .Alias { name, .. } => { assert !name.text.starts_with("$$") }
+                _ => (),
+            }
+        }
+        modes.push("${if ones > 0 { "thumb" } else { "" }}${if zeros > 0 { "arm" } else { "" }}")
+    }
+    assert modes == ["arm", "thumb", "", ""]
+}
+
+test "each symbol that asks for a slot of the global offset table gets its own" {
+    let program = program_of(provide { std.sys.SystemFs } { std.sys.Fs.read("$FOLDER/loongarch64.elf")? })
+    let slots: Vec<str> = []
+    for at in [0x1002F0u64, 0x1002F8] {
+        let known = program.fixup_at(gutted.model.Address.new(at)) ?? fail NotFound {}
+        let to = known.value.to() ?? fail NotFound {}
+        slots.push((program.name_at(to) ?? fail NotFound {}).value.text.clone())
+    }
+    assert slots == ["far_data", "maybe"]
+}
+
+test "a large common variable of x86-64 gets a place too" {
+    let file = provide { std.sys.SystemFs } { std.sys.Fs.read("$FOLDER/places.elf")? }
+    // Symbol 6 is `common_number`.
+    put(mut file, 0x78 + 6 * 24 + 6, 2, 0xFF02)
+    assert told(load_elf(file)).contains("0x1000a4 export common_number")
+}

@@ -1,0 +1,489 @@
+namespace gutted.sleigh
+
+// Works out what every constructor and every table matches, and where the operands of a constructor
+// start. A table needs its constructors first, and a constructor needs the tables of its operands first.
+
+/// What matters about the pattern of an equation for the places of operands.
+@derive(Copy)
+priv struct Outline { length: u32, is_open: bool }
+
+/// Works out the patterns of everything that the instructions use.
+priv fn build_patterns(mut c: Compiler) fails { Stopped } {
+    let outlines: Vec<Outline> = Vec.filled(c.equations.len(), Outline { length: 0, is_open: false })
+    build_table(mut c, 0, 0, mut outlines)?
+    for table in 1..c.tables.len() {
+        if !(c.tables[table].progress is .Waiting) { continue }
+        let symbol = c.tables[table].symbol
+        warn(mut c.report, c.symbols[symbol].place, "nothing uses the table \"${c.symbols[symbol].name}\"")
+    }
+}
+
+priv fn build_table(mut c: Compiler, table: u32, depth: u32, mut outlines: Vec<Outline>) fails { Stopped } {
+    let place = c.symbols[c.tables[table].symbol].place
+    c.tables[table].progress = .Working
+    if depth > DEEPEST_TABLE {
+        error_at(mut c, place, "the operands of an instruction go through more than $DEEPEST_TABLE tables")
+        fail Stopped {}
+    }
+    let shared: Option<Pattern> = .None
+    for at in 0..c.tables[table].constructors.len() {
+        let constructor = c.tables[table].constructors[at]
+        build_constructor(mut c, constructor, depth, mut outlines) catch {
+            BadPattern { text } => {
+                // An empty text means that a part of the pattern was reported already.
+                if !text.is_empty() { error_at(mut c, c.constructors[constructor].place, move text) }
+                continue
+            },
+            _ => ?,
+        }
+        let next = shared_with(c.constructors[constructor].pattern, shared) catch {
+            BadPattern { text } => {
+                error_at(mut c, c.constructors[constructor].place, move text)
+                continue
+            },
+        }
+        shared = .Some(move next)
+    }
+    if c.tables[table].constructors.is_empty() {
+        error_at(mut c, place, "the table \"${table_name(c, table)}\" has no constructors")
+    }
+    if move shared is .Some(pattern) { c.tables[table].pattern = move pattern }
+    c.tables[table].progress = .Done
+}
+
+/// What a table matches, after one more of its constructors.
+priv fn shared_with(own: Pattern, before: Option<Pattern>) -> Pattern fails { BadPattern } {
+    if before is .Some(others) { pattern_shared(own, others)? } else { own.clone() }
+}
+
+/// The bytes that a formula reads, before anything is known about their values.
+priv fn formula_pattern(c: Compiler, formula: u32, operands: Vec<Pattern>) -> Pattern fails { BadPattern } {
+    match c.formulas[formula] {
+        .Field { token, .. } => Pattern { tokens: [token], ..pattern_of(match_bytes(ANYTHING)) },
+        .Operand(operand) => {
+            let at = c.operands[operand].index
+            if at >= operands.len() { fail BadPattern { text: "an operand is computed from one that comes later" } }
+            operands[at].clone()
+        },
+        _ => pattern_of(match_bytes(ANYTHING)),
+    }
+}
+
+priv fn build_constructor(mut c: Compiler, constructor: u32, depth: u32, mut outlines: Vec<Outline>) fails { Stopped, BadPattern } {
+    let patterns: Vec<Pattern> = []
+    let is_recursive = false
+    let copies: u64 = 0
+    let own = c.constructors[constructor].operands.clone()
+    for operand in own {
+        let table = table_of(c, operand)
+        let pattern = if table != NONE {
+            if c.tables[table].progress is .Working {
+                if is_recursive { fail BadPattern { text: "a constructor can use tables that lead back to it only once" } }
+                is_recursive = true
+                pattern_of(match_bytes(ANYTHING))
+            } else {
+                if c.tables[table].progress is .Waiting { build_table(mut c, table, depth + 1, mut outlines)? }
+                c.work_place = c.constructors[constructor].place
+                copies += c.tables[table].pattern.matches.len()
+                if copies > MOST_LEAVES { fail BadPattern { text: "the operands have too many pattern alternatives" } }
+                spend(mut c, 64 * c.tables[table].pattern.matches.len() + c.tables[table].pattern.tokens.len())?
+                c.tables[table].pattern.clone()
+            }
+        } else {
+            match c.operands[operand].definition {
+                .Formula(formula) => formula_pattern(c, formula, patterns)?,
+                .Symbol(symbol) => if field_of(c.symbols[symbol].meaning) is .Some(formula) {
+                    formula_pattern(c, formula, patterns)?
+                } else {
+                    pattern_of(match_bytes(ANYTHING))
+                },
+                .Missing => fail BadPattern { text: "the operand \"${operand_name(c, operand)}\" is printed, but neither the pattern nor a computation says what it is" },
+            }
+        }
+        c.operands[operand].min_length = bytes_of(c.token_sizes, pattern.tokens)
+        c.operands[operand].is_open = is_open(pattern)
+        patterns.push(move pattern)
+    }
+    c.work_place = c.constructors[constructor].place
+    let equation = c.constructors[constructor].equation
+    let pattern = equation_pattern(mut c, equation, patterns, mut outlines)?
+    if pattern.matches.len() == 1 && matches_nothing(pattern.matches[0]) { fail BadPattern { text: "the parts of the pattern contradict each other, so it never matches" } }
+    if is_recursive { pattern.open_after = true }
+    let length = bytes_of(c.token_sizes, pattern.tokens)
+    c.constructors[constructor].min_length = length
+    c.alternatives += pattern.matches.len()
+    if c.alternatives > MOST_LEAVES {
+        error_at(mut c, c.work_place, "the definition has more than $MOST_LEAVES patterns")
+        fail Stopped {}
+    }
+    c.constructors[constructor].pattern = move pattern
+    place_operands(mut c, constructor, outlines)?
+    check_changes(c, constructor)?
+    order_operands(mut c, constructor)?
+}
+
+/// The pattern of an equation. `operands` has the patterns of the operands of its constructor.
+priv fn equation_pattern(mut c: Compiler, equation: u32, operands: Vec<Pattern>, mut outlines: Vec<Outline>) -> Pattern fails { Stopped, BadPattern } {
+    spend(mut c, 16)?
+    let found = match c.equations[equation] {
+        .Compare { how, field, formula, place } => compare_pattern(mut c, how, field, formula) catch {
+            BadPattern { text } => {
+                error_at(mut c, place, move text)
+                fail BadPattern { text: "" }
+            },
+            _ => ?,
+        },
+        .Operand(operand) => operands[c.operands[operand].index].clone(),
+        .Anything => pattern_of(match_bytes(ANYTHING)),
+        .OpenBefore(inner) => Pattern { open_before: true, ..equation_pattern(mut c, inner, operands, mut outlines)? },
+        .OpenAfter(inner) => Pattern { open_after: true, ..equation_pattern(mut c, inner, operands, mut outlines)? },
+        .And { left, right } | .Or { left, right } | .Then { left, right } => {
+            let first = equation_pattern(mut c, left, operands, mut outlines)?
+            let second = equation_pattern(mut c, right, operands, mut outlines)?
+            let whole = c.equations[equation]
+            spend(mut c, 64 * (if whole is .Or { .. } { first.matches.len() + second.matches.len() } else { first.matches.len() * second.matches.len() }))?
+            if whole is .And { .. } {
+                pattern_and(c.token_sizes, first, second)?
+            } else if whole is .Or { .. } {
+                pattern_or(c.token_sizes, first, second)?
+            } else {
+                pattern_then(c.token_sizes, first, second)?
+            }
+        },
+    }
+    spend(mut c, 4 * found.tokens.len() + 16 * found.matches.len())?
+    outlines[equation] = Outline { length: bytes_of(c.token_sizes, found.tokens), is_open: is_open(found) }
+    found
+}
+
+/// The fields in a formula from left to right, each with its highest value. Fields that occur twice are
+/// there twice, and may then have different values, which no instruction matches.
+priv fn gather_fields(c: Compiler, formula: u32, mut fields: Vec<(u32, u64)>, mut nodes: u64) fails { BadPattern } {
+    nodes += 1
+    match c.formulas[formula] {
+        .Field { low, high, .. } => fields.push((formula, low_bits(high - low + 1))),
+        .Context { first, last, .. } => fields.push((formula, low_bits(last - first + 1))),
+        .Operand(operand) => fail BadPattern { text: "the operand \"${operand_name(c, operand)}\" cannot be used in a comparison" },
+        .Binary { left, right, .. } => {
+            gather_fields(c, left, mut fields, mut nodes)?
+            gather_fields(c, right, mut fields, mut nodes)?
+        },
+        .Negate(inner) | .Not(inner) => gather_fields(c, inner, mut fields, mut nodes)?,
+        .Constant(_) | .Start | .Next | .Next2 => {},
+    }
+}
+
+/// The value of a formula for the given values of its fields. `at` is the field that comes next.
+@overflow(wrap)
+priv fn formula_value(c: Compiler, formula: u32, values: Vec<u64>, mut at: u64) -> i64 {
+    match c.formulas[formula] {
+        .Field { .. } | .Context { .. } => {
+            at += 1
+            values[at - 1].to_i64()
+        },
+        .Constant(value) => value,
+        .Binary { how, left, right } => {
+            let x = formula_value(c, left, values, mut at)
+            let y = formula_value(c, right, values, mut at)
+            match how {
+                .Add => x + y,
+                .Subtract => x - y,
+                .Multiply => x * y,
+                .Divide => if y == 0 { 0 } else if y == -1 { -x } else { x / y },
+                .ShiftLeft => x << y,
+                .ShiftRight => x >> y,
+                .And => x & y,
+                .Or => x | y,
+                .Xor => x ^ y,
+            }
+        },
+        .Negate(inner) => -formula_value(c, inner, values, mut at),
+        .Not(inner) => ~formula_value(c, inner, values, mut at),
+        .Operand(_) | .Start | .Next | .Next2 => 0,
+    }
+}
+
+/// The pattern of a field that has this value.
+priv fn field_pattern(c: Compiler, formula: u32, value: u64) -> Pattern fails { BadPattern } {
+    match c.formulas[formula] {
+        .Field { token, low, high, .. } => {
+            let bits = c.token_sizes[token] * 8
+            let found = if c.tokens[token].big_endian { bits_of(bits - 1 - high, bits - 1 - low, value)? } else { little_bits_of(low, high, value)? }
+            Pattern { tokens: [token], ..pattern_of(match_bytes(found)) }
+        },
+        .Context { first, last, .. } => pattern_of(match_context(bits_of(first, last, value)?)),
+        _ => pattern_of(match_bytes(ANYTHING)),
+    }
+}
+
+/// The lowest and the highest value from 0 to `most` that can fulfil a comparison with `wanted`. Fields
+/// count as numbers without a sign.
+priv fn value_range(how: Comparison, wanted: i64, most: u64) -> Option<(u64, u64)> {
+    let limit = wanted.to_u64()
+    let is_negative = wanted < 0
+    match how {
+        .Equal => if limit <= most { .Some((limit, limit)) } else { .None },
+        .NotEqual => .Some((0, most)),
+        .Less => if is_negative || limit == 0 { .None } else { .Some((0, std.num.min(limit - 1, most))) },
+        .LessEqual => if is_negative { .None } else { .Some((0, std.num.min(limit, most))) },
+        .Greater => if is_negative { .Some((0, most)) } else if limit >= most { .None } else { .Some((limit + 1, most)) },
+        .GreaterEqual => if is_negative { .Some((0, most)) } else if limit > most { .None } else { .Some((limit, most)) },
+    }
+}
+
+/// Goes through the values of all fields and collects the ones that fulfil the comparison.
+priv fn compare_pattern(mut c: Compiler, how: Comparison, field: u32, formula: u32) -> Pattern fails { Stopped, BadPattern } {
+    let own: Vec<(u32, u64)> = []
+    let nodes: u64 = 0
+    gather_fields(c, field, mut own, mut nodes)?
+    let most = own[0].1
+    let fields: Vec<(u32, u64)> = []
+    gather_fields(c, formula, mut fields, mut nodes)?
+    let values: Vec<u64> = [0 for _ in fields]
+    let out = pattern_of(match_bytes(ANYTHING))
+    out.matches.clear()
+    loop {
+        spend(mut c, 64 + 32 * nodes)?
+        let start: u64 = 0
+        let wanted = formula_value(c, formula, values, mut start)
+        let range = value_range(how, wanted, most) ?? (1, 0)
+        if range.1 >= range.0 && range.1 - range.0 >= MOST_ALTERNATIVES { fail BadPattern { text: "too many values of the field fulfil this comparison" } }
+        for value in range.0..=range.1 {
+            if how is .NotEqual && value == wanted.to_u64() { continue }
+            spend(mut c, 64 + 128 * fields.len())?
+            let next = field_pattern(c, field, value)?
+            for at in 0..fields.len() {
+                let other = field_pattern(c, fields[at].0, values[at])?
+                next = pattern_and(c.token_sizes, next, other)?
+            }
+            out.matches.push(next.matches[0])
+            out.tokens = move next.tokens
+            if out.matches.len() > MOST_ALTERNATIVES { fail BadPattern { text: "too many values of the field fulfil this comparison" } }
+        }
+        if !next_values(mut values, fields) { break }
+    }
+    if out.matches.is_empty() { fail BadPattern { text: "no value of the field fulfils this comparison, whose highest value is $most" } }
+    simplify(mut out.matches)
+    out
+}
+
+/// Counts up. It returns false after the last combination.
+priv fn next_values(mut values: Vec<u64>, fields: Vec<(u32, u64)>) -> bool {
+    for at in 0..values.len() {
+        if values[at] < fields[at].1 {
+            values[at] += 1
+            return true
+        }
+        values[at] = 0
+    }
+    false
+}
+
+// The places of operands.
+
+/// Stands for a place that nothing fixed comes before.
+priv const NO_ANCHOR: u32 = 0xFFFF_FFFE
+priv const UNKNOWN: i64 = -1
+
+/// Where the walk over an equation is, counted from the operand `base`, and what it found last: the
+/// rightmost operand and the bytes from its start to the end of the equation.
+@derive(Copy)
+priv struct Walk { base: u32, offset: i64, rightmost: u32, distance: i64 }
+
+/// Gives each operand of an equation its place. It returns false if one has none.
+priv fn walk_equation(mut c: Compiler, equation: u32, outlines: Vec<Outline>, mut w: Walk) -> bool {
+    match c.equations[equation] {
+        .Compare { .. } | .Anything => {
+            w.rightmost = NONE
+            w.distance = if outlines[equation].is_open { UNKNOWN } else { outlines[equation].length.to_i64() }
+            true
+        },
+        .Operand(operand) => {
+            if c.operands[operand].is_computed { return true }
+            if w.base == NO_ANCHOR { return false }
+            c.operands[operand].base = w.base
+            c.operands[operand].offset = w.offset.to_u32()
+            w.rightmost = operand
+            w.distance = 0
+            true
+        },
+        .And { left, right } | .Or { left, right } => {
+            if !walk_equation(mut c, right, outlines, mut w) { return false }
+            let is_known = w.rightmost != NONE && w.distance != UNKNOWN
+            let rightmost = if is_known { w.rightmost } else { NONE }
+            let distance = if is_known { w.distance } else { UNKNOWN }
+            if !walk_equation(mut c, left, outlines, mut w) { return false }
+            if w.rightmost == NONE || w.distance == UNKNOWN {
+                w.rightmost = rightmost
+                w.distance = distance
+            }
+            true
+        },
+        .Then { left, right } => {
+            if !walk_equation(mut c, left, outlines, mut w) { return false }
+            let before = Walk { base: w.base, offset: w.offset, rightmost: w.rightmost, distance: w.distance }
+            if !outlines[left].is_open {
+                w.offset += outlines[left].length.to_i64()
+            } else if w.rightmost != NONE {
+                w.base = w.rightmost
+                w.offset = w.distance
+            } else if w.distance != UNKNOWN {
+                w.offset += w.distance
+            } else {
+                w.base = NO_ANCHOR
+            }
+            if w.offset < 0 { w.base = NO_ANCHOR }
+            if !walk_equation(mut c, right, outlines, mut w) { return false }
+            w.base = before.base
+            w.offset = before.offset
+            if w.rightmost == NONE && w.distance != UNKNOWN && before.rightmost != NONE && before.distance != UNKNOWN {
+                w.rightmost = before.rightmost
+                w.distance += before.distance
+            }
+            true
+        },
+        .OpenBefore(inner) => {
+            let base = w.base
+            w.base = NO_ANCHOR
+            if !walk_equation(mut c, inner, outlines, mut w) { return false }
+            w.base = base
+            true
+        },
+        .OpenAfter(inner) => {
+            if !walk_equation(mut c, inner, outlines, mut w) { return false }
+            w.distance = UNKNOWN
+            true
+        },
+    }
+}
+
+priv fn place_operands(mut c: Compiler, constructor: u32, outlines: Vec<Outline>) fails { BadPattern } {
+    let walk = Walk { base: NONE, offset: 0, rightmost: NONE, distance: 0 }
+    if !walk_equation(mut c, c.constructors[constructor].equation, outlines, mut walk) {
+        fail BadPattern { text: "nothing says where an operand starts, because \"...\" comes before it" }
+    }
+    let own = c.constructors[constructor].operands.clone()
+    for operand in own {
+        if c.operands[operand].is_computed {
+            c.operands[operand].base = NONE
+            c.operands[operand].offset = 0
+            continue
+        }
+        // An operand of a fixed length can be skipped, so that the offset counts from an earlier place.
+        let base = c.operands[operand].base
+        let offset = c.operands[operand].offset
+        for _ in 0..own.len() {
+            if base == NONE || c.operands[base].is_open { break }
+            let before = c.operands[base]
+            base = before.base
+            offset += before.min_length + before.offset
+            if base == NONE {
+                c.operands[operand].base = NONE
+                c.operands[operand].offset = offset
+            }
+        }
+    }
+}
+
+/// The context changes before the operands have their final places, so it can only use the ones that are
+/// at a fixed distance from the start.
+priv fn check_changes(c: Compiler, constructor: u32) fails { BadPattern } {
+    for change in c.constructors[constructor].changes {
+        if change is .Set { formula, .. } { check_formula(c, formula)? }
+    }
+}
+
+priv fn check_formula(c: Compiler, formula: u32) fails { BadPattern } {
+    match c.formulas[formula] {
+        .Operand(operand) => if c.operands[operand].base != NONE {
+            fail BadPattern { text: "the context cannot depend on \"${operand_name(c, operand)}\", because an operand of variable length comes before it" }
+        },
+        .Binary { left, right, .. } => {
+            check_formula(c, left)?
+            check_formula(c, right)?
+        },
+        .Negate(inner) | .Not(inner) => check_formula(c, inner)?,
+        _ => {},
+    }
+}
+
+priv fn gather_operands(c: Compiler, equation: u32, mut order: Vec<u32>) {
+    match c.equations[equation] {
+        .Operand(operand) => if !order.contains(operand) { order.push(operand) },
+        .And { left, right } | .Or { left, right } | .Then { left, right } => {
+            gather_operands(c, left, mut order)
+            gather_operands(c, right, mut order)
+        },
+        .OpenBefore(inner) | .OpenAfter(inner) => gather_operands(c, inner, mut order),
+        _ => {},
+    }
+}
+
+/// Sorts the operands so that each comes after the one that its offset counts from. Computed ones come last.
+priv fn order_operands(mut c: Compiler, constructor: u32) fails { BadPattern } {
+    let order: Vec<u32> = []
+    gather_operands(c, c.constructors[constructor].equation, mut order)
+    for operand in c.constructors[constructor].operands { if !order.contains(operand) { order.push(operand) } }
+    let sorted: Vec<u32> = []
+    loop {
+        let before = sorted.len()
+        for operand in order {
+            if c.operands[operand].is_computed || sorted.contains(operand) { continue }
+            let base = c.operands[operand].base
+            if base == NONE || sorted.contains(base) { sorted.push(operand) }
+        }
+        if sorted.len() == before { break }
+    }
+    for operand in order { if c.operands[operand].is_computed { sorted.push(operand) } }
+    if sorted.len() != order.len() { fail BadPattern { text: "the places of the operands depend on each other" } }
+    for at in 0..sorted.len() { c.operands[sorted[at]].index = at.to_u32() }
+    c.constructors[constructor].operands = move sorted
+}
+
+/// How deep a formula nests, including the formulas of the operands in it.
+@derive(Copy, Eq)
+priv enum Nesting { Unknown, Measuring, Known(u32) }
+
+/// How deep a formula may nest with the operands in it. The engine takes 64.
+priv const DEEPEST_FORMULA: u32 = 60
+
+/// Reports operands whose value depends on itself, or on too long a chain of other operands.
+priv fn check_formulas(mut c: Compiler) {
+    let nestings: Vec<Nesting> = Vec.filled(c.formulas.len(), .Unknown)
+    for at in 0..c.constructors.len() {
+        for change in c.constructors[at].changes {
+            // A table and a constructor surround the change inside the symbol records.
+            if change is .Set { formula, .. } && nesting_of(c, formula, 2, mut nestings) is .None {
+                error_at(mut c, c.constructors[at].place, "the formula in a context change nests too deeply")
+                break
+            }
+        }
+    }
+    for operand in 0..c.operands.len() {
+        let own = c.operands[operand]
+        if own.constructor == NONE || !own.is_computed { continue }
+        let .Formula(formula) = own.definition else { continue }
+        if nesting_of(c, formula, 0, mut nestings) is .Some(_) { continue }
+        let place = c.symbols[own.symbol].place
+        error_at(mut c, place, "the value of \"${operand_name(c, operand.to_u32())}\" depends on itself, or on too many other values")
+    }
+}
+
+priv fn nesting_of(c: Compiler, formula: u32, depth: u32, mut nestings: Vec<Nesting>) -> Option<u32> {
+    if nestings[formula] is .Known(height) { return if depth + height <= DEEPEST_FORMULA { .Some(height) } else { .None } }
+    if nestings[formula] is .Measuring || depth > DEEPEST_FORMULA { return .None }
+    nestings[formula] = .Measuring
+    let parts: [u32; 2] = match c.formulas[formula] {
+        .Binary { left, right, .. } => [left, right],
+        .Negate(inner) | .Not(inner) => [inner, NONE],
+        .Operand(operand) => [if c.operands[operand].definition is .Formula(inner) { inner } else { NONE }, NONE],
+        _ => [NONE, NONE],
+    }
+    let height: u32 = 0
+    for part in parts {
+        if part == NONE { continue }
+        height = std.num.max(height, nesting_of(c, part, depth + 1, mut nestings)? + 1)
+    }
+    nestings[formula] = .Known(height)
+    if depth + height <= DEEPEST_FORMULA { .Some(height) } else { .None }
+}

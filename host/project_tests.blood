@@ -1,0 +1,376 @@
+namespace gutted.host
+
+priv fn tiny() -> Vec<u8> {
+    let file: Vec<u8> = Vec.filled(64, 0)
+    for i in 0..6 { file[i] = b"\x7FELF\x02\x01"[i] }
+    file[18] = 62
+    file[25] = 0x10
+    file
+}
+
+priv fn run(
+    request: gutted.Request, id: str,
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random, gutted.model.Library, gutted.analysis.Monitor, std.tasks.Tasks } {
+    match try answer(request, Options { id: .Some(id.clone()) }) {
+        .Ok(answer) => answer.to_text(),
+        .Err(refusal) => "refused: ${refusal.message}\n",
+    }
+}
+
+bundle Fakes = { std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.Process.Test, std.sys.Random.Fixed, gutted.model.Library.Empty, gutted.analysis.Monitor.Silent, std.tasks.PoolTasks }
+
+test "work goes on in the next run, and a repeated request changes nothing" {
+    provide { std.sys.MemFs, Fakes } {
+        std.sys.Fs.write("crackme", tiny())?
+        assert run(.Open("crackme"), "0") == "Made crackme.gut with 1 function.\n"
+        assert run(.Open("crackme"), "0") == "refused: The project crackme.gut exists already.\n"
+        assert run(.List { kind: .Functions, after: .None }, "1") == "0x1000  entry\n"
+        assert run(.Rename { place: "entry", name: "main" }, "2") == "Renamed entry to main.\n"
+        assert run(.Rename { place: "entry", name: "main" }, "2") == "Renamed entry to main.\n"
+        assert run(.Comment { place: "main", text: "here it starts" }, "3") == "Commented on main.\n"
+        assert run(.Remove { kind: .Function, place: "main" }, "4") == "Removed the function main.\n"
+        assert run(.List { kind: .Functions, after: .None }, "5") == ""
+        assert run(.Undo, "6") == "Took back: Removed the function main.\n"
+        assert run(.Undo, "6") == "Took back: Removed the function main.\n"
+        assert run(.List { kind: .Functions, after: .None }, "7") == "0x1000  main\n"
+        assert run(.Redo, "8") == "Removed the function main.\n"
+        let journal = std.sys.Fs.read_text("crackme.gut/journal.jsonl")?
+        assert journal.lines().len() == 5
+        assert std.sys.Fs.read("crackme.gut/file")? == tiny()
+    }
+}
+
+test "a damaged project says what is wrong and keeps the rest" {
+    provide { std.sys.MemFs, Fakes } {
+        std.sys.Fs.write("crackme", tiny())?
+        let _ = run(.Open("crackme"), "0")
+        let _ = run(.Rename { place: "entry", name: "main" }, "1")
+        let journal = std.sys.Fs.read("crackme.gut/journal.jsonl")?
+        journal.push_bytes(b"\xFF\xFE\n{\"stamp\":{\"id\"")
+        std.sys.Fs.write("crackme.gut/journal.jsonl", journal)?
+        std.sys.Fs.write("crackme.gut/suggestions.jsonl", b"\0\0\0")?
+        assert run(.List { kind: .Functions, after: .None }, "2") == "0x1000  main\n"
+        assert run(.Comment { place: "main", text: "still works" }, "3") == "Commented on main.\n"
+        let problems = run(.List { kind: .Problems, matching: "line", after: .None }, "4")
+        assert problems.contains("journal line 2") && problems.contains("journal line 3") && problems.contains("suggestions line 1")
+        assert run(.Show { place: "main" }, "5").contains("still works")
+        std.sys.Fs.write("crackme.gut/file", b"not a program")?
+        assert run(.Show { place: "main" }, "6") == "refused: Gutted does not know this file format.\n"
+        std.sys.Fs.remove_tree("crackme.gut/file")?
+        let found: Option<Project> = try Project.find(.Some("crackme"))
+        assert found.is_none()
+        assert run(.Show { place: "main" }, "7").starts_with("refused: ")
+        assert run(.Open("crackme"), "8") == "refused: The project crackme.gut already has a journal.\n"
+        assert !std.sys.Fs.exists("crackme.gut/file")?
+        std.sys.Fs.write("crackme.gut/file", tiny())?
+        assert run(.List { kind: .Functions, after: .None }, "9") == "0x1000  main\n"
+    }
+}
+
+test "a project gets the name of its file, whichever way the path is written" {
+    provide { std.sys.MemFs, Fakes } {
+        std.sys.Fs.make_dir_all("samples")?
+        for path in ["samples/one", "samples\\two"] { std.sys.Fs.write(path, tiny())? }
+        assert run(.Open("samples/one"), "1") == "Made one.gut with 1 function.\n"
+        assert run(.Open("samples\\two"), "2") == "Made two.gut with 1 function.\n"
+    }
+}
+
+@overflow(wrap)
+priv fn next_random(mut state: u64) -> u64 {
+    state = (state * 6_364_136_223_846_793_005 + 1_442_695_040_888_963_407) ^ (state >> 29)
+    state >> 7
+}
+
+priv fn damage(mut bytes: Vec<u8>, mut state: u64) {
+    if bytes.is_empty() { return }
+    for _ in 0..1 + next_random(mut state) % 8 {
+        let near = next_random(mut state) % std.num.min(bytes.len(), 2000)
+        let at = if next_random(mut state) % 2 == 0 { near } else { bytes.len() - 1 - near }
+        bytes[at] = if next_random(mut state) % 3 == 0 { 0xFF } else { next_random(mut state).to_u8() }
+    }
+    if next_random(mut state) % 6 == 0 { bytes.truncate(next_random(mut state) % bytes.len()) }
+}
+
+test "no damage to a project makes a request trap" (seed: u64) {
+    let state = seed * 7919 + 11
+    let sample = provide { std.sys.SystemFs } { std.sys.Fs.read("samples/bin/linux-x86_64/data_types-O0")? }
+    let answers: u64 = 0
+    provide { std.sys.MemFs, Fakes } {
+        std.sys.Fs.write("sample", sample)?
+        let _ = run(.Open("sample"), "0")
+        let _ = run(.Rename { place: "main", name: "start" }, "1")
+        let _ = run(.Remove { kind: .Function, place: "push" }, "2")
+        let _ = run(.Undo, "3")
+        let journal = std.sys.Fs.read("sample.gut/journal.jsonl")?
+        for _ in 0..12 {
+            for part in [("file", sample.clone()), ("journal.jsonl", journal.clone()), ("suggestions.jsonl", journal.clone())] {
+                let (name, bytes) = part
+                let damaged = bytes.clone()
+                if next_random(mut state) % 3 != 0 { damage(mut damaged, mut state) }
+                std.sys.Fs.write("sample.gut/$name", damaged)?
+            }
+            for request in [
+                gutted.Request.List { kind: .Functions, after: .None }, .List { kind: .Regions, after: .None }, .List { kind: .Problems, after: .None }
+                .Show { place: "0x1001d20" }, .Comment { place: "0x1001d20", text: "note" }, .Undo, .Redo,
+            ] { if !run(request, "${next_random(mut state)}").starts_with("refused") { answers += 1 } }
+        }
+    }
+    assert answers > 40
+}
+
+test "a command needs exactly one project, or its name" {
+    provide { std.sys.MemFs, Fakes } {
+        assert run(.Undo, "1") == "refused: This folder has no project.\n"
+        for name in ["one", "two"] {
+            std.sys.Fs.write(name, tiny())?
+            let _ = run(.Open(name.clone()), "2")
+        }
+        assert run(.Undo, "3") == "refused: This folder has more than one project: one.gut, two.gut.\n"
+        let named = answer(.List { kind: .Functions, after: .None }, Options { project: .Some("two") })?
+        assert named.to_text() == "0x1000  entry\n"
+        assert run(.Open("three"), "4").starts_with("refused: three: ")
+        assert run(.Identify(["one"]), "5") == "one: ELF\n"
+    }
+}
+
+test "a link in a project is refused and never followed" {
+    provide { std.sys.MemFs, Fakes } {
+        std.sys.Fs.write("crackme", tiny())?
+        let _ = run(.Open("crackme"), "0")
+        let secret = "a file of the person\n"
+        std.sys.Fs.write("secret", std.bytes.of_str(secret))?
+        for name in ["journal.jsonl", "suggestions.jsonl", "lock", "file"] {
+            let path = "crackme.gut/$name"
+            let before: Option<Vec<u8>> = if std.sys.Fs.exists(path)? { .Some(std.sys.Fs.read(path)?) } else { .None }
+            std.sys.Fs.remove_tree(path)?
+            std.sys.Fs.symlink("../secret", path)?
+            let options = Options { role: if name.starts_with("suggestions") { .Assistant } else { .Person } }
+            let refused = (try answer(.Rename { place: "0x1000", name: "main" }, options)).err()
+            assert (if refused is .Some(refusal) { refusal.message.clone() } else { "" }) == "$path is a link or no plain file, so it is not used."
+            assert std.sys.Fs.read_text("secret")? == secret
+            std.sys.Fs.remove(path)?
+            if before is .Some(bytes) { std.sys.Fs.write(path, bytes)? }
+        }
+        assert run(.Rename { place: "0x1000", name: "main" }, "1") == "Renamed entry to main.\n"
+    }
+}
+
+test "a folder of a project that is a link is refused" {
+    provide { std.sys.MemFs, Fakes } {
+        std.sys.Fs.write("crackme", tiny())?
+        std.sys.Fs.make_dir_all("elsewhere")?
+        std.sys.Fs.symlink("elsewhere", "crackme.gut")?
+        assert run(.Open("crackme"), "1") == "refused: crackme.gut is a link or a file, and not the folder of a project.\n"
+        assert std.sys.Fs.list("elsewhere")?.is_empty()
+        assert run(.Undo, "2") == "refused: This folder has no project.\n"
+        std.sys.Fs.write("elsewhere/file", tiny())?
+        let named = (try answer(.Undo, Options { project: .Some("crackme") })).err()
+        assert (if named is .Some(refusal) { refusal.message.clone() } else { "" }) == "crackme.gut is a link or a file, and not the folder of a project."
+    }
+}
+
+test "a file with a second name elsewhere is not changed" {
+    provide { std.sys.MemFs, Fakes } {
+        std.sys.Fs.write("crackme", tiny())?
+        let _ = run(.Open("crackme"), "0")
+        std.sys.Fs.write("script", std.bytes.of_str("echo\n"))?
+        std.sys.Fs.link_os(std.path.OsPath.from_str("script"), std.path.OsPath.from_str("crackme.gut/journal.jsonl"))?
+        assert run(.Rename { place: "0x1000", name: "main" }, "1").starts_with("refused: crackme.gut/journal.jsonl is a link")
+        assert std.sys.Fs.read_text("script")? == "echo\n"
+    }
+}
+
+/// Another `gut open` finishes while this one waits for the lock.
+layer Fs.Overtaken: std.sys.Fs needs { std.sys.Fs } {
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } {
+        if std.sys.Fs.exists("prog.gut/lock")? && !std.sys.Fs.exists("prog.gut/file")? { std.sys.Fs.write("prog.gut/file", b"the other program")? }
+        std.sys.Fs.lock(fd, how)?
+    }
+    ..
+}
+
+test "of two files with one name that are opened at once, the second is refused" {
+    provide { std.sys.MemFs, Fs.Overtaken, Fakes } {
+        std.sys.Fs.write("prog", tiny())?
+        assert run(.Open("prog"), "1") == "refused: The project prog.gut exists already.\n"
+        assert std.sys.Fs.read("prog.gut/file")? == b"the other program"
+    }
+}
+
+test "a file that Gutted cannot read gets no project" {
+    provide { std.sys.MemFs, Fakes } {
+        std.sys.Fs.write("notes", std.bytes.of_str("not a program"))?
+        assert run(.Open("notes"), "1") == "refused: Gutted does not know this file format.\n"
+        assert !std.sys.Fs.exists("notes.gut")?
+    }
+}
+
+/// Stops an analysis before its first unit.
+layer Monitor.Stopping: gutted.analysis.Monitor {
+    fn progress(report: gutted.analysis.Progress) {}
+    fn cancelled() -> bool { true }
+}
+
+test "a program whose analysis is not complete says so" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.Process.Test, std.sys.Random.Fixed, gutted.model.Library.Empty, Monitor.Stopping, std.tasks.PoolTasks } {
+        std.sys.Fs.write("crackme", tiny())?
+        assert run(.Open("crackme"), "1") == "Made crackme.gut with 1 function. The analysis is not complete. 'gut list problems' says why.\n"
+        assert run(.List { kind: .Problems, matching: "gave up", after: .None }, "2") == "0x0  project  gave up  analysis, because it was cancelled\n"
+    }
+    provide { std.sys.MemFs, Fakes } {
+        std.sys.Fs.write("crackme", tiny())?
+        let _ = run(.Open("crackme"), "1")
+        assert run(.List { kind: .Problems, matching: "gave up", after: .None }, "2") == ""
+    }
+}
+
+test "a finished queue still reports an incomplete function at open" {
+    let program = gutted.model.Program.new([], [("flow", .Derived)])
+    let layer = program.layer_of("flow") ?? fail NotFound {}
+    let entry = gutted.model.Address.new(0x1000)
+    for cause in [gutted.model.Cause.GaveUp, .Unstable, .BadInstruction] {
+        let draft = gutted.model.Draft.new()
+        draft.say(.Function(entry))
+        draft.say(.Problem { at: entry, problem: .{ cause, subject: "flow" } })
+        let _ = program.absorb(layer, .Function(entry), move draft)
+        let answer = opened("test.gut", program, .Finished).to_text()
+        if cause == .BadInstruction {
+            assert answer == "Made test.gut with 1 function.\n"
+        } else {
+            assert answer == "Made test.gut with 1 function. The analysis is not complete. 'gut list problems' says why.\n"
+        }
+    }
+}
+
+test "the words of an assistant are kept apart, with its role" {
+    provide { std.sys.MemFs, Fakes } {
+        std.sys.Fs.write("crackme", tiny())?
+        let _ = run(.Open("crackme"), "0")
+        let _ = answer(.Rename { place: "entry", name: "start" }, Options { role: .Assistant })?
+        assert !std.sys.Fs.exists("crackme.gut/journal.jsonl")?
+        assert std.sys.Fs.read_text("crackme.gut/suggestions.jsonl")?.lines().len() == 1
+        assert run(.Show { place: "start" }, "1").contains("name         start        assistant\n")
+        assert run(.Accept("start"), "2") == "Accepted 1 suggestion for start.\n"
+        assert run(.Show { place: "start" }, "3").contains("name         start        person\n")
+    }
+}
+
+/// Says when somebody else has the lock instead of waiting for them.
+layer Fs.Impatient: std.sys.Fs needs { std.sys.Fs } {
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)? }
+    ..
+}
+
+priv fn undo_while_locked() -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random, gutted.model.Library, gutted.analysis.Monitor, std.tasks.Tasks } fails { std.sys.IoError } {
+    let other = std.sys.Fs.open("crackme.gut/lock", .ReadWriteCreate)?
+    defer std.sys.Fs.close_quiet(move other)
+    std.sys.Fs.lock(other, .Exclusive)?
+    run(.Undo, "1")
+}
+
+test "only one process at a time works on a project" {
+    provide { std.sys.MemFs, Fs.Impatient, Fakes } {
+        std.sys.Fs.write("crackme", tiny())?
+        let _ = run(.Open("crackme"), "0")
+        assert undo_while_locked()?.starts_with("refused: crackme.gut/lock: ")
+        assert run(.Undo, "2") == "refused: There is nothing to undo.\n"
+    }
+}
+
+test "the processor definitions can lie elsewhere" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        assert library_folder() == "library"
+        std.sys.Env.TestControl.set("GUT_LIBRARY", "/usr/share/gut")
+        assert library_folder() == "/usr/share/gut"
+    }
+    provide { std.sys.MemFs, Library.Folder("definitions") } {
+        std.sys.Fs.make_dir_all("definitions")?
+        std.sys.Fs.write("definitions/languages.tsv", b"x86")?
+        assert gutted.model.Library.read("languages.tsv") == .Some(b"x86".to_vec()) && gutted.model.Library.read("other") == .None
+    }
+}
+
+test "a project that is not there is refused by its name" {
+    provide { std.sys.MemFs, Fakes } {
+        for wanted in ["gone", "gone.gut"] {
+            let refused = (try answer(.Undo, Options { project: .Some(wanted.clone()) })).err()
+            assert (if refused is .Some(refusal) { refusal.message.clone() } else { "" }) == "There is no project gone.gut."
+        }
+        std.sys.Fs.make_dir_all("empty.gut")?
+        assert (try answer(.Undo, Options { project: .Some("empty") })).is_err()
+        assert std.sys.Fs.list(".")?.len() == 1 && std.sys.Fs.list("empty.gut")?.is_empty()
+    }
+}
+
+test "open refuses a journal left in a folder without a program" {
+    provide { std.sys.MemFs, Fakes } {
+        for name in ["journal.jsonl", "suggestions.jsonl"] {
+            std.sys.Fs.write(name, tiny())?
+            std.sys.Fs.make_dir_all("$name.gut")?
+            std.sys.Fs.write("$name.gut/$name", b"earlier work")?
+            assert run(.Open(name.clone()), "0") == "refused: The project $name.gut already has a journal.\n"
+            assert !std.sys.Fs.exists("$name.gut/file")? && std.sys.Fs.read_text("$name.gut/$name")? == "earlier work"
+        }
+    }
+}
+
+layer Fs.FullJournal: std.sys.Fs needs { std.sys.Fs } {
+    fn size(fd: std.os.Fd) -> u64 fails { std.sys.IoError } { MOST_JOURNAL_BYTES }
+    ..
+}
+
+test "a full journal refuses the next edit without a write" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("journal", b"earlier work")?
+        provide { Fs.FullJournal } {
+            let message = try {
+                append("journal", "x")?
+                "accepted"
+            } catch {
+                gutted.Refusal { message, .. } => message,
+                std.sys.IoError { path, kind } => "$path: $kind",
+            }
+            assert message == "This edit would make journal larger than 256 MB."
+        }
+        assert std.sys.Fs.read_text("journal")? == "earlier work"
+    }
+}
+
+test "a file may be as large as the limit and no larger" {
+    provide { std.sys.MemFs } {
+        let size: u64 = 3 << 20
+        std.sys.Fs.write("large", Vec.filled(size, 7))?
+        assert read_file("large", .ReadNonBlock, size)?.len() == size
+        for (path, most, wanted) in [("large", size - 1, "large has more than 2 MB."), ("folder", size, "folder is a link or no plain file, so it is not used.")] {
+            std.sys.Fs.make_dir_all("folder")?
+            let message = try { "${read_file(path, .ReadNonBlock, most)?.len()} bytes" } catch {
+                gutted.Refusal { message, .. } => message,
+                std.sys.IoError { path, kind } => "$path: $kind",
+            }
+            assert message == wanted
+        }
+    }
+}
+
+test "imports take plain includes in the header folder and report missing files" {
+    provide { std.sys.MemFs, Fakes } {
+        std.sys.Fs.write("sample", tiny())?
+        let _ = run(.Open("sample"), "0")
+        std.sys.Fs.make_dir_all("headers/local")?
+        std.sys.Fs.write("elsewhere.h", b"typedef int Outside;")?
+        std.sys.Fs.write("headers/local/base.h", b"#include <word.h>\n#include \"port.h\"\n")?
+        std.sys.Fs.write("headers/local/word.h", b"typedef unsigned long Word;")?
+        std.sys.Fs.write("headers/word.h", b"typedef unsigned short Word;")?
+        std.sys.Fs.write("headers/port.h", b"typedef Word Port;")?
+        std.sys.Fs.write("headers/api.h", b"#include \"local/base.h\"\n#include \"../elsewhere.h\"\nvoid entry(Port port);")?
+        let answer = run(.Import { kind: .Types, file: "headers/api.h" }, "1")
+        assert answer.contains("Imported 2 types from headers/api.h. Typed 1 place.")
+        std.sys.Fs.remove("headers/api.h")?
+        assert run(.Import { kind: .Types, file: "headers/api.h" }, "1") == answer
+        assert answer.contains("api.h:2: Missing include ../elsewhere.h")
+        assert run(.Show { place: "entry" }, "2").contains("void entry(Port port)")
+        assert run(.Retype { place: "0x2000", text: "Port" }, "3") == "Retyped place_2000 as Port.\n"
+        assert run(.Show { place: "0x2000" }, "4").contains("0x2000 to 0x2001")
+    }
+}

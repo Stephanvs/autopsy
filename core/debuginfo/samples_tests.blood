@@ -1,0 +1,265 @@
+/// The expected values come from reading `samples/src/data_types.c` and `testdata/plain.cpp`.
+namespace gutted.debuginfo
+
+priv fn field(name: str, offset: u64, of: gutted.model.Type) -> gutted.model.Field { .{ name: name.clone(), offset, of: of.clone() } }
+
+priv fn bit_part(name: str, offset: u64, of: gutted.model.Type, first: u8, count: u8) -> gutted.model.Field {
+    .{ name: name.clone(), offset, of: of.clone(), bits: .Some(.{ first, count }) }
+}
+
+/// All functions of `data_types.c`, in the order in which Clang writes them.
+priv const FUNCTIONS: [str; 15] = [
+    "push", "find", "average_temperature", "matrix_sum", "apply", "set_room", "mirror", "swap_bytes", "split_seconds", "organ_name", "release", "main", "add", "subtract", "multiply",
+]
+
+priv fn check_data_types(info: Info) {
+    let declarations = all_declarations(info)
+    assert find_declaration(declarations, "point") == .Some(.Struct { size: 8, fields: [field("x", 0, int_type()), field("y", 4, int_type())] })
+    assert find_declaration(declarations, "organ") == .Some(.Enum { size: 4, members: [
+        .{ name: "HEART", value: 1 }, .{ name: "LIVER", value: 2 }, .{ name: "KIDNEY", value: 4 }, .{ name: "SPLEEN", value: 8 },
+    ] })
+    let .Some(.Struct { size, fields }) = find_declaration(declarations, "specimen") else {
+        assert false
+        return
+    }
+    // The compiler pads `tag` and `position`, and with pointers of 4 bytes also the end.
+    assert size == 56
+    assert [f.name.clone() for f in fields] == ["tag", "weight", "id", "taken_at", "label", "position", "temperature", "next"]
+    assert [f.offset for f in fields] == [0, 2, 4, 8, 16, 28, 40, 48]
+    assert fields[4].of == .Array { of: .Character(1), count: 12 }
+    assert fields[5].of == named_type("point")
+    assert fields[6].of == .Float(8)
+    assert fields[7].of == .Pointer(named_type("specimen"))
+}
+
+test "an unoptimized C program has the functions, variables and types of its source" {
+    let file = provide { std.sys.Host } { read_sample("data_types-x86_64-v5-O0")? }
+    let sections = elf_sections(file)
+    let info = open_dwarf([image_with(file, .X86_64, .Program, sections)])
+    let session = info.new_session()
+    assert info.problems().is_empty() && info.unit_count() == 1
+    let unit = info.unit(mut session, UnitId { index: 0 })
+    assert unit.name == "data_types.c" && unit.folder == "/src" && unit.language == .C
+    assert unit.compiler.starts_with("clang version ")
+    let contents = info.contents(mut session, UnitId { index: 0 })
+    assert contents.problems.is_empty()
+    assert [f.name.clone() for f in contents.functions] == [name.clone() for name in FUNCTIONS]
+    // `add`, `subtract` and `multiply` are static.
+    assert [f.name.clone() for f in contents.functions if !f.is_exported] == ["add", "subtract", "multiply"]
+    assert show_variables(info, "push") == "parameter head @ [RBP -16], parameter id @ [RBP -20], parameter label @ [RBP -32], local s @ [RBP -40]"
+    assert show_variables(info, "matrix_sum") == "parameter row_limit @ [RBP -4], local sum @ [RBP -8], local row @ [RBP -12], local column @ [RBP -16]"
+    assert show_variables(info, "main") ==
+        "local head @ [RBP -8], local found @ [RBP -16], local f @ [RBP -20], local p @ [RBP -32], local hours @ [RBP -44], local minutes @ [RBP -48], local seconds @ [RBP -52]"
+    check_data_types(info)
+}
+
+test "prototypes say the types and names of parameters" {
+    let file = provide { std.sys.Host } { read_sample("data_types-x86_64-v5-O0")? }
+    let sections = elf_sections(file)
+    let info = open_dwarf([image_with(file, .X86_64, .Program, sections)])
+    let types = info.new_types()
+    let specimen: gutted.model.Type = .Pointer(named_type("specimen"))
+    assert info.prototype(mut types, find_function(info, "push")?) == .{
+        result: specimen.clone(), parameters: [.{ name: "head", of: specimen.clone() }, .{ name: "id", of: named_type("uint32_t") }, .{ name: "label", of: .Pointer(.Const(.Character(1))) }]
+    }
+    assert info.prototype(mut types, find_function(info, "release")?).result == .Void
+    assert info.prototype(mut types, find_function(info, "organ_name")?) == .{
+        result: .Pointer(.Const(.Character(1))), parameters: [.{ name: "organ", of: named_type("organ") }]
+    }
+    let declarations = info.finish_types(mut types)
+    assert find_declaration(declarations, "uint32_t") == .Some(.Alias(.Integer { size: 4, signed: false }))
+    // Nobody asked for this one.
+    assert find_declaration(declarations, "flags").is_none()
+}
+
+test "bit fields and unions keep their layout" {
+    let file = provide { std.sys.Host } { read_sample("data_types-x86_64-v5-O0")? }
+    let sections = elf_sections(file)
+    let declarations = all_declarations(open_dwarf([image_with(file, .X86_64, .Program, sections)]))
+    let unsigned: gutted.model.Type = .Integer { size: 4, signed: false }
+    assert find_declaration(declarations, "flags") == .Some(.Struct { size: 4, fields: [
+        bit_part("open", 0, unsigned, 0, 1), bit_part("priority", 0, unsigned, 1, 3), bit_part("room", 0, unsigned, 4, 12),
+    ] })
+    assert find_declaration(declarations, "word") == .Some(.Union { size: 4, fields: [
+        field("whole", 0, named_type("uint32_t")), field("bytes", 0, .Array { of: named_type("uint8_t"), count: 4 }), field("real", 0, .Float(4)),
+    ] })
+    assert find_declaration(declarations, "operation") == .Some(.Alias(.Pointer(.Function(.{
+        result: int_type(), parameters: [.{ name: "", of: int_type() }, .{ name: "", of: int_type() }]
+    }))))
+}
+
+test "a big-endian program with DWARF 2 says the same" {
+    let file = provide { std.sys.Host } { read_sample("data_types-mips-v2-O0")? }
+    let sections = elf_sections(file)
+    let info = open_dwarf([image_with(file, .Mips, .Program, sections)])
+    let session = info.new_session()
+    let contents = info.contents(mut session, UnitId { index: 0 })
+    assert [f.name.clone() for f in contents.functions] == [name.clone() for name in FUNCTIONS]
+    check_data_types(info)
+    // The first bit field has the highest bits.
+    let unsigned: gutted.model.Type = .Integer { size: 4, signed: false }
+    assert find_declaration(all_declarations(info), "flags") == .Some(.Struct { size: 4, fields: [
+        bit_part("open", 0, unsigned, 31, 1), bit_part("priority", 0, unsigned, 28, 3), bit_part("room", 0, unsigned, 16, 12),
+    ] })
+}
+
+test "optimized code has variables that move" {
+    let file = provide { std.sys.Host } { read_sample("data_types-x86_64-v4-O2")? }
+    let sections = elf_sections(file)
+    let info = open_dwarf([image_with(file, .X86_64, .Program, sections)])
+    let find = find_function(info, "find")?
+    // for (struct specimen *s = head; s != NULL; s = s->next)
+    assert [v.name.clone() for v in find.variables] == ["head", "id", "s"]
+    assert show_place(find.variables[0].lives[0].location) == "RDI" && show_place(find.variables[1].lives[0].location) == "RSI"
+    let s = find.variables[2].lives.view_of()
+    assert s.len() > 1 && s[0].during.is_some()
+    for i in 1..s.len() { assert some(s[i].during)?.start > some(s[i - 1].during)?.start }
+    check_data_types(info)
+}
+
+test "inlined calls say what was called and from where" {
+    let file = provide { std.sys.Host } { read_sample("data_types-x86_64-v4-O2")? }
+    let sections = elf_sections(file)
+    let info = open_dwarf([image_with(file, .X86_64, .Program, sections)])
+    let session = info.new_session()
+    let main = find_function(info, "main")?
+    let lines = info.lines(mut session, UnitId { index: 0 })
+    let calls: Vec<str> = []
+    for block in main.blocks {
+        let .Some(call) = block.inlined else { continue }
+        let at = some(call.called_at)?
+        assert lines.files[at.file.index].path.ends_with("/data_types.c")
+        calls.push("${call.name} ${at.line}")
+        for extent in block.extents { assert covers(main.extents, extent.start) && covers(main.extents, extent.last()) }
+    }
+    // The lines of `main` that call these functions.
+    assert calls.contains("push 134") && calls.contains("release 148")
+}
+
+test "C++ has scopes, bases, methods and types without a name" {
+    let file = provide { std.sys.Host } { read_sample("plain-x86_64-v5-O0")? }
+    let sections = elf_sections(file)
+    let info = open_dwarf([image_with(file, .X86_64, .Program, sections)])
+    let sum = find_function(info, "zoo::Duck::sum")?
+    assert sum.scope == "zoo::Duck" && sum.encoded == "_ZNKR3zoo4Duck3sumEiiz" && sum.is_variadic && sum.is_exported
+    // `inner` lies in a block of its own.
+    assert [(v.name.clone(), v.block, v.is_artificial) for v in sum.variables] == [("this", 0, true), ("a", 0, false), ("b", 0, false), ("total", 0, false), ("inner", 1, false)]
+    assert sum.blocks.len() == 2 && sum.blocks[1].parent == 0 && sum.blocks[1].inlined.is_none()
+    assert sum.block_at(sum.blocks[1].extents[0].start) == 1 && sum.block_at(sum.entry) == 0
+    assert find_function(info, "zoo::(anonymous namespace)::hidden")?.is_exported == false
+    let declarations = all_declarations(info)
+    let duck = named_type("zoo::Duck")
+    assert find_declaration(declarations, "zoo::Duck") == .Some(.Struct { size: 104, fields: [
+        field("Animal", 0, named_type("zoo::Animal")), field("Winged", 16, named_type("zoo::Winged")), field("Swimming", 32, named_type("zoo::Swimming"))
+        field("pointer", 48, .Unknown(8)), field("method", 56, .Unknown(16)), field("", 72, named_type("zoo::Duck::(at 72)"))
+        field("wings", 76, .Array { of: named_type("zoo::Duck::wings"), count: 2 }),
+    ] })
+    assert find_declaration(declarations, "zoo::Duck::wings") == .Some(.Struct { size: 4, fields: [
+        field("left", 0, .Integer { size: 2, signed: true }), field("right", 2, .Integer { size: 2, signed: true }),
+    ] })
+    assert find_declaration(declarations, "zoo::Box<zoo::Duck *, 3>") == .Some(.Struct { size: 24, fields: [
+        field("items", 0, .Array { of: .Pointer(duck.clone()), count: 3 }),
+    ] })
+    assert find_declaration(declarations, "zoo::Diet") == .Some(.Enum { size: 1, members: [
+        .{ name: "Plants", value: 1 }, .{ name: "Meat", value: 2 }, .{ name: "Both", value: 200 },
+    ] })
+}
+
+priv fn describe_named(info: Info, name: str) -> Composite fails { NotFound } {
+    let session = info.new_session()
+    let all = info.shared_types(mut session)
+    for index in 0..info.unit_count() { all.append_copy(info.types_in(mut session, UnitId { index })) }
+    for of in all {
+        if info.describe(mut session, of, true) is .Composite(composite) {
+            if qualified(composite.scope, composite.name) == name && !composite.is_declaration { return composite.clone() }
+        }
+    }
+    fail NotFound {}
+}
+
+priv fn check_classes(info: Info) fails { NotFound } {
+    let animal = describe_named(info, "zoo::Animal")?
+    let legs = [m.clone() for m in animal.methods if m.name == "legs"]
+    assert legs.len() == 1 && legs[0].is_virtual && !legs[0].is_static
+    // The table has the destructor first, which takes one slot or two.
+    assert legs[0].slot == .Some(1) || legs[0].slot == .Some(2)
+    assert [(m.name.clone(), m.role == .Static) for m in animal.members if m.name == "count" || m.name == "diet"].contains(("count", true))
+    let duck = describe_named(info, "zoo::Duck")?
+    assert [m.name.clone() for m in duck.members if m.role == .Base] == ["Animal", "Winged", "Swimming"]
+    let winged = describe_named(info, "zoo::Winged")?
+    assert [m.name.clone() for m in winged.members if m.role == .VirtualBase] == ["Named"]
+}
+
+test "classes have virtual functions, static members and virtual bases" {
+    for name in ["plain-x86_64-v5-O0", "plain-i386-v4-O2"] {
+        let file = provide { std.sys.Host } { read_sample(name)? }
+        let sections = elf_sections(file)
+        check_classes(open_dwarf([image_with(file, if file[4] == 2 { .X86_64 } else { .X86 }, .Program, sections)]))?
+    }
+    let pdb = provide { std.sys.Host } { read_sample("samples.pdb")? }
+    let .Some(info) = open_pdb(pdb, 0) else { fail NotFound {} }
+    check_classes(info)?
+}
+
+test "split debug information says the same as the parts together" {
+    let file = provide { std.sys.Host } { read_sample("split")? }
+    let sections = elf_sections(file)
+    let alone = open_dwarf([image_with(file, .X86_64, .Program, sections)])
+    let session = alone.new_session()
+    // Without the other file, the program only has its lines and the name of that file.
+    assert alone.contents(mut session, UnitId { index: 0 }).functions.is_empty()
+    let missing = alone.missing_files(mut session)
+    let .Split { name, folder, id } = missing[0] else {
+        assert false
+        return
+    }
+    assert missing.len() == 1 && name == "split.dwo" && folder == "/src"
+    let whole = provide { std.sys.Host } { read_sample("plain-x86_64-v5-O2")? }
+    let whole_sections = elf_sections(whole)
+    let expected = open_dwarf([image_with(whole, .X86_64, .Program, whole_sections)])
+    for other in ["split.dwo", "split.dwp"] {
+        let more = provide { std.sys.Host } { read_sample(other)? }
+        let more_sections = elf_sections(more)
+        let info = open_dwarf([image_with(file, .X86_64, .Program, sections), image_with(more, .X86_64, .Split, more_sections)])
+        assert info.problems().is_empty() && info.unit_count() == 1 && info.has_split_unit(id) && info.missing_files(mut session).is_empty()
+        for f in ["zoo::Duck::Duck", "zoo::Duck::sum", "entry"] {
+            assert show_variables(info, f) == show_variables(expected, f) && show_variables(info, f) != "no function"
+            assert find_function(info, f)?.extents.len() == find_function(expected, f)?.extents.len()
+        }
+        assert find_declaration(all_declarations(info), "zoo::Duck") == find_declaration(all_declarations(expected), "zoo::Duck")
+    }
+}
+
+test "a PDB says the same as DWARF" {
+    let file = provide { std.sys.Host } { read_sample("samples.pdb")? }
+    let .Some(info) = open_pdb(file, 0x1_4000_0000) else { fail NotFound {} }
+    let session = info.new_session()
+    assert [g.full_name() for g in info.shared_globals(mut session)] == ["specimen_count", "WEIGHTS", "OPERATIONS", "zoo::Animal::count"]
+    assert info.problems().is_empty() && info.unit_count() == 3
+    let unit = info.unit(mut session, UnitId { index: 0 })
+    assert unit.name == "data_types.c" && unit.folder == "/src" && unit.language == .C && unit.compiler.starts_with("clang version ")
+    let contents = info.contents(mut session, UnitId { index: 0 })
+    assert [f.name.clone() for f in contents.functions] == [name.clone() for name in FUNCTIONS]
+    assert contents.functions[0].entry == gutted.model.Address.new(0x1_4000_1000)
+    let push = contents.functions[0].clone()
+    assert [(v.name.clone(), v.role) for v in push.variables] == [("head", .Parameter), ("id", .Parameter), ("label", .Parameter), ("s", .Local)]
+    let types = info.new_types()
+    let specimen: gutted.model.Type = .Pointer(named_type("specimen"))
+    assert info.prototype(mut types, push) == .{
+        result: specimen.clone(), parameters: [
+            .{ name: "head", of: specimen.clone() }, .{ name: "id", of: .Integer { size: 4, signed: false } }, .{ name: "label", of: .Pointer(.Const(.Character(1))) },
+        ]
+    }
+    let declarations = all_declarations(info)
+    let unsigned: gutted.model.Type = .Integer { size: 4, signed: false }
+    assert find_declaration(declarations, "flags") == .Some(.Struct { size: 4, fields: [
+        bit_part("open", 0, unsigned, 0, 1), bit_part("priority", 0, unsigned, 1, 3), bit_part("room", 0, unsigned, 4, 12),
+    ] })
+    let .Some(.Struct { size, fields }) = find_declaration(declarations, "specimen") else {
+        assert false
+        return
+    }
+    assert size == 56 && [f.offset for f in fields] == [0, 2, 4, 8, 16, 28, 40, 48] && fields[4].of == .Array { of: .Character(1), count: 12 }
+    let sum = find_function(info, "zoo::Duck::sum")?
+    assert sum.is_variadic && sum.scope == "zoo::Duck" && sum.encoded == "?sum@Duck@zoo@@QEGBAHHHZZ"
+}

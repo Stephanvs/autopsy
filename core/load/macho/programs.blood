@@ -1,0 +1,231 @@
+/// Until macOS 12, linkers wrote small programs that move and fill all pointers of an image. An instruction is
+/// a byte, whose lower half is a small number.
+namespace gutted.load.macho
+
+/// What the instructions of a program change.
+priv struct Machine {
+    cursor: gutted.load.Cursor
+    at: u64 = 0
+    library: i64 = 0
+    name: str = ""
+    is_weak: bool = false
+    addend: u64 = 0
+    /// For pointers that are linked with each other, the symbols by number.
+    symbols: Vec<Target> = []
+    is_threaded: bool = false
+    kind: PointerKind = .Pointer
+}
+
+/// What a pointer gets: a place, and a distance from it when the place is in another file.
+@derive(Copy)
+priv struct Target { to: Option<gutted.model.Address>, addend: u64 }
+
+/// The address that a segment number and a distance stand for.
+priv fn place_in(known: Known, mut cursor: gutted.load.Cursor, segment: u64) -> Option<u64> {
+    let distance = cursor.leb(false)?
+    if segment >= known.segments.len() || distance > known.segments[segment].size || distance > std.u64.MAX - known.segments[segment].at { return .None }
+    .Some(in_space(known.header, known.segments[segment].at + distance))
+}
+
+@derive(Copy, Eq)
+priv enum PointerKind { Pointer, Absolute32, Relative32 }
+
+priv fn pointer_kind(number: u64) -> Option<PointerKind> {
+    match number {
+        1 => .Some(.Pointer),
+        2 => .Some(.Absolute32),
+        3 => .Some(.Relative32),
+        _ => .None,
+    }
+}
+
+/// Runs the program that adds the distance between the wanted and the real address to pointers. Without such
+/// a distance, it says where pointers are.
+priv fn run_rebases(known: Known, range: gutted.load.FileRange, mut work: Work, mut loaded: gutted.load.Loaded) {
+    let word = known.header.word
+    let cursor = gutted.load.Cursor.over(known.header.fields, range)
+    let at: u64 = 0
+    let kind = PointerKind.Pointer
+    while cursor.take(1) is .Some(byte) {
+        let small = byte & 15
+        let (count, skipped): (u64, u64) = match byte >> 4 {
+            0 => return,
+            1 => {
+                kind = pointer_kind(small) ?? break
+                continue
+            }
+            2 => {
+                at = place_in(known, mut cursor, small) ?? break
+                continue
+            }
+            3 => {
+                at = at.wrapping_add(cursor.leb(false) ?? break)
+                continue
+            }
+            4 => {
+                at = at.wrapping_add(small * word)
+                continue
+            }
+            5 => (small, 0),
+            6 => (cursor.leb(false) ?? break, 0),
+            7 => (1, cursor.leb(false) ?? break),
+            8 => (cursor.leb(false) ?? break, cursor.leb(false) ?? break),
+            _ => break,
+        }
+        for _ in 0..count {
+            let place = in_space(known.header, at)
+            let raw = known.image.number_at(known.header.fields, place, if kind == .Pointer { word } else { 4 })
+            if kind == .Pointer {
+                if !point_inside(known, mut work, place, raw, mut loaded) { return }
+            } else {
+                let target = if kind == .Relative32 { place.wrapping_add(4).wrapping_add(gutted.load.with_sign(raw, 32)) } else { raw }
+                if !point(known, mut work, place, raw, .Some(gutted.model.Address.new(in_space(known.header, target))), mut loaded, 4) { return }
+            }
+            at = at.wrapping_add(word).wrapping_add(skipped)
+        }
+    }
+    loaded.problem(.OutOfRange, "program that moves pointers", cursor.at)
+}
+
+/// How the programs for symbols differ.
+@derive(Copy, Eq)
+priv enum Binding {
+    /// The system runs it when it loads the image.
+    Early
+    /// One small program for each function, which runs when the function is called first.
+    Lazy
+    /// For symbols that count for the whole process.
+    Weak
+}
+
+priv fn run_bindings(known: Known, range: gutted.load.FileRange, binding: Binding, mut work: Work, mut loaded: gutted.load.Loaded) {
+    let word = known.header.word
+    let machine = Machine { cursor: gutted.load.Cursor.over(known.header.fields, range), library: if binding == .Weak { SHARED_DEFINITION } else { 0 } }
+    while machine.cursor.take(1) is .Some(byte) {
+        let small = byte & 15
+        let (count, skipped): (u64, u64) = match byte >> 4 {
+            0 => {
+                if binding == .Lazy {
+                    if machine.cursor.at == machine.cursor.end { return }
+                    machine = Machine { cursor: machine.cursor }
+                    continue
+                }
+                return
+            }
+            1 => {
+                machine.library = small.to_i64()
+                continue
+            }
+            2 => {
+                machine.library = (machine.cursor.leb(false) ?? break).to_i64()
+                continue
+            }
+            3 => {
+                machine.library = if small == 0 { 0 } else { small.to_i64() - 16 }
+                continue
+            }
+            4 => {
+                machine.is_weak = small & 1 != 0
+                machine.name = known.header.fields.text(machine.cursor.at, std.num.min(LONGEST_NAME, machine.cursor.end.saturating_sub(machine.cursor.at))) ?? break
+                // The text can have bytes that are no characters, so its length in the file is another one.
+                let start = machine.cursor.at
+                while (machine.cursor.take(1) ?? 0) != 0 {}
+                if machine.cursor.at <= start || machine.cursor.at - start > LONGEST_NAME + 1 || known.header.fields.number(machine.cursor.at - 1, 1) != .Some(0) {
+                    loaded.problem(.OutOfRange, "binding symbol name", start)
+                    return
+                }
+                continue
+            }
+            5 => {
+                machine.kind = pointer_kind(small) ?? break
+                continue
+            }
+            6 => {
+                machine.addend = machine.cursor.leb(true) ?? break
+                continue
+            }
+            7 => {
+                machine.at = place_in(known, mut machine.cursor, small) ?? break
+                continue
+            }
+            8 => {
+                machine.at = machine.at.wrapping_add(machine.cursor.leb(false) ?? break)
+                continue
+            }
+            9 => (1, 0),
+            10 => (1, machine.cursor.leb(false) ?? break),
+            11 => (1, small * word),
+            12 => (machine.cursor.leb(false) ?? break, machine.cursor.leb(false) ?? break),
+            13 => {
+                if small == 0 {
+                    machine.is_threaded = true
+                    let _ = machine.cursor.leb(false) ?? break
+                } else if small != 1 || !machine.is_threaded {
+                    break
+                } else if !walk_chain(known, CHAIN_ARM64E, machine.at, machine.symbols, mut work, mut loaded) {
+                    return
+                }
+                continue
+            }
+            _ => break,
+        }
+        if machine.name.is_empty() { break }
+        if work.names.is_full(machine.cursor.at, mut loaded) { return }
+        let target = target_of(known, mut work, binding, machine.library, machine.name, machine.is_weak, machine.addend, mut loaded)
+        if machine.is_threaded {
+            if machine.symbols.len() >= MOST_SYMBOLS {
+                loaded.problem(.TooMany, "threaded binding symbols", machine.cursor.at)
+                return
+            }
+            machine.symbols.push(target ?? Target { to: .None, addend: 0 })
+            continue
+        }
+        for _ in 0..count {
+            let place = in_space(known.header, machine.at)
+            if target is .Some(found) && !bind(known, mut work, place, found, mut loaded, machine.kind) { return }
+            // This image has the symbol too, and the pointer leads there already.
+            if target.is_none() {
+                if work.pointers_left == 0 {
+                    loaded.problem(.TooMany, "weak bindings", machine.cursor.at)
+                    return
+                }
+                work.pointers_left -= 1
+            }
+            machine.at = machine.at.wrapping_add(word).wrapping_add(skipped)
+        }
+    }
+    loaded.problem(.OutOfRange, "program that fills pointers", machine.cursor.at)
+}
+
+/// The table has 16 bits for a number.
+priv const MOST_SYMBOLS: u64 = 65536
+
+/// Where a symbol is. `None` for one that the image has itself and that another image could replace.
+priv fn target_of(
+    known: Known, mut work: Work, binding: Binding, library: i64, name: str, is_weak: bool, addend: u64, mut loaded: gutted.load.Loaded,
+) -> Option<Target> {
+    let own: Option<u64> = if library == OWN_IMAGE || library == SHARED_DEFINITION { defined_at(work, name) } else { .None }
+    if own is .Some(at) {
+        if binding == .Weak { return .None }
+        return .Some(Target { to: .Some(gutted.model.Address.new(at)), addend })
+    }
+    let to = external(known, mut work, library, name, is_weak)
+    if binding == .Lazy { loaded.draft.say(.Function(to)) }
+    .Some(Target { to: .Some(to), addend })
+}
+
+priv fn defined_at(work: Work, name: str) -> Option<u64> { if work.defined.find(digest(ANY_NAME, name)) is .Some(at) { .Some(at.to_owned()) } else { .None } }
+
+/// Fills one pointer with a symbol.
+priv fn bind(known: Known, mut work: Work, at: u64, target: Target, mut loaded: gutted.load.Loaded, kind: PointerKind = .Pointer) -> bool {
+    let to = target.to ?? return true
+    if kind != .Pointer {
+        let external = to.space == gutted.model.Space.external()
+        let value = if external { target.addend } else { to.offset().wrapping_add(target.addend) }
+        let written = if kind == .Relative32 { value.wrapping_sub(at).wrapping_sub(4) } else { value }
+        let address = if external { to } else { gutted.model.Address.new(in_space(known.header, value)) }
+        return point(known, mut work, at, written, .Some(address), mut loaded, 4)
+    }
+    if to.space == gutted.model.Space.external() { return point(known, mut work, at, target.addend, .Some(to), mut loaded) }
+    point_inside(known, mut work, at, to.offset().wrapping_add(target.addend), mut loaded)
+}

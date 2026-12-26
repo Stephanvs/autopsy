@@ -2,6 +2,21 @@
 
 A symbol ties a name to an address. This area covers names, the scopes that hold them, and every source that can supply them: the symbol table of a file, its imports and exports, debug information, and encoded C++ names. It answers the question "what did the authors call this, and which line of source code did it come from?" A program with good symbols reads almost like its source. A program without them starts as thousands of numbered functions.
 
+## Use debug information
+
+When opening a program, Gutted reads embedded DWARF and looks for matching debug files beside the program. You can supply a local file with `gut import symbols FILE`. Supported companions include PDB, separate ELF debug files and split DWARF in `.dwo` or `.dwp` files. The project saves a copy of each accepted file. Symbol lookup works offline.
+
+Try the [debug fixture](../../core/debuginfo/testdata/README.md) built from `data_types.c`. It contains the debug sections only. From the repository root, with `gut` on your path, inspect the compiler's type and line records.
+
+```sh
+gut open core/debuginfo/testdata/data_types-x86_64-v5-O0
+gut --project data_types-x86_64-v5-O0 show push
+gut --project data_types-x86_64-v5-O0 show type specimen
+gut --project data_types-x86_64-v5-O0 show data_types.c:49
+```
+
+To disassemble or decompile a function you need the program bytes. Open the matching executable and supply the debug file if Gutted did not find it automatically. `gut disassemble FUNCTION --source` shows the recorded paths and line numbers. Gutted does not open the source paths inside a program. User edits take precedence over names from the compiler. Optimized locals and inline ranges can be incomplete. Mach-O dSYM bundles and network symbol servers are still planned.
+
 ## What it covers
 
 The full list is in [features.tsv](features.tsv), and [sources.tsv](sources.tsv) shows the evidence for each row. The main groups are these.

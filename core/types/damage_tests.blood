@@ -1,0 +1,101 @@
+namespace gutted.types
+
+test "a retype rejects a body, initializer or second declaration" {
+    for source in ["int x = 1", "void work(void) {}", "int x; struct Also { int n; };", "typedef int T; T x;"] {
+        let h = read_type(Target {}, source, [])
+        assert !h.problems.is_empty() && h.symbols.is_empty() && h.declarations.is_empty()
+    }
+    let h = parse(Target {}, "typedef int Broken missing; typedef int Good;")
+    assert h.problems.len() == 1 && h.declarations.len() == 1 && h.declarations[0].name == "Good"
+}
+
+test "a rejected typedef cannot give a type to the next declaration" {
+    let h = parse(Target {}, "typedef unsigned First, ; First leaked; int kept;")
+    assert h.problems.len() == 2 && h.problems[1].message.contains("Unknown C type 'First'")
+    assert h.declarations.is_empty() && h.names.is_empty() && h.sizes.known.is_empty()
+    assert h.symbols.len() == 1 && h.symbols[0].name == "kept"
+}
+
+test "failed declarations leave no synthesized types" {
+    let h = parse(Target {}, "double _Complex x, ; __bf16 y, ; __builtin_va_list z, ;")
+    assert h.problems.len() == 3 && h.symbols.is_empty()
+    assert h.declarations.is_empty() && h.names.is_empty() && h.sizes.known.is_empty()
+}
+
+test "nested tags and constants belong to the declaration that introduced them" {
+    let h = parse(Target {}, """
+        typedef struct { enum Pending : unsigned short { Count = 9 } kind; } Lost, ;
+        unsigned data[Count];
+        typedef struct { char byte; } Kept;
+        """)
+    assert h.problems.len() == 2 && h.symbols.is_empty()
+    assert h.constants.is_empty() && h.enum_bases.is_empty()
+    assert h.declarations.len() == 2 && h.declarations[0].name == "struct __anonymous_1" && h.declarations[1].name == "Kept"
+    assert h.anonymous.len() == 1 && h.names.len() == 2 && h.sizes.aliases.len() == 1
+    assert h.member_attributes.len() == 1 && h.attributes.len() == 1
+    assert h.sizes.measure(.Named(gutted.model.TypeId.of("Kept")))?.size == 1
+}
+
+test "failed redeclarations leave earlier layouts, constants and link names in force" {
+    let h = parse(Target {}, """
+        typedef unsigned short Word;
+        enum Bounds { Length = 3 };
+        int get(Word) __asm__("original");
+        typedef unsigned long Word __attribute__((vector_size(16))), ;
+        enum Broken { Length = 8, Unknown = 7 }, ;
+        int get(Word) __asm__("wrong"), ;
+        Word data[Length];
+        """)
+    assert h.problems.len() == 3 && h.declarations.len() == 2 && h.symbols.len() == 2
+    assert h.vectors.is_empty() && h.attributes.is_empty()
+    assert h.link_names.lookup("get") == .Some("original")
+    assert h.constants.lookup("Length") == .Some(3) && !h.constants.contains("Unknown")
+    assert h.sizes.measure(h.symbols[1].of)? == Layout { size: 6, alignment: 2 }
+}
+
+test "a malformed packing directive neither pushes nor pops" {
+    let h = parse(Target {}, """
+        #pragma pack(push,1)
+        #pragma pack(pop,3)
+        struct Packed { char c; int n; };
+        #pragma pack(pop)
+        #pragma pack(push,3)
+        #pragma pack(pop)
+        struct Natural { char c; int n; };
+        """)
+    assert h.problems.len() == 3 && h.problems[2].message == "Unmatched pack(pop)"
+    assert h.declarations[0].shape is .Struct { size: 5, .. }
+    assert h.declarations[1].shape is .Struct { size: 8, .. }
+}
+
+test "an anonymous type in another header cannot replace the first one" {
+    let first = parse(Target {}, "typedef struct { int value; } First;")
+    let later = read(Target {}, [Source { name: "next.h", text: "typedef struct { char byte; } Second;" }], first.declarations)
+    assert later.declarations[0].name == "struct __anonymous_2"
+    assert later.sizes.measure(.Named(gutted.model.TypeId.of("First")))?.size == 4
+    assert later.sizes.measure(.Named(gutted.model.TypeId.of("Second")))?.size == 1
+}
+
+test "damaged headers terminate and preserve the valid prefix" (seed: u64) {
+    let samples: Vec<Vec<u8>> = [
+        b"#define A(x) (x + 1)\nstruct S { unsigned a:4; char buf[A(2)]; };"
+        b"typedef void (*Callback)(char *, int); void work(Callback fn);"
+        b"#pragma pack(push,1)\ntypedef struct { char tag; union { double x; int y; }; } Packet;\n#pragma pack(pop)"
+        b"#define CAT(x,y) x ## y\n#if defined(CAT)\nint CAT(f,n)(long arg);\n#endif"
+        b"enum E { first = -1, second = 2 * 3 }; int data[sizeof(long)];"
+        b"#include \"again.h\"\n#define ONE ONE\n#define TWO(x) x x\nTWO(TWO(TWO(ONE)))"
+    ]
+    let state = seed % 2147483647 + 1
+    for i in 0..128 {
+        let bytes = samples[i % samples.len()].clone()
+        for _ in 0..1 + state % 7 {
+            state = (state * 48271 + 11) % 2147483647
+            bytes[state % bytes.len()] = (state >> 12).to_u8()
+        }
+        let source = "int prefix;\n${std.text.from_utf8_lossy(bytes)}"
+        let target = Target.new(if i % 2 == 0 { 4 } else { 8 }, if i % 4 < 2 { .SystemV } else { .Microsoft }, i % 3 == 0)
+        let h = read(target, [Source { name: "sample.h", text: move source }, Source { name: "again.h", text: "#include \"again.h\"" }], [])
+        assert h.symbols[0].name == "prefix" && h.symbols[0].of == .Integer { signed: true, size: 4 }
+        if (try h.to_c()).ok() is .Some(printed) { assert printed.contains("int prefix;") }
+    }
+}

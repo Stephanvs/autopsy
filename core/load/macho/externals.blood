@@ -1,0 +1,151 @@
+namespace gutted.load.macho
+
+/// Libraries that a symbol can name besides the numbers of the list, which begin at 1.
+priv const OWN_IMAGE: i64 = 0
+priv const MAIN_PROGRAM: i64 = -1
+priv const ANY_LIBRARY: i64 = -2
+/// One definition counts for the whole process, whoever has it.
+priv const SHARED_DEFINITION: i64 = -3
+
+/// A symbol of another file.
+priv struct External { name: str, library: str, is_weak: bool, is_said: bool = false }
+
+/// The symbols of other files. Several tables name them, and each one gets one place. The images of a cache
+/// can go on with the same ones.
+priv struct Externals {
+    /// The numbers of the symbols, by a hash of the library and the name, and by one of the name alone.
+    known: gutted.model.Track<u64, u64> = gutted.model.Track.new()
+    /// The first one has the number 1.
+    list: Vec<External> = []
+}
+
+priv fn digest(library: i64, name: str) -> u64 {
+    let bytes = std.hash.blake3("$library $name")
+    let key: u64 = 0
+    for i in 0..8 { key = key << 8 | bytes[i].to_u64() }
+    key
+}
+
+/// Stands for no library in a hash.
+priv const ANY_NAME: i64 = -100
+
+/// What the parts of the loader find, and what they still may say.
+priv struct Work {
+    externals: Externals = Externals {}
+    names: gutted.load.Names
+    /// The names that this image defines, by a hash, and their addresses.
+    defined: gutted.model.Track<u64, u64> = gutted.model.Track.new()
+    /// How many more pointers the system can write. A short program for that can say more than the file has.
+    pointers_left: u64
+    chain_steps: u64 = 0
+    /// Memory with the addresses of functions that run before or after the program, and the functions in
+    /// the slots that the system fills.
+    starters: Vec<gutted.model.Extent> = []
+    filled: Vec<(u64, u64)> = []
+}
+
+/// What the image says in its header and its commands.
+priv struct Known {
+    header: Header
+    commands: Vec<Command>
+    segments: Vec<Segment>
+    sections: Vec<Section>
+    /// The names of the libraries, in the order of their numbers.
+    libraries: Vec<str>
+    image: gutted.load.Image
+    /// The address of the header.
+    base: u64
+}
+
+priv fn library_name(known: Known, library: i64) -> str {
+    if library > 0 && library.to_u64() <= known.libraries.len() { return known.libraries[library.to_u64() - 1].clone() }
+    match library {
+        OWN_IMAGE => "this image",
+        MAIN_PROGRAM => "the main program",
+        _ => "",
+    }
+}
+
+priv fn number_of(externals: Externals, key: u64) -> Option<u64> { if externals.known.find(key) is .Some(number) { .Some(number.to_owned()) } else { .None } }
+
+/// The place that stands for a symbol of another file. The first table that names it says whether it can be
+/// missing, and the first one that knows its library says that.
+priv fn external(known: Known, mut work: Work, library: i64, name: str, is_weak: bool) -> gutted.model.Address {
+    let key = digest(library, name)
+    let found = number_of(work.externals, key)
+    if found.is_none() {
+        let by_name = digest(ANY_NAME, name)
+        let from = library_name(known, library)
+        let same = number_of(work.externals, by_name)
+        if same is .Some(number) && (from.is_empty() || work.externals.list[number - 1].library.is_empty()) {
+            found = same
+            work.names.charge(from.len())
+            if !from.is_empty() { work.externals.list[number - 1].library = move from }
+        } else {
+            work.names.charge(name.len() + from.len())
+            work.externals.list.push(External { name: name.clone(), library: move from, is_weak })
+            found = .Some(work.externals.list.len())
+        }
+        let _ = work.externals.known.put(key, found ?? 0)
+        if same.is_none() { let _ = work.externals.known.put(by_name, found ?? 0) }
+    }
+    gutted.model.Space.external().at(found ?? 0)
+}
+
+/// Says the symbols of other files, except for those that another image of the file said already.
+priv fn say_externals(mut work: Work, mut loaded: gutted.load.Loaded) {
+    for i in 0..work.externals.list.len() {
+        if work.externals.list[i].is_said { continue }
+        work.externals.list[i].is_said = true
+        let at = gutted.model.Space.external().at(i + 1)
+        let version: Option<str> = if work.externals.list[i].is_weak { .Some("weak") } else { .None }
+        loaded.draft.say(.Import { at, import: .{ library: work.externals.list[i].library.clone(), version: move version } })
+        loaded.draft.say(.Name { at, name: .{ text: work.externals.list[i].name.clone(), role: .Import } })
+    }
+}
+
+/// Writes a pointer. A symbol of another file has an unknown address, so `value` is only the distance from
+/// it then. Answers whether there is room for more.
+priv fn point(known: Known, mut work: Work, at: u64, value: u64, to: Option<gutted.model.Address>, mut loaded: gutted.load.Loaded, width: u64 = 0) -> bool {
+    if work.pointers_left == 0 {
+        loaded.problem(.TooMany, "pointers", known.header.start)
+        return false
+    }
+    work.pointers_left -= 1
+    let word = if width == 0 { known.header.word } else { width }
+    if !known.image.holds(at, word) {
+        loaded.problem(.OutOfRange, "place of a pointer at ${gutted.model.Address.new(at)}", known.header.start)
+        return true
+    }
+    let written = in_space(known.header, value)
+    if gutted.model.Fixup.number(written, word, known.header.is_big, to) is .Some(fixup) { loaded.draft.say(.Fixup { at: gutted.model.Address.new(at), fixup }) }
+    note_filled(mut work, at, written)
+    true
+}
+
+/// Remembers the functions that run before or after the program.
+priv fn note_filled(mut work: Work, at: u64, value: u64) {
+    let (low, high): (u64, u64) = (0, work.starters.len())
+    while low < high {
+        let middle = low + (high - low) / 2
+        if work.starters[middle].last().offset() < at { low = middle + 1 } else { high = middle }
+    }
+    if low < work.starters.len() && work.starters[low].start.offset() <= at { work.filled.push((at, value)) }
+}
+
+/// Writes the address of a place in this image.
+priv fn point_inside(known: Known, mut work: Work, at: u64, value: u64, mut loaded: gutted.load.Loaded) -> bool {
+    let address = in_space(known.header, value)
+    let is_thumb = known.header.processor == ARM && address & 1 != 0 && known.image.is_code(address)
+    point(known, mut work, at, value, .Some(gutted.model.Address.new(if is_thumb { address - 1 } else { address })), mut loaded)
+}
+
+/// Says that a function begins here. The lowest bit chooses the mode on ARM.
+priv fn say_function(known: Known, value: u64, is_thumb: bool, mut loaded: gutted.load.Loaded) -> Option<gutted.model.Address> {
+    let has_modes = known.header.processor == ARM
+    let at = gutted.model.Address.new(if has_modes { value & ~1u64 } else { value })
+    if known.image.stretch_at(at.offset()).is_none() { return .None }
+    loaded.draft.say(.Function(at))
+    if has_modes { loaded.draft.say(.Mode { at, mode: .{ variable: "TMode", value: if is_thumb || value & 1 != 0 { 1 } else { 0 } } }) }
+    .Some(at)
+}

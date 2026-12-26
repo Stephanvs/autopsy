@@ -1,0 +1,105 @@
+namespace gutted.debuginfo
+
+test "a repeated or overlapping section contributes its units only once" {
+    let shapes = Writer {}
+    put_shape(mut shapes, 1, TAG_COMPILE_UNIT, false, [])
+    put(mut shapes, 1, 0)
+    let info = Writer {}
+    put_unit(mut info, 0, b"\x01")
+    let first = Section { name: b".debug_info", data: info.out, file_offset: .Some(128) }
+    let sections = [first, first, Section { name: b".debug_info", data: info.out, file_offset: .Some(129) },
+        Section { name: b".debug_abbrev", data: shapes.out, file_offset: .Some(0) }]
+    let opened = open_dwarf([Image { machine: .X86_64, sections, file_size: 256 }])
+    assert opened.unit_count() == 1 && has_cause(opened.problems(), .Contradiction)
+}
+
+test "a padded number has an end even when every byte asks for another" {
+    let bytes = Vec.filled<u8>(1024, 0x80)
+    bytes.push(0)
+    let c = Cursor { data: bytes, at: 0 }
+    let signed = c
+    assert c.leb() == 0 && c.broken && signed.signed_leb() == 0 && signed.broken
+}
+
+test "a moving frame preserves the intersection with the life of a local" {
+    let d = open_images([Image { machine: .X86_64, sections: [] }])
+    let unit = DwarfUnit { file: 0, in_types: false, kind: 1, version: 4, address_size: 8, offset_size: 4, start: 0, first: 0, end: 0, abbreviations_at: 0 }
+    let base = FrameBase { lives: [
+        Life { during: extent_of(0x1000, 0x1018), location: .Stack(8) },
+        Life { during: extent_of(0x1018, 0x1040), location: .Stack(16) },
+        Life { during: extent_of(0x1040, 0x1060), location: .Stack(32) },
+    ] }
+    let out: Vec<Life> = []
+    let work = Work.new(0)
+    d.add_lives(unit, extent_of(0x1010, 0x1020), b"\x91\x04", base, mut out, mut work)
+    assert out.len() == 2 && out[0].during == extent_of(0x1010, 0x1018) && out[0].location == .Stack(12)
+    assert out[1].during == extent_of(0x1018, 0x1020) && out[1].location == .Stack(20)
+    let long = Vec.filled<u8>(30_000, 0xff)
+    long[0] = 0x91
+    long[1] = 0
+    out.clear()
+    d.add_lives(unit, .None, long, base, mut out, mut work)
+    assert out.len() == 2 && out[0].location is .Computed(_) && has_cause(work.problems, .GaveUp)
+}
+
+test "the cost of a relative directory includes its compilation directory" {
+    let folder = std.text.from_utf8(Vec.filled<u8>(4000, 'd'))?
+    let bytes = Writer {}
+    for _ in 0..200u64 { put_all(mut bytes, b"a\0") }
+    put_all(mut bytes, b"\0\0")
+    let c = Cursor { data: bytes.out, at: 0 }
+    let h = LineHeader { program: bytes.out.len() }
+    let work = Work.new(0)
+    read_old_file_lists(mut c, mut h, folder, "a.c", mut work)
+    assert has_cause(work.problems, .GaveUp) && c.at < 40
+}
+
+test "an overlong frame augmentation and an expensive frame program report their limits" {
+    let bytes = Writer {}
+    put_frame(mut bytes, .Debug, b"\xff\xff\xff\xff\x01abcdefghijklmnopq\0\x01\x78\x10")
+    put_frame(mut bytes, .Debug, b"\0\0\0\0\0\x10\0\0\0\0\0\0\x08\0\0\0\0\0\0\0")
+    let info = open_dwarf([Image { machine: .X86_64, sections: [Section { name: b".debug_frame", data: bytes.out }] }])
+    assert has_cause(info.problems(), .Unreadable)
+    let run = FrameRun { machine: .X86_64, wanted: "RSP", at: 0 }
+    let work = Work { left: 8 }
+    run.follow(Cursor { data: b"\x0c\x07\x08\x41\x41", at: 0 }, FrameCommon {}, mut work)
+    assert run.at == 1 && has_cause(work.problems, .GaveUp)
+}
+
+test "a dense line program keeps its last row and reports a short header" {
+    let shapes = Writer {}
+    put_shape(mut shapes, 1, TAG_COMPILE_UNIT, false, [(AT_STATEMENTS, 0x17)])
+    put(mut shapes, 1, 0)
+    let info = Writer {}
+    put_unit(mut info, 0, b"\x01\0\0\0\0")
+    let program = Writer {}
+    put_all(mut program, b"\0\x09\x02\0\x10\0\0\0\0\0\0")
+    for _ in 0..30_000u64 { put(mut program, 1, 0x21) }
+    put_all(mut program, b"\x02\x01\0\x01\x01")
+    let table = old_table(4, 1, 1, 0xfb, 14, program.out)
+    let first = Section { name: b".debug_abbrev", data: shapes.out }
+    let second = Section { name: b".debug_info", data: info.out }
+    let opened = open_dwarf([Image { machine: .X86_64, sections: [first, second, Section { name: b".debug_line", data: table }] }])
+    let sources = opened.new_sources()
+    let .Some(last) = opened.source_of(mut sources, gutted.model.Address.new(0x1000 + 30_000)) else { fail NotFound {} }
+    assert last.line == 30_001 && last.path == "a.c" && sources.take_problems().is_empty()
+    assert [r.start.offset() for r in opened.code_of(mut sources, "a.c", 30_001)] == [0x1000 + 30_000]
+    let broken = open_dwarf([Image { machine: .X86_64, sections: [first, second, Section { name: b".debug_line", data: table.view_of()[..9] }] }])
+    let partial = broken.new_sources()
+    assert broken.code_of(mut partial, "a.c", 1).is_empty() && has_cause(partial.take_problems(), .Truncated)
+}
+
+test "several file numbers for one path contribute all their rows" {
+    let info = open_dwarf([])
+    let s = info.new_sources()
+    let writer = LineWriter { lines: Lines {} }
+    for i in 0..4000u32 {
+        writer.lines.files.push(SourceFile { path: "src/a.c" })
+        s.files.push(NamedFile { unit: 0, file: i, hash: hash_of_name("a.c") })
+        writer.add(i.to_u64(), 7, i, 0, true)
+    }
+    writer.finish(4000)
+    s.has_files = true
+    s.tables.insert(0, LineWriter.into_lines(move writer))
+    assert [(r.start.offset(), r.last().offset()) for r in info.code_of(mut s, "A.C", 7)] == [(0, 3999)]
+}

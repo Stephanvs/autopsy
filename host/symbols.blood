@@ -1,0 +1,106 @@
+namespace gutted.host
+
+priv const MOST_SYMBOL_FILES: u64 = 64
+priv const MOST_SYMBOL_BYTES: u64 = 2 << 30
+
+priv fn symbol_path(project: Project, i: u64) -> str { std.path.join(project.folder, "symbols-$i") }
+
+priv fn saved_symbols(project: Project) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { gutted.Refusal, std.sys.IoError } {
+    let files: Vec<Vec<u8>> = []
+    let left = MOST_SYMBOL_BYTES
+    for i in 0..MOST_SYMBOL_FILES {
+        let path = symbol_path(project, i)
+        if !std.sys.Fs.exists(path)? { break }
+        let bytes = read_file(path, .ReadNonBlockNoFollow, left)?
+        left -= bytes.len()
+        files.push(move bytes)
+    }
+    files
+}
+
+priv fn save_symbols(project: Project, i: u64, bytes: [u8]) needs { std.sys.Fs } fails { gutted.Refusal, std.sys.IoError } {
+    let path = symbol_path(project, i)
+    if std.sys.Fs.exists(path)? { fail gutted.Refusal { reason: .FileTrouble, message: "$path already exists." } }
+    std.sys.Fs.write_atomic(path, bytes)?
+}
+
+priv fn local_path(path: str) -> bool {
+    let normalized = path.replace("\\", "/")
+    !normalized.starts_with("//") && !normalized.contains("://") && !normalized.starts_with("/??/")
+}
+
+priv fn import_symbols(
+    project: Project, mut session: gutted.Session, move files: Vec<Vec<u8>>, file: str,
+) -> gutted.Answer needs { std.sys.Fs } fails { gutted.Refusal, std.sys.IoError } {
+    if !local_path(file) { fail gutted.Refusal.bad_input("Use a local symbol file.", "") }
+    let bytes = read_file(file, .ReadNonBlockNoFollow, MOST_SYMBOL_BYTES)?
+    let left = MOST_SYMBOL_BYTES
+    for known in files {
+        if known == bytes { return .Done("This symbol file is already in the project.") }
+        left -= known.len()
+    }
+    let i = files.len()
+    if i == MOST_SYMBOL_FILES || bytes.len() > left {
+        fail gutted.Refusal.bad_input("The project would have more than $MOST_SYMBOL_FILES symbol files or ${MOST_SYMBOL_BYTES >> 20} MB of symbols.", "")
+    }
+    files.push(move bytes)
+    session.apply_symbols(files)?
+    save_symbols(project, i, files[i])?
+    .Done("Imported symbols from $file.")
+}
+
+// Only a leaf beside the chosen program can be tried. Compiler paths often refer to another machine.
+priv fn symbol_leaf(hint: str) -> Option<str> {
+    if !local_path(hint) { return .None }
+    let path = hint.replace("\\", "/")
+    if path.ends_with("/") || path.split("/").contains("..") { return .None }
+    let leaf = (try std.path.file_name(path)).ok()?
+    if leaf.is_empty() || leaf.len() > 255 || leaf.starts_with(".") { return .None }
+    for c in leaf.chars() {
+        if c < 32 || c >= 127 || c == ':' || c == '*' || c == '?' || c == '"' || c == '|' || c == '<' || c == '>' { return .None }
+    }
+    let lower = std.text.ascii_lower_str(leaf)
+    if !lower.ends_with(".debug") && !lower.ends_with(".pdb") && !lower.ends_with(".dwo") && !lower.ends_with(".dwp") { return .None }
+    let stem = lower.split(".")[0].trim_end()
+    if stem is "con" | "conin$" | "conout$" | "prn" | "aux" | "nul" { return .None }
+    if stem.len() == 4 && (stem.starts_with("com") || stem.starts_with("lpt")) && stem.byte(3) >= '0' && stem.byte(3) <= '9' { return .None }
+    .Some(move leaf)
+}
+
+priv fn discover_symbols(file: str, mut session: gutted.Session) -> Vec<Vec<u8>> needs { std.sys.Fs } {
+    let files: Vec<Vec<u8>> = []
+    if !local_path(file) { return files }
+    let path = if std.os.EXE_SUFFIX.is_empty() { file.clone() } else { file.replace("\\", "/") }
+    let folder = (try std.path.parent(path)).ok() ?? return files
+    let name = (try std.path.file_name(path)).ok() ?? return files
+    let left = MOST_SYMBOL_BYTES
+    let hints = session.symbol_names(false)
+    if session.has_build_id() { hints.push("$name.debug") }
+    for hint in hints {
+        let bytes = nearby_file(folder, hint, mut left) ?? continue
+        files.push(move bytes)
+        if (try session.apply_symbols(files)).is_ok() { break }
+        let _ = files.try_pop()
+    }
+    if !session.has_split_units() { return files }
+    let candidates: Vec<Vec<u8>> = []
+    let names: Vec<str> = ["$name.dwp"]
+    names.append_move(session.symbol_names(true))
+    let tried: Set<str> = []
+    for hint in names {
+        if files.len() + candidates.len() >= MOST_SYMBOL_FILES || left == 0 { break }
+        if !tried.insert(hint.clone()) { continue }
+        if nearby_file(folder, hint, mut left) is .Some(bytes) { candidates.push(move bytes) }
+    }
+    let before = files.len()
+    files.append_move(session.matching_splits(move candidates))
+    if files.len() > before && (try session.apply_symbols(files)).is_err() { files.truncate(before) }
+    files
+}
+
+priv fn nearby_file(folder: str, hint: str, mut left: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let path = std.path.join(folder, symbol_leaf(hint)?)
+    let bytes = (try read_file(path, .ReadNonBlockNoFollow, left)).ok()?
+    left -= bytes.len()
+    .Some(move bytes)
+}

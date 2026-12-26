@@ -1,0 +1,267 @@
+namespace gutted
+
+pub struct Session {
+    priv target: gutted.types.Target
+    priv type_libraries: Vec<TypeLibrary>
+    priv program: gutted.model.Program
+    priv knowledge: gutted.analysis.Knowledge
+    priv engine: gutted.analysis.Engine<Standard>
+    priv journal: gutted.model.Journal
+    priv suggestions: gutted.model.Journal
+    priv sources: gutted.debuginfo.SourceIndex = gutted.debuginfo.SourceIndex.new()
+    priv companions: Vec<gutted.debuginfo.Companion> = []
+    priv symbol_key: str = ""
+    priv layers: Vec<gutted.model.LayerId>
+    priv machine: Option<gutted.library.Machine>
+    /// What the library lacks.
+    priv lacks: Vec<gutted.model.Problem>
+    priv books: Vec<Book>
+    /// Both journals as they are on disk when the last answer is written.
+    priv saved: Saved
+    /// The cost of the analyses that came out of the cache.
+    priv cost_before: u64
+    /// The loader and journals are the only sources so far, with no cached results.
+    priv newly_loaded: bool
+}
+
+/// What a project keeps besides the file: the journal of people, and the one of assistants.
+@derive(Eq)
+pub struct Saved { pub journal: str = "", pub suggestions: str = "" }
+
+priv const PERSON: str = "person"
+priv const ASSISTANT: str = "assistant"
+priv const PROJECT: str = "project"
+priv const UNFINISHED: gutted.model.Unit = .Place { at: gutted.model.Address.new(0) }
+
+/// Opens a file with the earlier work on it, which is empty the first time. Nothing is analyzed yet.
+/// A damaged file opens too, with problems.
+pub fn Session.open(move file: Vec<u8>, saved: Saved) -> Session needs { gutted.model.Library } fails { Refusal } {
+    Session.open_with_symbols(move file, saved, [])?
+}
+
+pub fn Session.open_with_symbols(move file: Vec<u8>, saved: Saved, symbols: [Vec<u8>]) -> Session needs { gutted.model.Library } fails { Refusal } {
+    let loader = loader_for(file)?
+    let loaded = load_with(loader, file)
+    let imports = loaded.draft.facts().any({ fact => fact is .Import { at, .. } && is_import(at) })
+    let opened = open_knowledge(loaded.machine, imports)
+    let session = from_file(move file, loader, move loaded, move opened, saved)
+    session.apply_symbols(symbols)?
+    session
+}
+
+priv fn load_with(loader: gutted.load.Loader, file: Vec<u8>) -> gutted.load.Loaded {
+    let loaded = gutted.load.Loaded.new()
+    let load = loader.load
+    load(file, mut loaded)
+    loaded
+}
+
+priv fn from_file(move file: Vec<u8>, loader: gutted.load.Loader, move loaded: gutted.load.Loaded, move opened: OpenedKnowledge, saved: Saved) -> Session {
+    let engine = gutted.analysis.Engine.new<Standard>()
+    let program = gutted.model.Program.new(move file, authors_for(engine, loader))
+    let machine = loaded.machine
+    start(move program, move engine, loader, .Some(move loaded.draft), machine, move opened, saved)
+}
+
+/// As `open`, and goes on from an earlier session with the same file when `packed` is good for that.
+/// `Session.pack` made it, in a process of the same version of this program.
+///
+/// The journals can be other ones than in that session. Only what differs is then analyzed.
+pub fn Session.open_packed(
+    move file: Vec<u8>, saved: Saved, move packed: Vec<u8>,
+) -> Session needs { gutted.model.Library, std.tasks.Tasks } fails { Refusal } {
+    Session.open_packed_with_symbols(move file, saved, [], move packed)?
+}
+
+/// A project may use the same executable as another one and have different companion files.
+pub fn Session.open_packed_with_symbols(
+    move file: Vec<u8>, saved: Saved, symbols: [Vec<u8>], move packed: Vec<u8>,
+) -> Session needs { gutted.model.Library, std.tasks.Tasks } fails { Refusal } {
+    if packed.len() <= CHECKSUM_BYTES { return Session.open_with_symbols(move file, saved, symbols)? }
+    let loader = loader_for(file)?
+    let end = packed.len() - CHECKSUM_BYTES
+    if session_checksum(file, packed[..end]) != packed[end..].to_vec() { return Session.open_with_symbols(move file, saved, symbols)? }
+    packed.truncate(end)
+    let .Some(found) = (try unpack(move packed, loader, saved)).ok() else { return Session.open_with_symbols(move file, saved, symbols)? }
+    if found.symbol_key != symbol_key_of(symbols) { return Session.open_with_symbols(move file, saved, symbols)? }
+    let Unpacked { program, engine, machine, opened, sources, companions, symbol_key } = move found
+    program.file = move file
+    let session = start(move program, move engine, loader, .None, machine, move opened, saved)
+    session.sources = move sources
+    session.companions = move companions
+    session.symbol_key = move symbol_key
+    session
+}
+
+priv fn loader_for(file: Vec<u8>) -> gutted.load.Loader fails { Refusal } {
+    let format = gutted.load.Format.identify(file) ?? fail Refusal {
+        reason: .UnknownFormat, message: "Gutted does not know this file format.", hint: "It can load these: ${gutted.load.loadable()}."
+    }
+    gutted.load.find_loader(format) ?? fail Refusal {
+        reason: .UnknownFormat, message: "Gutted cannot load a file of the format ${format.label()} yet.", hint: "It can load these: ${gutted.load.loadable()}."
+    }
+}
+
+priv fn authors_for(engine: gutted.analysis.Engine<Standard>, loader: gutted.load.Loader) -> Vec<(str, gutted.model.Strength)> {
+    let authors = engine.authors()
+    authors.push((loader.author.clone(), .Loaded))
+    authors.push((LIBRARY_TYPES, .Loaded))
+    authors.push((PROJECT, .Loaded))
+    authors.push((DEBUG, .Debug))
+    authors.push((ASSISTANT, .Suggested))
+    authors.push((PERSON, .Stated))
+    authors
+}
+
+/// What the library says about a machine.
+priv struct OpenedKnowledge {
+    target: gutted.types.Target
+    type_libraries: Vec<TypeLibrary>
+    knowledge: gutted.analysis.Knowledge
+    problems: Vec<gutted.model.Problem>
+    books: Vec<Book>
+}
+
+priv fn open_knowledge(machine: Option<gutted.library.Machine>, imports: bool) -> OpenedKnowledge needs { gutted.model.Library } {
+    provide { Noted } {
+        let problems: Vec<gutted.model.Problem> = []
+        let processor: Option<gutted.processors.Processor> = .None
+        let convention: Option<gutted.library.Convention> = .None
+        let prologues: Vec<gutted.analysis.Prologue> = []
+        let target = gutted.types.Target {}
+        if machine is .Some(cpu) {
+            let rules = if cpu.container is .Pe | .MsCoff { gutted.types.Rules.Microsoft } else { gutted.types.Rules.SystemV }
+            target = gutted.types.Target.new((cpu.bits / 8).to_u8(), rules, cpu.big_endian)
+        }
+        match try gutted.library.open_machine(machine) {
+            .Ok(opened) => {
+                prologues = gutted.analysis.prologues(opened.processor.id, opened.compiler)
+                if gutted.library.compiler_spec(opened.processor.id, opened.compiler) is .Some(spec) {
+                    target = target.with_spec(spec)
+                    convention = gutted.library.read_convention(spec, opened.processor)
+                }
+                processor = .Some(move opened.processor)
+            }
+            .Err(missing) => problems.push(.{ cause: .Unsupported, subject: "no instructions, because ${missing.to_text()}" }),
+        }
+        let knowledge = gutted.analysis.Knowledge { processor: move processor, convention, prologues: move prologues, functions: gutted.library.open_functions() }
+        let files = if imports { type_libraries(target) } else { [] }
+        OpenedKnowledge { target, type_libraries: move files, knowledge: move knowledge, problems: move problems, books: Readers.books() }
+    }
+}
+
+/// Tells everybody's words, except those of a loader that the program has already.
+priv fn start(
+    move program: gutted.model.Program, move engine: gutted.analysis.Engine<Standard>, loader: gutted.load.Loader, move loaded: Option<gutted.model.Draft>,
+    machine: Option<gutted.library.Machine>, move opened: OpenedKnowledge, saved: Saved,
+) -> Session {
+    let OpenedKnowledge { target, type_libraries, knowledge, problems, books } = move opened
+    let layers = [program.layer_of(row.0) ?? continue for row in authors_for(engine, loader)]
+    let cost_before = engine.cost()
+    let lacks = problems.clone()
+    let session = Session {
+        target, type_libraries: move type_libraries
+        program: move program, knowledge: move knowledge, engine: move engine
+        newly_loaded: loaded.is_some()
+        journal: gutted.model.Journal.parse(saved.journal, "journal", mut problems)
+        suggestions: gutted.model.Journal.parse(saved.suggestions, "suggestions", mut problems)
+        layers: move layers, machine, lacks: move lacks, books: move books, saved: Saved { journal: saved.journal.clone(), suggestions: saved.suggestions.clone() }, cost_before
+    }
+    let trouble = gutted.model.Draft.new()
+    for problem in move problems { trouble.say(.Problem { at: gutted.model.Address.new(0), problem: move problem }) }
+    tell(mut session, PROJECT, move trouble)
+    if move loaded is .Some(draft) {
+        tell(mut session, loader.author, move draft)
+        let prototypes = import_prototypes(session)
+        tell(mut session, LIBRARY_TYPES, move prototypes)
+    }
+    tell(mut session, ASSISTANT, session.suggestions.draft())
+    tell(mut session, PERSON, session.journal.draft())
+    session
+}
+
+pub fn Session.program(session: Session) -> view gutted.model.Program { session.program }
+
+/// Runs whatever analysis waits. It is safe to call at any time, and to go on after a cancel.
+pub fn Session.analyze(mut session: Session) -> gutted.analysis.Outcome needs { gutted.analysis.Monitor, std.tasks.Tasks } {
+    let outcome = session.engine.run(mut session.program, session.knowledge)
+    if outcome is .Damaged {
+        begin_again(mut session)
+        outcome = session.engine.run(mut session.program, session.knowledge)
+    }
+    session.newly_loaded = false
+    let words = gutted.model.Draft.new()
+    let reason = match outcome { .Finished => "", .Cancelled => "analysis, because it was cancelled", .GaveUp | .Damaged => "analysis, because it grew out of proportion to the file" }
+    if !reason.is_empty() { words.say(.Problem { at: gutted.model.Address.new(0), problem: .{ cause: .GaveUp, subject: reason.clone() } }) }
+    // Nobody hears of these words, so they start no analysis.
+    if session.program.layer_of(PROJECT) is .Some(layer) { let _ = session.program.absorb(layer, UNFINISHED, move words) }
+    outcome
+}
+
+/// Reloads the program and journals. Matched compiler facts and their source index are inputs too.
+priv fn begin_again(mut session: Session) {
+    let .Ok(loader) = try loader_for(session.program.file) else { return }
+    let file = std.mem.replace(mut session.program.file, [])
+    let loaded = load_with(loader, file)
+    let opened = OpenedKnowledge {
+        target: session.target, type_libraries: std.mem.replace(mut session.type_libraries, [])
+        knowledge: std.mem.replace(mut session.knowledge, gutted.analysis.Knowledge.none()), problems: session.lacks.clone(), books: session.books.clone()
+    }
+    let Session { program, knowledge, engine, type_libraries, cost_before, .. } = from_file(move file, loader, move loaded, move opened, session.saved)
+    session.type_libraries = move type_libraries
+    engine.notice(program.take_debug(mut session.program))
+    session.program = move program
+    session.knowledge = move knowledge
+    session.engine = move engine
+    session.cost_before = cost_before
+}
+
+priv fn tell(mut session: Session, author: str, move draft: gutted.model.Draft) {
+    let .Some(layer) = session.program.layer_of(author) else { return }
+    session.engine.notice(session.program.absorb(layer, .Whole, move draft))
+}
+
+priv fn journal_of(session: Session, role: Role) -> view gutted.model.Journal {
+    match role { .Person => session.journal, .Assistant => session.suggestions }
+}
+
+priv fn change(
+    mut session: Session, asker: Asker, label: str, move edits: Vec<gutted.model.Edit>,
+) -> Reply needs { gutted.analysis.Monitor, std.tasks.Tasks } {
+    let recorded = match asker.role {
+        .Person => session.journal.record(asker.stamp, label, move edits),
+        .Assistant => session.suggestions.record(asker.stamp, label, move edits),
+    }
+    finish_change(mut session, asker.role, move recorded)
+}
+
+priv fn undo(mut session: Session, asker: Asker) -> Reply needs { gutted.analysis.Monitor, std.tasks.Tasks } fails { Refusal } {
+    let undone = match asker.role {
+        .Person => session.journal.undo(asker.stamp),
+        .Assistant => session.suggestions.undo(asker.stamp),
+    }
+    finish_change(mut session, asker.role, undone ?? fail Refusal { reason: .NothingToUndo, message: "There is nothing to undo." })
+}
+
+priv fn redo(mut session: Session, asker: Asker) -> Reply needs { gutted.analysis.Monitor, std.tasks.Tasks } fails { Refusal } {
+    let redone = match asker.role {
+        .Person => session.journal.redo(asker.stamp),
+        .Assistant => session.suggestions.redo(asker.stamp),
+    }
+    finish_change(mut session, asker.role, redone ?? fail Refusal { reason: .NothingToUndo, message: "There is nothing to redo." })
+}
+
+priv fn finish_change(
+    mut session: Session, role: Role, move recorded: gutted.model.Recorded,
+) -> Reply needs { gutted.analysis.Monitor, std.tasks.Tasks } {
+    let author = match role { .Person => PERSON, .Assistant => ASSISTANT }
+    let additions = match role {
+        .Person => Saved { journal: move recorded.line },
+        .Assistant => Saved { suggestions: move recorded.line },
+    }
+    session.saved.journal.push(additions.journal)
+    session.saved.suggestions.push(additions.suggestions)
+    tell(mut session, author, journal_of(session, role).draft())
+    let _ = session.analyze()
+    Reply { answer: .Done(move recorded.label), additions: move additions }
+}

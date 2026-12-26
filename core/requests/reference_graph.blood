@@ -1,0 +1,100 @@
+namespace gutted
+
+// Bound the index scan too. A single address can have many more incoming links than fit in the graph.
+priv const MOST_REFERENCE_STEPS: u64 = 65_536
+
+priv struct ReferenceGraph {
+    graph: gutted.graph.Graph = gutted.graph.Graph {}
+    nodes: Map<gutted.model.Address, gutted.graph.NodeId>
+    bytes: u64 = 0
+}
+
+priv fn reference_kind(kind: gutted.model.LinkKind) -> gutted.graph.EdgeKind {
+    match kind {
+        .Call => .Call,
+        .Jump => .Jump,
+        .Read => .Read,
+        .Write => .Write,
+        .Pointer => .Pointer,
+    }
+}
+
+/// Show declared character arrays. For untyped read-only data, require four printable bytes
+/// and a terminator within the preview. Neither case adds a fact to the program.
+priv fn reference_data(session: Session, at: gutted.model.Address, mut label: str) -> gutted.graph.NodeKind {
+    if session.program.cover_at(at) is .Some(cover) {
+        match cover.value {
+            .Code { .. } => return .Block,
+            .Nothing { .. } => return .Other,
+            .Data { .. } => {
+                let .Some(text) = string_value(session, at, 80) else { return .Data }
+                label.push("  $text")
+                return .Text
+            },
+        }
+    }
+    let .Some(found) = session.program.region_at(at) else { return .Other }
+    if found.value.access.execute { return .Other }
+    if found.value.access.write || session.program.fixup_at(at).is_some() { return .Data }
+    let last = found.extent.last()
+    let limit = std.num.min(79u64, last.since(at) ?? 0) + 1
+    let bytes: Vec<u8> = Vec.filled(limit, 0)
+    let count = session.program.read(at, mut bytes)
+    let end = bytes[..count].find_index({ byte => byte == 0 }) ?? count
+    if end < 4 || end == count || bytes[..end].any({ byte => byte < 32 || byte > 126 }) { return .Data }
+    label.push("  ${quoted(bytes[..end], 1, false, false)}")
+    .Text
+}
+
+priv fn ReferenceGraph.add(mut refs: ReferenceGraph, session: Session, at: gutted.model.Address) -> gutted.graph.NodeId fails { Refusal } {
+    let text = escape_control_characters(session.address_text(at))
+    let kind = function_kind(session, at)
+    if kind != .Other || session.program.name_at(at).is_some() { text.push("  ${escape_control_characters(session.name_of(at))}") }
+    if kind == .Other { kind = reference_data(session, at, mut text) }
+    if text.len() > MOST_GRAPH_NAME_BYTES - refs.bytes {
+        fail Refusal.bad_input("The labels in the reference graph exceed $MOST_GRAPH_NAME_BYTES bytes.", "Use 'gut references' to list references in pages.")
+    }
+    refs.bytes += text.len()
+    let id = gutted.graph.NodeId { index: refs.graph.nodes.len() }
+    refs.graph.nodes.push(.{ kind, text: move text, key: .Some(graph_key(at)) })
+    refs.nodes.insert(at, id)
+    id
+}
+
+/// Expand each exact address once at its shortest distance. The model returns each visible
+/// (source, operand, destination) once. A reverse traversal still draws the original direction.
+priv fn reference_graph(session: Session, at: gutted.model.Address, incoming: bool, depth: u64) -> gutted.graph.Graph fails { Refusal } {
+    let lens = gutted.model.Lens.new(session.program, MOST_REFERENCE_STEPS)
+    let refs = ReferenceGraph { nodes: Map.new() }
+    let center = refs.add(session, at)?
+    let label = refs.graph.nodes[center.index].text
+    refs.graph.title = if incoming { "References to $label" } else { "References from $label" }
+    if !incoming { refs.graph.entries.push(center) }
+    let queue: Vec<(gutted.model.Address, gutted.graph.NodeId, u64)> = [(at, center, 1)]
+    let cursor: u64 = 0
+    while cursor < queue.len() {
+        let (place, current, level) = queue[cursor]
+        cursor += 1
+        let links = if incoming { lens.links_to(place) } else { lens.links_from(place) }
+        if lens.is_exhausted() {
+            fail Refusal.bad_input("The reference graph reached its work limit.", "Use 'gut references' to list references in pages.")
+        }
+        if links.len() > MOST_GRAPH_EDGES - refs.graph.edges.len() {
+            fail Refusal.bad_input("The reference graph exceeds $MOST_GRAPH_EDGES edges.", "Use 'gut references' to list references in pages.")
+        }
+        links.sort_by { a, b => a.0.cmp(b.0) }
+        for (link, kind) in links {
+            let other = if incoming { link.from } else { link.to }
+            let neighbor = if refs.nodes.lookup(other) is .Some(id) { id } else {
+                let id = refs.add(session, other)?
+                if level < depth { queue.push((other, id, level + 1)) }
+                id
+            }
+            let (from, to) = if incoming { (neighbor, current) } else { (current, neighbor) }
+            let text = use_text(kind)
+            if link.operand != 0 { text.push(" (operand ${link.operand})") }
+            refs.graph.edges.push(.{ from, to, kind: reference_kind(kind), text: move text, key: .Some(graph_key(link.from)) })
+        }
+    }
+    move refs.graph
+}

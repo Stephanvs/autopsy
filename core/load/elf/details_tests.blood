@@ -1,0 +1,139 @@
+namespace gutted.load.elf
+
+priv fn properties_of(loaded: gutted.load.Loaded) -> Vec<str> {
+    let out: Vec<str> = []
+    for fact in loaded.draft.facts() { if fact is .Property(property) { out.push("${property.name}: ${property.value}") } }
+    out
+}
+
+/// A note with its name and its content filled up to four bytes.
+priv fn note(owner: str, kind: u64, content: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(12, 0)
+    put(mut out, 0, 4, owner.len() + 1)
+    put(mut out, 4, 4, content.len())
+    put(mut out, 8, 4, kind)
+    out.append_copy(std.bytes.of_str(owner))
+    out.push(0)
+    while out.len() % 4 != 0 { out.push(0) }
+    out.append_copy(content)
+    while out.len() % 4 != 0 { out.push(0) }
+    out
+}
+
+/// A 64-bit file of a kind for x86-64 with these segments: kind, address, content and size in memory.
+priv fn segmented(kind: u64, segments: Vec<(u64, u64, Vec<u8>, u64)>) -> Vec<u8> {
+    let file: Vec<u8> = Vec.filled(64 + 56 * segments.len(), 0)
+    for i in 0..6 { file[i] = b"\x7FELF\x02\x01"[i] }
+    for (at, size, value) in [(16u64, 2u64, kind), (18, 2, MACHINE_X86_64), (32, 8, 64), (54, 2, 56), (56, 2, segments.len())] { put(mut file, at, size, value) }
+    for i in 0..segments.len() {
+        let header = 64 + 56 * i
+        for (at, size, value) in [(0u64, 4u64, segments[i].0), (4, 4, 5), (8, 8, file.len()), (16, 8, segments[i].1), (32, 8, segments[i].2.len()), (40, 8, segments[i].3)] { put(mut file, header + at, size, value) }
+        file.append_copy(segments[i].2)
+    }
+    file
+}
+
+test "notes say who built the file and what it needs" {
+    let notes = note("GNU", 1, [0, 0, 0, 0, 3, 0, 0, 0, 2, 0, 0, 0, 5, 0, 0, 0])
+    notes.append_copy(note("GNU", 3, [0xDE, 0xAD, 0xBE, 0xEF, 1]))
+    // The bits of two features, for the processor of this file.
+    notes.append_copy(note("GNU", 5, [2, 0, 0, 0xC0, 4, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0]))
+    notes.append_copy(note("Go", 4, std.bytes.of_str("abc/def")))
+    notes.append_copy(note("GNU", 99, [1]))
+    let size = notes.len()
+    assert properties_of(load_elf(segmented(3, [(NOTES, 0, notes, size)]))) == [
+        "kind: shared library", "minimum system version: Linux 3.2.5", "build id: deadbeef01", "protections: indirect branch tracking, shadow stack", "Go build id: abc/def",
+    ]
+}
+
+test "a core dump has the memory, the registers and the files of a process" {
+    let state: Vec<u8> = Vec.filled(112 + 27 * 8, 0)
+    put(mut state, 12, 2, 11)
+    put(mut state, 32, 4, 4321)
+    put(mut state, 112 + 16 * 8, 8, 0x401010)
+    put(mut state, 112 + 10 * 8, 8, 0xAB)
+    let process: Vec<u8> = Vec.filled(136, 0)
+    for i in 0..5 { process[40 + i] = b"crash"[i] }
+    for i in 0..9 { process[56 + i] = b"./crash 1"[i] }
+    // The third file has no name, because the note ends before it.
+    let files: Vec<u8> = Vec.filled(16 + 3 * 24, 0)
+    for (at, value) in [(0u64, 3u64), (8, 4096), (16, 0x401000), (24, 0x402000), (40, 0x500000), (48, 0x501000), (64, 0x600000), (72, 0x601000)] { put(mut files, at, 8, value) }
+    files.append_copy(std.bytes.of_str("/bin/crash\0/lib/other\0"))
+    let values: Vec<u8> = Vec.filled(32, 0)
+    put(mut values, 0, 8, ENTRY_VALUE)
+    put(mut values, 8, 8, 0x401000)
+    let notes: Vec<u8> = []
+    for (kind, content) in [(THREAD_STATE, state), (PROCESS, process), (SYSTEM_VALUES, values), (MAPPED_FILES, files)] { notes.append_copy(note("CORE", kind, content)) }
+    let size = notes.len()
+    let memory: Vec<u8> = Vec.filled(64, 0x90)
+    let file = segmented(CORE_DUMP, [(NOTES, 0, notes, size), (LOAD, 0x401000, memory, 0x1000), (LOAD, 0x500000, [5], 1), (LOAD, 0x600000, [1, 2, 3, 4], 4)])
+    let loaded = load_elf(file)
+    let properties = properties_of(loaded)
+    assert properties[0..2].to_vec() == ["kind: core dump", "signal: 11, SIGSEGV"]
+    assert properties[2].contains("registers of thread 4321: r15=0x0") && properties[2].contains(", rax=0xab, ") && properties[2].contains("rip=0x401010, ") && properties[2].ends_with(", gs=0x0")
+    assert properties[3..].to_vec() == ["process: crash", "arguments: ./crash 1"]
+    assert told(loaded) == [
+        "file:0x78 cut off memory from 0x401040 on, which the dump leaves out", "0x401000 function", "0x401000 label entry", "0x401010 label thread_4321",
+    ]
+    let program = program_of(file)
+    assert [line.split(" from ")[0].clone() for line in regions_of(program)] == ["0x401000 to 0x40103f /bin/crash", "0x500000 to 0x500000 /lib/other", "0x600000 to 0x600003 segment 3"]
+    // Zeros there would be a lie.
+    assert program.byte_at(gutted.model.Address.new(0x401040)) == .None
+}
+
+test "the tables of the dynamic linker have types" {
+    let file = provide { std.sys.SystemFs } { std.sys.Fs.read("samples/bin/linux-x86_64/data_types-O2")? }
+    let covers: Vec<str> = []
+    let program = program_of(file)
+    for fact in load_elf(file).draft.facts() {
+        if fact is .Cover { at, cover } && cover is .Data { size, of } {
+            let (count, element) = if of is .Array { of, count } { (count, of.clone()) } else { (1u64, of.clone()) }
+            let name = if element is .Named(id) && program.declaration(id) is .Some(known) { known.value.name.clone() } else { "other" }
+            covers.push("$at $size $count $name")
+        }
+    }
+    assert covers == [
+        "0x1000000 64 1 Elf64_Ehdr", "0x1000040 616 11 Elf64_Phdr", "0x10002a8 28 28 other", "0x1002fc8 336 21 Elf64_Dyn", "0x10002e8 144 6 Elf64_Sym", "0x1000378 12 6 other"
+        "0x10003c4 56 14 other", "0x1000440 24 1 Elf64_Rela", "0x1000458 96 4 Elf64_Rela",
+    ]
+    let .Some(symbol) = program.declaration(gutted.model.TypeId.of("Elf64_Sym")) else { fail NotFound {} }
+    let .Struct { size, fields } = symbol.value.shape else { fail NotFound {} }
+    assert size == 24 && ["${field.name} ${field.offset}" for field in fields] == ["st_name 0", "st_info 4", "st_other 5", "st_shndx 6", "st_value 8", "st_size 16"]
+}
+
+test "a function of old 64-bit PowerPC is where its descriptor says" {
+    // Code at 0x1000, and a descriptor at 0x2000 with the address of the second instruction.
+    let file: Vec<u8> = Vec.filled(64 + 2 * 56 + 24, 0)
+    for i in 0..6 { file[i] = b"\x7FELF\x02\x02"[i] }
+    for (at, size, value) in [
+        (16u64, 2u64, 2u64), (18, 2, MACHINE_POWERPC64), (24, 8, 0x2000), (32, 8, 64), (54, 2, 56), (56, 2, 2)
+        (64, 4, LOAD), (68, 4, 5), (72, 8, 176), (80, 8, 0x1000), (96, 8, 8), (104, 8, 8)
+        (120, 4, LOAD), (124, 4, 6), (128, 8, 184), (136, 8, 0x2000), (152, 8, 16), (160, 8, 16), (184, 8, 0x1004),
+    ] { for i in 0..size { file[at + i] = (value >> 8 * (size - 1 - i)).to_u8() } }
+    assert told(load_elf(file)) == ["0x1004 function", "0x1004 export entry"]
+}
+
+test "a kernel module describes itself, and offers only what it has an entry for" {
+    let file = provide { std.sys.SystemFs } { std.sys.Fs.read("$FOLDER/module.elf")? }
+    let loaded = load_elf(file)
+    assert properties_of(loaded) == ["module license: GPL", "module alias: pci:a, pci:b", "module author: nobody", "kind: kernel module"]
+    // A word without a value.
+    let at = file.view_of().find(0, file.len(), b"author=nobody")
+    file[at + 6] = '_'
+    assert properties_of(load_elf(file)).contains("kind: kernel module")
+    let functions: Vec<str> = []
+    for fact in loaded.draft.facts() { if fact is .Name { name, .. } && (name.text == "offered" || name.text == "internal") { functions.push("${role_text(name.role)} ${name.text}") } }
+    functions.sort()
+    assert functions == ["code internal", "export offered"]
+}
+
+test "the data of AVR is in the memory where the processor looks for it" {
+    let file = segmented(PROGRAM, [(LOAD, 0, [0x0C, 0x94], 2), (LOAD, 0x80_0100, [7, 8, 9], 5)])
+    put(mut file, 18, 2, MACHINE_AVR)
+    let program = program_of(file)
+    let data = gutted.model.Space.of("mem")
+    assert regions_of(program) == ["0x0 to 0x1 segment 0 from 176", "$data:0x100 to $data:0x104 segment 1 from 178"]
+    assert program.byte_at(data.at(0x101)) == .Some(8) && program.byte_at(gutted.model.Address.new(0x80_0101)) == .None
+    // The processor starts at address 0.
+    assert program.name_at(gutted.model.Address.new(0)) is .Some(known) && known.value.text == "entry"
+}

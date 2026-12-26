@@ -1,0 +1,317 @@
+namespace gutted.emulate
+
+/// Registers and memory, where a byte can be without a value.
+pub struct State {
+    map: RegisterMap
+    /// The registers, then the temporaries of the current instruction, then the constants of all plans. Numbers
+    /// have their lowest byte first, so a big-endian processor has its registers in reverse order, and a part of
+    /// a register still overlaps it.
+    file: Vec<u8>
+    /// 0xFF for each byte of a register that has a value, or else 0.
+    known: Vec<u8>
+    memory: Memory
+    /// Grows when a register can lose its value or has to be saved, so that plans check their registers again.
+    register_version: u64
+    saved_at_checkpoint: Vec<u64>
+    saved_blocks: Vec<u32>
+    /// Each saved block, followed by its part of `known`.
+    saved_bytes: Vec<u8>
+    marks: Vec<Mark>
+    /// The run that left the state like this, by its number from `std.sync.next_unique_id`, or 0.
+    last_run: u64
+}
+
+@derive(Copy)
+priv struct Mark { number: u64, pages: u64, blocks: u64 }
+
+/// Valid until the state goes back to an earlier one. It also belongs to later copies of the state, and to no
+/// other state.
+@derive(Copy, Eq, Show)
+pub struct Checkpoint { number: u64 }
+
+@derive(Copy, Eq, Show)
+pub struct MemoryFull {}
+
+priv const MARK_COST: u64 = 24
+priv const SCRATCH_SIZE: u32 = 0x8000
+
+/// Nothing has a value. Memory and the copies for checkpoints take up to `limit` bytes.
+pub fn State.new(p: gutted.processors.Processor, limit: u64) -> State {
+    let map = map_registers(p)
+    let size = map.size.to_u64()
+    let memory = new_memory(p.spaces(), map.big_endian, limit)
+    State {
+        file: Vec.filled(size + SCRATCH_SIZE.to_u64(), 0), known: Vec.filled(size, 0), map: move map
+        memory: move memory, register_version: 1
+        saved_at_checkpoint: Vec.filled(size / BLOCK_SIZE.to_u64(), 0), saved_blocks: [], saved_bytes: []
+        marks: [], last_run: 0
+    }
+}
+
+/// Bytes in one stretch of `State.file` or of the pages. Registers of a big-endian processor are in reverse order.
+@derive(Copy)
+priv enum Part {
+    Registers { position: u32, size: u32 }
+    Pages { offset: u64, size: u64 }
+}
+
+/// As much of `most` bytes from `offset` on as is in one place. After the last named registers, their space goes
+/// on in pages, and after its end it starts again.
+priv fn State.part_at(s: State, space: u32, offset: u64, most: u64) -> Part {
+    let at = wrap_offset(s.memory, space, offset)
+    let (start, length) = s.map.blocks[space]
+    if start != NO_INDEX && at < length {
+        let size = std.num.min(most, length.to_u64() - at).to_u32()
+        return .Registers { position: start + if s.map.big_endian { length - at.to_u32() - size } else { at.to_u32() }, size }
+    }
+    let extent = s.memory.extents[space]
+    .Pages { offset: at, size: if extent == 0 { most } else { std.num.min(most, extent - at) } }
+}
+
+/// The byte for the lowest address comes first. `place.size` is not used.
+pub fn State.write(mut s: State, place: gutted.pcode.Varnode, bytes: [u8]) fails { MemoryFull } {
+    if !s.has_values(place.space) { return }
+    let done: u64 = 0
+    while done < bytes.len() {
+        match s.part_at(place.space.index, place.offset.wrapping_add(done), bytes.len() - done) {
+            .Registers { position, size } => {
+                save_registers(mut s, position, size)?
+                for at in 0..size {
+                    let from = if s.map.big_endian { size - 1 - at } else { at }
+                    s.file[position + at] = bytes[done + from.to_u64()]
+                    s.known[position + at] = 0xFF
+                }
+                done += size.to_u64()
+            },
+            .Pages { offset, size } => {
+                write_memory(mut s.memory, place.space.index, offset, bytes[done..done + size]) catch { _ => fail MemoryFull {} }
+                done += size
+            },
+        }
+    }
+}
+
+/// In the byte order of the processor, and with zeros above when the place has more than 8 bytes.
+pub fn State.set(mut s: State, place: gutted.pcode.Varnode, value: u64) fails { MemoryFull } {
+    let bytes = [if at < 8 { (value >> (8 * at)).to_u8() } else { 0 } for at in 0..place.size]
+    if s.map.big_endian { bytes.reverse() }
+    s.write(place, bytes)?
+}
+
+/// In the order of the addresses, or `None` when a byte has no value.
+pub fn State.read(s: State, place: gutted.pcode.Varnode) -> Option<Vec<u8>> {
+    if !s.has_values(place.space) { return .None }
+    let out: Vec<u8> = []
+    let count = place.size.to_u64()
+    while out.len() < count {
+        match s.part_at(place.space.index, place.offset.wrapping_add(out.len()), count - out.len()) {
+            .Registers { position, size } => {
+                for at in 0..size {
+                    let from = position + if s.map.big_endian { size - 1 - at } else { at }
+                    if s.known[from] == 0 { return .None }
+                    out.push(s.file[from])
+                }
+            },
+            .Pages { offset, size } => {
+                let end = out.len() + size
+                copy_known(s.memory, place.space.index, offset, size, mut out)
+                if out.len() < end { return .None }
+            },
+        }
+    }
+    .Some(out)
+}
+
+/// `None` when a byte has no value, or when the place has more than 8.
+pub fn State.get(s: State, place: gutted.pcode.Varnode) -> Option<u64> {
+    if place.size > 8 { return .None }
+    let .Some(bytes) = s.read(place) else { return .None }
+    let value: u64 = 0
+    for at in 0..bytes.len() { value = value << 8 | bytes[if s.map.big_endian { at } else { bytes.len() - 1 - at }].to_u64() }
+    .Some(value)
+}
+
+pub fn State.unset(mut s: State, place: gutted.pcode.Varnode) fails { MemoryFull } {
+    if !s.has_values(place.space) { return }
+    let done: u64 = 0
+    let count = place.size.to_u64()
+    while done < count {
+        match s.part_at(place.space.index, place.offset.wrapping_add(done), count - done) {
+            .Registers { position, size } => {
+                save_registers(mut s, position, size)?
+                for at in position..position + size {
+                    s.known[at] = 0
+                    s.file[at] = 0
+                }
+                s.register_version += 1
+                done += size.to_u64()
+            },
+            .Pages { offset, size } => {
+                unset_memory(mut s.memory, place.space.index, offset, size) catch { _ => fail MemoryFull {} }
+                done += size
+            },
+        }
+    }
+}
+
+priv fn State.has_values(s: State, space: gutted.pcode.SpaceId) -> bool {
+    space != gutted.pcode.CONSTANT && space.index < s.memory.extents.len()
+}
+
+/// The offset and the length of each run of bytes with a value, in order.
+pub fn State.known_ranges(s: State, space: gutted.pcode.SpaceId) -> Vec<(u64, u64)> {
+    let runs: Vec<(u64, u64)> = []
+    if !s.has_values(space) { return runs }
+    let (start, length) = s.map.blocks[space.index]
+    if start != NO_INDEX {
+        for offset in 0..length {
+            let at = start + if s.map.big_endian { length - 1 - offset } else { offset }
+            if s.known[at] != 0 { extend_runs(mut runs, offset.to_u64(), 1) }
+        }
+    }
+    for (key, page) in s.memory.order {
+        if key >> SPACE_SHIFT != space.index { continue }
+        let first = (key & ((1u64 << SPACE_SHIFT) - 1)) << PAGE_BITS
+        let words = page.to_u64() * MASK_WORDS
+        let low: u64 = 0
+        while low < PAGE_SIZE {
+            let run = run_of_ones(s.memory.known, words, low, PAGE_SIZE - low)
+            if run > 0 { extend_runs(mut runs, first + low, run) }
+            low += run + 1
+        }
+    }
+    runs
+}
+
+priv fn extend_runs(mut runs: Vec<(u64, u64)>, offset: u64, length: u64) {
+    if !runs.is_empty() {
+        let last = runs[runs.len() - 1]
+        if last.0.wrapping_add(last.1) == offset {
+            runs[runs.len() - 1] = (last.0, last.1 + length)
+            return
+        }
+    }
+    runs.push((offset, length))
+}
+
+/// Bytes of memory and the copies for checkpoints, without the registers themselves.
+pub fn State.memory_used(s: State) -> u64 { used_memory(s.memory) }
+
+/// A byte with a value differs from one without.
+@derive(Copy, Eq, Show)
+pub struct Difference { pub space: gutted.pcode.SpaceId, pub offset: u64, pub length: u64 }
+
+/// In order, and up to `most` runs. Both states must be of the same processor.
+pub fn State.differences(s: State, other: State, most: u64) -> Vec<Difference> {
+    let search = Search { found: [], most }
+    for index in 1..std.num.min(s.map.blocks.len(), other.map.blocks.len()) {
+        let space = gutted.pcode.SpaceId { index: index.to_u32() }
+        let (start, length) = s.map.blocks[index]
+        if start != NO_INDEX {
+            for offset in 0..length {
+                let at = start + if s.map.big_endian { length - 1 - offset } else { offset }
+                let is_same = s.known[at] == other.known[at] && (s.known[at] == 0 || s.file[at] == other.file[at])
+                if !is_same && !search.add(space, offset.to_u64()) { return search.found }
+            }
+        }
+        for key in pages_of_both(s.memory, other.memory, index) {
+            for offset in differing_bytes(s.memory, other.memory, key) { if !search.add(space, offset) { return search.found } }
+        }
+    }
+    search.found
+}
+
+priv struct Search { found: Vec<Difference>, most: u64 }
+
+/// `false` when there is no room for one more run.
+priv fn Search.add(mut search: Search, space: gutted.pcode.SpaceId, offset: u64) -> bool {
+    let count = search.found.len()
+    if count > 0 && search.found[count - 1].space == space && search.found[count - 1].offset + search.found[count - 1].length == offset {
+        search.found[count - 1].length += 1
+        return true
+    }
+    if count == search.most { return false }
+    search.found.push(Difference { space, offset, length: 1 })
+    true
+}
+
+/// Costs nothing until something changes, and then a copy of each changed page and block of registers.
+pub fn State.checkpoint(mut s: State) -> Checkpoint fails { MemoryFull } {
+    if used_memory(s.memory) + MARK_COST > s.memory.limit { fail MemoryFull {} }
+    let number = std.sync.next_unique_id()
+    s.marks.push(Mark { number, pages: s.memory.saved.len(), blocks: s.saved_blocks.len() })
+    s.count_copies()
+    start_saving(mut s.memory, number)
+    s.register_version += 1
+    Checkpoint { number }
+}
+
+priv fn State.count_copies(mut s: State) {
+    s.memory.other_copies = s.saved_bytes.len() + 4 * s.saved_blocks.len() + MARK_COST * s.marks.len()
+}
+
+/// The checkpoint stays valid, and later ones end. `false` means that it had ended already or belongs to another
+/// state, and nothing changes.
+pub fn State.go_back(mut s: State, to: Checkpoint) -> bool {
+    let at = s.marks.view_of().partition_point { mark => mark.number < to.number }
+    if at == s.marks.len() || s.marks[at].number != to.number { return false }
+    let mark = s.marks[at]
+    s.marks.truncate(at + 1)
+    // This uses up the copies, so changes need a new number to save again.
+    undo_pages(mut s.memory, mark.pages, std.sync.next_unique_id())
+    let size = BLOCK_SIZE.to_u64()
+    while s.saved_blocks.len() > mark.blocks {
+        let index = s.saved_blocks.len() - 1
+        let block = s.saved_blocks[index].to_u64()
+        for i in 0..size {
+            s.file[block * size + i] = s.saved_bytes[index * 2 * size + i]
+            s.known[block * size + i] = s.saved_bytes[(index * 2 + 1) * size + i]
+        }
+        s.saved_blocks.truncate(index)
+        s.saved_bytes.truncate(index * 2 * size)
+    }
+    s.count_copies()
+    s.register_version += 1
+    s.last_run = 0
+    true
+}
+
+pub fn State.forget_checkpoints(mut s: State) {
+    s.marks.clear()
+    s.saved_blocks.clear()
+    s.saved_bytes.clear()
+    s.memory.saved.clear()
+    s.memory.saved_bytes.clear()
+    s.memory.saved_known.clear()
+    s.memory.other_copies = 0
+    s.memory.checkpoint = 0
+    for page in mut s.memory.pages { page.saved_at_checkpoint = 0 }
+    for number in mut s.saved_at_checkpoint { number = 0 }
+    forget_recent(mut s.memory)
+}
+
+/// Must come before every change of these registers.
+priv fn save_registers(mut s: State, position: u32, size: u32) fails { MemoryFull } {
+    if s.memory.checkpoint == 0 || size == 0 || position >= s.map.size { return }
+    let length = BLOCK_SIZE.to_u64()
+    for block in position / BLOCK_SIZE..=(position + size - 1) / BLOCK_SIZE {
+        if s.saved_at_checkpoint[block] == s.memory.checkpoint { continue }
+        if used_memory(s.memory) + 2 * length + 4 > s.memory.limit { fail MemoryFull {} }
+        s.saved_at_checkpoint[block] = s.memory.checkpoint
+        s.saved_blocks.push(block)
+        let first = block.to_u64() * length
+        s.saved_bytes.push_bytes(s.file.view_of()[first..first + length])
+        s.saved_bytes.push_bytes(s.known.view_of()[first..first + length])
+        s.count_copies()
+    }
+}
+
+priv fn note_registers(mut s: State, position: u32, size: u32) {
+    if position < s.map.size { for at in position..position + size { s.known[at] = 0xFF } }
+}
+
+/// Only registers can lack a value.
+priv fn is_known(s: State, position: u32, size: u32) -> bool {
+    if position >= s.map.size { return true }
+    for at in position..position + size { if s.known[at] == 0 { return false } } else { true }
+}

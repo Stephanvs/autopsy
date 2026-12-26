@@ -1,0 +1,141 @@
+namespace gutted
+
+test "a call graph has one edge per recursive call and follows a rename" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = sample()?
+        let calls = session.graph_of(.Calls, "0x10020bf")?
+        assert calls.title == "Calls from fibonacci"
+        assert calls.nodes.len() == 1 && calls.nodes[0].kind is .Function && calls.nodes[0].text == "fibonacci"
+        assert calls.entries == [gutted.graph.NodeId { index: 0 }]
+        assert [edge.text.clone() for edge in calls.edges] == ["0x10020bf", "0x10020cd"]
+        assert calls.edges.all({ edge => edge.from.index == 0 && edge.to.index == 0 && edge.kind is .Call })
+        let callers = session.graph_of(.Callers, "fibonacci")?
+        assert [node.text.clone() for node in callers.nodes] == ["fibonacci", "main"]
+        assert [(edge.from.index, edge.to.index, edge.text.clone()) for edge in callers.edges] == [
+            (0, 0, "0x10020bf"), (0, 0, "0x10020cd"), (1, 0, "0x10022de")
+        ]
+        let _ = told(mut session, .Rename { place: "fibonacci", name: "fib" })
+        assert session.graph_of(.Calls, "fib")?.nodes[0].key == calls.nodes[0].key
+        let main = session.graph_of(.Calls, "main")?
+        let renamed = main.find(.{ value: 0x10020a0 }) ?? fail NotFound {}
+        assert main.nodes[renamed.index].text == "fib"
+        assert told(mut session, .Graph { kind: .Callers, place: "fib", format: .Text }).trim_end() == """
+        # A graph for Gutted
+        graph Callers of fib
+        node n0 function key=10020a0
+        | fib
+        node n1 function key=10021a0
+        | main
+        edge n0 n0 call key=10020bf
+        | 0x10020bf
+        edge n0 n0 call key=10020cd
+        | 0x10020cd
+        edge n1 n0 call key=10022de
+        | 0x10022de
+        """
+    } }
+}
+
+test "both call directions agree on the import behind a stub and ignore other references" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = sample()?
+        let countdown = session.graph_of(.Calls, "countdown")?
+        assert [node.text.clone() for node in countdown.nodes] == ["countdown", "puts"]
+        assert countdown.nodes[1].kind is .External
+        assert countdown.nodes[1].key == .Some(gutted.graph.Key { space: 1, value: 2 })
+        assert countdown.edges.any({ edge => edge.text == "0x1001e8f" })
+        let incoming = session.graph_of(.Callers, "puts")?
+        assert incoming.nodes[0] == countdown.nodes[1]
+        assert [node.text.clone() for node in incoming.nodes] == ["puts", "countdown", "copy_twice"]
+        assert incoming.edges.len() == countdown.edges.len() + 1
+        let last = incoming.edges[countdown.edges.len()]
+        assert last.from.index == 2 && last.to.index == 0 && last.text == "0x1002177"
+        let stub = session.graph_of(.Callers, "0x10023c0")?
+        assert stub.nodes[0].kind is .Thunk && stub.nodes[0].text == "puts" && stub.edges == incoming.edges
+        let copy = session.graph_of(.Calls, "copy_twice")?
+        assert [node.text.clone() for node in copy.nodes] == ["copy_twice", "malloc", "snprintf", "puts", "free"]
+        assert [(edge.to.index, edge.text.clone()) for edge in copy.edges] == [
+            (1, "0x1002108"), (1, "0x1002127"), (2, "0x100214f"), (2, "0x100216e"),
+            (3, "0x1002177"), (4, "0x1002187"), (4, "0x1002190")
+        ]
+        assert copy == session.graph_of(.Calls, "copy_twice")?
+        let leaf = session.graph_of(.Calls, "gcd")?
+        assert leaf.nodes.len() == 1 && leaf.nodes[0].text == "gcd" && leaf.edges.is_empty()
+    } }
+}
+
+test "analysis follows every switch arm before collecting calls in both directions" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = sample()?
+        let flow = session.graph_of(.Flow, "countdown")?
+        let arms = [edge.to for edge in flow.edges if edge.kind is .Computed]
+        assert arms.len() == 6
+        for arm in arms { assert flow.nodes[arm.index].kind != .External }
+        let incoming = session.graph_of(.Callers, "puts")?
+        assert [edge.text.clone() for edge in incoming.edges] == [
+            "0x1001e43", "0x1001e4f", "0x1001e5b", "0x1001e67", "0x1001e73", "0x1001e81", "0x1001e8f", "0x1002177"
+        ]
+        let outgoing = session.graph_of(.Calls, "countdown")?
+        assert [edge.key for edge in outgoing.edges] == [edge.key for edge in incoming.edges[..7]]
+    } }
+}
+
+test "a shared call belongs to both functions but two operands do not duplicate it" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = sample()?
+        let target = session.place("gcd")?
+        let site = gutted.model.Address.new(0x1002267)
+        let draft = gutted.model.Draft.new()
+        draft.body(session.place("classify")?, gutted.model.Extent.new(site, 5) ?? fail NotFound {})
+        draft.say(.Link { link: .{ from: site, operand: 7, to: target }, kind: .Call })
+        draft.say(.Link { link: .{ from: gutted.model.Address.new(0x1002165), to: target }, kind: .Pointer })
+        draft.say(.Link { link: .{ from: target, to: session.place("digits")? }, kind: .Call })
+        tell(mut session, PERSON, move draft)
+        let incoming = session.graph_of(.Callers, "gcd")?
+        assert [node.text.clone() for node in incoming.nodes] == ["gcd", "classify", "main"]
+        assert [(edge.from.index, edge.to.index, edge.text.clone()) for edge in incoming.edges] == [
+            (1, 0, "0x1002267"), (2, 0, "0x1002267")
+        ]
+        assert session.graph_of(.Calls, "classify")?.edges.len() == 1
+        let upstream = session.graph_of(.Callers, "digits", .Some(2))?
+        let owners = [upstream.nodes[e.from.index].text.clone() for e in upstream.edges if e.key == .Some(graph_key(site))]
+        assert owners == ["classify", "main"]
+    } }
+}
+
+test "call targets at equal offsets in different spaces keep distinct graph keys" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = sample()?
+        let site = session.place("gcd")?
+        let spaces = [gutted.model.Space.main(), gutted.model.Space.external(), gutted.model.Space.file(), gutted.model.Space.of("overlay")]
+        let draft = gutted.model.Draft.new()
+        for space in spaces { draft.say(.Link { link: .{ from: site, to: space.at(0x42) }, kind: .Call }) }
+        tell(mut session, PERSON, move draft)
+        let graph = session.graph_of(.Calls, "gcd")?
+        assert graph.nodes.len() == 5 && graph.edges.len() == 4
+        let keys = [0u64, 1, 2, spaces[3].number()]
+        assert keys[3] > 2
+        for index in 0..keys.len() {
+            let id = graph.find(.{ space: keys[index], value: 0x42 }) ?? fail NotFound {}
+            assert id.index == index + 1 && graph.edges[index].to == id
+        }
+        let page = told(mut session, .Graph { kind: .Calls, place: "gcd", format: .Text })
+        assert gutted.graph.Graph.parse(page).graph == graph
+    } }
+}
+
+test "a call graph refuses excessive shared edges instead of returning a prefix" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = sample()?
+        let target = session.place("gcd")?
+        let draft = gutted.model.Draft.new()
+        let shared = gutted.model.Extent.new(gutted.model.Address.new(0x2000000), 100) ?? fail NotFound {}
+        for offset in 0u64..100 {
+            draft.body(gutted.model.Address.new(0x3000000 + offset), shared)
+            draft.say(.Link { link: .{ from: gutted.model.Address.new(0x2000000 + offset), to: target }, kind: .Call })
+        }
+        tell(mut session, PERSON, move draft)
+        let .Err(problem) = try session.graph_of(.Callers, "gcd") else { fail NotFound {} }
+        assert problem.reason is .BadInput && problem.message == "The call graph exceeds 10000 edges."
+    } }
+}

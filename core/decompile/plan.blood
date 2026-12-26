@@ -1,0 +1,328 @@
+namespace gutted.decompile
+
+/// Where each value is computed in the output. A value is either part of the statement that uses it, or it
+/// gets a statement of its own and is read by name.
+pub struct Plan {
+    f: gutted.ir.Function
+    order: Vec<gutted.ir.BlockId>
+    /// The position of each block in `order`, and its closest dominator.
+    place: Vec<u32>
+    parents: Vec<u32>
+    /// Loops around each block.
+    depth: Vec<u32>
+    is_named: Vec<bool>
+    /// Values that must not get a name, because it would only be a copy.
+    unnamed: Set<gutted.ir.ValueId>
+    /// Values that only loads and stores read, as their address. `a[i]` says more than a name for `a + i`.
+    is_address: Vec<bool>
+    /// The statements of each block, in order.
+    blocks: Vec<Vec<Step>>
+}
+
+@derive(Copy, Eq)
+priv struct Step {
+    /// A store, a call without a result, or the value that gets a name here.
+    value: gutted.ir.ValueId
+    is_named: bool
+}
+
+/// Where a value is read: a block, and a position among its effects.
+@derive(Copy, Eq)
+priv struct Site { block: u32, at: u32 }
+
+priv const AT_END: u32 = 0xFFFF_FFFE
+/// Behind the end of a block, where phis of the next one get their values.
+priv const ON_EDGE: u32 = 0xFFFF_FFFF
+
+/// An expression with more operations than this gets split up.
+priv const LARGEST_EXPRESSION: u32 = 14
+
+priv fn new_plan(move f: gutted.ir.Function, move unnamed: Set<gutted.ir.ValueId>) -> Plan {
+    let order = f.order()
+    let place: Vec<u32> = Vec.filled(f.blocks.len(), gutted.ir.NOT_THERE)
+    for at in 0..order.len() { place[order[at].index] = at.to_u32() }
+    let parents = f.dominators(order)
+    let depth = loop_depths(f, order, place, parents)
+    let count = f.values.len()
+    let plan = Plan { f: move f, order: move order, place: move place, parents: move parents, depth: move depth, is_named: Vec.filled(count, false), unnamed: move unnamed, is_address: Vec.filled(count, false), blocks: [] }
+    plan.choose_places()
+    plan
+}
+
+/// How many loops are around each block, for loops with one entry.
+priv fn loop_depths(f: gutted.ir.Function, order: [gutted.ir.BlockId], place: [u32], parents: [u32]) -> Vec<u32> {
+    let depth: Vec<u32> = Vec.filled(f.blocks.len(), 0)
+    for head in order {
+        let members = loop_members(f, place, parents, head)
+        for at in members { depth[at] += 1 }
+    }
+    depth
+}
+
+/// The blocks of the loop that starts at `head`, or none.
+priv fn loop_members(f: gutted.ir.Function, place: [u32], parents: [u32], head: gutted.ir.BlockId) -> Vec<u32> {
+    let members: Vec<u32> = []
+    let open: Vec<u32> = []
+    let seen: Set<u32> = Set.new()
+    for before in f.blocks[head.index].before {
+        if gutted.ir.dominates(parents, place, head.index, before.index) && seen.insert(before.index) { open.push(before.index) }
+    }
+    if open.is_empty() { return members }
+    if seen.insert(head.index) { members.push(head.index) } else { open.retain({ at => at != head.index }); members.push(head.index) }
+    while open.try_pop() is .Some(at) {
+        members.push(at)
+        for before in f.blocks[at].before { if place[before.index] != gutted.ir.NOT_THERE && seen.insert(before.index) { open.push(before.index) } }
+    }
+    members
+}
+
+/// What is known about the readers of a value while they are collected.
+@derive(Copy)
+priv struct Readers { block: u32, at: u32, count: u32, on_edge: bool }
+
+priv const NO_READERS: Readers = Readers { block: 0xFFFF_FFFF, at: 0, count: 0, on_edge: false }
+
+/// The closest block that both blocks have to pass.
+priv fn Plan.common(plan: Plan, a: u32, b: u32) -> u32 {
+    let (x, y) = (a, b)
+    while x != y { if plan.place[x] > plan.place[y] { x = plan.parents[x] } else { y = plan.parents[y] } }
+    x
+}
+
+priv fn Plan.add_reader(plan: Plan, mut readers: Vec<Readers>, id: gutted.ir.ValueId, site: Site, count: u32) {
+    let old = readers[id.index]
+    if old.count == 0 {
+        readers[id.index] = Readers { block: site.block, at: site.at, count, on_edge: site.at == ON_EDGE }
+        return
+    }
+    let block = plan.common(old.block, site.block)
+    let at = if block != old.block && block != site.block { AT_END } else if old.block == site.block {
+        std.num.min(old.at, site.at)
+    } else if block == old.block {
+        old.at
+    } else {
+        site.at
+    }
+    // Two reads by the same statement are still two copies of the expression.
+    readers[id.index] = Readers { block, at, count: old.count + count, on_edge: old.on_edge || site.at == ON_EDGE }
+}
+
+/// Visits every value after the ones that read it, and decides where it goes.
+priv fn Plan.choose_places(mut plan: Plan) {
+    let (values, _) = plan.f.live_values(plan.order)
+    let count = plan.f.values.len()
+    let readers: Vec<Readers> = Vec.filled(count, NO_READERS)
+    let home: Vec<Site> = Vec.filled(count, Site { block: 0xFFFF_FFFF, at: 0 })
+    for block in plan.order {
+        for at in 0..plan.f.blocks[block.index].effects.len() { home[plan.f.blocks[block.index].effects[at].index] = Site { block: block.index, at: at.to_u32() } }
+    }
+    for block in plan.order {
+        if plan.f.blocks[block.index].end.reads() is .Some(id) { plan.add_reader(mut readers, id, Site { block: block.index, at: AT_END }, 1) }
+        for phi in plan.f.blocks[block.index].phis {
+            plan.is_named[phi.index] = true
+            for i in 0..plan.f.blocks[block.index].before.len() {
+                plan.add_reader(mut readers, plan.f.arg(phi, i.to_u32()), Site { block: plan.f.blocks[block.index].before[i].index, at: ON_EDGE }, 1)
+            }
+        }
+    }
+    let sizes = plan.expression_sizes(values)
+    plan.is_address = plan.find_addresses(values)
+    let earliest = plan.earliest_blocks(values, home)
+    let where_named: Vec<Site> = Vec.filled(count, Site { block: 0xFFFF_FFFF, at: 0 })
+    // Values in the part of an `&&`, `||` or `?:` that does not always run. A call there could be left out.
+    let may_be_skipped: Vec<bool> = Vec.filled(count, false)
+    let index = values.len()
+    while index > 0 {
+        index -= 1
+        let id = values[index]
+        let v = plan.f.values[id.index]
+        let read = readers[id.index]
+        let site = Site { block: read.block, at: read.at }
+        if v.op is .Constant | .Input {
+            plan.is_named[id.index] = v.op is .Input
+            continue
+        }
+        if v.op.has_effect() {
+            let own = home[id.index]
+            let is_inline = read.count == 1 && site.block == own.block && plan.can_move(id, own, site.at) && (v.op is .Load || !may_be_skipped[id.index])
+            plan.is_named[id.index] = v.width > 0 && read.count > 0 && !is_inline
+            if !is_inline { site = own }
+        } else if !plan.is_inline(id, read, sizes[id.index]) {
+            plan.is_named[id.index] = true
+            // It is computed as late as possible, but not inside a loop that it does not need.
+            let best = read.block
+            let at = read.block
+            while at != earliest[id.index] && at != plan.parents[at] {
+                at = plan.parents[at]
+                if plan.depth[at] < plan.depth[best] { best = at }
+            }
+            site = if best == read.block { site } else { Site { block: best, at: AT_END } }
+            if site.at == ON_EDGE { site.at = AT_END }
+        }
+        where_named[id.index] = site
+        let copies = if plan.is_named[id.index] || v.op.has_effect() { 1u32 } else { read.count }
+        let is_choice = v.op is .Select || (v.width == 1 && v.op is .And | .Or)
+        let guarded = guarded_shift(plan.f, id)
+        let is_part = may_be_skipped[id.index] && !plan.is_named[id.index]
+        for i in 0..v.count {
+            let arg = plan.f.arg(id, i)
+            // A shift guard reads the count twice and can skip the shifted value. Keep effects in order.
+            let needs_name = guarded && (i == 1 || !(v.op is .Sar))
+            plan.add_reader(mut readers, arg, site, if needs_name { std.num.max(copies, 2u32) } else { copies })
+            if is_part || (is_choice && i > 0) { may_be_skipped[arg.index] = true }
+        }
+    }
+    plan.write_steps(values, where_named)
+}
+
+priv fn Plan.is_inline(plan: Plan, id: gutted.ir.ValueId, read: Readers, size: u32) -> bool {
+    if plan.f.op(id) is .Unknown { return false }
+    // `&local` needs no name.
+    if frame_offset(plan.f, id).is_some() { return true }
+    if read.count == 1 { return size <= LARGEST_EXPRESSION }
+    if plan.unnamed.contains(id) || size == 0 || (size <= 8 && plan.is_address[id.index]) { return true }
+    // The next value of a variable that something else reads as well has to be that variable.
+    if read.on_edge { return false }
+    size <= 1 && !plan.f.op(id).is_division() && !(plan.f.op(id) is .Select | .MulHigh | .SignedMulHigh)
+}
+
+/// Whether an effect at `own` can happen at position `to` of its block instead.
+priv fn Plan.can_move(plan: Plan, id: gutted.ir.ValueId, own: Site, to: u32) -> bool {
+    let effects = plan.f.blocks[own.block].effects.view_of()
+    let is_load = plan.f.op(id) is .Load
+    let end = std.num.min(to.to_u64(), effects.len())
+    for other in effects[own.at.to_u64() + 1..end] { if !is_load || !(plan.f.op(other) is .Load) { return false } }
+    true
+}
+
+priv fn Plan.find_addresses(plan: Plan, values: [gutted.ir.ValueId]) -> Vec<bool> {
+    let is_address = Vec.filled(plan.f.values.len(), true)
+    for block in plan.order {
+        for phi in plan.f.blocks[block.index].phis { for arg in plan.f.args(phi) { is_address[arg.index] = false } }
+        if plan.f.blocks[block.index].end.reads() is .Some(id) { is_address[id.index] = false }
+    }
+    // Every value comes behind its arguments, so in this direction the readers come first.
+    let at = values.len()
+    while at > 0 {
+        at -= 1
+        let id = values[at]
+        if !(plan.f.op(id) is .Add | .Mul | .ZeroExtend | .SignExtend) { is_address[id.index] = false }
+        for i in 0..plan.f.args(id).len() {
+            let is_place = plan.f.op(id) is .Load | .Store && i == 0
+            if !is_place && !is_address[id.index] { is_address[plan.f.args(id)[i].index] = false }
+        }
+    }
+    is_address
+}
+
+/// Operations in the expression for each value, where values that many read count as names.
+priv fn Plan.expression_sizes(plan: Plan, values: [gutted.ir.ValueId]) -> Vec<u32> {
+    let uses: Vec<u32> = Vec.filled(plan.f.values.len(), 0)
+    for id in values { for arg in plan.f.args(id) { uses[arg.index] += 1 } }
+    let sizes: Vec<u32> = Vec.filled(plan.f.values.len(), 0)
+    for id in values {
+        let v = plan.f.values[id.index]
+        if v.op is .Constant | .Input { continue }
+        let size: u32 = if v.op is .ZeroExtend | .SignExtend | .Truncate { 0 } else { 1 }
+        // A part that is too large gets a name, and then it is small.
+        for arg in plan.f.args(id) { if (uses[arg.index] <= 1 || sizes[arg.index] <= 1) && sizes[arg.index] <= LARGEST_EXPRESSION { size += sizes[arg.index] } }
+        sizes[id.index] = std.num.min(size, LARGEST_EXPRESSION + 1)
+    }
+    sizes
+}
+
+/// The first block where everything that a value needs is there.
+priv fn Plan.earliest_blocks(plan: Plan, values: [gutted.ir.ValueId], home: [Site]) -> Vec<u32> {
+    let earliest: Vec<u32> = Vec.filled(plan.f.values.len(), 0)
+    for block in plan.order { for phi in plan.f.blocks[block.index].phis { earliest[phi.index] = block.index } }
+    for id in values {
+        let v = plan.f.values[id.index]
+        if v.op.has_effect() {
+            earliest[id.index] = home[id.index].block
+            continue
+        }
+        let best = if v.op.is_division() && v.number != 0 { (v.number - 1).to_u32() } else { 0u32 }
+        for arg in plan.f.args(id) { if plan.place[earliest[arg.index]] > plan.place[best] { best = earliest[arg.index] } }
+        earliest[id.index] = best
+    }
+    earliest
+}
+
+/// Puts the statements of every block in order: each one right before the first that needs it.
+priv fn Plan.write_steps(mut plan: Plan, values: [gutted.ir.ValueId], sites: [Site]) {
+    // Pure values with a name, by block. `values` has each one behind what it needs.
+    let named: Vec<Vec<gutted.ir.ValueId>> = [[] for _ in 0..plan.f.blocks.len()]
+    for id in values { if plan.is_named[id.index] && !plan.f.op(id).has_effect() && !(plan.f.op(id) is .Input) { named[sites[id.index].block].push(id) } }
+    let updates = plan.phi_updates()
+    for index in 0..plan.f.blocks.len() {
+        let steps: Vec<Step> = []
+        let effects = plan.f.blocks[index].effects.view_of()
+        for at in 0..=effects.len() {
+            let here: Vec<gutted.ir.ValueId> = [id for id in named[index] if (sites[id.index].at == at || (at == effects.len() && sites[id.index].at >= at))]
+            plan.push_group(move here, updates, mut steps)
+            if at == effects.len() { break }
+            let v = plan.f.values[effects[at].index]
+            let is_statement = plan.is_named[effects[at].index] || v.width == 0 || sites[effects[at].index] == Site { block: index.to_u32(), at: at.to_u32() }
+            if is_statement { steps.push(Step { value: effects[at], is_named: plan.is_named[effects[at].index] }) }
+        }
+        plan.blocks.push(move steps)
+    }
+}
+
+/// Values that a phi gets for the next round and that are made from the phi itself, as in `i = i + 1`.
+priv fn Plan.phi_updates(plan: Plan) -> Set<gutted.ir.ValueId> {
+    let updates: Set<gutted.ir.ValueId> = Set.new()
+    let names: Vec<gutted.ir.ValueId> = []
+    for block in plan.order {
+        for phi in plan.f.blocks[block.index].phis {
+            for arg in plan.f.args(phi) {
+                names.clear()
+                plan.names_in(arg, mut names)
+                if names.contains(phi) { let _ = updates.insert(arg) }
+            }
+        }
+    }
+    updates
+}
+
+/// Whether a value is a phi and a constant.
+pub fn Plan.is_step(plan: Plan, id: gutted.ir.ValueId) -> bool {
+    plan.f.op(id) is .Add && plan.f.op(plan.f.arg(id, 0)) is .Phi && plan.f.constant(plan.f.arg(id, 1)).is_some()
+}
+
+/// Adds statements that can stand in the same place. Those that change a variable for the next round come
+/// last, so that the others can still read its old value.
+priv fn Plan.push_group(plan: Plan, move group: Vec<gutted.ir.ValueId>, updates: Set<gutted.ir.ValueId>, mut steps: Vec<Step>) {
+    let names: Vec<gutted.ir.ValueId> = []
+    while !group.is_empty() {
+        let pick: Option<u64> = .None
+        for at in 0..group.len() {
+            names.clear()
+            plan.names_in(group[at], mut names)
+            if group.find_index({ other => names.contains(other) }).is_some() { continue }
+            if !updates.contains(group[at]) {
+                pick = .Some(at)
+                break
+            }
+            // Of these, a counter comes last, where a `for` has it.
+            if pick.is_none() || pick is .Some(old) && plan.is_step(group[old]) { pick = .Some(at) }
+        }
+        // Values never need each other in a circle, so there is always one.
+        let at = pick ?? 0
+        steps.push(Step { value: group[at], is_named: true })
+        let _ = try group.remove(at)
+    }
+}
+
+/// The names that a statement reads when it computes `id`, or all that `id` stands for if it has no name.
+pub fn Plan.names_in(plan: Plan, id: gutted.ir.ValueId, mut found: Vec<gutted.ir.ValueId>) {
+    let open: Vec<gutted.ir.ValueId> = []
+    for arg in plan.f.args(id) { open.push(arg) }
+    while open.try_pop() is .Some(at) {
+        if plan.is_named[at.index] {
+            found.push(at)
+            continue
+        }
+        for arg in plan.f.args(at) { open.push(arg) }
+    }
+}

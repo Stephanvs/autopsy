@@ -1,0 +1,119 @@
+namespace gutted.debuginfo
+
+@derive(bind.Pack)
+pub struct Lines {
+    /// A `FileId` counts these. A file that nobody describes has an empty path.
+    pub files: Vec<SourceFile> = []
+    pub problems: Vec<gutted.model.Problem> = []
+    /// Sorted by address, without overlap.
+    priv spans: Vec<Span> = []
+    priv runs: Vec<Run> = []
+    priv rows: Vec<Row> = []
+}
+
+@derive(Eq, bind.Pack)
+pub struct SourceFile { pub path: str, pub checksum: Option<Checksum> = .None }
+
+@derive(Eq, bind.Pack)
+pub struct Checksum { pub kind: ChecksumKind, pub bytes: Vec<u8> }
+
+@derive(Copy, Eq, Show, bind.Pack)
+pub enum ChecksumKind { Md5, Sha1, Sha256 }
+
+/// Rows with rising addresses. The last one ends the run and has no line.
+@derive(Copy, bind.Pack)
+priv struct Run { start: u64, first: u32, count: u32 }
+
+/// `distance` is the address less the start of the run.
+@derive(Copy, Eq, bind.Pack)
+priv struct Row { distance: u32, line: u32, file: u32, column: u16, is_statement: bool }
+
+/// The code from `start` up to `end`.
+@derive(Copy, Eq, Show)
+pub struct LineRow {
+    pub start: u64
+    pub end: u64
+    pub position: Position
+    /// Whether the compiler recommends to stop here.
+    pub is_statement: bool
+}
+
+pub struct LineWriter { lines: Lines, first: u64 = 0, start: u64 = 0, last: u64 = 0 }
+
+pub fn LineWriter.add(mut w: LineWriter, at: u64, line: u32, file: u32, column: u32, is_statement: bool) {
+    // A run cannot go back, and `Row.distance` has 32 bits.
+    if w.lines.rows.len() > w.first && (at < w.last || at - w.start > 0xFFFF_FFFF) { w.finish(w.last) }
+    if w.lines.rows.len() == w.first { w.start = at }
+    w.last = at
+    w.lines.rows.push(Row { distance: (at - w.start).to_u32(), line, file, column: if column > 0xFFFF { 0 } else { column.to_u16() }, is_statement })
+}
+
+/// Ends the run at the address `end`.
+pub fn LineWriter.finish(mut w: LineWriter, end: u64) {
+    let count = w.lines.rows.len() - w.first
+    if count == 0 { return }
+    let last = std.num.min(std.num.max(end, w.last) - w.start, 0xFFFF_FFFF)
+    w.lines.rows.push(Row { distance: last.to_u32(), line: 0, file: 0, column: 0, is_statement: false })
+    if last > 0 { w.lines.spans.push(Span { start: w.start, end: w.start.saturating_add(last), value: w.lines.runs.len().to_u32() }) }
+    w.lines.runs.push(Run { start: w.start, first: w.first.to_u32(), count: count.to_u32() + 1 })
+    w.first = w.lines.rows.len()
+}
+
+pub fn LineWriter.drop_run(mut w: LineWriter) { w.lines.rows.truncate(w.first) }
+
+pub fn LineWriter.into_lines(move w: LineWriter) -> Lines {
+    let lines = move w.lines
+    let spans = std.mem.take(mut lines.spans)
+    lines.spans = flatten(move spans)
+    lines
+}
+
+/// A line of 0 means that the compiler does not say.
+pub fn Lines.at(lines: Lines, at: gutted.model.Address) -> Option<LineRow> {
+    if at.space != gutted.model.Space.main() { return .None }
+    let run = lines.runs[span_at(lines.spans, at.offset())?]
+    let distance = at.offset() - run.start
+    let rows = lines.rows.view_of()[run.first.to_u64()..run.first.to_u64() + run.count.to_u64()]
+    let index = std.slice.partition_point(rows) { row => row.distance <= distance }
+    if index == 0 || index == rows.len() { return .None }
+    .Some(row_of(run, rows, index - 1))
+}
+
+priv fn row_of(run: Run, rows: [Row], index: u64) -> LineRow {
+    let row = rows[index]
+    LineRow {
+        start: run.start + row.distance.to_u64()
+        end: run.start + rows[index + 1].distance.to_u64()
+        position: Position { file: FileId { index: row.file }, line: row.line, column: row.column.to_u32() }
+        is_statement: row.is_statement
+    }
+}
+
+/// In the order of the debug information. Several rows can have the same start, and then only the
+/// last one has code.
+pub fn Lines.each(lines: Lines, f: LineRow -> () fails E) fails E {
+    for run in lines.runs {
+        let rows = lines.rows.view_of()[run.first.to_u64()..run.first.to_u64() + run.count.to_u64()]
+        for i in 0..rows.len() - 1 { f(row_of(run, rows, i))? }
+    }
+}
+
+/// Sorted by address. Pieces that touch are one.
+pub fn Lines.code_of(lines: Lines, file: FileId, line: u32) -> Vec<gutted.model.Extent> {
+    let found: Vec<Span> = []
+    lines.each { row => if row.position.line == line && row.position.file == file && row.start < row.end { found.push(Span { start: row.start, end: row.end, value: 0 }) } }
+    joined_extents(move found)
+}
+
+/// Where there are rows, sorted and without overlap. The ends are exclusive.
+pub fn Lines.ranges(lines: Lines) -> Vec<(u64, u64)> { [(span.start, span.end) for span in lines.spans] }
+
+priv fn join_path(folder: str, name: str) -> str {
+    if folder.is_empty() || name.is_empty() || is_rooted(name) { return name.clone() }
+    let mark = if !folder.contains("/") && folder.contains("\\") { "\\" } else { "/" }
+    if folder.ends_with("/") || folder.ends_with("\\") { "$folder$name" } else { "$folder$mark$name" }
+}
+
+priv fn is_rooted(path: str) -> bool {
+    path.starts_with("/") || path.starts_with("\\") || path.len() > 2 && path.byte(1) == ':' && (path.byte(2) == '\\' || path.byte(2) == '/')
+}

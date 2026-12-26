@@ -1,0 +1,157 @@
+namespace gutted.sleigh
+
+// Macros disappear when the constructor or macro that uses them is complete. Their operations are
+// copied, and each parameter is replaced by the varnode that was passed for it.
+
+priv fn finish_template(mut c: Compiler, mut template: Template) fails { Stopped } {
+    expand_macros(mut c, mut template)?
+    add_builds(mut c, mut template)?
+    if !settle_sizes(mut c, mut template)? {
+        for step in template.steps {
+            if step.action is .Operation(op) && op is .Branch | .BranchIf | .Call && lacks_size(step.inputs[0]) {
+                let name = if step.inputs[0].offset is .Handle { operand, .. } { operand_name(c, operand) } else { "field" }
+                let size = if c.default_space == NONE { 1 } else { c.spaces[c.default_space].size }
+                error_at(mut c, step.place, "a jump to a field needs a table that exports the address, as in \"dest: $name is $name { export *:$size $name; }\"")
+                return
+            }
+        }
+        error_at(mut c, template.place, "the size of a number or a temporary does not follow from its use, write it as in \"name:4\"")
+    }
+    if !settle_export(mut template) {
+        error_at(mut c, template.place, "the size of what the constructor exports is not known, write it as in \"name:4\"")
+    }
+}
+
+priv fn expand_macros(mut c: Compiler, mut template: Template) fails { Stopped } {
+    if !template.steps.any({ step => step.action is .Macro(_) }) {
+        let cost = template.cost
+        template.cost = 0
+        charge_effect(mut c, mut template, cost)?
+        return
+    }
+    template.cost = 0
+    let steps = std.mem.replace(mut template.steps, [])
+    for step in move steps {
+        if step.action is .Macro(index) {
+            insert_macro(mut c, mut template, index, step)?
+        } else {
+            charge_effect(mut c, mut template, 1 + step.inputs.len())?
+            template.steps.push(move step)
+        }
+    }
+}
+
+priv fn charge_effect(mut c: Compiler, mut template: Template, cost: u64) fails { Stopped } {
+    if template.cost + cost > MOST_STEPS {
+        error_at(mut c, template.place, "the effect has more than $MOST_STEPS operations and inputs")
+        fail Stopped {}
+    }
+    if c.steps + cost > MOST_ALL_STEPS {
+        error_at(mut c, template.place, "the definition has more than $MOST_ALL_STEPS operations and inputs")
+        fail Stopped {}
+    }
+    template.cost += cost
+    c.steps += cost
+    spend(mut c, 4 * cost)?
+}
+
+priv fn insert_macro(mut c: Compiler, mut template: Template, index: u32, call: Step) fails { Stopped } {
+    let first_label = template.labels
+    let count = c.macros[index].effect.steps.len()
+    charge_effect(mut c, mut template, c.macros[index].effect.cost)?
+    template.labels += c.macros[index].effect.labels
+    for at in 0..count {
+        let step = c.macros[index].effect.steps[at].clone()
+        if step.action is .Label(label) { step.action = .Label(first_label + label) }
+        if step.output is .Some(output) {
+            if is_cut_from_number(c, output, call.inputs) {
+                error_at(mut c, call.place, "the macro \"${c.symbols[c.macros[index].symbol].name}\" assigns to some bits of a parameter, so it needs a varnode here and not a temporary")
+                return
+            }
+            step.output = .Some(replaced(mut c, output, call))
+        }
+        for slot in 0..step.inputs.len() {
+            let input = step.inputs[slot]
+            if input.offset is .Label(label) { input.offset = .Label(first_label + label) }
+            let cut = replaced(mut c, input, call)
+            if is_cut_from_number(c, input, call.inputs) && input.offset is .Handle { operand, plus, .. } {
+                // A temporary has no bits with a place of their own, so an operation has to cut them out.
+                let whole = call.inputs[c.operands[operand].index]
+                let out = Varnode { is_nameless: false, ..temporary(mut c, input.size) }
+                charge_effect(mut c, mut template, 3)?
+                template.steps.push(operation(.SubPiece, .Some(out), [whole, constant(plus, 4)], call.place))
+                cut = out
+            }
+            step.inputs[slot] = cut
+        }
+        template.steps.push(move step)
+    }
+}
+
+/// Whether `v` is a part of a parameter for which the call passes a temporary or a number without a size.
+priv fn is_cut_from_number(c: Compiler, v: Varnode, passed: Vec<Varnode>) -> bool {
+    if v.offset is .Handle { operand, field, .. } && field is .OffsetPlus {
+        let whole = passed[c.operands[operand].index]
+        return is_temporary(whole) || lacks_size(whole)
+    }
+    false
+}
+
+priv fn replaced(mut c: Compiler, v: Varnode, call: Step) -> Varnode {
+    Varnode {
+        space: replaced_part(mut c, v.space, call), offset: replaced_part(mut c, v.offset, call)
+        size: replaced_part(mut c, v.size, call), is_nameless: false
+    }
+}
+
+priv fn replaced_part(mut c: Compiler, part: Part, call: Step) -> Part {
+    let .Handle { operand, field, plus } = part else { return part }
+    let passed = call.inputs[c.operands[operand].index]
+    match field {
+        .Space => passed.space,
+        .Offset => passed.offset,
+        .Size => passed.size,
+        .OffsetPlus => match passed.offset {
+            .Real(offset) => .Real(offset.wrapping_add(plus & 0xFFFF)),
+            .Handle { operand: outer, field: .Offset, .. } => .Handle { operand: outer, field: .OffsetPlus, plus },
+            _ => {
+                error_at(mut c, call.place, "the macro uses some bits of a parameter, and those of what is passed here have no place")
+                ZERO
+            },
+        },
+    }
+}
+
+/// Every operand that is a table needs a place where its effect goes. The ones that the constructor does
+/// not place come first.
+priv fn add_builds(mut c: Compiler, mut template: Template) fails { Stopped } {
+    let own = c.constructors[c.constructor].operands.clone()
+    let is_built: Vec<bool> = Vec.filled(own.len(), false)
+    for step in template.steps {
+        let .Build(operand) = step.action else { continue }
+        let at = c.operands[operand].index
+        if !is_table_operand(c, operand) {
+            error_at(mut c, step.place, "\"${operand_name(c, operand)}\" is not a table, so there is nothing to build")
+        } else if is_built[at] {
+            error_at(mut c, step.place, "\"${operand_name(c, operand)}\" is built twice")
+        }
+        is_built[at] = true
+    }
+    let missing: Vec<Step> = []
+    for operand in own {
+        if !is_built[c.operands[operand].index] && is_table_operand(c, operand) {
+            missing.push(Step { action: .Build(operand), output: .None, inputs: [], place: template.place })
+        }
+    }
+    charge_effect(mut c, mut template, missing.len())?
+    missing.reverse()
+    missing.append_move(std.mem.replace(mut template.steps, []))
+    template.steps = move missing
+}
+
+priv fn is_table_operand(c: Compiler, operand: u32) -> bool { table_of(c, operand) != NONE }
+
+/// The table that an operand stands for, or `NONE`.
+priv fn table_of(c: Compiler, operand: u32) -> u32 {
+    if c.operands[operand].definition is .Symbol(symbol) && c.symbols[symbol].meaning is .Table(table) { table } else { NONE }
+}

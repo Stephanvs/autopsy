@@ -1,0 +1,338 @@
+namespace gutted.analysis
+
+@derive(Copy)
+priv struct Discovery {}
+
+impl Roster for Discovery {
+    fn passes() -> Vec<Pass> {
+        [flow_pass(), constants_pass(), pointers_pass(), strings_pass(), data_pass(), leftovers_pass()]
+    }
+}
+
+priv fn example(code: Vec<u8>, data: Vec<u8>, move extra: gutted.model.Draft) -> Bench<Discovery> needs { gutted.model.Library } fails { gutted.library.NoProcessor } {
+    let engine = Engine.new<Discovery>()
+    let authors = engine.authors()
+    authors.push(("file", .Loaded))
+    authors.push(("person", .Stated))
+    let bytes = code.clone()
+    bytes.append_copy(data)
+    if !code.is_empty() {
+        extra.say(.Region { at: at(START), mapped: .{ name: ".text", size: code.len(), access: .{ execute: true }, file_offset: 0, file_size: code.len() } })
+        extra.say(.Function(at(START)))
+    }
+    if !data.is_empty() {
+        extra.say(.Region { at: at(0x8000), mapped: .{ name: ".rodata", size: data.len(), access: .{}, file_offset: code.len(), file_size: data.len() } })
+    }
+    let b = Bench { program: gutted.model.Program.new(move bytes, move authors), engine: move engine, knowledge: knowledge_of(X64)? }
+    tell(mut b, "file", move extra)
+    b
+}
+
+priv fn analyze_example(mut b: Bench<Discovery>) needs { std.tasks.Tasks } {
+    provide { Monitor.Silent } { assert b.engine.run(mut b.program, b.knowledge) == .Finished }
+    b.program.for_each_problem { _, _, problem => assert !(problem.cause is .Unstable | .GaveUp) }
+}
+
+test "an uncalled function follows alignment padding but its interior is not a function" {
+    provide { Real } { provide { Files } {
+        let code = code_of("c3 cccccccccccccccccccccccccccccc 554889e5 31c0 5d c3")
+        let b = example(code, [], gutted.model.Draft.new())?
+        analyze_example(mut b)
+        let entry = b.program.function_at(at(0x1010)) ?? fail NotFound {}
+        assert b.program.layer(entry.by).strength == .Guess
+        assert b.program.function_from(at(0x1001)) == .Some(at(0x1010))
+        assert b.program.function_from(at(0x1011)) == .None
+        assert b.program.functions_in(gutted.model.Extent.new(at(0x1017), 1) ?? fail NotFound {}) == [at(0x1010)]
+        let pad = b.program.cover_at(at(0x1001)) ?? fail NotFound {}
+        assert pad.value == gutted.model.Cover.Nothing(15)
+        let change = gutted.model.Draft.new()
+        change.say(.Cover { at: at(0x1010), cover: .Data { size: 8, of: .Unknown(8) } })
+        tell(mut b, "person", change.clone())
+        analyze_example(mut b)
+        assert b.program.function_at(at(0x1010)).is_none()
+        let fresh = example(code, [], gutted.model.Draft.new())?
+        tell(mut fresh, "person", move change)
+        analyze_example(mut fresh)
+        for pass in Roster.passes<Discovery>() { assert dump(b.program, pass.name) == dump(fresh.program, pass.name) }
+    } }
+}
+
+test "a callback table points to entries but a pointer into an instruction is not an entry" {
+    provide { Real } { provide { Files } {
+        let code = code_of("b802000000c3 cccccccccccccccccccc 31c0c3")
+        let data = code_of("0010000000000000 1010000000000000 0110000000000000")
+        let b = example(code, data, gutted.model.Draft.new())?
+        analyze_example(mut b)
+        assert b.program.links_from(at(0x8000)) == [(gutted.model.Link { from: at(0x8000), to: at(0x1000) }, gutted.model.LinkKind.Pointer)]
+        assert b.program.links_from(at(0x8008)) == [(gutted.model.Link { from: at(0x8008), to: at(0x1010) }, gutted.model.LinkKind.Pointer)]
+        assert b.program.links_from(at(0x8010)).is_empty()
+        assert b.program.function_at(at(0x1001)).is_none()
+        let function = b.program.function_at(at(0x1010)) ?? fail NotFound {}
+        assert b.program.layer(function.by).author == "pointers"
+        let pointer = b.program.cover_at(at(0x8008)) ?? fail NotFound {}
+        assert pointer.value == gutted.model.Cover.Data { size: 8, of: .Pointer(.Void) }
+    } }
+}
+
+test "text uses the width of its characters and a reference supports a short string" {
+    provide { Real } { provide { Files } {
+        let data = code_of("4f4b00 4e4f00 636166c3a900 77006900640065000000 0000 660000006f000000750000007200000000000000")
+        let b = example(code_of("488d05f96f0000 c3"), data, gutted.model.Draft.new())?
+        analyze_example(mut b)
+        for (start, width, count) in [(0x8000u64, 1u8, 3u64), (0x8006, 1, 6), (0x800c, 2, 5), (0x8018, 4, 5)] {
+            let item = b.program.cover_at(at(start)) ?? fail NotFound {}
+            assert item.value == gutted.model.Cover.Data { size: width.to_u64() * count, of: .Array { of: .Character(width), count } }
+        }
+        assert b.program.cover_at(at(0x8003)).is_none()
+    } }
+}
+
+test "memory operands describe a float, a vector and a store by the width the code uses" {
+    provide { Real } { provide { Files } {
+        let code = code_of("f20f5805f86f0000 660f6f0500700000 89050a700000 f30f100506700000 c3")
+        let b = example(code, Vec.filled(40, 0), gutted.model.Draft.new())?
+        analyze_example(mut b)
+        for (start, width, of) in [(0x8000u64, 8u64, gutted.model.Type.Float(8)), (0x8010, 16, .Unknown(16)), (0x8020, 4, .Integer { size: 4, signed: false }), (0x8024, 4, .Float(4))] {
+            let item = b.program.cover_at(at(start)) ?? fail NotFound {}
+            assert item.value == gutted.model.Cover.Data { size: width, of: of.clone() }
+        }
+    } }
+}
+
+test "the library supplies prologues only when the processor and patterns are available" {
+    provide { Real } { provide { Files } {
+        let patterns = prologues("x86:LE:64:default", "gcc")
+        assert matches_prologue(patterns, [0x55, 0x48, 0x89, 0xe5])
+        assert !matches_prologue(patterns, [0x55, 0x48])
+        assert matches_prologue(prologues("AARCH64:LE:64:v8A", "default"), [0xfd, 0x7b, 0xbf, 0xa9])
+    } }
+    provide { gutted.model.Library.Empty } {
+        assert prologues("x86:LE:64:default", "gcc").is_empty()
+    }
+}
+
+test "a scaled memory operand identifies the base and width of an array" {
+    provide { Real } { provide { Files } {
+        let b = example(code_of("8b048500800000 c3"), Vec.filled(24, 0), gutted.model.Draft.new())?
+        analyze_example(mut b)
+        let item = b.program.cover_at(at(0x8000)) ?? fail NotFound {}
+        assert item.value == gutted.model.Cover.Data { size: 4, of: .Array { of: .Integer { size: 4, signed: false }, count: 1 } }
+        assert b.program.cover_at(at(0x8004)).is_none()
+    } }
+}
+
+test "repeated callbacks and cyclic data pointers resolve once per slot, also after a byte edit" {
+    provide { std.sys.SystemFs } { provide { Files } {
+        let data = code_of("0880000000000000 0080000000000000")
+        for _ in 0..2048 { data.append_copy([0, 0x10, 0, 0, 0, 0, 0, 0]) }
+        let code = code_of("c3")
+        let b = example(code, data, gutted.model.Draft.new())?
+        provide { std.tasks.PoolTasks } { analyze_example(mut b) }
+        assert b.program.links_to(at(0x1000)).len() == 2048
+        assert b.program.links_to(at(0x8008)) == [(gutted.model.Link { from: at(0x8000), to: at(0x8008) }, gutted.model.LinkKind.Pointer)]
+        assert b.program.links_to(at(0x8000)) == [(gutted.model.Link { from: at(0x8008), to: at(0x8000) }, gutted.model.LinkKind.Pointer)]
+        let change = gutted.model.Draft.new()
+        change.say(.Byte { at: at(0x8011), value: 0 })
+        tell(mut b, "person", change.clone())
+        provide { std.tasks.PoolTasks } { analyze_example(mut b) }
+        assert b.program.links_to(at(0x1000)).len() == 2047
+        assert b.program.cover_at(at(0x8010)).is_none()
+        let fresh = example(code, data, gutted.model.Draft.new())?
+        tell(mut fresh, "person", move change)
+        provide { std.tasks.Tasks.Deterministic } { analyze_example(mut fresh) }
+        for pass in Roster.passes<Discovery>() { assert dump(b.program, pass.name) == dump(fresh.program, pass.name) }
+    } }
+}
+
+test "a megabyte of overlapping wide text reports the length limit at each cut" {
+    provide { Real } { provide { Files } {
+        let data: Vec<u8> = Vec.filled(1024 * 1024, 0)
+        for i in 0..data.len() / 2 { data[2 * i] = 'A' }
+        let b = example([], data, gutted.model.Draft.new())?
+        analyze_example(mut b)
+        let limits: Vec<u64> = []
+        b.program.for_each_problem { _, at, problem =>
+            if problem.cause is .TooMany && problem.subject == "bytes in a possible wide string" { limits.push(at.offset()) }
+        }
+        limits.sort()
+        assert limits == [0x8000u64 + i * 16384 for i in 0..64]
+        assert b.program.cover_at(at(0x8000)).is_none()
+        assert b.program.cover_at(at(0x108000 - 2)).is_none()
+    } }
+}
+
+test "executable text that runs off the file does not establish a function" {
+    provide { Real } { provide { Files } {
+        let code = code_of("c3 cccccccccccccccccccccccccccccc")
+        code.append_copy(Vec.filled(64 * 1024, 'P'))
+        let b = example(code, [], gutted.model.Draft.new())?
+        analyze_example(mut b)
+        assert b.program.function_from(at(0x1001)).is_none()
+        assert (b.program.cover_at(at(0x1001)) ?? fail NotFound {}).value == gutted.model.Cover.Nothing(15)
+        let tail = example(code_of("c3 cccccccccccccccccccccccccccccc 554889e5 31c0 5d"), [], gutted.model.Draft.new())?
+        analyze_example(mut tail)
+        assert tail.program.function_from(at(0x1001)).is_none()
+    } }
+}
+
+test "a Windows hot patch reservation belongs to its unaligned function" {
+    provide { Real } { provide { Files } {
+        let b = example(code_of("c3 8bff 558bec 33c0 5d c3"), [], gutted.model.Draft.new())?
+        b.knowledge = knowledge_of("x86:LE:32:default")?
+        b.knowledge.prologues = prologues("x86:LE:32:default", "windows")
+        analyze_example(mut b)
+        assert b.program.function_from(at(0x1001)) == .Some(at(0x1001))
+        assert b.program.function_from(at(0x1002)).is_none()
+        assert b.program.functions_in(gutted.model.Extent.new(at(0x1001), 2) ?? fail NotFound {}) == [at(0x1001)]
+    } }
+}
+
+test "references and strings can cross a work unit boundary" {
+    provide { Real } { provide { Files } {
+        let data: Vec<u8> = Vec.filled(0x7ff8, 0)
+        data.append_copy(code_of("0080000000000000 0880000000000000"))
+        data.append_copy(Vec.filled(0x3ff4, 0))
+        data.append_copy(code_of("63726f7373696e6700"))
+        let b = example([], data, gutted.model.Draft.new())?
+        analyze_example(mut b)
+        assert b.program.links_from(at(0xfff8)) == [(gutted.model.Link { from: at(0xfff8), to: at(0x8000) }, gutted.model.LinkKind.Pointer)]
+        assert b.program.links_from(at(0x10000)) == [(gutted.model.Link { from: at(0x10000), to: at(0x8008) }, gutted.model.LinkKind.Pointer)]
+        let text = b.program.cover_at(at(0x14000)) ?? fail NotFound {}
+        assert text.begins == at(0x13ffc)
+        assert text.value == gutted.model.Cover.Data { size: 9, of: .Array { of: .Character(1), count: 9 } }
+    } }
+}
+
+test "read only data in an executable segment contains literals, not routines" {
+    provide { Real } { provide { Files } {
+        let data = code_of("68656c6c6f00 00000000000000000000 554889e5 31c0 5d c3")
+        let b = example([], data, gutted.model.Draft.new())?
+        let change = gutted.model.Draft.new()
+        change.say(.Region { at: at(0x8000), mapped: .{ name: ".rodata", size: data.len(), access: .{ execute: true }, file_offset: 0, file_size: data.len() } })
+        tell(mut b, "file", move change)
+        analyze_example(mut b)
+        let text = b.program.cover_at(at(0x8000)) ?? fail NotFound {}
+        assert text.value == gutted.model.Cover.Data { size: 6, of: .Array { of: .Character(1), count: 6 } }
+        assert b.program.function_from(at(0x8000)).is_none()
+    } }
+}
+
+test "a relocation names a callback and a byte edit invalidates its evidence" {
+    provide { Real } { provide { Files } {
+        let facts = gutted.model.Draft.new()
+        let fixup = gutted.model.Fixup.number(0x1010, 8, false, .Some(at(0x1010))) ?? fail NotFound {}
+        facts.say(.Fixup { at: at(0x8000), fixup })
+        let b = example(code_of("c3 cccccccccccccccccccccccccccccc 31c0c3"), Vec.filled(8, 0), move facts)?
+        analyze_example(mut b)
+        let entry = b.program.function_at(at(0x1010)) ?? fail NotFound {}
+        assert b.program.layer(entry.by).author == "pointers"
+        assert b.program.links_from(at(0x8000)) == [(gutted.model.Link { from: at(0x8000), to: at(0x1010) }, gutted.model.LinkKind.Pointer)]
+        let change = gutted.model.Draft.new()
+        change.say(.Byte { at: at(0x8000), value: 0xff })
+        tell(mut b, "person", move change)
+        analyze_example(mut b)
+        assert b.program.links_from(at(0x8000)).is_empty()
+        assert b.program.cover_at(at(0x8000)).is_none()
+    } }
+}
+
+test "a conditional tail call can reach an aligned function beyond a return" {
+    provide { Real } { provide { Files } {
+        let code = code_of("c3 cccccccccccccccccccccccccccccc 85ff750c31c0c3 cccccccccccccccccc 554889e531c05dc3")
+        let b = example(code, [], gutted.model.Draft.new())?
+        analyze_example(mut b)
+        assert b.program.function_from(at(0x1001)) == .Some(at(0x1010))
+        assert b.program.function_from(at(0x1011)) == .Some(at(0x1020))
+        assert b.program.functions_in(gutted.model.Extent.new(at(0x1022), 1) ?? fail NotFound {}) == [at(0x1020)]
+        assert b.program.links_from(at(0x1012)) == [(gutted.model.Link { from: at(0x1012), to: at(0x1020) }, gutted.model.LinkKind.Jump)]
+    } }
+}
+
+test "a callback to Thumb code sets its mode and keeps the address even" {
+    provide { Real } { provide { Files } {
+        let code = code_of("1eff2fe1 000000000000000000000000 01207047")
+        let b = example(code, code_of("00100000 11100000"), gutted.model.Draft.new())?
+        b.knowledge = knowledge_of("ARM:LE:32:v8")?
+        analyze_example(mut b)
+        assert b.program.links_from(at(0x8004)) == [(gutted.model.Link { from: at(0x8004), to: at(0x1010) }, gutted.model.LinkKind.Pointer)]
+        let start = b.program.function_at(at(0x1010)) ?? fail NotFound {}
+        assert b.program.layer(start.by).author == "pointers"
+        assert b.program.function_at(at(0x1011)).is_none()
+        assert b.program.functions_in(gutted.model.Extent.new(at(0x1013), 1) ?? fail NotFound {}) == [at(0x1010)]
+        assert b.program.modes_at(at(0x1010)).any({ mode => mode.0.variable == "TMode" && mode.0.value == 1 })
+    } }
+}
+
+test "a segment with a large zero fill still has a file backed function" {
+    provide { Real } { provide { Files } {
+        let code = code_of("c3 cccccccccccccccccccccccccccccc 31c0c3")
+        let b = example(code, [], gutted.model.Draft.new())?
+        let change = gutted.model.Draft.new()
+        change.say(.Region { at: at(START), mapped: .{ name: ".text", size: 0x40000000, access: .{ execute: true }, file_offset: 0, file_size: code.len() } })
+        change.say(.Function(at(START)))
+        tell(mut b, "file", move change)
+        analyze_example(mut b)
+        assert b.program.function_from(at(0x1001)) == .Some(at(0x1010))
+        assert b.program.function_from(at(0x1011)).is_none()
+        assert b.program.cover_at(at(0x2000)).is_none()
+    } }
+}
+
+test "a guessed Thumb mode at a known entry goes away when the code changes" {
+    provide { std.sys.SystemFs } { provide { Files } {
+        let facts = gutted.model.Draft.new()
+        facts.say(.Function(at(0x1010)))
+        let code = code_of("1eff2fe1 000000000000000000000000 01207047")
+        let b = example(code, [], facts.clone())?
+        b.knowledge = knowledge_of("ARM:LE:32:v8")?
+        provide { std.tasks.PoolTasks } { analyze_example(mut b) }
+        assert b.program.modes_at(at(0x1010)).any({ mode => mode.0.variable == "TMode" && mode.0.value == 1 })
+        assert b.program.functions_in(gutted.model.Extent.new(at(0x1013), 1) ?? fail NotFound {}) == [at(0x1010)]
+        let change = gutted.model.Draft.new()
+        let arm = code_of("1eff2fe1")
+        for i in 0..arm.len() { change.say(.Byte { at: at(0x1010 + i), value: arm[i] }) }
+        tell(mut b, "person", change.clone())
+        provide { std.tasks.PoolTasks } { analyze_example(mut b) }
+        assert b.program.modes_at(at(0x1010)).is_empty()
+        assert b.program.functions_in(gutted.model.Extent.new(at(0x1013), 1) ?? fail NotFound {}) == [at(0x1010)]
+        let fresh = example(code, [], move facts)?
+        fresh.knowledge = knowledge_of("ARM:LE:32:v8")?
+        tell(mut fresh, "person", move change)
+        provide { std.tasks.Tasks.Deterministic } { analyze_example(mut fresh) }
+        for pass in Roster.passes<Discovery>() { assert dump(b.program, pass.name) == dump(fresh.program, pass.name) }
+    } }
+}
+
+test "returning cases after an indirect branch do not become functions" {
+    provide { Real } { provide { Files } {
+        let code = code_of("c0035fd6 000000000000000000000000 e80300aa 60011fd6 6000028b c0035fd6 e00302cb c0035fd6 600c029b c0035fd6 00000000000000000000000000000000 20008052 c0035fd6")
+        let b = example(code, [], gutted.model.Draft.new())?
+        b.knowledge = knowledge_of("AARCH64:LE:64:v8A")?
+        analyze_example(mut b)
+        assert b.program.function_from(at(0x1004)) == .Some(at(0x1010))
+        assert b.program.function_from(at(0x1014)) == .Some(at(0x1040))
+        assert b.program.function_from(at(0x1044)) == .None
+    } }
+}
+
+test "a saved frame pointer still belongs to the caller until it is assigned" {
+    provide { Real } { provide { Files } {
+        let code = code_of("c3 cccccccccccccccccccccccccccccc 55 83ec10 83c50c 8d4db8 83c410 5d c3 cc 55 8bec 31c0 5d c3")
+        let b = example(code, code_of("00100000 10100000 20100000 00100000"), gutted.model.Draft.new())?
+        b.knowledge = knowledge_of("x86:LE:32:default")?
+        analyze_example(mut b)
+        assert b.program.function_from(at(0x1001)) == .Some(at(0x1020))
+        assert b.program.links_from(at(0x8004)).is_empty()
+        assert b.program.links_from(at(0x8008)) == [(gutted.model.Link { from: at(0x8008), to: at(0x1020) }, gutted.model.LinkKind.Pointer)]
+    } }
+}
+
+test "x86 code can end exactly at the aligned entry beyond an indirect jump" {
+    provide { Real } { provide { Files } {
+        let code = code_of("c3 cccccccccccccccccccccccccccccc ffe0 b8010000005058c3 b802000000c3 e8dbffffff c3")
+        let b = example(code, [], gutted.model.Draft.new())?
+        analyze_example(mut b)
+        assert b.program.function_from(at(0x1012)) == .Some(at(0x1020))
+        assert b.program.links_from(at(0x1020)) == [(gutted.model.Link { from: at(0x1020), to: at(0x1000) }, gutted.model.LinkKind.Call)]
+    } }
+}

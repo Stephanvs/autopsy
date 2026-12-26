@@ -1,0 +1,114 @@
+namespace gutted.decompile
+
+/// A pointer to a declaration, possibly qualified or reached through a typedef.
+/// A second indirection or volatile storage needs a different C expression.
+priv fn record_target(of: gutted.model.Type) -> Option<gutted.model.TypeId> {
+    if !(of is .Pointer(_) | .Const(_)) { return .None }
+    let wrappers: Vec<Wrapper> = []
+    let .Named(tag) = base_of(of, mut wrappers)? else { return .None }
+    let pointer = false
+    for wrapper in wrappers {
+        if wrapper == .Const { continue }
+        if wrapper != .Pointer || pointer { return .None }
+        pointer = true
+    }
+    if pointer { .Some(tag) } else { .None }
+}
+
+priv fn scalar_member(of: gutted.model.Type) -> Option<gutted.model.Type> {
+    let wrappers: Vec<Wrapper> = []
+    let base = base_of(of, mut wrappers)?
+    if !wrappers.all({ w => w == .Const }) || !(base is .Integer { .. } | .Character(_) | .Named(_)) { return .None }
+    .Some(move base)
+}
+
+/// Bound the work and the amount of an unfamiliar declaration copied into a single function.
+/// Copy only scalar names and representations, never a nested aggregate or callback.
+priv fn member_layout(mut lens: gutted.model.Lens, tag: gutted.model.TypeId) -> Option<(Record, Vec<(u64, gutted.model.Type)>)> {
+    let declaration = lens.declaration_view(tag)?
+    let .Struct { size, fields } = declaration.shape else { return .None }
+    if fields.is_empty() || fields.len() > 256 || declaration.name.is_empty() || declaration.name.len() > 256 { return .None }
+    let record = Record { name: identifier(declaration.name), size, fields: [], declaration: .Some(tag) }
+    let names: Set<str> = Set.new()
+    let types: Vec<(u64, gutted.model.Type)> = []
+    for field in fields {
+        if field.bits.is_some() || field.name.is_empty() || field.name.len() > 256 || record.names.contains(field.offset) { return .None }
+        let name = identifier(field.name)
+        if !names.insert(name.clone()) { return .None }
+        types.push((field.offset, scalar_member(field.of)?))
+        record.names.insert(field.offset, move name)
+    }
+    .Some((move record, move types))
+}
+
+/// Only accept a layout the C compiler will reproduce with natural alignment, including tail padding.
+priv fn named_record(
+    mut lens: gutted.model.Lens, mut aliases: Map<gutted.model.TypeId, Option<Alias>>, tag: gutted.model.TypeId,
+) -> Option<Record> {
+    let (record, types) = member_layout(mut lens, tag)?
+    let next: u64 = 0
+    let alignment: u64 = 1
+    for (offset, field) in types {
+        let resolved = representation(mut lens, mut aliases, field) ?? field.clone()
+        let of = model_type(scalar_member(resolved)?, 0).ok()?
+        let width = of.size().to_u64()
+        if width == 0 || width > 8 { return .None }
+        next = (next + width - 1) / width * width
+        if offset != next { return .None }
+        record.fields.push((offset, of))
+        next += width
+        alignment = std.num.max(alignment, width)
+    }
+    if (next + alignment - 1) / alignment * alignment != record.size { return .None }
+    .Some(move record)
+}
+
+/// Collect the evidence before changing any types. A single conflicting use disqualifies this base.
+priv fn Typing.member_types(t: Typing, f: gutted.ir.Function, record: Record, accesses: [MemoryUse]) -> Option<Map<u32, CType>> {
+    let loads: Map<u32, CType> = Map.new()
+    for access in accesses {
+        if access.is_indexed || access.offset < 0 { return .None }
+        let offset = access.offset.to_u64()
+        let at = record.fields.view_of().partition_point { field => field.0 < offset }
+        if at == record.fields.len() || record.fields[at].0 != offset { return .None }
+        let of = record.fields[at].1
+        if of.size() != access.size { return .None }
+        if f.op(access.value) is .Constant { continue }
+        let class = t.find(access.value)
+        let facts = t.facts[class]
+        if facts.is_pointer || (facts.declared ?? of) != of || (loads.lookup(class) ?? of) != of { return .None }
+        if of.is_signed() && facts.unsigned > 0 || !of.is_signed() && facts.signed > 0 { return .None }
+        if access.is_load { loads.insert(class, of) }
+    }
+    .Some(move loads)
+}
+
+priv fn name_records(
+    mut t: Typing, mut lens: gutted.model.Lens, mut aliases: Map<gutted.model.TypeId, Option<Alias>>,
+    f: gutted.ir.Function, values: [gutted.ir.ValueId], move candidates: Map<u32, gutted.model.TypeId>,
+) {
+    // Sharing a type with another pointer does not prove that the two bases have the same origin.
+    for at in 0..t.leader.len().to_u32() {
+        if t.leader[at] == at { continue }
+        let _ = candidates.remove(at)
+        let _ = candidates.remove(t.leader[at])
+    }
+    let defined: Map<gutted.model.TypeId, u32> = Map.new()
+    let rejected: Set<gutted.model.TypeId> = Set.new()
+    for id in values {
+        let .Some(tag) = candidates.lookup(id.index) else { continue }
+        if f.width(id) != 8 || t.facts[id.index].accesses.is_empty() || t.facts[id.index].declared.is_some() || rejected.contains(tag) { continue }
+        let index = defined.lookup(tag) ?? {
+            let .Some(record) = named_record(mut lens, mut aliases, tag) else { let _ = rejected.insert(tag); continue }
+            t.records.push(move record)
+            (t.records.len() - 1).to_u32()
+        }
+        let .Some(loads) = t.member_types(f, t.records[index], t.facts[id.index].accesses) else {
+            if !defined.contains(tag) { let _ = t.records.try_pop() }
+            continue
+        }
+        defined.insert(tag, index)
+        t.facts[id.index].record = .Some(index)
+        loads.for_each { class, of => t.facts[class].declared = .Some(of) }
+    }
+}

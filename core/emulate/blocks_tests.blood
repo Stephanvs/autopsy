@@ -1,0 +1,158 @@
+namespace gutted.emulate
+
+/// Instructions from Ghidra's rows for this processor, without the ones that a run cannot go past.
+priv fn some_instructions(p: gutted.processors.Processor, file: str) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let found: Vec<Vec<u8>> = []
+    let instruction = gutted.processors.Instruction.new()
+    for line in std.sys.Fs.read_text("core/emulate/testdata/$file.tsv")?.lines() {
+        let cells = line.split("\t")
+        let bytes: Vec<u8> = []
+        let _ = bytes.push_hex_decoded(cells[0])?
+        if !(try p.decode(bytes, CODE, p.default_context(CODE), mut instruction)).is_ok() || instruction.length() > bytes.len() { continue }
+        let code = gutted.pcode.Code.new()
+        p.write_pcode(mut instruction, mut code)
+        if code.ops.any({ op => op.opcode is .Call | .CallIndirect | .BranchIndirect | .Return | .CallOther | .Unimplemented }) { continue }
+        // A loop inside an instruction counts for the limit too.
+        if (for at in 0..code.ops.len() { if inner_target(code, at) is .Some(target) && target <= at { break true } } else { false }) { continue }
+        found.push(bytes.slice(0, instruction.length().to_u64()))
+    }
+    found
+}
+
+/// Registers with random numbers, some of them small and some that lead to 0x5000 and the bytes after it.
+priv fn randomize(mut e: Emulator, p: gutted.processors.Processor, seed: u64) fails { MemoryFull } {
+    let counter = p.registers.registers.len()
+    for register in p.registers.registers {
+        if register.size > 8 { continue }
+        counter += 1
+        let random = stirred(seed * 1000 + counter)
+        let kind = random >> 60
+        let value = if kind < 4 { 0x5000 + (random & 0x3F8) } else if kind < 7 { random & 0x1F } else if kind == 7 { 0 } else { random & byte_mask(register.size) }
+        let place = gutted.pcode.Varnode { space: gutted.pcode.SpaceId { index: register.space }, size: register.size, offset: register.offset }
+        e.state.set(place, if register.size == 1 { value & 1 } else { value })?
+    }
+}
+
+/// The first difference between a program that runs in blocks with random limits and one that runs in single steps.
+priv fn block_difference(p: gutted.processors.Processor, instructions: Vec<Vec<u8>>, seed: u64) -> str fails { MemoryFull } {
+    let code: Vec<u8> = []
+    let count = 3 + stirred(seed) % 12
+    for at in 0..count { code.push_bytes(instructions[stirred(seed * 100 + at) % instructions.len()]) }
+    let filling = Filling { seed, registers: true, regions: [Region { space: p.code_space(), first: 0x2000, last: std.u64.MAX }] }
+    let quick = Emulator.new(p, Options {})
+    quick.state.write(memory_at(p, CODE, 0), code)?
+    randomize(mut quick, p, seed)?
+    quick.set_filling(.Some(filling))
+    // The program starts again at its end, so that it gets warm.
+    quick.finish_at(CODE + code.len())
+    quick.jump(p, CODE)
+    quick.cache.needed_heat = 2
+    let slow = quick.clone()
+    slow.cache.needed_heat = std.u32.MAX - 1
+    let joined: u64 = 0
+    for round in 0u64..40 {
+        let limit = 1 + stirred(seed * 1000 + round) % if round % 3 == 0 { 60 } else { 9 }
+        let before = quick.finished_instructions
+        let stop = quick.run(p, limit)
+        let other: Stop = .Limit
+        for _ in 0..200 {
+            if slow.finished_instructions - before >= limit && !slow.is_inside_instruction() { break }
+            other = slow.run(p, 1)
+            if other != .Limit { break }
+        }
+        joined += quick.cache.blocks.blocks.len()
+        if stop != other || quick.program_counter() != slow.program_counter() || quick.finished_instructions != slow.finished_instructions {
+            return "seed $seed round $round: $stop at ${quick.program_counter()} after ${quick.finished_instructions}, not $other at ${slow.program_counter()} after ${slow.finished_instructions}"
+        }
+        let differences = quick.state.differences(slow.state, 3)
+        if differences != [] { return "seed $seed round $round: $stop, $differences" }
+        if stop != .Limit {
+            quick.jump(p, CODE)
+            slow.jump(p, CODE)
+        }
+    }
+    if joined > 0 { "" } else { "alone" }
+}
+
+priv fn check_blocks(family: str, list: str, id: str, file: str, programs: u64) -> str needs { std.sys.Fs } fails {
+    std.sys.IoError, gutted.processors.LoadError, NotFound, std.Malformed, MemoryFull,
+} {
+    let p = load_processor(family, list, id)?
+    let instructions = some_instructions(p, file)?
+    let joined: u64 = 0
+    let wrong: Vec<str> = []
+    for seed in 1..=programs {
+        let difference = block_difference(p, instructions, seed)?
+        if difference == "" { joined += 1 } else if difference != "alone" { wrong.push(difference) }
+    }
+    if joined * 4 < programs { wrong.push("only $joined of $programs programs had blocks") }
+    std.text.join(wrong, "\n")
+}
+
+test "blocks of x86 show the state of single steps" {
+    provide { std.sys.Host } { assert check_blocks("x86", "x86.ldefs", "x86:LE:64:default", "x86_LE_64_default", 150)? == "" }
+}
+
+test "blocks of AArch64 show the state of single steps" {
+    provide { std.sys.Host } { assert check_blocks("AARCH64", "AARCH64.ldefs", "AARCH64:LE:64:v8A", "AARCH64_LE_64_v8A", 150)? == "" }
+}
+
+test "blocks of ARM show the state of single steps" {
+    provide { std.sys.Host } { assert check_blocks("ARM", "ARM.ldefs", "ARM:LE:32:v8", "ARM_LE_32_v8", 150)? == "" }
+}
+
+test "blocks of MIPS show the state of single steps" {
+    provide { std.sys.Host } { assert check_blocks("MIPS", "mips.ldefs", "MIPS:BE:32:default", "MIPS_BE_32_default", 150)? == "" }
+}
+
+test "a block keeps each change of the rounding direction before arithmetic" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        // loop: ldmxcsr [rdi]; addsd xmm0, xmm1; ldmxcsr [rsi]; addsd xmm2, xmm1; dec ecx; jnz loop
+        let e = start(p, "0fae17f20f58c10fae16f20f58d1ffc975ee", "", Options {})?
+        for value in [("RDI", 0x5000u64), ("RSI", 0x5010), ("RCX", 500), ("XMM0_Qa", ONE), ("XMM2_Qa", ONE), ("XMM1_Qa", 1)] { e.state.set(named(p, value.0)?, value.1)? }
+        // Up and down.
+        e.state.set(memory_at(p, 0x5000, 4), 0x5F80)?
+        e.state.set(memory_at(p, 0x5010, 4), 0x3F80)?
+        e.finish_at(CODE + 18)
+        assert e.run(p, 10_000) == .Finished
+        assert e.cache.blocks.blocks.len() > 0
+        assert number(e, p, "XMM0_Qa") == .Some(ONE + 500)
+        assert number(e, p, "XMM2_Qa") == .Some(ONE)
+    }
+}
+
+test "a block over two pages notices new code in the second one" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        for by_program in [true, false] {
+            let e = Emulator.new(p, Options {})
+            for register in ["EAX", "EBX", "ECX"] { e.state.set(named(p, register)?, 0)? }
+            // loop: 14 times inc eax; then on the next page inc ebx; jmp loop
+            // The first one is so far from the next page that decoding it does not look there.
+            for at in 0u64..14 { e.state.write(memory_at(p, 0x1FE4 + 2 * at, 0), [0xFF, 0xC0])? }
+            e.state.write(memory_at(p, 0x2000, 0), [0xFF, 0xC3, 0xEB, 0xE0])?
+            e.jump(p, 0x1FE4)
+            assert e.run(p, 16_000) == .Limit
+            assert e.cache.blocks.blocks.len() > 0
+            assert number(e, p, "EBX") == .Some(1000)
+            assert is_block_valid(e.cache.blocks, e.state.memory, e.cache.blocks.blocks[0])
+            // inc ecx in place of inc ebx
+            if by_program {
+                // mov [rdi], dx
+                e.state.write(memory_at(p, 0x3000, 0), [0x66, 0x89, 0x17])?
+                e.state.set(named(p, "RDI")?, 0x2000)?
+                e.state.set(named(p, "RDX")?, 0xC1FF)?
+                e.jump(p, 0x3000)
+                assert e.run(p, 1) == .Limit
+            } else {
+                e.state.write(memory_at(p, 0x2000, 0), [0xFF, 0xC1])?
+            }
+            e.jump(p, 0x1FE4)
+            assert e.run(p, 16_000) == .Limit
+            assert number(e, p, "EBX") == .Some(1000)
+            assert number(e, p, "ECX") == .Some(1000)
+            assert number(e, p, "EAX") == .Some(28_000)
+        }
+    }
+}

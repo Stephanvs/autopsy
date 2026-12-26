@@ -4,6 +4,27 @@ The interface area covers everything between the analysis results and the person
 
 The full list is in [features.tsv](features.tsv).
 
+## Browse an offline report
+
+```sh
+gut export html gcd main --callees > control-flow.html
+```
+
+Open the file in a browser with JavaScript enabled. The report contains the selected code and needs no server or network connection. It is a read-only snapshot. Export again after changing the project.
+
+- Press `/` to filter by name or address and Enter to open the first match. Press J or K to move between matching functions. Escape clears the filter and highlights.
+- Click a line or an operator such as `%` in `gcd` to highlight the corresponding instructions. Click an instruction to follow the link back. A local variable highlights its other occurrences on the displayed page. Some expressions have only one recorded origin, and some instructions have no matching statement.
+- Click a brace, bracket or parenthesis in the pseudocode. **Match** (Alt+M) goes to its partner. **Outer** (Alt+U) goes to the opening symbol of the enclosing pair. Symbols in comments and quoted text are ignored. Matching stops with a warning above 8,192 delimiters on one page or 131,072 in one function.
+- Use **Code**, **Split** or **Assembly** to choose the layout. Clear **Sync lines** to read the panes independently. Turn on **Bytes** to see instruction encodings.
+- Follow underlined names, branch targets and caller addresses inside the export. Browser Back and Forward retrace those jumps. An amber dot marks a function with a warning, a missing decompilation or a truncated listing. Read the message in the affected pane.
+- Add `--bookmarks` to include [bookmarks](../search/README.md#bookmark-a-place) at displayed addresses. Use the bookmark menu to jump to a marked line. Project comments, source locations and names can appear even when bookmarks are omitted. Review the file before sharing it.
+
+For a whole project use `gut export html --limit 25`. The page shows the command to continue when more functions remain. The [assembly](../loading/README.md#export-assembly) and [pseudocode](../decompiler/README.md#export-pseudocode) budgets apply independently. Both panes stop at the same function. The viewer shows up to 400 lines per pane at once. The arrow buttons in a longer pane move between pages.
+
+`gut --json export html` returns the report data. Each function pairs its listing with recovered text and warnings or a reason pseudocode was unavailable. Token offsets count UTF-8 bytes.
+
+To check the viewer with an installed Chromium browser and a built copy of Gutted, run `python tools/check_report.py PATH_TO_GUT PATH_TO_CHROMIUM` from the repository root. The test uses a temporary project and browser profile.
+
 ## What it covers
 
 - **Windows and layouts.** Panels sit beside each other, share a space as tabs, or live in their own window. A person can save an arrangement and load it again.

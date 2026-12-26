@@ -4,6 +4,19 @@ A program file is a sequence of bytes. A processor turns those bytes into instru
 
 The full list of capabilities is in [features.tsv](features.tsv).
 
+## Compile and test a definition
+
+The [SLEIGH compiler](../../core/sleigh/compile.blood) reads the instruction rules and generates a table for the decoder. The [library](../../library/README.md) includes Ghidra definitions, documented corrections to them and Gutted's own SM83 definition.
+
+Run the SM83 instruction tests and check the installed library from the repository root.
+
+```sh
+blood run gutted.tools.sleigh.main -- test library/Processors/SM83/data/languages/sm83.ldefs library/Processors/SM83/tests.txt
+blood run gutted.tools.library.main -- --check
+```
+
+The instruction tests check the disassembly and the effects on registers and memory. The library check compares installed files with the manifest and recompiles local definitions. Reproducing the corrected Ghidra definitions also needs the matching Ghidra source tree. See the [correction guide](../../library/corrections/README.md).
+
 ## What it covers
 
 **Choosing a processor.** The loader reads the machine type from the file header and proposes a processor. A person can override that choice, limit decoding to one architecture version, or replace the processor of an open program. Some files also record which extensions the compiler used, and the tool can turn on exactly those.

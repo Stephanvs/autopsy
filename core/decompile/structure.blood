@@ -1,0 +1,809 @@
+namespace gutted.decompile
+
+/// Turns the graph into nested statements.
+///
+/// The tree of dominators decides where a block goes. A block with one way in goes where the jump to it was.
+/// A block with several ways in goes behind the statement of its closest dominator, and a block behind a
+/// loop goes behind the loop. A jump is then nothing at all when its target comes next, or `break`, or
+/// `continue`, and `goto` for the rest. The result has to agree with the explicit jumps of the original blocks.
+pub struct Shaper {
+    e: Expresser
+    plain: Vec<PlainBlock>
+    case_values: Map<(u32, u32), Vec<u64>>
+    opposite: Map<u32, ExpressionId>
+    temporaries: Map<u64, u64> = Map.new()
+    first_layout_statement: u64 = 0
+    only_loops: bool = false
+    /// The blocks that each block is the closest dominator of, in the order of the code.
+    children: Vec<Vec<u32>>
+    /// Jumps to each block, without those that close a loop.
+    entries: Vec<u32>
+    /// The blocks of the loop that starts at each block, or none.
+    loops: Vec<Vec<u32>>
+    /// The start of the innermost loop around each block, and for the start of a loop that of the next one out.
+    inside: Vec<u32>
+    outside: Vec<u32>
+    /// Blocks whose place comes later than the jumps to them.
+    postponed: Vec<bool>
+    /// The blocks that each block dominates, with itself, and their statements.
+    sizes: Vec<u32>
+    level: u32
+    too_deep: bool = false
+    /// Blocks that would be too deep inside of statements where they belong.
+    pending: Vec<u32>
+}
+
+/// Statements before the transfer, and the transfer itself. Only a branch or switch needs a test.
+priv struct PlainBlock {
+    body: Vec<StatementId> = []
+    check: Option<ExpressionId> = .None
+}
+
+/// What comes after the statement that is being made, by block.
+@derive(Copy)
+priv struct Around { after: u32, break_to: u32, continue_to: u32 }
+
+priv const NOWHERE_ELSE: u32 = gutted.ir.NOT_THERE
+/// Deeper than this, statements go on at the top level, behind a label.
+priv const DEEPEST: u32 = 60
+
+priv fn shape(move e: Expresser) -> Tree {
+    let count = e.plan.f.blocks.len()
+    let s = Shaper {
+        plain: [PlainBlock {} for _ in 0..count], case_values: Map.new(), opposite: Map.new()
+        e: move e, children: [[] for _ in 0..count], entries: Vec.filled(count, 0), loops: [[] for _ in 0..count]
+        inside: Vec.filled(count, NOWHERE_ELSE), outside: Vec.filled(count, NOWHERE_ELSE), postponed: Vec.filled(count, false), sizes: Vec.filled(count, 1), level: 0, pending: []
+    }
+    let flat = s.explicit_body()
+    let first_new = s.e.tree.expressions.len()
+    s.first_layout_statement = s.e.tree.statements.len()
+    for block in s.e.plan.order.clone() {
+        let at = block.index
+        if at != 0 { s.children[s.e.plan.parents[at]].push(at) }
+        for before in s.e.plan.f.blocks[at].before.clone() {
+            if !gutted.ir.dominates(s.e.plan.parents, s.e.plan.place, at, before.index) { s.entries[at] += 1 }
+        }
+        let members = loop_members(s.e.plan.f, s.e.plan.place, s.e.plan.parents, block)
+        // Outer loops come first, so the innermost one has the last word.
+        s.outside[at] = s.inside[at]
+        for member in members { s.inside[member] = at }
+        s.loops[at] = move members
+    }
+    let order = s.e.plan.order.clone()
+    order.reverse()
+    for at in 0..s.sizes.len() { s.sizes[at] += s.e.plan.blocks[at].len().to_u32() }
+    for block in order { if block.index != 0 { s.sizes[s.e.plan.parents[block.index]] += s.sizes[block.index] } }
+    let top = Around { after: NOWHERE_ELSE, break_to: NOWHERE_ELSE, continue_to: NOWHERE_ELSE }
+    let body = s.place_block(0, top)
+    while s.pending.try_pop() is .Some(block) {
+        body.push(s.e.tree.state(.Label(block)))
+        body.append_copy(s.place_block(block, top))
+    }
+    // Without the labels, more statements are neighbors, and then more jumps can go.
+    for _ in 0u32..2 { body = s.drop_labels(body) }
+    if !s.too_deep && same_flow(s.e.tree, flat, body, first_new, s.opposite) {
+        // These local rewrites can move a pure assignment across another statement or a test.
+        s.only_loops = true
+        body = s.refine(Set.new(), body)
+        test_at_foot(mut s.e, body)
+    } else {
+        body = move flat
+    }
+    s.e.tree.body = move body
+    // The end of the function returns by itself.
+    let count = s.e.tree.body.len()
+    if count > 0 && s.e.tree.statements[s.e.tree.body[count - 1].index] is .Return(.None) { s.e.tree.body.truncate(count - 1) }
+    s.e.tree.records = std.mem.take(mut s.e.typing.records)
+    move s.e.tree
+}
+
+/// Keep a direct transcription as a reference and as a fallback. Only the transfers differ between the two
+/// layouts, so a misplaced assignment (including one on a phi edge) has a distinct statement to check.
+priv fn Shaper.explicit_body(mut s: Shaper) -> Vec<StatementId> {
+    let out: Vec<StatementId> = []
+    let end = s.e.plan.f.blocks.len().to_u32()
+    let stops = false
+    for id in s.e.plan.order.clone() {
+        let block = id.index
+        out.push(s.e.tree.state(.Label(block)))
+        let body = s.own_statements(block)
+        let transfer: Option<StatementId> = match s.e.plan.f.blocks[block].end {
+            .Jump(to) => {
+                body.append_copy(s.copy_statements(block, to.index))
+                .Some(s.e.tree.state(.GoTo(to.index)))
+            },
+            .Branch { condition, yes, no } => {
+                let check = s.e.read(condition)
+                s.plain[block].check = .Some(check)
+                let first = s.edge_to(block, yes.index)
+                let second = s.edge_to(block, no.index)
+                .Some(s.e.tree.state(.If { condition: check, yes: move first, no: move second }))
+            },
+            .Switch { index, table, other } => {
+                let f = s.e.plan.f
+                // `switch (x - 1)` with a case 0 is `switch (x)` with a case 1.
+                let shifted = !s.e.plan.is_named[index.index] && f.op(index) is .Add && f.constant(f.arg(index, 1)).is_some()
+                let shift = if shifted { f.constant(f.arg(index, 1)) ?? 0 } else { 0 }
+                let on = s.e.drop_widening(s.e.read(if shifted { f.arg(index, 0) } else { index }))
+                s.plain[block].check = .Some(on)
+                let mask = gutted.ir.mask_of(f.width(index))
+                let choices = f.tables[table]
+                for i in 0..choices.values.len() {
+                    let to = choices.targets[i]
+                    if to != other { s.case_values.push_entry((block, to.index), choices.values[i].wrapping_sub(shift) & mask) }
+                }
+                let cases: Vec<Case> = []
+                for to in f.targets(id) {
+                    if to == other { continue }
+                    let values = s.case_values.lookup((block, to.index)) ?? []
+                    cases.push(Case { values: move values, body: s.edge_to(block, to.index) })
+                }
+                cases.push(Case { values: [], body: s.edge_to(block, other.index) })
+                .Some(s.e.tree.state(.Switch { on, cases: move cases }))
+            },
+            .Return { value } => {
+                let result = if value is .Some(v) {
+                    let read = s.e.read(v)
+                    Option.Some(s.e.convert_silently(read, s.e.tree.result))
+                } else {
+                    Option<ExpressionId>.None
+                }
+                body.append_copy(s.return_statements(result))
+                .None
+            },
+            .Stop => {
+                stops = true
+                .Some(s.e.tree.state(.GoTo(end)))
+            },
+        }
+        out.append_copy(body)
+        if transfer is .Some(last) { out.push(last) }
+        s.plain[block].body = move body
+    }
+    if stops { out.push(s.e.tree.state(.Label(end))) }
+    out
+}
+
+priv fn Shaper.edge_to(mut s: Shaper, block: u32, to: u32) -> Vec<StatementId> {
+    let edge: Vec<StatementId> = if s.e.plan.f.blocks[to].phis.is_empty() { [] } else { s.copy_statements(block, to) }
+    edge.push(s.e.tree.state(.GoTo(to)))
+    edge
+}
+
+/// Whether a block is in the loop that starts at `head`.
+priv fn Shaper.is_in(s: Shaper, head: u32, block: u32) -> bool {
+    let at = s.inside[block]
+    while at != NOWHERE_ELSE {
+        if at == head { return true }
+        at = s.outside[at]
+    }
+    false
+}
+
+/// The first block from `block` on that does something.
+priv fn Shaper.skip_empty(s: Shaper, block: u32) -> u32 {
+    let at = block
+    for _ in 0u32..16 {
+        if at == NOWHERE_ELSE || !s.plain[at].body.is_empty() || !s.loops[at].is_empty() { return at }
+        let .Jump(to) = s.e.plan.f.blocks[at].end else { return at }
+        at = to.index
+    }
+    at
+}
+
+/// The values that the phis of `to` get from `from`, without those that are in their variable already.
+priv fn Shaper.copies(s: Shaper, from: u32, to: u32) -> Vec<(VariableId, gutted.ir.ValueId)> {
+    let copies: Vec<(VariableId, gutted.ir.ValueId)> = []
+    let .Some(edge) = s.e.plan.f.blocks[to].before.find_index({ b => b.index == from }) else { return copies }
+    for phi in s.e.plan.f.blocks[to].phis {
+        let arg = s.e.plan.f.arg(phi, edge.to_u32())
+        let .Some(target) = s.e.variables.of[phi.index] else { continue }
+        if s.e.plan.is_named[arg.index] && s.e.variables.of[arg.index] == .Some(target) { continue }
+        copies.push((target, arg))
+    }
+    copies
+}
+
+/// Something to place behind what is there already.
+@derive(Copy)
+priv struct Item { block: u32, around: Around, has_label: bool }
+
+/// Everything from `block` on that it dominates, except what is postponed. What follows each other is placed in a
+/// loop, so that only statements inside of statements take room on the stack.
+priv fn Shaper.place_block(mut s: Shaper, block: u32, around: Around) -> Vec<StatementId> {
+    if s.level > DEEPEST {
+        s.too_deep = true
+        return []
+    }
+    let out: Vec<StatementId> = []
+    // The next one is on top.
+    let items: Vec<Item> = [Item { block, around, has_label: false }]
+    while items.try_pop() is .Some(item) {
+        // The start of a loop has a label of its own.
+        if item.has_label && s.loops[item.block].is_empty() { out.push(s.e.tree.state(.Label(item.block))) }
+        if s.loops[item.block].is_empty() { s.place_one(item.block, item.around, mut out, mut items) } else { s.place_loop(item.block, item.around, mut out, mut items) }
+    }
+    s.tidy(move out)
+}
+
+priv fn Shaper.place_loop(mut s: Shaper, block: u32, around: Around, mut out: Vec<StatementId>, mut items: Vec<Item>) {
+    out.push(s.e.tree.state(.Label(block)))
+    let behind: Vec<u32> = []
+    for member in s.loops[block].clone() {
+        for child in s.children[member].clone() { if !s.is_in(block, child) && !s.postponed[child] { behind.push(child) } }
+    }
+    s.sort_blocks(mut behind)
+    let follow = s.choose_follow(block, behind)
+    behind.retain({ b => b == follow || s.entries[b] > 1 })
+    for later in behind { s.postponed[later] = true }
+    let next = if behind.is_empty() { around.after } else { behind[0] }
+    let inner = Around { after: block, break_to: if follow == NOWHERE_ELSE { next } else { follow }, continue_to: block }
+    s.level += 1
+    let body: Vec<StatementId> = []
+    let inside: Vec<Item> = []
+    s.place_one(block, inner, mut body, mut inside)
+    while inside.try_pop() is .Some(item) {
+        if item.has_label && s.loops[item.block].is_empty() { body.push(s.e.tree.state(.Label(item.block))) }
+        body.append_copy(s.place_block(item.block, item.around))
+    }
+    s.level -= 1
+    let whole = s.tidy(move body)
+    out.push(s.finish_loop(move whole))
+    push_items(mut items, behind, around)
+}
+
+/// Adds blocks that follow each other.
+priv fn push_items(mut items: Vec<Item>, blocks: [u32], around: Around) {
+    let at = blocks.len()
+    while at > 0 {
+        at -= 1
+        let after = if at + 1 < blocks.len() { blocks[at + 1] } else { around.after }
+        items.push(Item { block: blocks[at], around: Around { after, ..around }, has_label: true })
+    }
+}
+
+priv fn Shaper.sort_blocks(s: Shaper, mut blocks: Vec<u32>) { blocks.sort_by { a, b => s.e.plan.place[a].cmp(s.e.plan.place[b]) } }
+
+/// The block that `break` leads to: one that several exits share, or the exit of the test at the start or at
+/// the end of the loop.
+priv fn Shaper.choose_follow(s: Shaper, head: u32, behind: [u32]) -> u32 {
+    for block in behind { if s.entries[block] > 1 { return block } }
+    // Exits to what comes after the loop anyway are the ones that `break` is for.
+    for member in s.loops[head] {
+        for to in s.e.plan.f.targets(gutted.ir.BlockId { index: member }) {
+            if !s.is_in(head, to.index) && behind.find_index({ b => b == to.index }).is_none() { return NOWHERE_ELSE }
+        }
+    }
+    let order: Vec<u32> = [head]
+    for before in s.e.plan.f.blocks[head].before {
+        let at = before.index
+        // The block on the edge back only holds copies.
+        if s.is_in(head, at) && s.e.plan.f.blocks[at].end is .Jump(_) && s.e.plan.blocks[at].is_empty() && s.e.plan.f.blocks[at].before.len() == 1 { at = s.e.plan.f.blocks[at].before[0].index }
+        if s.is_in(head, at) { order.push(at) }
+    }
+    for from in order { for to in s.e.plan.f.targets(gutted.ir.BlockId { index: from }) { if behind.find_index({ b => b == to.index }).is_some() { return to.index } } }
+    for block in behind { if !(s.e.plan.f.blocks[block].end is .Return { .. } | .Stop) { return block } }
+    if behind.is_empty() { NOWHERE_ELSE } else { behind[behind.len() - 1] }
+}
+
+/// The statements of a block and its branch. The blocks that come together behind it become items.
+priv fn Shaper.place_one(mut s: Shaper, block: u32, around: Around, mut out: Vec<StatementId>, mut items: Vec<Item>) {
+    out.append_copy(s.plain[block].body)
+    let joins: Vec<u32> = []
+    let arms = s.switch_arms(block)
+    for child in s.children[block].clone() {
+        // What is outside of the loop comes behind the loop.
+        if s.postponed[child] || s.entries[child] < 2 || arms.contains(child) { continue }
+        joins.push(child)
+        s.postponed[child] = true
+    }
+    push_items(mut items, joins, around)
+    let next = Around { after: if joins.is_empty() { around.after } else { joins[0] }, ..around }
+    match s.e.plan.f.blocks[block].end {
+        .Jump(to) => {
+            if s.is_own(to.index) { s.place_next(to.index, next, mut items) } else { out.append_copy(s.go_to(to.index, next)) }
+        },
+        .Branch { yes, no, .. } => {
+            let .Some(check) = s.plain[block].check else { return }
+            // The way with less behind it goes into the `if`. If it leaves, the other one simply follows.
+            let is_swapped = s.is_own(yes.index) && (!s.is_own(no.index) || s.sizes[yes.index] > s.sizes[no.index])
+            let (small, large) = if is_swapped { (no.index, yes.index) } else { (yes.index, no.index) }
+            let first = s.go_to(small, next)
+            if s.is_own(large) && s.leaves(first) {
+                out.append_copy(s.branch(if is_swapped { s.negate(check) } else { check }, move first, []))
+                s.place_next(large, next, mut items)
+            } else {
+                let second = s.go_to(large, next)
+                out.append_copy(if is_swapped { s.branch(check, move second, move first) } else { s.branch(check, move first, move second) })
+            }
+        },
+        .Switch { other, .. } => {
+            let .Some(on) = s.plain[block].check else { return }
+            out.push(s.switch_statement(block, on, other.index, arms, next))
+        },
+        .Return { .. } | .Stop => {},
+    }
+}
+
+/// Whether a block goes where the only jump to it is.
+priv fn Shaper.is_own(s: Shaper, block: u32) -> bool { s.entries[block] == 1 && !s.postponed[block] }
+
+priv fn Shaper.place_next(mut s: Shaper, block: u32, around: Around, mut items: Vec<Item>) {
+    // From here on, a jump to this block closes a loop.
+    s.postponed[block] = true
+    items.push(Item { block, around, has_label: false })
+}
+
+/// The blocks that become cases of a switch, in the order of the code. One that several cases lead to is a case
+/// that others fall into, unless everything comes together there.
+priv fn Shaper.switch_arms(s: Shaper, block: u32) -> Vec<u32> {
+    let .Switch { other, .. } = s.e.plan.f.blocks[block].end else { return [] }
+    let arms: Vec<u32> = []
+    for to in s.e.plan.f.targets(gutted.ir.BlockId { index: block }) {
+        let at = to.index
+        if s.postponed[at] || s.e.plan.parents[at] != block || !s.loops[at].is_empty() { continue }
+        if s.entries[at] > 1 && (to == other || s.entries[at] > 2) { continue }
+        arms.push(at)
+    }
+    s.sort_blocks(mut arms)
+    arms
+}
+
+priv fn Shaper.switch_statement(mut s: Shaper, block: u32, on: ExpressionId, other: u32, arms: [u32], around: Around) -> StatementId {
+    let f = s.e.plan.f
+    let placed: Set<u32> = Set.new()
+    for arm in arms {
+        s.postponed[arm] = true
+        let _ = placed.insert(arm)
+    }
+    let order: Vec<u32> = arms.to_vec()
+    for to in f.targets(.{ index: block }) { if to.index != other && !placed.contains(to.index) { order.push(to.index) } }
+    if !placed.contains(other) { order.push(other) }
+    let cases: Vec<Case> = []
+    for at in 0..order.len() {
+        let arm = order[at]
+        let labels = s.case_values.lookup((block, arm)) ?? []
+        let next = if at + 1 < order.len() { order[at + 1] } else { around.after }
+        // Inside, `break` leaves the switch, so a loop around it can only be left with a `goto`.
+        let inner = Around { after: next, break_to: around.after, continue_to: around.continue_to }
+        let body: Vec<StatementId> = if placed.contains(arm) {
+            let list = [s.e.tree.state(.Label(arm))]
+            s.level += 1
+            list.append_copy(s.place_block(arm, inner))
+            s.level -= 1
+            list
+        } else {
+            s.go_to(arm, Around { after: around.after, ..inner })
+        }
+        // Control never gets to a default when the cases are all there is.
+        if arm == other && f.blocks[arm].end is .Stop && s.e.plan.blocks[arm].is_empty() { continue }
+        // A default that does nothing at the end is not worth a line.
+        if arm == other && body.is_empty() && at + 1 == order.len() { continue }
+        if body.is_empty() && at + 1 < order.len() { body.push(s.e.tree.state(.Break)) }
+        cases.push(Case { values: move labels, body: move body })
+    }
+    s.e.tree.state(.Switch { on, cases: move cases })
+}
+
+/// What a jump becomes.
+priv fn Shaper.go_to(mut s: Shaper, block: u32, around: Around) -> Vec<StatementId> {
+    if s.is_own(block) {
+        s.postponed[block] = true
+        if s.level >= DEEPEST {
+            s.pending.push(block)
+            return [s.e.tree.state(.GoTo(block))]
+        }
+        s.level += 1
+        let list = s.place_block(block, around)
+        s.level -= 1
+        return list
+    }
+    let to = s.skip_empty(block)
+    let after = s.skip_empty(around.after)
+    if to == after { return [] }
+    if to == around.continue_to { return [s.e.tree.state(.Continue)] }
+    if around.break_to != NOWHERE_ELSE && to == s.skip_empty(around.break_to) { return [s.e.tree.state(.Break)] }
+    [s.e.tree.state(.GoTo(to))]
+}
+
+/// The address of a place, without a cast that only says how much is read there.
+priv fn Shaper.address_of(mut s: Shaper, place: ExpressionId, origin: gutted.ir.OriginId) -> ExpressionId {
+    let .Follow(pointer) = s.e.tree.expressions[place.index].form else { return s.e.tree.express(.AddressOf(place), s.e.tree.type_of(place).pointer(), origin) }
+    if s.e.tree.expressions[pointer.index].form is .Cast(inner) && s.e.tree.type_of(inner).is_pointer() { inner } else { pointer }
+}
+
+/// What the steps of a block do.
+priv fn Shaper.own_statements(mut s: Shaper, block: u32) -> Vec<StatementId> {
+    let out: Vec<StatementId> = []
+    for step in s.e.plan.blocks[block].clone() {
+        let v = s.e.plan.f.values[step.value.index]
+        if step.is_named {
+            let value = s.e.compute(step.value)
+            let .Some(variable) = s.e.variables.of[step.value.index] else { continue }
+            out.append_copy(s.assign(variable, value, v.origin))
+        } else if v.op is .Store {
+            let args = s.e.plan.f.args(step.value).to_vec()
+            let value = s.e.read(args[1])
+            let wanted = if s.e.is_plain_number(value) { s.e.element_wanted(args[0], s.e.plan.f.width(args[1])) } else { s.e.tree.type_of(value) }
+            let place = s.e.place_at(args[0], s.e.plan.f.width(args[1]), wanted, v.origin)
+            // An assignment of 16 bytes would promise an alignment that the code may not have.
+            if s.e.plan.f.width(args[1]) == 16 && s.e.plan.f.op(args[1]) is .Load && !s.e.plan.is_named[args[1].index] {
+                let arguments: Vec<ExpressionId> = [s.address_of(place, v.origin), s.address_of(value, v.origin), s.e.number(16, CType.integer(4, true))]
+                let call = s.e.tree.express(.Call { name: "memmove", at: .None, arguments: move arguments }, ANY_POINTER, v.origin)
+                out.push(s.e.tree.state(.Do(call)))
+                continue
+            }
+            let converted = s.e.convert_silently(value, s.e.tree.type_of(place))
+            out.push(s.e.tree.state(.Assign { to: place, value: converted }))
+        } else if !(v.op is .Load) {
+            let call = s.e.compute(step.value)
+            out.push(s.e.tree.state(.Do(call)))
+        }
+    }
+    out
+}
+
+priv fn Shaper.assign(mut s: Shaper, variable: VariableId, value: ExpressionId, origin: gutted.ir.OriginId) -> Vec<StatementId> {
+    let name = s.e.names[variable.index]
+    let of = s.e.tree.variables[name.index].of
+    let to = s.e.tree.express(.Variable(name), of, origin)
+    s.assign_to(to, value)
+}
+
+/// A choice between more than two values reads better as statements.
+priv fn Shaper.assign_to(mut s: Shaper, to: ExpressionId, value: ExpressionId) -> Vec<StatementId> {
+    let of = s.e.tree.type_of(to)
+    if s.e.tree.expressions[value.index].form is .Choice { condition, yes, no } {
+        let keeps = s.e.tree.same(to, no)
+        if keeps || s.e.tree.same(to, yes) || s.has_choice(yes) || s.has_choice(no) {
+            let first = if s.e.tree.same(to, yes) { Vec<StatementId>.new() } else { s.assign_to(to, yes) }
+            let second = if keeps { Vec<StatementId>.new() } else { s.assign_to(to, no) }
+            return s.branch(condition, move first, move second)
+        }
+    }
+    let converted = s.e.convert_silently(value, of)
+    [s.e.tree.state(.Assign { to, value: converted })]
+}
+
+priv fn Shaper.has_choice(s: Shaper, id: ExpressionId) -> bool {
+    match s.e.tree.expressions[id.index].form {
+        .Choice { .. } => true,
+        .Cast(inner) => s.has_choice(inner),
+        _ => false,
+    }
+}
+
+priv fn Shaper.return_statements(mut s: Shaper, result: Option<ExpressionId>) -> Vec<StatementId> {
+    if result is .Some(value) && s.e.tree.expressions[value.index].form is .Choice { condition, yes, no } && (s.has_choice(yes) || s.has_choice(no)) {
+        let of = s.e.tree.result
+        let first = s.return_statements(.Some(s.e.convert_silently(yes, of)))
+        let second = s.return_statements(.Some(s.e.convert_silently(no, of)))
+        return s.branch(condition, move first, move second)
+    }
+    [s.e.tree.state(.Return(result))]
+}
+
+/// Gives the variables of the phis in `to` their values, all at the same time.
+priv fn Shaper.copy_statements(mut s: Shaper, from: u32, to: u32) -> Vec<StatementId> {
+    let out: Vec<StatementId> = []
+    let open = s.copies(from, to)
+    let saved: Vec<Option<ExpressionId>> = Vec.filled(open.len(), .None)
+    let reads: Vec<Vec<VariableId>> = [s.variables_in(copy.1) for copy in open]
+    let done = Vec.filled(open.len(), false)
+    // Counters come last, where a `for` has them, unless the others need their new place earlier.
+    let order = [at for at in 0..open.len() if !s.e.plan.is_step(open[at].1)]
+    for at in 0..open.len() { if s.e.plan.is_step(open[at].1) { order.push(at) } }
+    for round in 0..3 * open.len() {
+        let progress = false
+        for at in order {
+            if done[at] { continue }
+            let is_early = s.e.plan.is_step(open[at].1) && round < 2 * open.len() && order.find_index({ o => !done[o] && !s.e.plan.is_step(open[o].1) }).is_some()
+            if is_early { continue }
+            let is_needed = false
+            for other in 0..open.len() { if other != at && !done[other] && saved[other].is_none() && reads[other].contains(open[at].0) { is_needed = true } }
+            if is_needed { continue }
+            let value = saved[at] ?? s.e.read(open[at].1)
+            out.append_copy(s.assign(open[at].0, value, s.e.plan.f.values[open[at].1.index].origin))
+            done[at] = true
+            progress = true
+        }
+        if progress { continue }
+        // The rest needs each other in a circle, so one value has to wait in a variable. A calculated one reads best.
+        let pick: Option<u64> = .None
+        for at in order {
+            if done[at] || saved[at].is_some() || (s.e.plan.is_step(open[at].1) && pick.is_some()) { continue }
+            if pick is .Some(best) && (s.e.plan.is_named[open[best].1.index] == false || s.e.plan.is_named[open[at].1.index]) { continue }
+            pick = .Some(at)
+        }
+        let .Some(at) = pick else { continue }
+        let of = s.e.tree.variables[s.e.names[open[at].0.index].index].of
+        let name = VariableId { index: s.e.tree.variables.len().to_u32() }
+        let input = open[at].1
+        let f = s.e.plan.f
+        let address = f.first_address(f.values[input.index].origin) ?? f.first_address(f.blocks[from].end_origin) ?? f.address
+        let number = s.temporaries.lookup(address) ?? 0
+        s.temporaries.insert(address, number + 1)
+        let local = gutted.model.Local {
+            function: gutted.model.Address.new(f.address), set_at: gutted.model.Address.new(address)
+            storage: .{ at: gutted.model.Space.of("temporary").at(number), size: f.width(input).to_u32() }
+        }
+        s.e.tree.variables.push(Variable { name: WAITING.clone(), of, about: .Some(.LocalName(local)) })
+        let value = s.e.read(open[at].1)
+        let target = s.e.tree.express(.Variable(name), of, gutted.ir.NOWHERE)
+        out.append_copy(s.assign_to(target, value))
+        saved[at] = .Some(target)
+    }
+    out
+}
+
+/// The variables that a value reads when it is written out.
+priv fn Shaper.variables_in(s: Shaper, id: gutted.ir.ValueId) -> Vec<VariableId> {
+    let names: Vec<gutted.ir.ValueId> = []
+    if s.e.plan.is_named[id.index] { names.push(id) } else { s.e.plan.names_in(id, mut names) }
+    let found: Vec<VariableId> = []
+    for name in names { if s.e.variables.of[name.index] is .Some(variable) { found.push(variable) } }
+    found
+}
+
+/// Whether control never gets behind these statements.
+priv fn Shaper.leaves(s: Shaper, list: [StatementId]) -> bool {
+    if list.is_empty() { return false }
+    match s.e.tree.statements[list[list.len() - 1].index] {
+        .Break | .Continue | .Return(_) | .GoTo(_) => true,
+        .If { yes, no, .. } => s.leaves(yes) && s.leaves(no),
+        .While { condition, body } => condition.is_none() && !s.has_break(body),
+        _ => false,
+    }
+}
+
+priv fn Shaper.has_break(s: Shaper, list: [StatementId]) -> bool { s.contains(list, true) }
+
+/// Whether a `break` or a `continue` in the list belongs to the loop around it.
+priv fn Shaper.contains(s: Shaper, list: [StatementId], is_break: bool) -> bool {
+    for id in list {
+        let found = match s.e.tree.statements[id.index] {
+            .Break => is_break,
+            .Continue => !is_break,
+            .If { yes, no, .. } => s.contains(yes, is_break) || s.contains(no, is_break),
+            .Switch { cases, .. } if !is_break => {
+                for case in cases { if s.contains(case.body, false) { return true } } else { false }
+            },
+            _ => false,
+        }
+        if found { return true }
+    }
+    false
+}
+
+/// Statements in the list and inside of them.
+priv fn Shaper.weight(s: Shaper, list: [StatementId]) -> u64 {
+    let total: u64 = 0
+    for id in list {
+        total += 1 + match s.e.tree.statements[id.index] {
+            .If { yes, no, .. } => s.weight(yes) + s.weight(no),
+            .While { body, .. } | .DoWhile { body, .. } | .For { body, .. } => s.weight(body),
+            .Switch { .. } => 10,
+            _ => 0,
+        }
+    }
+    total
+}
+
+/// Negation can round a comparison or apply De Morgan's law. Keep its original test for the flow check.
+priv fn Shaper.negate(mut s: Shaper, condition: ExpressionId) -> ExpressionId {
+    let before = s.e.tree.expressions.len()
+    let opposite = s.e.negate(condition)
+    if opposite.index >= before { s.opposite.insert(opposite.index, condition) }
+    opposite
+}
+
+priv fn Shaper.branch(mut s: Shaper, condition: ExpressionId, move yes: Vec<StatementId>, move no: Vec<StatementId>) -> Vec<StatementId> {
+    if yes.is_empty() && no.is_empty() { return if s.does_something(condition) { [s.e.tree.state(.Do(condition))] } else { [] } }
+    if yes.is_empty() { return s.branch(s.negate(condition), move no, []) }
+    if no.is_empty() {
+        // An `if` that only holds another one is one `if` with both conditions.
+        if yes.len() == 1 && s.e.tree.statements[yes[0].index] is .If { condition: inner, yes: body, no: other } && other.is_empty() {
+            let both = s.e.tree.express(.Binary { operator: .And, left: condition, right: inner }, BOOL, gutted.ir.NOWHERE)
+            return [s.e.tree.state(.If { condition: both, yes: body.clone(), no: [] })]
+        }
+        return [s.e.tree.state(.If { condition, yes: move yes, no: [] })]
+    }
+    let (first_leaves, second_leaves) = (s.leaves(yes), s.leaves(no))
+    // Of two ways that both leave, the shorter one comes first, and then the one with the plainer test.
+    if second_leaves && (!first_leaves || s.weight(no) < s.weight(yes) || (s.weight(no) == s.weight(yes) && is_negative(s.e.tree, condition))) {
+        let out: Vec<StatementId> = [s.e.tree.state(.If { condition: s.negate(condition), yes: move no, no: [] })]
+        out.append_copy(yes)
+        return out
+    }
+    if first_leaves {
+        let out: Vec<StatementId> = [s.e.tree.state(.If { condition, yes: move yes, no: [] })]
+        out.append_copy(no)
+        return out
+    }
+    if is_negative(s.e.tree, condition) {
+        return [s.e.tree.state(.If { condition: s.negate(condition), yes: move no, no: move yes })]
+    }
+    [s.e.tree.state(.If { condition, yes: move yes, no: move no })]
+}
+
+priv fn is_negative(tree: Tree, condition: ExpressionId) -> bool {
+    match tree.expressions[condition.index].form {
+        .Not(_) => true,
+        .Binary { operator, .. } => operator is .NotEqual,
+        _ => false,
+    }
+}
+
+/// Whether leaving out an expression would leave out a call.
+priv fn Shaper.does_something(s: Shaper, id: ExpressionId) -> bool {
+    match s.e.tree.expressions[id.index].form {
+        .Call { .. } | .CallPointer { .. } => true,
+        .Binary { left, right, .. } | .Index { base: left, index: right } => s.does_something(left) || s.does_something(right),
+        .Not(inner) | .Negate(inner) | .Invert(inner) | .Cast(inner) | .Follow(inner) | .AddressOf(inner) => s.does_something(inner),
+        .Field { base, .. } => s.does_something(base),
+        .Choice { condition, yes, no } => s.does_something(condition) || s.does_something(yes) || s.does_something(no),
+        _ => false,
+    }
+}
+
+/// Moves the test of a loop into its head or its foot.
+priv fn Shaper.finish_loop(mut s: Shaper, move body: Vec<StatementId>) -> StatementId {
+    if !body.is_empty() && s.e.tree.statements[body[0].index] is .If { condition, yes, no } && no.is_empty() && yes.len() == 1 && s.e.tree.statements[yes[0].index] is .Break {
+        let check = s.negate(condition)
+        return s.e.tree.state(.While { condition: .Some(check), body: body.slice(1, body.len()) })
+    }
+    if body.len() > 1 && !s.contains(body, false) {
+        let last = body[body.len() - 1]
+        if s.e.tree.statements[last.index] is .If { condition, yes, no } && no.is_empty() && yes.len() == 1 && s.e.tree.statements[yes[0].index] is .Break {
+            let check = s.negate(condition)
+            return s.e.tree.state(.DoWhile { body: body.slice(0, body.len() - 1), condition: check })
+        }
+    }
+    s.e.tree.state(.While { condition: .None, body: move body })
+}
+
+/// Turns `if (a) goto end; b; end:` into `if (!a) b;`, and `if (a) { c; goto end; } b; end:` into an `else`.
+priv fn Shaper.without_skips(mut s: Shaper, move list: Vec<StatementId>) -> Vec<StatementId> {
+    let at: u64 = 0
+    while at < list.len() {
+        if s.e.tree.statements[list[at].index] is .If { condition, yes, no } && no.is_empty() && !yes.is_empty() && s.e.tree.statements[yes[yes.len() - 1].index] is .GoTo(to) {
+            let before = yes.slice(0, yes.len() - 1)
+            let end = list.view_of().find_index({ id => s.e.tree.statements[id.index] is .Label(l) && l == to })
+            if end is .Some(label) && label > at + 1 {
+                let body = list.slice(at + 1, label)
+                let rest = list.slice(label, list.len())
+                list.truncate(at)
+                list.append_copy(s.branch(condition, move before, move body))
+                list.append_copy(rest)
+            }
+        }
+        at += 1
+    }
+    list
+}
+
+/// Joins neighbors that belong together: tests that lead to the same exit, and the parts of a `for`.
+priv fn Shaper.tidy(mut s: Shaper, move list: Vec<StatementId>) -> Vec<StatementId> {
+    let out: Vec<StatementId> = []
+    for id in list {
+        if !out.is_empty() {
+            let before = out[out.len() - 1]
+            if !s.only_loops && s.join_tests(before, id) is .Some(joined) {
+                out[out.len() - 1] = joined
+                continue
+            }
+            if s.start_of(out, id) is .Some(at) && s.join_for(out[at], id) is .Some(joined) {
+                if (try out.remove(at)).is_err() { out.push(id); continue }
+                out.push(joined)
+                continue
+            }
+        }
+        out.push(id)
+    }
+    out
+}
+
+priv fn Shaper.join_tests(mut s: Shaper, a: StatementId, b: StatementId) -> Option<StatementId> {
+    let .If { condition: first, yes: x, no: p } = s.e.tree.statements[a.index] else { return .None }
+    let .If { condition: second, yes: y, no: q } = s.e.tree.statements[b.index] else { return .None }
+    if !p.is_empty() || !q.is_empty() || x.len() != 1 || y.len() != 1 || !s.is_same_exit(x[0], y[0]) { return .None }
+    let either = s.e.tree.express(.Binary { operator: .Or, left: first, right: second }, BOOL, gutted.ir.NOWHERE)
+    .Some(s.e.tree.state(.If { condition: either, yes: x.clone(), no: [] }))
+}
+
+priv fn Shaper.is_same_exit(s: Shaper, a: StatementId, b: StatementId) -> bool {
+    match (s.e.tree.statements[a.index], s.e.tree.statements[b.index]) {
+        (.Break, .Break) | (.Continue, .Continue) => true,
+        (.GoTo(x), .GoTo(y)) => x == y,
+        (.Return(.Some(x)), .Return(.Some(y))) => s.e.tree.same(x, y),
+        (.Return(.None), .Return(.None)) => true,
+        _ => false,
+    }
+}
+
+/// The statement that gives the counter of a loop its first value. Between the two, other variables may get
+/// theirs, as long as the start of the counter is a constant.
+priv fn Shaper.start_of(s: Shaper, out: [StatementId], loop_at: StatementId) -> Option<u64> {
+    let .While { condition: .Some(condition), .. } = s.e.tree.statements[loop_at.index] else { return .None }
+    let at = out.len()
+    for _ in 0u32..5 {
+        if at == 0 { return .None }
+        at -= 1
+        let .Assign { to, value } = s.e.tree.statements[out[at].index] else { return .None }
+        let .Variable(variable) = s.e.tree.expressions[to.index].form else { return .None }
+        let is_constant = s.e.tree.expressions[value.index].form is .Number(_)
+        for other in out[at + 1..] { if s.is_assigned(other, variable) { return .None } }
+        if s.e.tree.mentions(condition, variable) && (is_constant || at + 1 == out.len()) && s.is_stepped(loop_at, variable) { return .Some(at) }
+        if !s.only_loops { return .None }
+        if s.does_something(value) { return .None }
+    }
+    .None
+}
+
+priv fn Shaper.is_assigned(s: Shaper, id: StatementId, variable: VariableId) -> bool {
+    if s.e.tree.statements[id.index] is .Assign { to, value } { s.e.tree.mentions(to, variable) || s.e.tree.mentions(value, variable) } else { true }
+}
+
+priv fn Shaper.is_stepped(s: Shaper, loop_at: StatementId, variable: VariableId) -> bool {
+    let .While { body, .. } = s.e.tree.statements[loop_at.index] else { return false }
+    if body.is_empty() { return false }
+    let .Assign { to, .. } = s.e.tree.statements[body[body.len() - 1].index] else { return false }
+    s.e.tree.expressions[to.index].form is .Variable(other) && other == variable
+}
+
+priv fn Shaper.join_for(mut s: Shaper, first: StatementId, loop_at: StatementId) -> Option<StatementId> {
+    let .Assign { to, .. } = s.e.tree.statements[first.index] else { return .None }
+    let .Variable(variable) = s.e.tree.expressions[to.index].form else { return .None }
+    let .While { condition: .Some(condition), body } = s.e.tree.statements[loop_at.index] else { return .None }
+    if body.is_empty() || !s.e.tree.mentions(condition, variable) || s.contains(body, false) { return .None }
+    let step = body[body.len() - 1]
+    let .Assign { to: stepped, .. } = s.e.tree.statements[step.index] else { return .None }
+    if !(s.e.tree.expressions[stepped.index].form is .Variable(other) && other == variable) { return .None }
+    let rest = body.slice(0, body.len() - 1)
+    .Some(s.e.tree.state(.For { first, condition, step, body: move rest }))
+}
+
+/// Removes the labels that no `goto` uses.
+priv fn Shaper.drop_labels(mut s: Shaper, list: Vec<StatementId>) -> Vec<StatementId> {
+    let used: Set<u32> = Set.new()
+    s.e.tree.find_jumps_in(list, mut used)
+    s.refine(used, list)
+}
+
+priv fn Shaper.refine(mut s: Shaper, used: Set<u32>, list: Vec<StatementId>) -> Vec<StatementId> {
+    let out: Vec<StatementId> = []
+    let items = if s.only_loops { list.clone() } else { s.without_skips(list.clone()) }
+    for id in items {
+        if !s.only_loops && s.e.tree.statements[id.index] is .Label(at) && !used.contains(at) { continue }
+        out.push(id)
+        // Even a nested choice belongs to the reference block. Keep those statements immutable.
+        if id.index < s.first_layout_statement { continue }
+        match s.e.tree.statements[id.index] {
+            .If { condition, yes, no } => {
+                let (first, second) = (yes.clone(), no.clone())
+                let a = s.refine(used, first)
+                let b = s.refine(used, second)
+                s.e.tree.statements[id.index] = .If { condition, yes: move a, no: move b }
+            },
+            .Switch { on, cases } => {
+                let clean: Vec<Case> = []
+                for case in cases.clone() { clean.push(Case { values: case.values.clone(), body: s.refine(used, case.body) }) }
+                s.e.tree.statements[id.index] = .Switch { on, cases: move clean }
+            },
+            .While { condition, body } => {
+                let inner = s.refine(used, body.clone())
+                s.e.tree.statements[id.index] = .While { condition, body: move inner }
+            },
+            .DoWhile { condition, body } => {
+                let inner = s.refine(used, body.clone())
+                s.e.tree.statements[id.index] = .DoWhile { condition, body: move inner }
+            },
+            .For { first, condition, step, body } => {
+                let inner = s.refine(used, body.clone())
+                s.e.tree.statements[id.index] = .For { first, condition, step, body: move inner }
+            },
+            _ => {},
+        }
+    }
+    s.tidy(move out)
+}

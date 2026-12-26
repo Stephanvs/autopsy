@@ -1,0 +1,141 @@
+namespace gutted
+
+priv const MAX_STORED_ITEM: u64 = 262_144
+priv const MAX_STORED_OUTPUT: u64 = 2_097_152
+
+priv struct StoredSearch {
+    pattern: StoredPattern
+    rows: Rows
+    after: u64
+    number: u64 = 0
+    input: u64 = 134_217_728
+    comparisons: u64 = 67_108_864
+    output: u64 = MAX_STORED_OUTPUT
+}
+
+/// A primary name need not exist at an address with an alias. Include the keys of
+/// both tables, then ask the program which facts at each address are visible.
+priv fn stored_places(session: Session, kind: FindKind) -> Vec<gutted.model.Address> needs { gutted.analysis.Monitor } fails { Refusal } {
+    let places: Vec<gutted.model.Address> = []
+    let left: u64 = 4_000_000
+    for layer in session.layers {
+        check_stored_cancelled()?
+        let facts = session.program.layer(layer).facts
+        let count = match kind {
+            .Name => facts.names.len() + facts.aliases.len(),
+            .Comment => facts.comments.len(),
+            .String => facts.cover.len(),
+            _ => fail Refusal.bad_input("This search needs a name, comment or string.", ""),
+        }
+        if count > left { fail Refusal.bad_input("The stored text index exceeds 4,000,000 entries.", "") }
+        left -= count
+        if kind == .Name {
+            facts.names.for_each { at, _, _ => places.push(at) }
+            facts.aliases.for_each { key, _, _ => places.push(key.at) }
+        } else if kind == .Comment {
+            facts.comments.for_each { key, _, _ => places.push(key.at) }
+        }
+    }
+    if kind == .String { return [extent.start for extent in strings_of(session)] }
+    places.sort()
+    places.dedup()
+    places
+}
+
+/// Search decoded characters up to the first zero code unit. The listing adds quotes
+/// and escapes and clips its preview, so searching the display would miss matches.
+priv fn stored_string(session: Session, at: gutted.model.Address, mut left: u64) -> str fails { Refusal } {
+    let found = session.program.cover_at(at) ?? return ""
+    let .Data { of, size } = found.value else { return "" }
+    let width = text_width(session.program, of, size) ?? return ""
+    let last = found.extent.last().since(at) ?? return ""
+    if last >= MAX_STORED_ITEM { fail stored_item_limit(at) }
+    spend_stored_input(mut left, last + 1)?
+    let bytes: Vec<u8> = Vec.filled(last + 1, 0)
+    let count = session.program.read(at, mut bytes)
+    let text = ""
+    let i: u64 = 0
+    while i < count {
+        let (value, length) = gutted.analysis.character(bytes[i..count], width, session.target.big_endian) ?? (0xfffdu32, width)
+        if value == 0 { break }
+        text.push_char(std.text.Char(value))
+        i += length
+    }
+    text
+}
+
+priv fn stored_item_limit(at: gutted.model.Address) -> Refusal {
+    Refusal.bad_input("The text at $at exceeds the $MAX_STORED_ITEM byte search limit.", "")
+}
+
+priv fn spend_stored_input(mut left: u64, count: u64) fails { Refusal } {
+    if count > left { fail Refusal.bad_input("Stored text search exceeded 128 MiB of input.", "") }
+    left -= count
+}
+
+/// The cursor counts stored items, including nonmatches. Several names or
+/// comments can share one address, and each must be reachable on the next page.
+priv fn StoredSearch.skip(mut search: StoredSearch) -> bool needs { gutted.analysis.Monitor } fails { Refusal } {
+    search.number += 1
+    if search.number % 256 == 0 { check_stored_cancelled()? }
+    search.number <= search.after
+}
+
+priv fn StoredSearch.visit(
+    mut search: StoredSearch, session: Session, at: gutted.model.Address, kind: str, text: str, ink: gutted.model.Ink, slot: gutted.model.Slot,
+) -> bool needs { gutted.analysis.Monitor } fails { Refusal } {
+    if text.len() > MAX_STORED_ITEM { fail stored_item_limit(at) }
+    if !(slot is .Cover(_)) { spend_stored_input(mut search.input, text.len())? }
+    if !stored_matches(text, search.pattern, mut search.comparisons)? { return true }
+    let label = session.address_text(at)
+    let size = label.len() + kind.len() + text.len()
+    if size > MAX_STORED_OUTPUT { fail stored_item_limit(at) }
+    if size > search.output && !search.rows.table.rows.is_empty() {
+        search.rows.table.more = .Some(search.rows.last.clone())
+        return false
+    }
+    search.output -= size
+    let address = gutted.model.Text {}
+    address.write(label, .Address, .Some(at), .Some(slot))
+    let hit = gutted.model.Text {}
+    hit.write(text, ink, .Some(at), .Some(slot))
+    add_row(mut search.rows, "${search.number}", [move address, cell(kind, .Keyword, .None), move hit])
+}
+
+priv fn find_stored(
+    session: Session, kind: FindKind, query: str, ignore_case: bool, whole_word: bool, wildcard: bool, limit: u64, after: Option<str>,
+) -> Answer needs { gutted.analysis.Monitor } fails { Refusal } {
+    if after is .Some(raw) && (raw.len() > 20 || raw.starts_with("+")) {
+        fail Refusal.bad_input("The search cursor must be a decimal item number.", "")
+    }
+    let cursor = row_after(after)?
+    let rows = Rows { table: .{ columns: ["address", "kind", "text"], rows: [] }, matching: "", limit, last: "" }
+    let search = StoredSearch { pattern: stored_pattern(query, ignore_case, whole_word, wildcard), rows: move rows, after: cursor }
+    for at in stored_places(session, kind)? {
+        match kind {
+            .Name => for name in session.program.names_at(at) {
+                if search.skip()? { continue }
+                let original = session.program.layer(name.by).facts.names.word(at, .{})
+                let slot = if original is .Some(primary) && primary.text == name.text {
+                    gutted.model.Slot.Name(at)
+                } else { gutted.model.Fact.Alias { at, name: .{ text: name.text.clone() } }.slot() }
+                if !search.visit(session, at, if name.counts { "name" } else { "alias" }, name.text, .Name, slot)? { return .Table(move search.rows.table) }
+            },
+            .Comment => for where in [gutted.model.Place.Before, .Beside, .After, .Function] {
+                let remark = gutted.model.Remark { at, place: where }
+                let known = session.program.comment_at(remark) ?? continue
+                if search.skip()? { continue }
+                let label = match where { .Before => "before", .Beside => "beside", .After => "after", .Function => "function" }
+                if !search.visit(session, at, label, known.value, .Comment, .Comment(remark))? { return .Table(move search.rows.table) }
+            },
+            .String => {
+                if search.skip()? { continue }
+                let text = stored_string(session, at, mut search.input)?
+                if !search.visit(session, at, "string", text, .Text, .Cover(at))? { break }
+            },
+            _ => fail Refusal.bad_input("This search needs a name, comment or string.", ""),
+        }
+    }
+    if cursor > search.number { fail Refusal.bad_input("The cursor is past the last stored item.", "Use the number printed by the previous search.") }
+    .Table(move search.rows.table)
+}

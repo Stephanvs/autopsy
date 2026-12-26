@@ -1,0 +1,123 @@
+namespace gutted
+
+priv const SEARCH_CHUNK: u64 = 65536
+priv const SEARCH_WORK: u64 = 256 << 20
+
+/// Charge reads, comparisons and jumps over separate regions. A sparse region can
+/// represent almost an entire address space even when the file is tiny.
+priv struct ByteScan {
+    rows: Rows
+    work: u64 = 0
+    item: Option<SearchItem>
+    checked: Option<u64> = .None
+    accepted: bool = false
+}
+
+/// Matches arrive in order and have the same size. A later overlapping match
+/// either shares the last rejected byte or only needs its new suffix checked.
+priv fn ByteScan.accepts(mut scan: ByteScan, session: Session, at: gutted.model.Address, size: u64) -> bool {
+    let wanted = scan.item ?? return true
+    let end = at.offset() + (size - 1)
+    let pos = at.offset()
+    if scan.checked is .Some(last) && pos <= last {
+        if !scan.accepted || last >= end { return scan.accepted }
+        pos = last + 1
+    }
+    loop {
+        scan.work += 1024
+        let here = at.space.at(pos)
+        let last = std.u64.MAX
+        let kind = SearchItem.Undefined
+        if session.program.cover_at(here) is .Some(found) {
+            last = found.extent.last().offset()
+            kind = match found.value { .Code { .. } => .Code, .Data { .. } => .Data, .Nothing(_) => .Padding }
+        } else if cover_after(session, here) is .Some(next) && next.space == here.space {
+            last = next.offset() - 1
+        }
+        scan.checked = .Some(last)
+        scan.accepted = kind == wanted
+        if !scan.accepted || last >= end { return scan.accepted }
+        pos = last + 1
+    }
+}
+
+priv fn memory_hits(
+    session: Session, pattern: Pattern, range: SearchRange, r#region: Option<str>, item: Option<SearchItem>, align: u64, limit: u64,
+) -> Answer needs { gutted.analysis.Monitor } fails { Refusal } {
+    let table = Table { columns: ["address", "bytes"], rows: [] }
+    let scan = ByteScan { rows: Rows { table: move table, matching: "", limit, last: "" }, item }
+    let space = range.start.space
+    let at = search_start(range) ?? return .Table(move scan.rows.table)
+    let overlap = pattern.bytes.len() - 1
+    let buffer: Vec<u8> = Vec.filled(SEARCH_CHUNK + overlap, 0)
+    while at.offset() <= range.end {
+        if gutted.analysis.Monitor.cancelled() { fail Refusal { reason: .Cancelled, message: "Search cancelled." } }
+        if scan.work >= SEARCH_WORK {
+            scan.rows.table.more = .Some(session.address_text(space.at(at.offset() - 1)))
+            break
+        }
+        let end = range.end
+        scan.work += 4096
+        if space == gutted.model.Space.file() {
+            if at.offset() >= session.program.file.len() { break }
+            end = std.num.min(end, session.program.file.len() - 1)
+        } else {
+            let .Some(found) = session.program.region_from(at) else { break }
+            if found.begins.space != space || found.extent.start.offset() > end { break }
+            if found.extent.start > at { at = found.extent.start }
+            if r#region is .Some(name) {
+                end = std.num.min(end, found.extent.last().offset())
+                if name != found.value.name {
+                    at = space.at(end).plus(1) ?? break
+                    continue
+                }
+            }
+        }
+        // Read ahead so the last possible start in a chunk can finish in the next.
+        // Program.read stops at a hole, and applies the same fixups as disassembly.
+        let wanted = std.num.min(buffer.len() - 1, end - at.offset()) + 1
+        let count = session.program.read(at, mut buffer[..wanted])
+        if count == 0 { break }
+        scan.work += count
+        if !scan_bytes(session, pattern, buffer[..count], at, align, mut scan)? { break }
+        let step = if count == wanted && count - 1 < end - at.offset() { count - overlap } else { count }
+        at = at.plus(step) ?? break
+    }
+    .Table(move scan.rows.table)
+}
+
+priv fn scan_bytes(
+    session: Session, pattern: Pattern, buffer: [u8], start: gutted.model.Address, align: u64, mut scan: ByteScan,
+) -> bool needs { gutted.analysis.Monitor } fails { Refusal } {
+    let size = pattern.bytes.len()
+    if size > buffer.len() { return true }
+    let last = buffer.len() - size
+    let offset = start.offset()
+    let i = (align - offset % align) % align
+    let check = scan.work + (1 << 20)
+    while i <= last {
+        let j: u64 = 0
+        while j < size && (buffer[i + j] & pattern.masks[j]) == pattern.bytes[j] { j += 1 }
+        scan.work += j + 1
+        if j == size && scan.accepts(session, start.space.at(offset + i), size) {
+            let at = start.space.at(offset + i)
+            let label = session.address_text(at)
+            let address = gutted.model.Text {}
+            address.write(label, .Address, .Some(at), .None)
+            let bytes = gutted.model.Text {}
+            bytes.write(std.enc.hex_str(buffer[i..i + size]), .Number, .Some(at), .None)
+            if !add_row(mut scan.rows, label, [move address, move bytes]) { return false }
+        }
+        if align > last - i { break }
+        if scan.work >= check {
+            if gutted.analysis.Monitor.cancelled() { fail Refusal { reason: .Cancelled, message: "Search cancelled." } }
+            if scan.work >= SEARCH_WORK {
+                scan.rows.table.more = .Some(session.address_text(start.space.at(offset + i)))
+                return false
+            }
+            check = scan.work + (1 << 20)
+        }
+        i += align
+    }
+    true
+}

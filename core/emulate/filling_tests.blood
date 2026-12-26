@@ -1,0 +1,129 @@
+namespace gutted.emulate
+
+priv fn stack_filling(p: gutted.processors.Processor, seed: u64) -> Filling {
+    Filling { seed, registers: true, regions: [Region { space: p.code_space(), first: 0x5000, last: 0x500F }] }
+}
+
+test "bytes that nothing set get one from the seed where that is usual" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        // mov eax, [rdi]; add eax, ecx
+        let results: Vec<Option<u64>> = []
+        for seed in [1u64, 1, 2] {
+            let e = start(p, "8b0701c8", "", Options {})?
+            e.state.set(named(p, "RDI")?, 0x500C)?
+            // Only two of the four bytes are missing.
+            e.state.set(memory_at(p, 0x500D, 2), 0x2211)?
+            e.set_filling(.Some(stack_filling(p, seed)))
+            assert e.run(p, 2) == .Limit
+            let bytes = e.state.read(memory_at(p, 0x500C, 4)) ?? []
+            assert bytes[1] == 0x11 && bytes[2] == 0x22
+            assert e.finished_instructions == 2
+            let filled = e.filled_reads()
+            assert filled.count == 2
+            assert filled.first == [FilledRead { address: CODE, place: memory_at(p, 0x500C, 4) }, FilledRead { address: CODE + 2, place: named(p, "ECX")? }]
+            results.push(number(e, p, "EAX"))
+        }
+        assert results[0].is_some() && results[0] == results[1] && results[0] != results[2]
+    }
+}
+
+test "a read that is partly outside the regions stops and changes nothing" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        // mov eax, [rdi]
+        for sample in [(0x500Cu64, true), (0x500D, false), (0x4FFF, false), (0x5000, true)] {
+            let e = start(p, "8b07", "", Options {})?
+            e.set_filling(.Some(stack_filling(p, 1)))
+            e.state.set(named(p, "RDI")?, sample.0)?
+            let place = memory_at(p, sample.0, 4)
+            assert (e.run(p, 1) == .Unset(place)) != sample.1
+            assert e.state.read(place).is_some() == sample.1
+            assert e.filled_reads().count == if sample.1 { 1 } else { 0 }
+        }
+    }
+}
+
+test "registers without a value stop a run when only regions are filled" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        // mov eax, [rdi]
+        let e = start(p, "8b07", "", Options {})?
+        e.set_filling(.Some(Filling { registers: false, ..stack_filling(p, 1) }))
+        assert e.run(p, 1) == .Unset(named(p, "RDI")?)
+        e.set_filling(.Some(stack_filling(p, 1)))
+        // A random pointer leads nowhere.
+        assert e.run(p, 1) is .Unset(place) && place.space == p.code_space()
+        e.set_filling(.None)
+        e.jump(p, CODE)
+        assert e.run(p, 1) is .Unset(place) && place.space == p.code_space()
+    }
+}
+
+test "a flag that nothing set is 0 or 1" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        let seen: Set<u64> = Set.new()
+        for seed in 0u64..20 {
+            // setc al
+            let e = start(p, "0f92c0", "", Options {})?
+            e.set_filling(.Some(stack_filling(p, seed)))
+            assert e.run(p, 1) == .Limit
+            let _ = seen.insert(number(e, p, "AL") ?? 2)
+        }
+        assert seen.len() == 2 && seen.contains(0) && seen.contains(1)
+    }
+}
+
+test "every way to run fills, and going back takes it back" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        // loop: mov eax, [rdi]; add edi, 4; jmp loop
+        let e = start(p, "8b0783c704ebf9", "", Options {})?
+        e.state.set(named(p, "RDI")?, 0x5000)?
+        e.set_filling(.Some(stack_filling(p, 1)))
+        let begin = e.checkpoint()?
+        while e.finished_instructions < 1 { assert e.run_operation(p) == .None }
+        let slowly = number(e, p, "EAX")
+        assert slowly.is_some() && e.filled_reads().count == 1
+        assert e.go_back(p, begin)
+        assert e.filled_reads().count == 0
+        assert e.state.read(memory_at(p, 0x5000, 4)) == .None
+        // Four reads in the region, and then the first one behind it.
+        assert e.run(p, 1000) == .Unset(memory_at(p, 0x5010, 4))
+        assert e.filled_reads().count == 4
+        assert e.finished_instructions == 12
+        assert e.go_back(p, begin)
+        let code = gutted.pcode.Code.new()
+        code.push(.Copy, at_code(p), 0, .Some(named(p, "EAX")?), [memory_at(p, 0x5000, 4)])
+        assert e.run_code(p, code, 0) == .None
+        assert number(e, p, "EAX") == slowly
+        assert e.filled_reads().count == 1
+    }
+}
+
+test "a call sets the registers that control others" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        let .Some(convention) = CallingConvention.of(p) else { fail NotFound {} }
+        let e = start(p, "90", "", Options {})?
+        e.state.set(named(p, "MXCSR")?, 0x3F80)?
+        e.call(p, convention, CODE, [], STACK, 0)?
+        assert number(e, p, "DF") == .Some(0)
+        assert number(e, p, "FPUControlWord") == .Some(0x37F)
+        assert number(e, p, "MXCSR") == .Some(0x3F80)
+    }
+}
+
+test "only the first filled reads are listed, but all are counted" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        // mov al, [rdi + 0] and so on to mov al, [rdi + 9]
+        let e = start(p, std.text.join(["8a47${std.text.to_hex([at])}" for at in 0u8..10], ""), "", Options {})?
+        e.state.set(named(p, "RDI")?, 0x5000)?
+        e.set_filling(.Some(stack_filling(p, 1)))
+        assert e.run(p, 10) == .Limit
+        assert e.filled_reads().count == 10
+        assert [read.address for read in e.filled_reads().first] == [CODE + 3 * at for at in 0u64..8]
+    }
+}

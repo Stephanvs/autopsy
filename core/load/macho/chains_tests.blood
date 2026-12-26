@@ -1,0 +1,222 @@
+namespace gutted.load.macho
+
+priv fn put(mut file: Vec<u8>, at: u64, size: u64, value: u64) {
+    for i in 0..size { file[at + i] = (value >> (8 * i)).to_u8() }
+}
+
+/// One 64-bit segment at 0x1000 with room for commands and data.
+priv fn image_file() -> Vec<u8> {
+    let file: Vec<u8> = Vec.filled(512, 0)
+    for (i, n) in [(0u64, 0xFEED_FACFu64), (4, ARM64), (12, PROGRAM), (16, 2), (20, 88), (32, WIDE_SEGMENT), (36, 72), (56, 0x1000), (64, 512), (80, 512), (92, 3)] {
+        put(mut file, i, 4, n)
+    }
+    file
+}
+
+/// One page with its first pointer at 0x1100.
+priv fn chained(format: u64, value: u64) -> Vec<u8> {
+    let file = image_file()
+    for (i, n) in [(104u64, POINTER_CHAINS | REQUIRED), (108, 16), (112, 128), (116, 128), (132, 28), (156, 1), (160, 8), (164, 24)] { put(mut file, i, 4, n) }
+    put(mut file, 168, 2, 4096)
+    put(mut file, 170, 2, format)
+    put(mut file, 184, 2, 1)
+    put(mut file, 186, 2, 256)
+    put(mut file, 256, 8, value)
+    file
+}
+
+test "authenticated pointers, tagged pointers and segmented offsets preserve their targets" {
+    for (format, value) in [
+        (1u64, 0x8001_1234_0000_0120u64), (2, 0x1120), (6, 0x120), (7, 0x120), (8, 0x8000_0000_0000_0120), (9, 0x120)
+        (10, 0x1120), (11, 0x120), (12, 0x8000_FEED_0000_0120), (13, 0x120), (14, 0x8000_4321_0000_0120), (15, 0x8000_3210_0000_0120), (16, 0x120),
+    ] {
+        let file = chained(format, value)
+        assert problems(loaded_file(file)) == []
+        let program = program_of(file)?
+        assert fixup(program, 0x1100) == "2011000000000000 to 0x1120"
+    }
+    let file = chained(6, 2u64 << 51 | 0xABu64 << 36 | 0x120)
+    put(mut file, 264, 8, 0x140)
+    let program = program_of(file)?
+    assert fixup(program, 0x1100) == "20110000000000ab to 0x1120"
+    assert fixup(program, 0x1108) == "4011000000000000 to 0x1140"
+}
+
+test "a chained weak import uses both signed addends" {
+    let file = chained(12, 1u64 << 62 | 0x7_FFFFu64 << 32)
+    for (at, value) in [(136u64, 64u64), (140, 80), (144, 1), (148, 3), (192, 0x1_FFFE), (200, 9)] { put(mut file, at, 4, value) }
+    file[208] = '_'
+    file[209] = 'f'
+    let program = program_of(file)?
+    let name = program.find_names("_f")[0].at
+    assert name == gutted.model.Space.external().at(1)
+    assert (program.import_at(name) ?? fail NotFound {}).value.version == .Some("weak")
+    assert fixup(program, 0x1100) == "0800000000000000 to external:0x1"
+}
+
+test "malformed chains stop at the segment record or the end of the page" {
+    let file = chained(6, 0xFFFu64 << 51)
+    assert problems(loaded_file(file)) == ["file:0x0 out of range next chained pointer"]
+    put(mut file, 186, 2, 0x8001)
+    assert problems(loaded_file(file)) == ["file:0xba out of range multiple chain starts"]
+    put(mut file, 164, 4, 22)
+    assert problems(loaded_file(file)) == ["file:0xa4 out of range chained page starts"]
+    put(mut file, 132, 4, 0xFFFF_FFFF)
+    assert problems(loaded_file(file)) == ["file:0x80 out of range chained segment starts"]
+}
+
+test "a cyclic export trie stops when it revisits the root" {
+    let file = chained(6, 0)
+    put(mut file, 104, 4, EXPORTS | REQUIRED)
+    put(mut file, 116, 4, 5)
+    put(mut file, 128, 5, 0x780100)
+    assert problems(loaded_file(file)) == ["file:0x80 contradiction tree of the exported names"]
+}
+
+test "32-bit chains can pass through an integer and start several times on one page" {
+    let file = chained(3, 0)
+    put(mut file, 0, 4, 0xFEED_FACE)
+    put(mut file, 4, 4, ARM)
+    put(mut file, 20, 4, 92)
+    put(mut file, 28, 4, SEGMENT)
+    put(mut file, 32, 4, 76)
+    put(mut file, 52, 4, 0x1000)
+    put(mut file, 56, 4, 512)
+    put(mut file, 64, 4, 512)
+    put(mut file, 72, 4, 3)
+    put(mut file, 164, 4, 28)
+    put(mut file, 180, 4, 0x2000)
+    put(mut file, 186, 2, 0x8001)
+    put(mut file, 188, 2, 256)
+    put(mut file, 190, 2, 0x8108)
+    put(mut file, 256, 4, 0x0600_1007)
+    put(mut file, 260, 4, 0x1140)
+    put(mut file, 264, 4, 0x1160)
+    assert problems(loaded_file(file)) == []
+    let program = program_of(file)?
+    assert fixup(program, 0x1100) == "07000000"
+    assert fixup(program, 0x1104) == "40110000 to 0x1140"
+    assert fixup(program, 0x1108) == "60110000 to 0x1160"
+    for (format, value) in [(4u64, 0x120u64), (5, 0x1120)] {
+        put(mut file, 170, 2, format)
+        put(mut file, 256, 4, value)
+        assert fixup(program_of(file)?, 0x1100) == "20110000 to 0x1120"
+    }
+}
+
+test "an embedded signature has an identifier, flags and XML entitlements" {
+    let file = chained(6, 0)
+    put(mut file, 104, 4, SIGNATURE)
+    let blob = std.bytes.Bytes.new()
+    for n in [0xFADE_0CC0u32, 76, 2, 0, 28, 5, 56, 0xFADE_0C02, 28, 0x2_0000, 0x1_0002, 0, 24] { blob.push_u32_be(n) }
+    blob.push_str("app\0")
+    blob.push_u32_be(0xFADE_7171)
+    blob.push_u32_be(20)
+    blob.push_str("<key>x</key>")
+    for i in 0..blob.len() { file[128 + i] = blob.view_of()[i] }
+    let program = program_of(file)?
+    assert (program.property("signature") ?? fail NotFound {}).value.value == "app, ad hoc, hardened runtime"
+    assert (program.property("entitlements") ?? fail NotFound {}).value.value == "<key>x</key>"
+}
+
+test "encrypted bytes and commands required by a future system are visible problems" {
+    let file = chained(6, 0)
+    put(mut file, 20, 4, 104)
+    put(mut file, 16, 4, 3)
+    for (at, n) in [(104u64, WIDE_ENCRYPTION), (108, 24), (112, 256), (116, 16), (120, 1), (128, REQUIRED | 0x70), (132, 8)] { put(mut file, at, 4, n) }
+    assert problems(loaded_file(file)) == [
+        "file:0x80 not supported load command 0x70", "file:0x100 not supported encryption of 16 bytes, which are no instructions until the system decrypts them",
+    ]
+    let program = program_of(file)?
+    assert (program.cover_at(gutted.model.Address.new(0x1100)) ?? fail NotFound {}).value == gutted.model.Cover.Nothing(16)
+}
+
+priv fn section_file(name: str, kind: u64, size: u64) -> Vec<u8> {
+    let file = image_file()
+    for (at, n) in [(16u64, 1u64), (20, 152), (36, 152), (92, 5), (96, 1), (136, 0x1100), (144, size), (152, 256), (168, kind)] { put(mut file, at, 4, n) }
+    for i in 0..name.len() { file[104 + i] = name.byte(i) }
+    file
+}
+
+test "firmware chains and initializer sections count from the image header" {
+    let file = section_file("__chain_starts", 0, 12)
+    put(mut file, 12, 4, 5)
+    put(mut file, 256, 4, 6)
+    put(mut file, 260, 4, 1)
+    put(mut file, 264, 4, 0x120)
+    put(mut file, 288, 8, 0x160)
+    assert fixup(program_of(file)?, 0x1120) == "6011000000000000 to 0x1160"
+    for kind in [INITIALIZERS, FINALIZERS, THREAD_INITIALIZERS, INITIALIZER_OFFSETS] {
+        let image = section_file("__init", kind, 8)
+        put(mut image, 256, 8, if kind == INITIALIZER_OFFSETS { 0x160 } else { 0x1160 })
+        let program = program_of(image)?
+        assert program.function_at(gutted.model.Address.new(0x1160)).is_some()
+    }
+}
+
+test "a compact unwind page gives starts without symbols or LC_FUNCTION_STARTS" {
+    for kind in [LONG_PAGE, SHORT_PAGE] {
+        let file = section_file("__unwind_info", 0, 64)
+        for (offset, number) in [(0u64, 1u64), (20, 28), (24, 1), (28, 0x160), (32, 40), (40, kind), (44, 0x1000C), (52, if kind == LONG_PAGE { 0x164 } else { 4 })] {
+            put(mut file, 256 + offset, 4, number)
+        }
+        let program = program_of(file)?
+        assert program.function_at(gutted.model.Address.new(0x1164)).is_some()
+        put(mut file, 302, 2, 20)
+        assert problems(loaded_file(file)) == ["file:0x128 out of range compact unwind entries"]
+    }
+}
+
+test "a thread command records the program counter at entry and in a core dump" {
+    let file = image_file()
+    for (at, n) in [(20u64, 360u64), (104, THREAD), (108, 288), (112, 6), (116, 68), (376, 0x1190)] { put(mut file, at, 4, n) }
+    let program = program_of(file)?
+    assert program.find_names("entry")[0].at == gutted.model.Address.new(0x1190)
+    put(mut file, 12, 4, CORE_DUMP)
+    let dump = program_of(file)?
+    assert (dump.property("registers of thread 0") ?? fail NotFound {}).value.value.ends_with("pc=0x1190")
+    assert dump.find_names("thread_0")[0].at == gutted.model.Address.new(0x1190)
+    put(mut file, 12, 4, 2)
+    put(mut file, 116, 4, 64)
+    assert problems(loaded_file(file)) == ["file:0x68 not supported entry thread state"]
+}
+
+test "bind and rebase opcodes can write four bytes in a 64-bit image" {
+    let file = image_file()
+    for (at, n) in [(20u64, 120u64), (104, POINTER_PROGRAMS), (108, 48), (112, 200), (116, 8), (120, 224), (124, 11)] { put(mut file, at, 4, n) }
+    let rebase = b"\x20\x80\x02\x13\x51\x12\x51\0"
+    let bind = b"\x3e\x40_x\0\x52\x70\x90\x02\x90\0"
+    for i in 0..rebase.len() { file[200 + i] = rebase[i] }
+    for i in 0..bind.len() { file[224 + i] = bind[i] }
+    put(mut file, 256, 8, 0x1234_5678_FFFF_FFEC)
+    put(mut file, 264, 8, 0x1234_5678_0000_1170)
+    put(mut file, 272, 8, 0x1234_5678_0000_0000)
+    let program = program_of(file)?
+    assert problems(loaded_file(file)) == []
+    assert fixup(program, 0x1100) == "ecffffff to 0x10f0"
+    assert fixup(program, 0x1108) == "70110000 to 0x1170"
+    assert fixup(program, 0x1110) == "00000000 to external:0x1"
+    assert memory(program, 0x1110, 8) == "0000000078563412"
+}
+
+test "an oversized rebase repeat and an unterminated binding name each report a problem" {
+    let file = image_file()
+    for (at, n) in [(20u64, 120u64), (104, POINTER_PROGRAMS), (108, 48), (112, 200), (116, 7), (120, 224), (124, 3)] { put(mut file, at, 4, n) }
+    let rebase = b"\x20\x80\x02\x60\xff\x7f\0"
+    for i in 0..rebase.len() { file[200 + i] = rebase[i] }
+    put(mut file, 224, 3, 0x785F40)
+    let issues = problems(loaded_file(file))
+    assert issues.contains("file:0x0 too many pointers") && issues.contains("file:0xe1 out of range binding symbol name")
+}
+
+test "zero-fill sections can lie inside the file padding of their segment" {
+    let file = section_file("__bss", ZEROS, 8)
+    put(mut file, 152, 4, 0)
+    assert problems(loaded_file(file)) == []
+    let program = program_of(file)?
+    assert (program.region_at(gutted.model.Address.new(0x1100)) ?? fail NotFound {}).value.name == ",__bss"
+    assert memory(program, 0x1100, 8) == "0000000000000000"
+    file[256] = 7
+    assert problems(loaded_file(file)) == ["file:0x100 contradiction nonzero bytes in ,__bss"]
+    assert memory(program_of(file)?, 0x1100, 8) == "0700000000000000"
+}

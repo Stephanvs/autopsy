@@ -1,0 +1,86 @@
+namespace gutted
+
+priv fn place_distance(text: str) -> Option<u64> {
+    if text.starts_with("0x") { return gutted.model.parse_offset(text) }
+    if text.is_empty() || text.len() > 20 { return .None }
+    for i in 0..text.len() { if text.byte(i) < '0' || text.byte(i) > '9' { return .None } }
+    (try std.num.parse_u64(text)).ok()
+}
+
+/// Split once, at the last sign. Trying every prefix of a symbol would search all names
+/// for each sign, including those in a long source path or a C++ operator name.
+priv fn place_expression(session: Session, text: str) -> gutted.model.Address fails { Refusal } {
+    for back in 0..text.len() {
+        let i = text.len() - back - 1
+        let sign = text.byte(i)
+        if sign != '+' && sign != '-' { continue }
+        let suffix = text[i + 1..].trim()
+        if sign == '-' && (suffix.is_empty() || suffix.byte(0) < '0' || suffix.byte(0) > '9') { break }
+        let left = text[..i].trim()
+        if left.is_empty() { fail Refusal.bad_input("A relative offset needs a starting place.", "Use main+4 or 0x401010-0x10.") }
+        let distance = place_distance(suffix) ?? fail Refusal.bad_input("Invalid address offset '$suffix'.", "Use a decimal or hexadecimal distance such as 16 or 0x10.")
+        let base = if exact_place(session, left)? is .Some(at) { at } else { mapped_place(session, left)? }
+        if sign == '+' {
+            if base.plus(distance) is .Some(at) { return at }
+        } else if distance <= base.offset() { return base.space.at(base.offset() - distance) }
+        fail Refusal.bad_input("'$text' goes outside the address space.", "Use a smaller distance from ${session.address_text(base)}.")
+    }
+    mapped_place(session, text)?
+}
+
+priv fn image_base(session: Session) -> gutted.model.Address fails { Refusal } {
+    let base = session.program.property("image base") ?? fail Refusal {
+        reason: .NotFound, message: "This program has no recorded image base.", hint: "Use a program address or a file offset such as offset:0x800."
+    }
+    let start = gutted.model.parse_offset(base.value.value) ?? fail Refusal.bad_input("The recorded image base is invalid.", "Use a program address.")
+    gutted.model.Address.new(start)
+}
+
+priv fn mapped_place(session: Session, text: str) -> gutted.model.Address fails { Refusal } {
+    if text.starts_with("offset:") {
+        let offset = gutted.model.parse_offset(text[7..]) ?? fail Refusal.bad_input("Invalid file offset '$text'.", "Use offset:0x800.")
+        return address_for_offset(session, offset)?
+    }
+    if text.starts_with("rva:") {
+        let offset = gutted.model.parse_offset(text[4..]) ?? fail Refusal.bad_input("Invalid relative virtual address '$text'.", "Use rva:0x1400.")
+        let base = image_base(session)?
+        let at = base.plus(offset) ?? fail Refusal.bad_input("'$text' overflows the image address.", "Use a smaller offset from $base.")
+        if session.program.region_at(at).is_none() {
+            fail Refusal { reason: .NotFound, message: "'$text' reaches $at outside the mapped image.", hint: "Use 'gut list regions' to see the mapped ranges." }
+        }
+        return at
+    }
+    fail Refusal.not_found(text)
+}
+
+/// A file byte can occur at several addresses. Only visible, file-backed regions count.
+priv fn address_for_offset(session: Session, offset: u64) -> gutted.model.Address fails { Refusal } {
+    let file = gutted.model.Space.file().at(offset)
+    if session.program.byte_at(file).is_none() {
+        fail Refusal { reason: .NotFound, message: "Offset ${file.offset_text()} lies outside the file.", hint: "Use an offset in the opened file." }
+    }
+    let remaining: u64 = 1_048_576
+    for layer in session.layers {
+        let count = session.program.layer(layer).facts.regions.len()
+        if count > remaining { fail Refusal.bad_input("Too many regions to resolve a file offset.", "Use a program address.") }
+        remaining -= count
+    }
+    let places: Vec<gutted.model.Address> = []
+    let next = Option.Some(gutted.model.Address.new(0))
+    while next is .Some(start) && session.program.region_from(start) is .Some(found) {
+        next = gutted.model.next_address(found.extent.last())
+        if found.begins.space == file.space || offset < found.value.file_offset { continue }
+        let skipped = offset - found.value.file_offset
+        if skipped >= found.value.file_size { continue }
+        let at = found.begins.plus(skipped) ?? continue
+        if !found.extent.contains(at) { continue }
+        places.push(at)
+        if places.len() == 10 { break }
+    }
+    if places.len() == 1 { return places[0] }
+    if places.is_empty() {
+        fail Refusal { reason: .NotFound, message: "File offset ${file.offset_text()} has no memory mapping.", hint: "Use $file for the original byte." }
+    }
+    let shown = [session.address_text(at) for at in places]
+    fail Refusal { reason: .Ambiguous, message: "File offset ${file.offset_text()} maps to several addresses.", hint: "Use a program address such as ${std.text.join(shown, ", ")}." }
+}

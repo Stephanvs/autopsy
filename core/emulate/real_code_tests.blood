@@ -1,0 +1,113 @@
+namespace gutted.emulate
+
+// Code that clang makes from C at -O2.
+
+/// for (int i = 0; i < 16; i++) result[i] = a[i] < 0 ? 0 : a[i] > 255 ? 255 : a[i]; with int16_t in and uint8_t out.
+priv const LIMIT: [(str, str, str, str); 3] = [
+    ("x86", "x86.ldefs", "x86:LE:64:default", "f30f6f06f30f6f4e10660f67c1f30f7f07c3")
+    ("AARCH64", "AARCH64.ldefs", "AARCH64:LE:64:v8A", "200440ad0028212e2028216e0000803dc0035fd6")
+    ("ARM", "ARM.ldefs", "ARM:LE:32:v8", "4d0a61f45040c0f25f68c7f34f2a61f4e40650f2e42652f2f60650f2f62652f22002f2f32212f2f30f0a40f41eff2fe1"),
+]
+
+/// return copysign(0.5, *a) + *a;
+priv const HALF: [(str, str, str, str); 2] = [
+    ("AARCH64", "AARCH64.ldefs", "AARCH64:LE:64:v8A", "e0e7076f01106c1e020040fd00f8e06e201c626e4028601ec0035fd6"), ("ARM", "ARM.ldefs", "ARM:LE:32:v8", "1016c0f3000bd0ed002bf6eeb115e0f2b21150f3a10b30ee1eff2fe1"),
+]
+
+priv fn called(p: gutted.processors.Processor, hex: str, arguments: [u64]) -> Emulator fails { MemoryFull, NotFound, std.Malformed } {
+    let e = start(p, hex, "", Options {})?
+    let .Some(convention) = CallingConvention.of(p) else { fail NotFound {} }
+    e.set_filling(.Some(Filling { seed: 1, registers: true, regions: [] }))
+    e.call(p, convention, CODE, arguments, STACK, 0x9998)?
+    e
+}
+
+test "code with vectors limits numbers to a byte" {
+    provide { std.sys.Host } {
+        for sample in LIMIT {
+            let p = load_processor(sample.0, sample.1, sample.2)?
+            let e = called(p, sample.3, [0x5000, 0x6000])?
+            let input = std.bytes.Bytes.new()
+            for value in [0u16, 1, 255, 256, 0x7FFF, 0x8000, 0xFFFF, 128, 2, 254, 257, 1000, 0xFF00, 100, 0x0100, 77] { input.push_u16_le(value) }
+            e.state.write(memory_at(p, 0x6000, 0), input.view_of())?
+            assert "${sample.2} ${e.run(p, 100)}" == "${sample.2} ${Stop.Finished}"
+            assert e.state.read(memory_at(p, 0x5000, 16)) == .Some([0, 1, 255, 255, 255, 0, 0, 128, 2, 254, 255, 255, 0, 100, 255, 77])
+        }
+    }
+}
+
+test "code that makes a mask of the sign from a NaN works" {
+    provide { std.sys.Host } {
+        for sample in HALF {
+            let p = load_processor(sample.0, sample.1, sample.2)?
+            for value in [(1.25f64, 1.75f64), (-3.0, -3.5), (0.0, 0.5), (-0.0, -0.5)] {
+                let e = called(p, sample.3, [0x5000])?
+                e.state.set(memory_at(p, 0x5000, 8), value.0.to_bits())?
+                assert "${sample.2} ${e.run(p, 100)}" == "${sample.2} ${Stop.Finished}"
+                assert number(e, p, "d0") == .Some(value.1.to_bits())
+            }
+        }
+    }
+}
+
+test "exclusive accesses of 32-bit Arm store" {
+    provide { std.sys.Host } {
+        let p = load_processor("ARM", "ARM.ldefs", "ARM:LE:32:v8")?
+        // ldrex r0, [r1]; strex r2, r3, [r1]
+        let e = start(p, "9f0f91e1932f81e1", "", Options {})?
+        e.state.set(named(p, "r1")?, 0x5000)?
+        e.state.set(named(p, "r3")?, 42)?
+        e.state.set(memory_at(p, 0x5000, 4), 1)?
+        assert e.run(p, 2) == .Limit
+        assert e.state.get(memory_at(p, 0x5000, 4)) == .Some(42)
+        assert number(e, p, "r0") == .Some(1)
+        assert number(e, p, "r2") == .Some(0)
+    }
+}
+
+test "a fence of RISC-V does nothing" {
+    provide { std.sys.Host } {
+        let p = load_processor("RISCV", "riscv.ldefs", "RISCV:LE:64:default")?
+        let e = start(p, "0f00f00f", "", Options {})?
+        assert e.run(p, 1) == .Limit
+    }
+}
+
+test "a NaN from floating point operations is the one that the processor gives" {
+    provide { std.sys.Host } {
+        let quiet: u64 = 0x7FF8_0000_0000_0000
+        let first: u64 = 0x7FF8_0000_0000_0011
+        let signaling: u64 = 0xFFF0_0000_0000_0022
+        let infinity: u64 = 0x7FF0_0000_0000_0000
+        // The operands, and the results of subsd xmm0, xmm1, fsub d0, d0, d1 and fsub.d fa0, fa0, fa1.
+        for sample in [
+            (infinity, infinity, 0xFFF8_0000_0000_0000u64, quiet, quiet), (first, signaling, first, 0xFFF8_0000_0000_0022u64, quiet)
+            (0, first, first, first, quiet), (signaling, first, 0xFFF8_0000_0000_0022, 0xFFF8_0000_0000_0022, quiet),
+        ] {
+            let x86 = load_x86()?
+            assert after_one(x86, "f20f5cc1", [("XMM0_Qa", sample.0), ("XMM1_Qa", sample.1)], "XMM0_Qa")? == .Some(sample.2)
+            let arm64 = load_processor("AARCH64", "AARCH64.ldefs", "AARCH64:LE:64:v8A")?
+            assert after_one(arm64, "0038611e", [("d0", sample.0), ("d1", sample.1)], "d0")? == .Some(sample.3)
+            let riscv = load_processor("RISCV", "riscv.ldefs", "RISCV:LE:64:default")?
+            assert after_one(riscv, "5375b50a", [("fa0", sample.0), ("fa1", sample.1)], "fa0")? == .Some(sample.4)
+        }
+        // fneg d0, d0 only changes the sign.
+        let arm64 = load_processor("AARCH64", "AARCH64.ldefs", "AARCH64:LE:64:v8A")?
+        assert after_one(arm64, "0040611e", [("d0", std.u64.MAX)], "d0")? == .Some(std.u64.MAX >> 1)
+        assert after_one(arm64, "00c0601e", [("d0", std.u64.MAX)], "d0")? == .Some(std.u64.MAX >> 1)
+    }
+}
+
+test "an instruction in a delay slot of MIPS16 counts addresses from the jump" {
+    provide { std.sys.Host } {
+        let p = load_processor("MIPS", "mips.ldefs", "MIPS:BE:32:16e")?
+        // jal 0x1010 and addiu v0, pc, 8 in its slot, and then the same without the jump
+        let e = start(p, "180004040a020a02", "", Options {})?
+        assert e.run(p, 1) == .Limit
+        assert e.program_counter() == 0x1010
+        assert number(e, p, "v0") == .Some(0x1008)
+        e.jump(p, CODE + 6)
+        assert e.run(p, 1) == .Limit
+        assert number(e, p, "v0") == .Some(0x100C)
+    }
+}

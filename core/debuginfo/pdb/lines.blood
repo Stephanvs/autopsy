@@ -1,0 +1,223 @@
+namespace gutted.debuginfo
+
+/// The rows are sorted by address across all tables of a module.
+pub struct ModuleLines {
+    files: Vec<SourceFile> = []
+    /// Where the record of each file starts, because everything names files that way. Sorted.
+    file_places: Vec<u32> = []
+    rows: Vec<SiteRow> = []
+    /// Where the functions that were inlined are in the source: the number of the function, the place
+    /// of its file and its first line. Sorted.
+    inlinees: Vec<(u32, u32, u32)> = []
+}
+
+@derive(Copy)
+priv struct SiteRow { start: u64, end: u64, file: u32, line: u32, column: u32, is_statement: bool }
+
+priv const PART_LINES: u32 = 0xF2
+priv const PART_FILES: u32 = 0xF4
+priv const PART_INLINEES: u32 = 0xF6
+/// The compiler writes these numbers for code that comes from no line.
+priv const HIDDEN_LINES: [u32; 2] = [0xF0_0F00, 0xFE_EFEE]
+
+pub fn Pdb.read_module_lines(p: Pdb, module: PdbModule, mut work: Work) -> ModuleLines {
+    let out = ModuleLines {}
+    let at = module.symbols_size.saturating_add(module.old_lines_size)
+    let chunk = p.container.read(module.stream, at, module.lines_size)
+    let parts: Vec<(u32, u64, u64)> = []
+    let c = Cursor { data: chunk.bytes(), at: 0 }
+    while c.has(8) && work.spend(2) {
+        let kind = c.u32()
+        let size = c.u32().to_u64()
+        let from = c.at
+        c.skip(size)
+        if c.broken {
+            work.problem(.Truncated, "line tables of a module")
+            break
+        }
+        parts.push((kind, from, from + size))
+        c.at = std.num.min((c.at + 3) / 4 * 4, c.data.len())
+    }
+    // The other parts name files by their place in this one.
+    for (kind, from, to) in parts { if kind == PART_FILES { p.read_files(Cursor { data: chunk.bytes()[from..to], at: 0 }, mut out, mut work) } }
+    for (kind, from, to) in parts {
+        let part = Cursor { data: chunk.bytes()[from..to], at: 0 }
+        if kind == PART_LINES { p.read_rows(part, mut out, mut work) }
+        if kind == PART_INLINEES { read_inlinees(part, mut out, mut work) }
+    }
+    out.rows.sort_by { a, b => a.start.cmp(b.start).then(a.end.cmp(b.end)) }
+    out.inlinees.sort()
+    out
+}
+
+pub fn Pdb.read_files(p: Pdb, part: Cursor, mut out: ModuleLines, mut work: Work) {
+    let c = part
+    while c.has(6) && work.spend(4) {
+        out.file_places.push(c.at.to_u32())
+        let name = c.u32().to_u64()
+        let size = c.u8().to_u64()
+        let kind: Option<ChecksumKind> = match c.u8() { 1 => .Some(.Md5), 2 => .Some(.Sha1), 3 => .Some(.Sha256), _ => .None }
+        let bytes = c.take(size)
+        let checksum: Option<Checksum> = if kind is .Some(known) { .Some(Checksum { kind: known, bytes: bytes.to_vec() }) } else { .None }
+        out.files.push(SourceFile { path: p.name_at(name, mut work), checksum: move checksum })
+        c.at = (c.at + 3) / 4 * 4
+    }
+}
+
+/// `NOTHING` when no file has its record there.
+pub fn ModuleLines.file_index(lines: ModuleLines, place: u32) -> u32 {
+    let index = std.slice.partition_point(lines.file_places) { known => known < place }
+    if index < lines.file_places.len() && lines.file_places[index] == place { index.to_u32() } else { NOTHING }
+}
+
+pub fn Pdb.read_rows(p: Pdb, part: Cursor, mut out: ModuleLines, mut work: Work) {
+    let c = part
+    let offset = c.u32()
+    let section = c.u16()
+    let has_columns = c.u16() & 1 != 0
+    let size = c.u32()
+    let .Some(start) = p.address(section, offset) else { return }
+    let first = out.rows.len()
+    while c.has(12) && work.spend(4) {
+        let from = c.at
+        let file = out.file_index(c.u32())
+        let count = c.u32().to_u64()
+        let block_size = c.u32().to_u64()
+        let columns = Cursor { data: c.data, at: c.at.saturating_add(count * 8) }
+        for _ in 0..count {
+            if !c.has(8) || !work.spend(STEPS_FOR_A_RANGE) { break }
+            let at = c.u32()
+            let line = c.u32()
+            let column = if has_columns { columns.u16().to_u32() } else { 0 }
+            if has_columns { columns.skip(2) }
+            out.rows.push(SiteRow { start: start.saturating_add(at.to_u64()), end: start.saturating_add(size.to_u64()), file, line: plain_line(line & 0xFF_FFFF), column, is_statement: line >> 31 == 1 })
+        }
+        c.at = from
+        c.skip(std.num.max(block_size, 12))
+    }
+    // A row ends where the next one starts, also when that is in another file.
+    let rows = out.rows.view_of()[first..].to_vec()
+    rows.sort_by { a, b => a.start.cmp(b.start) }
+    for i in 0..rows.len() {
+        if i + 1 < rows.len() { rows[i].end = rows[i + 1].start }
+        out.rows[first + i] = rows[i]
+    }
+}
+
+priv fn plain_line(line: u32) -> u32 { if line == HIDDEN_LINES[0] || line == HIDDEN_LINES[1] { 0 } else { line } }
+
+priv fn read_inlinees(part: Cursor, mut out: ModuleLines, mut work: Work) {
+    let c = part
+    let has_more_files = c.u32() == 1
+    while c.has(12) && work.spend(4) {
+        let function = c.u32()
+        let place = c.u32()
+        out.inlinees.push((function, place, c.u32()))
+        if has_more_files {
+            let count = c.u32().to_u64()
+            c.skip(count * 4)
+        }
+    }
+}
+
+/// The notes behind an inlined call, which Microsoft calls binary annotations, say in small steps
+/// which code comes from which line of the function that was inlined.
+pub fn ModuleLines.rows_of_site(lines: ModuleLines, function: u32, function_start: u64, notes: [u8], mut work: Work) -> Vec<SiteRow> {
+    let out: Vec<SiteRow> = []
+    let index = std.slice.partition_point(lines.inlinees) { known => known.0 < function }
+    let is_known = index < lines.inlinees.len() && lines.inlinees[index].0 == function
+    let file = if is_known { lines.file_index(lines.inlinees[index].1) } else { NOTHING }
+    let line: i64 = if is_known { lines.inlinees[index].2.to_i64() } else { 0 }
+    let first = line
+    let at = function_start
+    let c = Cursor { data: notes, at: 0 }
+    while c.at < c.data.len() && work.spend(STEPS_FOR_A_RANGE) {
+        let step = c.packed_number()
+        let start = Option<u64>.None
+        match step {
+            0 => break,
+            1 => at = function_start.wrapping_add(c.packed_number().to_u64()),
+            2 => { let _ = c.packed_number() }
+            3 => {
+                at = at.wrapping_add(c.packed_number().to_u64())
+                start = .Some(at)
+            }
+            4 => {
+                let length = c.packed_number().to_u64()
+                if !out.is_empty() { out[out.len() - 1].end = out[out.len() - 1].start.saturating_add(length) }
+                at = at.wrapping_add(length)
+            }
+            5 => file = lines.file_index(c.packed_number()),
+            6 => line = line.wrapping_add(signed_note(c.packed_number())),
+            11 => {
+                let both = c.packed_number()
+                line = line.wrapping_add(signed_note(both >> 4))
+                at = at.wrapping_add((both & 0xF).to_u64())
+                start = .Some(at)
+            }
+            // Unlike the length alone, this one does not move on.
+            12 => {
+                let length = c.packed_number().to_u64()
+                at = at.wrapping_add(c.packed_number().to_u64())
+                end_last_row(mut out, at)
+                out.push(SiteRow { start: at, end: at.saturating_add(length), file, line: row_line(line, first), column: 0, is_statement: true })
+            }
+            7 | 8 | 9 | 10 | 13 => { let _ = c.packed_number() }
+            _ => break,
+        }
+        if start is .Some(here) {
+            end_last_row(mut out, here)
+            out.push(SiteRow { start: here, end: std.u64.MAX, file, line: row_line(line, first), column: 0, is_statement: true })
+        }
+    }
+    if !out.is_empty() { end_last_row(mut out, out[out.len() - 1].start) }
+    out.sort_by { a, b => a.start.cmp(b.start).then(a.end.cmp(b.end)) }
+    out
+}
+
+/// A row goes on until the next one starts, unless a length ended it.
+priv fn end_last_row(mut rows: Vec<SiteRow>, at: u64) {
+    if !rows.is_empty() && rows[rows.len() - 1].end == std.u64.MAX { rows[rows.len() - 1].end = at }
+}
+
+priv fn row_line(line: i64, first: i64) -> u32 { if first == 0 || line < 0 || line > 0xFF_FFFF { 0 } else { line.to_u32() } }
+
+/// A number in one, two or four bytes. The highest bits of the first one say how many.
+pub fn Cursor.packed_number(mut c: Cursor) -> u32 {
+    let first = c.u8().to_u32()
+    if first & 0x80 == 0 { return first }
+    if first & 0x40 == 0 { return (first & 0x3F) << 8 | c.u8().to_u32() }
+    let high = c.u8().to_u32()
+    let middle = c.u8().to_u32()
+    (first & 0x1F) << 24 | high << 16 | middle << 8 | c.u8().to_u32()
+}
+
+/// The lowest bit of these numbers is the sign.
+priv fn signed_note(value: u32) -> i64 { if value & 1 != 0 { 0 - (value >> 1).to_i64() } else { (value >> 1).to_i64() } }
+
+priv fn row_at(rows: [SiteRow], at: u64, mut work: Work) -> Option<Position> {
+    if rows.is_empty() || !work.spend(1 + 64 - rows.len().leading_zeros()) { return .None }
+    let i = std.slice.partition_point(rows) { row => row.start <= at }
+    if i == 0 || at >= rows[i - 1].end { .None } else { .Some(position_of(rows[i - 1])) }
+}
+
+priv fn position_of(row: SiteRow) -> Position { Position { file: FileId { index: row.file }, line: row.line, column: row.column } }
+
+/// The lines of inlined functions lie over those of the calls.
+pub fn Pdb.read_lines(p: Pdb, id: UnitId, mut session: Session) -> Lines {
+    if id.index >= p.modules.len() { return Lines {} }
+    let module = p.modules[id.index]
+    let lines = p.read_module_lines(module, mut session.work)
+    let rows = std.mem.take(mut lines.rows)
+    p.collect_site_rows(module, lines, mut rows, mut session.work)
+    let writer = LineWriter { lines: Lines { files: move lines.files } }
+    let i: u64 = 0
+    while i < rows.len() {
+        let row = rows[i]
+        writer.add(row.start, row.line, row.file, row.column, row.is_statement)
+        let is_last = i + 1 == rows.len() || rows[i + 1].start != row.end
+        if is_last { writer.finish(row.end) }
+        i += 1
+    }
+    LineWriter.into_lines(move writer)
+}

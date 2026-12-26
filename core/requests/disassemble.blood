@@ -1,0 +1,639 @@
+namespace gutted
+
+/// The lines of a listing without `count`, for a function of any size.
+priv const MOST_LINES: u64 = 100_000
+
+/// How many of the places that use a line are written out behind its name.
+priv const MOST_USERS: u64 = 4
+
+/// Unknown bytes in one line.
+priv const BYTES_IN_LINE: u64 = 16
+
+priv const LONGEST_INSTRUCTION: u64 = 4096
+priv const LONGEST_TEXT: u64 = 256
+
+priv struct ListingFormat {
+    bytes: bool = true
+    source: bool = true
+    byte_width: u64 = 20
+    comment_column: u64 = 60
+    marker: str = ";"
+}
+
+/// Memory for decoding one line after another.
+priv struct Reader {
+    instruction: gutted.processors.Instruction
+    text: std.bytes.Bytes
+    spans: Vec<gutted.processors.Span>
+}
+
+priv fn new_reader() -> Reader { Reader { instruction: gutted.processors.Instruction.new(), text: std.bytes.Bytes.new(), spans: [] } }
+
+priv fn check_debug_file(session: Session) fails { Refusal } {
+    if session.program.property("contents") is .Some(contents) && contents.value.value == "debug information only" {
+        fail Refusal {
+            reason: .NotFound, message: "This file contains debug information without program bytes."
+            hint: "Open the matching executable and import this file with 'gut import symbols'."
+        }
+    }
+}
+
+priv fn disassemble(
+    session: Session, place: str, count: Option<u64>, bytes: bool, source: bool,
+) -> Answer needs { gutted.analysis.Monitor } fails { Refusal } {
+    let at = code_of(session, session.place(place)?)
+    if session.program.region_at(at).is_none() {
+        check_debug_file(session)?
+        fail Refusal { reason: .NotFound, message: "There are no bytes at ${session.address_text(at)}.", hint: "'gut list regions' shows where the program has some." }
+    }
+    let page = formatted_listing(.{ bytes, source })
+    if count is .Some(lines) {
+        if lines == 0 { fail Refusal.bad_input("The count is 0, so there is nothing to print.", "") }
+        page.most = lines
+        let _ = print_from(session, mut page, at, .None)?
+    } else if session.program.function_at(at).is_some() {
+        print_parts(session, mut page, body_of(session, at))?
+    } else {
+        let owners = session.program.functions_in(gutted.model.Extent.new(at, 1) ?? fail Refusal.not_found(place))
+        if owners.is_empty() {
+            fail Refusal { reason: .NotFound, message: "There is no function at ${session.address_text(at)}.", hint: "Use --count to print lines from any address." }
+        }
+        print_parts(session, mut page, body_of(session, owners[0]))?
+    }
+    .Page(finish_listing(move page))
+}
+
+/// The first stub that leads to a function in another file, which has no code here. Any other place is
+/// itself.
+priv fn code_of(session: Session, at: gutted.model.Address) -> gutted.model.Address {
+    if at.space != gutted.model.Space.external() { return at }
+    for layer in session.layers {
+        let found: Option<gutted.model.Address> = .None
+        session.program.layer(layer).facts.thunks.for_each { stub, _, to => if to == at && found.is_none() { found = .Some(stub) } }
+        if found is .Some(stub) { return stub }
+    }
+    at
+}
+
+priv struct Listing {
+    reader: Reader
+    text: gutted.model.Text
+    format: ListingFormat
+    with_source: bool
+    last_source: str = ""
+    source_bytes: u64 = 0
+    lines: u64
+    most: u64
+    most_bytes: u64 = std.u64.MAX
+    most_spans: u64 = std.u64.MAX
+    truncated: bool = false
+}
+
+priv fn new_listing(with_bytes: bool) -> Listing {
+    formatted_listing(.{ bytes: with_bytes, source: false })
+}
+
+priv fn formatted_listing(format: ListingFormat) -> Listing {
+    Listing { reader: new_reader(), text: .{}, format: format.clone(), with_source: format.source, lines: 0, most: MOST_LINES }
+}
+
+/// The instruction or the datum at `at`, without its address.
+priv fn item_text(session: Session, at: gutted.model.Address) -> gutted.model.Text {
+    let page = new_listing(false)
+    let _ = print_known(session, mut page, at)
+    let Listing { text, .. } = move page
+    text
+}
+
+priv fn finish_listing(move page: Listing) -> gutted.model.Text {
+    let Listing { text, .. } = move page
+    text.text = text.text.trim_end()
+    // A final comment can contain trailing spaces. Its link ends with the remaining text.
+    while !text.spans.is_empty() {
+        let last = text.spans.len() - 1
+        if text.spans[last].to <= text.text.len() { break }
+        if text.spans[last].from < text.text.len() {
+            text.spans[last].to = text.text.len()
+            break
+        }
+        text.spans.truncate(last)
+    }
+    text
+}
+
+priv fn check_listing_cancelled() needs { gutted.analysis.Monitor } fails { Refusal } {
+    if gutted.analysis.Monitor.cancelled() { fail Refusal { reason: .Cancelled, message: "Listing cancelled." } }
+}
+
+priv fn print_parts(
+    session: Session, mut page: Listing, parts: [gutted.model.Extent],
+) needs { gutted.analysis.Monitor } fails { Refusal } {
+    let expected: Option<gutted.model.Address> = .None
+    if parts.is_empty() { page.truncated = true }
+    for extent in parts {
+        if page.lines >= page.most { page.truncated = true; return }
+        check_listing_cancelled()?
+        if page.lines > 0 && expected != .Some(extent.start) { end_line(mut page) }
+        expected = print_from(session, mut page, extent.start, .Some(extent.last()))?
+        if expected is .Some(next) && next <= extent.last() { page.truncated = true }
+    }
+}
+
+/// The parts of a function in order, where parts that touch are one.
+pub fn body_of(session: Session, function: gutted.model.Address) -> Vec<gutted.model.Extent> {
+    let parts: Vec<gutted.model.Extent> = []
+    for layer in session.layers {
+        session.program.layer(layer).facts.bodies.for_each { part, _, size =>
+            if part.function == function && session.program.body_size(part) == .Some(size) &&
+                gutted.model.Extent.new(part.at, size.to_u64()) is .Some(extent) { parts.push(extent) }
+        }
+    }
+    parts.sort_by { a, b => a.start.cmp(b.start) }
+    let out: Vec<gutted.model.Extent> = []
+    for part in parts { append_body_part(mut out, part) }
+    out
+}
+
+priv fn append_body_part(mut out: Vec<gutted.model.Extent>, part: gutted.model.Extent) {
+    if !out.is_empty() {
+        let last = out.len() - 1
+        let before = out[last]
+        if part.start <= before.last() || before.last().plus(1) == .Some(part.start) {
+            if part.last() > before.last() {
+                out[last] = gutted.model.Extent.new(before.start, (part.last().since(before.start) ?? 0) + 1) ?? before
+            }
+            return
+        }
+    }
+    out.push(part)
+}
+
+/// Where the program has text, in order.
+pub fn strings_of(session: Session) -> Vec<gutted.model.Extent> {
+    let out: Vec<gutted.model.Extent> = []
+    for layer in session.layers {
+        session.program.layer(layer).facts.cover.for_each { at, _, cover =>
+            if cover is .Data { .. } && session.program.cover_at(at) is .Some(found)
+                && found.by == layer && found.begins == at && found.value is .Data { of, size } &&
+                text_width(session.program, of, size).is_some() { out.push(found.extent) }
+        }
+    }
+    out.sort_by { a, b => a.start.cmp(b.start) }
+    out.dedup_by({ a, b => a.start == b.start })
+    out
+}
+
+/// Resolve just the outer representation. The spelling in the listing still comes
+/// from the original declaration, even for an array of aliases. Cycles stop here.
+priv fn stored_type(program: gutted.model.Program, of: gutted.model.Type, depth: u64 = 0) -> Option<gutted.model.Type> {
+    if depth >= MOST_NESTING { return .None }
+    match of {
+        .Const(inner) | .Volatile(inner) => stored_type(program, inner, depth + 1),
+        .Named(id) => {
+            let known = program.declaration(id)?
+            if known.value.shape is .Alias(inner) { return stored_type(program, inner, depth + 1) }
+            .Some(.Named(id))
+        },
+        .Array { of: element, count } => .Some(.Array { of: stored_type(program, element, depth + 1)?, count }),
+        // The text keeps the original pointee. Reading the pointer needs only its bits.
+        .Pointer(_) => .Some(.Pointer(.Void)),
+        .Function(_) | .Void => .None,
+        _ => .Some(of.clone()),
+    }
+}
+
+priv fn text_width(program: gutted.model.Program, of: gutted.model.Type, size: u64) -> Option<u64> {
+    let .Array { of: .Character(width), count } = stored_type(program, of)? else { return .None }
+    if !(width is 1 | 2 | 4) || size == 0 || size % width.to_u64() != 0 || size / width.to_u64() != count { return .None }
+    .Some(width.to_u64())
+}
+
+/// Prints lines from `at` on, up to `last` or to the end of the bytes. It answers what comes next.
+priv fn print_from(
+    session: Session, mut page: Listing, at: gutted.model.Address, last: Option<gutted.model.Address>,
+) -> Option<gutted.model.Address> needs { gutted.analysis.Monitor } fails { Refusal } {
+    let next: Option<gutted.model.Address> = .Some(at)
+    while page.lines < page.most && next is .Some(place) {
+        if last is .Some(end) && place > end || session.program.region_at(place).is_none() { return next }
+        if page.lines % 256 == 0 { check_listing_cancelled()? }
+        let (bytes, spans) = (page.text.text.len(), page.text.spans.len())
+        print_heading(session, mut page, place)
+        if page.with_source { print_source(session, mut page, place) }
+        let size = print_item(session, mut page, place)
+        if size == 0 || page.lines >= page.most || page.text.text.len() > page.most_bytes || page.text.spans.len() > page.most_spans {
+            page.text.text = page.text.text[..bytes].clone()
+            page.text.spans.truncate(spans)
+            page.most = page.lines
+            page.truncated = true
+            return next
+        }
+        next = place.plus(size)
+        page.lines += 1
+    }
+    next
+}
+
+priv fn print_source(session: Session, mut page: Listing, at: gutted.model.Address) {
+    let .Some(line) = session.sources.at(at) else {
+        page.last_source = ""
+        return
+    }
+    if line.line == 0 || line.path.is_empty() {
+        page.last_source = ""
+        return
+    }
+    page.source_bytes += line.path.len() + 24
+    if page.source_bytes > 4 << 20 {
+        page.text.plain("${page.format.marker} Further source locations omitted.\n")
+        page.with_source = false
+        page.truncated = true
+        return
+    }
+    let text = source_text(line).replace("\n", "\\n")
+    if text == page.last_source { return }
+    page.text.write("${page.format.marker} $text", .Comment, .Some(at), .None)
+    end_line(mut page)
+    page.last_source = move text
+}
+
+priv fn end_line(mut page: Listing) { page.text.plain("\n") }
+
+/// The name of a place that other code uses, and who uses it.
+priv fn print_heading(session: Session, mut page: Listing, at: gutted.model.Address) {
+    let program = session.program
+    let is_function = program.function_at(at).is_some()
+    let users = program.links_to(at)
+    if is_function && page.lines > 0 { end_line(mut page) }
+    for where in [gutted.model.Place.Function, .Before] { print_remark(session, mut page, at, where) }
+    if !is_function && users.is_empty() && program.name_at(at).is_none() { return }
+    let start = page.text.text.len()
+    page.text.write(session.name_of(at), .Name, .Some(at), .Some(.Name(at)))
+    page.text.write(":", .Punctuation, .Some(at), .None)
+    let notes: Vec<str> = []
+    if is_function && program.returns_at(at) is .Some(known) && !known.value.to_owned() { notes.push("never returns") }
+    if program.thunk_at(at) is .Some(known) { notes.push(stub_note(session, known.value.to_owned())) }
+    if !notes.is_empty() || !users.is_empty() {
+        pad(mut page, start)
+        page.text.write("${page.format.marker} ", .Comment, .Some(at), .None)
+        page.text.write(std.text.join(notes, ", "), .Comment, .Some(at), if is_function { .Some(.Function(at)) } else { .None })
+        if !users.is_empty() { print_users(session, mut page, users, !notes.is_empty()) }
+    }
+    end_line(mut page)
+}
+
+priv fn stub_note(session: Session, to: gutted.model.Address) -> str {
+    if to.space != gutted.model.Space.external() { return "only jumps to ${session.name_of(to)}" }
+    let library = if session.program.import_at(to) is .Some(known) { known.value.library.clone() } else { "" }
+    "stands for ${session.name_of(to)} in ${if library.is_empty() { "another file" } else { library }}"
+}
+
+priv fn print_users(session: Session, mut page: Listing, users: Vec<(gutted.model.Link, gutted.model.LinkKind)>, goes_on: bool) {
+    page.text.write(if goes_on { ", used by " } else { "used by " }, .Comment, .None, .None)
+    for i in 0..std.num.min(users.len(), MOST_USERS) {
+        if i > 0 { page.text.write(", ", .Comment, .None, .None) }
+        let link = users[i].0
+        page.text.write(session.address_text(link.from), .Address, .Some(link.from), .Some(.Link(link)))
+    }
+    if users.len() > MOST_USERS { page.text.write(" and ${users.len() - MOST_USERS} more", .Comment, .None, .None) }
+}
+
+priv fn print_remark(session: Session, mut page: Listing, at: gutted.model.Address, where: gutted.model.Place) {
+    let remark = gutted.model.Remark { at, place: where }
+    let .Some(known) = session.program.comment_at(remark) else { return }
+    // A single comment can have more lines than the page can hold.
+    if known.value.len() > page.most_bytes.saturating_sub(page.text.text.len()) { page.most = page.lines; return }
+    let start: u64 = 0
+    while start < known.value.len() {
+        if page.text.spans.len() >= page.most_spans || page.text.text.len() >= page.most_bytes { page.most = page.lines; return }
+        let from = start
+        let end = std.bytes.next_line(known.value, mut start)
+        let line: view str = known.value[from..end]
+        page.text.write("${page.format.marker} $line", .Comment, .Some(at), .Some(.Comment(remark)))
+        end_line(mut page)
+    }
+}
+
+priv fn pad(mut page: Listing, line_start: u64) {
+    let column = page.format.comment_column
+    // At four bytes per character even the shortest possible line already reaches the column.
+    let used = if page.text.text.len() - line_start >= column * 4 { column } else { letters(page.text.text[line_start..]) }
+    page.text.plain("  ")
+    for _ in std.num.min(used + 2, column)..column { page.text.plain(" ") }
+}
+
+/// Prints what begins at `at`, and answers how many bytes that takes.
+priv fn print_item(session: Session, mut page: Listing, at: gutted.model.Address) -> u64 {
+    let start = page.text.text.len()
+    page.text.write(session.address_text(at), .Address, .Some(at), .Some(.Cover(cover_start(session, at))))
+    page.text.plain("  ")
+    let size = print_known(session, mut page, at)
+    print_hidden_target(session, mut page, at, start)
+    if session.program.cover_at(at) is .Some(found) && found.value is .Code { .. } { print_referenced_data(session, mut page, at, start) }
+    let remark = gutted.model.Remark { at, place: .Beside }
+    if session.program.comment_at(remark) is .Some(known) {
+        pad(mut page, start)
+        if known.value.len() > page.most_bytes.saturating_sub(page.text.text.len()) { return 0 }
+        let text = known.value.to_owned()
+        page.text.write("${page.format.marker} ${text.replace("\n", " ")}", .Comment, .Some(at), .Some(.Comment(remark)))
+    }
+    end_line(mut page)
+    print_remark(session, mut page, at, .After)
+    size
+}
+
+/// Says where a jump or call goes when its text does not, because it takes the address from a register or
+/// from memory.
+priv fn print_hidden_target(session: Session, mut page: Listing, at: gutted.model.Address, line_start: u64) {
+    let hidden: Vec<gutted.model.Address> = []
+    for (link, kind) in session.program.links_from(at) {
+        if kind is .Call | .Jump && !shows_name(page, link.to, line_start) { hidden.push(link.to) }
+    }
+    if hidden.is_empty() { return }
+    pad(mut page, line_start)
+    page.text.write("${page.format.marker} goes to ", .Comment, .Some(at), .None)
+    for i in 0..std.num.min(hidden.len(), MOST_USERS) {
+        if i > 0 { page.text.write(", ", .Comment, .Some(at), .None) }
+        page.text.write(session.name_of(hidden[i]), .Name, .Some(at), .Some(.Name(hidden[i])))
+    }
+    if hidden.len() > MOST_USERS { page.text.write(" and ${hidden.len() - MOST_USERS} more", .Comment, .Some(at), .None) }
+}
+
+/// Whether the line that begins at `line_start` has the name of `place`.
+priv fn shows_name(page: Listing, place: gutted.model.Address, line_start: u64) -> bool {
+    let index = page.text.spans.len()
+    while index > 0 && page.text.spans[index - 1].from >= line_start {
+        index -= 1
+        if page.text.spans[index].about == .Some(.Name(place)) { return true }
+    }
+    false
+}
+
+priv fn cover_start(session: Session, at: gutted.model.Address) -> gutted.model.Address {
+    if session.program.cover_at(at) is .Some(found) { found.extent.start } else { at }
+}
+
+priv fn print_known(session: Session, mut page: Listing, at: gutted.model.Address) -> u64 {
+    let program = session.program
+    if program.cover_at(at) is .Some(found) {
+        match found.value {
+            .Code { context, .. } => {
+                let known = if context.is_empty() { default_context(session, at) } else { gutted.processors.Context.from_words(context) }
+                if print_instruction(session, mut page, at, known) is .Some(size) { return size }
+            }
+            .Data { size, of } => if found.extent.start == at && size > 0 {
+                let visible = std.num.min(size - 1, found.extent.last().offset() - at.offset()) + 1
+                if found.begins == at && visible == size {
+                    if print_value(session, mut page, at, size, of) { return size }
+                } else if text_width(program, of, size) is .Some(width) && visible % width == 0 && (at.since(found.begins) ?? 0) % width == 0 {
+                    let part = gutted.model.Type.Array { of: .Character(width.to_u8()), count: visible / width }
+                    if print_value(session, mut page, at, visible, part) { return visible }
+                }
+            }
+            .Nothing(_) => (),
+        }
+    } else if program.region_at(at) is .Some(found) && found.value.access.execute {
+        // Nobody has looked at this code yet, so it is what the bytes say.
+        if print_instruction(session, mut page, at, default_context(session, at)) is .Some(size) { return size }
+    }
+    print_unknown(session, mut page, at)
+}
+
+priv fn default_context(session: Session, at: gutted.model.Address) -> gutted.processors.Context { session.knowledge.default_context(at) }
+
+/// Answers the size, or `None` when there is no instruction and nothing is printed.
+priv fn print_instruction(session: Session, mut page: Listing, at: gutted.model.Address, context: gutted.processors.Context) -> Option<u64> {
+    let .Some(processor) = session.knowledge.processor else { return .None }
+    let code: Vec<u8> = Vec.filled(LONGEST_INSTRUCTION, 0)
+    let count = session.program.read(at, mut code)
+    if (try processor.decode(code[0..count], at.offset(), context, mut page.reader.instruction)).is_err() { return .None }
+    let size = page.reader.instruction.length().to_u64()
+    if size == 0 || size > count { return .None }
+    page.reader.text.clear()
+    page.reader.spans.clear()
+    processor.write_spans(mut page.reader.instruction, mut page.reader.text, mut page.reader.spans)
+    let line = page.reader.text.to_str() ?? return .None
+    print_bytes(mut page, code[0..size])
+    let links = session.program.links_from(at)
+    let done: u64 = 0
+    for span in page.reader.spans.clone() {
+        page.text.plain(line[done..span.from])
+        print_part(session, mut page, at, line[span.from..span.to], span.shows, links)
+        done = span.to
+    }
+    page.text.plain(line[done..])
+    .Some(size)
+}
+
+/// Prints a part of an instruction, with a name in place of an address.
+priv fn print_part(
+    session: Session, mut page: Listing, at: gutted.model.Address, part: str, shows: gutted.processors.Shown, links: Vec<(gutted.model.Link, gutted.model.LinkKind)>,
+) {
+    let ink: gutted.model.Ink = match shows {
+        .Mnemonic => .Keyword,
+        .Register => .Name,
+        .Number(_) => .Number,
+        .Place(_) => .Address,
+    }
+    let target: Option<gutted.model.Address> = match shows {
+        .Place(place) => .Some(place_of(session, at, place)),
+        // A number is an address when an analysis says that this instruction refers to it.
+        .Number(value) => if links.find_index({ link => link.0.to.offset() == value }) is .Some(index) { .Some(links[index].0.to) } else { .None },
+        .Mnemonic | .Register => .None,
+    }
+    let is_known = if target is .Some(to) { session.program.region_at(to).is_some() || session.program.name_at(to).is_some() } else { false }
+    if is_known && target is .Some(to) {
+        page.text.write(session.name_of(to), .Name, .Some(at), .Some(.Name(to)))
+    } else {
+        page.text.write(part, ink, .Some(at), .None)
+    }
+}
+
+/// The place in the program that an instruction at `at` means. Code stays in the space that it runs in.
+priv fn place_of(session: Session, at: gutted.model.Address, target: gutted.pcode.Address) -> gutted.model.Address {
+    let .Some(processor) = session.knowledge.processor else { return at }
+    if target.space == processor.code_space() { return session.program.resolve(at.space.at(target.offset)) }
+    gutted.model.Space.of(processor.spaces()[target.space.index].name).at(target.offset)
+}
+
+priv fn print_bytes(mut page: Listing, bytes: [u8]) {
+    if !page.format.bytes { return }
+    let shown = std.enc.hex_str(bytes[0..std.num.min(bytes.len(), BYTES_IN_LINE)])
+    page.text.write(shown, .Number, .None, .None)
+    page.text.plain("  ")
+    for _ in shown.len()..page.format.byte_width { page.text.plain(" ") }
+}
+
+/// Prints a value by its type, or answers `false` when the type does not say how.
+priv fn print_value(session: Session, mut page: Listing, at: gutted.model.Address, size: u64, of: gutted.model.Type) -> bool {
+    let stored = stored_type(session.program, of) ?? return false
+    let bytes: Vec<u8> = Vec.filled(std.num.min(size, LONGEST_TEXT), 0)
+    let count = session.program.read(at, mut bytes)
+    let big_endian = session.target.big_endian
+    let number: Option<u64> = if size <= 8 && count == size { .Some(number_of(bytes, big_endian)) } else { .None }
+    let kind = type_text(session.program, of, "")
+    let value: str = match stored {
+        .Pointer { .. } => {
+            let to = place_of_pointer(session, at, number ?? return false)
+            print_bytes(mut page, bytes[0..count])
+            page.text.write(kind, .Type, .Some(at), .Some(.Cover(at)))
+            page.text.plain(" ")
+            page.text.write(session.name_of(to), .Name, .Some(at), .Some(.Name(to)))
+            return true
+        }
+        .Array { of: .Character(letter), count: length } => {
+            let width = letter.to_u64()
+            if !(width is 1 | 2 | 4) || size % width != 0 || size / width != length { return false }
+            quoted(bytes[0..count], width, big_endian, count < size)
+        },
+        .Array { of: item, count: length } => {
+            if length == 0 || size == 0 || size % length != 0 { return false }
+            let width = size / length
+            let shown = std.num.min(length, 16)
+            if width > count / shown { return false }
+            let elements: Vec<str> = []
+            for i in 0..shown {
+                elements.push(scalar_text(session.program, bytes[i * width..(i + 1) * width], big_endian, item) ?? return false)
+            }
+            if shown < length { elements.push("...") }
+            "{${std.text.join(elements, ", ")}}"
+        }
+        _ => if count == size { scalar_text(session.program, bytes, big_endian, stored) ?? return false } else { return false },
+    }
+    print_bytes(mut page, bytes[0..count])
+    page.text.write(kind, .Type, .Some(at), .Some(.Cover(at)))
+    page.text.plain(" ")
+    page.text.write(value, if value.starts_with("\"") { .Text } else { .Number }, .Some(at), .None)
+    true
+}
+
+priv fn scalar_text(program: gutted.model.Program, bytes: [u8], big: bool, of: gutted.model.Type) -> Option<str> {
+    let size = bytes.len()
+    if size == 0 { return .None }
+    let number = if size <= 8 { number_of(bytes, big) } else { 0u64 }
+    match of {
+        .Integer { size: width, .. } | .Character(width) | .Float(width) if width.to_u64() != size => .None,
+        .Named(id) if size <= 8 => {
+            let known = program.declaration(id)?
+            let .Enum { size: width, signed, members } = known.value.shape else { return .None }
+            if size != width.to_u64() { return .None }
+            let mask = std.u64.MAX >> (64 - size * 8)
+            for entry in members[..std.num.min(4096, members.len())] {
+                if entry.value & mask == number { return .Some(entry.name.clone()) }
+            }
+            .Some(member_value(number, width, signed))
+        },
+        .Float(4) if size == 4 => .Some("${std.f32.from_bits(number.to_u32())}"),
+        .Float(8) if size == 8 => .Some("${std.f64.from_bits(number)}"),
+        .Unknown(_) | .Integer { .. } if size > 8 => .Some("0x${std.enc.hex_str(bytes)}"),
+        .Integer { signed: true, .. } => .Some("${signed_number(number, size)}"),
+        .Bool | .Character { .. } | .Integer { .. } | .Unknown { .. } | .Float { .. } if size <= 8 => .Some(hex_text(number)),
+        _ => .None,
+    }
+}
+
+priv fn place_of_pointer(session: Session, at: gutted.model.Address, value: u64) -> gutted.model.Address {
+    for (link, kind) in session.program.links_from(at) { if kind is .Pointer { return link.to } }
+    if session.program.fixup_at(at) is .Some(fixup) && fixup.value.to() is .Some(to) { return to }
+    session.program.resolve(at.space.at(value))
+}
+
+priv fn number_of(bytes: [u8], big_endian: bool) -> u64 {
+    let value: u64 = 0
+    for i in 0..bytes.len() { value = value << 8 | bytes[if big_endian { i } else { bytes.len() - 1 - i }].to_u64() }
+    value
+}
+
+priv fn signed_number(value: u64, size: u64) -> i64 {
+    let unused = (64 - 8 * std.num.min(size, 8)).to_i64()
+    (value << unused.to_u64()).to_i64() >> unused
+}
+
+priv fn hex_text(value: u64) -> str { gutted.model.Address.new(value).offset_text() }
+
+priv fn quoted(bytes: [u8], width: u64, big: bool, clipped: bool) -> str {
+    let out = "\""
+    let i: u64 = 0
+    while i < bytes.len() {
+        let .Some(decoded) = gutted.analysis.character(bytes[i..], width, big) else {
+            if clipped && bytes.len() - i < 4 { break }
+            out.push("\\x${std.enc.hex_str([bytes[i]])}")
+            i += 1
+            continue
+        }
+        let (value, size) = decoded
+        if value == 0 { break }
+        i += size
+        if value == '"' || value == '\\' { out.push("\\") }
+        if value < 32 || value >= 127 && value < 160 { out.push("\\x${std.enc.hex_str([value.to_u8()])}") } else { out.push_char(std.text.Char(value)) }
+    }
+    out.push(if clipped { "\"..." } else { "\"" })
+    out
+}
+
+/// The string at or containing a reference. Compilers can share the ends of literals.
+priv fn string_value(session: Session, at: gutted.model.Address, limit: u64 = LONGEST_TEXT) -> Option<str> {
+    let found = session.program.cover_at(at)?
+    let .Data { of, size: total } = found.value else { return .None }
+    let width = text_width(session.program, of, total)?
+    if (at.since(found.begins) ?? return .None) % width != 0 { return .None }
+    let size = (found.extent.last().since(at) ?? return .None).saturating_add(1)
+    let bytes: Vec<u8> = Vec.filled(std.num.min(size, limit), 0)
+    let count = session.program.read(at, mut bytes)
+    .Some(quoted(bytes[0..count], width, session.target.big_endian, count < size))
+}
+
+priv fn print_referenced_data(session: Session, mut page: Listing, at: gutted.model.Address, start: u64) {
+    let shown: Vec<gutted.model.Address> = []
+    for (link, kind) in session.program.links_from(at) {
+        if !(kind is .Pointer | .Read) { continue }
+        let to = link.to
+        if session.program.cover_at(to) is .Some(field) && field.value is .Data { of: .Pointer(_), .. } && field.begins == to {
+            for (pointer, how) in session.program.links_from(to) {
+                if how is .Pointer {
+                    to = pointer.to
+                    break
+                }
+            }
+        }
+        if shown.contains(to) { continue }
+        let imported = session.program.import_at(to).is_some()
+        if imported && shows_name(page, to, start) { continue }
+        let value = if imported { session.name_of(to) } else { string_value(session, to) ?? continue }
+        if shown.is_empty() {
+            pad(mut page, start)
+            page.text.write("${page.format.marker} ", .Comment, .Some(at), .None)
+        } else { page.text.plain(", ") }
+        let about: gutted.model.Slot = if imported { .Name(to) } else { .Cover(cover_start(session, to)) }
+        page.text.write(value, if imported { .Name } else { .Text }, .Some(at), .Some(about))
+        shown.push(to)
+        if shown.len() == MOST_USERS { break }
+    }
+}
+
+/// A byte of plain ASCII as text.
+priv fn letter(byte: u8) -> str { std.text.from_utf8_lossy([byte]) }
+
+/// Prints bytes that nobody described, up to the next place that means something.
+priv fn print_unknown(session: Session, mut page: Listing, at: gutted.model.Address) -> u64 {
+    let program = session.program
+    let bytes: Vec<u8> = Vec.filled(BYTES_IN_LINE, 0)
+    let count = program.read(at, mut bytes)
+    if count == 0 { return 0 }
+    let size: u64 = 1
+    let covered = program.cover_at(at)
+    while size < count && at.plus(size) is .Some(next) {
+        if covered is .Some(item) {
+            if !item.extent.contains(next) { break }
+        } else if program.cover_at(next).is_some() { break }
+        if program.name_at(next).is_some() || !program.links_to(next).is_empty() { break }
+        size += 1
+    }
+    let shown = [std.enc.hex_str([byte]) for byte in bytes[0..size]]
+    page.text.write(std.text.join(shown, " "), .Number, .Some(at), .None)
+    let letters = ""
+    for byte in bytes[0..size] { letters.push(if byte >= 0x20 && byte < 0x7F { letter(byte) } else { "." }) }
+    page.text.plain("  ")
+    for _ in size..BYTES_IN_LINE { page.text.plain("   ") }
+    page.text.write(letters, .Text, .Some(at), .None)
+    size
+}

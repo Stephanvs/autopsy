@@ -1,0 +1,230 @@
+namespace gutted.decompile
+
+/// Turns `i != n` into `i < n` for a loop that counts up to `n`, when the test in front of the loop says that the
+/// start is below the end. People and most other compilers write it that way.
+priv fn compare_by_order(mut b: gutted.ir.Builder) {
+    let home = homes(b.f)
+    let order = b.f.order()
+    let place = places_of(b.f, order)
+    let parents = b.f.dominators(order)
+    for l in simple_loops(b.f) {
+        let .Branch { condition, yes, no } = b.f.blocks[l.latch.index].end else { continue }
+        let op = b.f.op(condition)
+        if !(op is .Eq | .Ne) || (op is .Ne) != (yes == l.head) { continue }
+        let members = loop_members(b.f, place, parents, l.head)
+        for phi in b.f.blocks[l.head.index].phis.clone() {
+            let next = b.f.arg(phi, l.back_edge)
+            let is_step = b.f.op(next) is .Add && b.f.arg(next, 0) == phi && b.f.constant(b.f.arg(next, 1)) == .Some(1)
+            let start = b.f.constant(b.f.arg(phi, l.in_edge)) ?? std.u64.MAX
+            if !is_step || start > 0xFFFF { continue }
+            let (x, y) = (b.f.arg(condition, 0), b.f.arg(condition, 1))
+            let end = if x == next { y } else if y == next { x } else { continue }
+            if !is_fixed(b.f, members, home, end) { continue }
+            // The end with its sign, if it was extended to the width of the counter. It can be a few less, as in `n - 1`.
+            let less_by = if b.f.op(end) is .Add { 0u64.wrapping_sub(b.f.constant(b.f.arg(end, 1)) ?? 0) } else { 0 }
+            let whole = if less_by != 0 && less_by <= 0xFFFF { b.f.arg(end, 0) } else { end }
+            let count = if b.f.op(whole) is .ZeroExtend { b.f.arg(whole, 0) } else { end }
+            if count == end { less_by = 0 }
+            let least = b.constant(b.f.width(count), start + less_by, gutted.ir.NOWHERE)
+            let is_above = b.make(.SignedLess, 1, [least, count], 0, gutted.ir.NOWHERE)
+            if b.f.width(count) < 4 || !is_known(mut b, parents, l.head, is_above) { continue }
+            let origin = b.f.values[end.index].origin
+            let limit = if count == end { end } else { b.make(.SignExtend, b.f.width(end), [count], 0, origin) }
+            if less_by != 0 { limit = b.make(.Add, b.f.width(end), [limit, b.constant(b.f.width(end), 0u64.wrapping_sub(less_by), origin)], 0, origin) }
+            let less = b.make(.SignedLess, 1, [next, limit], 0, b.f.values[condition.index].origin)
+            b.f.blocks[l.latch.index].end = .Branch { condition: less, yes: l.head, no: if yes == l.head { no } else { yes } }
+        }
+    }
+}
+
+/// Expresses everything that a loop counts by one counter. Compilers replace `a[i]` by a pointer that moves, and
+/// `i * n` by a sum that grows. Afterwards the loop has several counters, and this pass makes it one again.
+priv fn join_counters(mut b: gutted.ir.Builder) {
+    let home = homes(b.f)
+    let order = b.f.order()
+    let place = places_of(b.f, order)
+    let parents = b.f.dominators(order)
+    for l in simple_loops(b.f) {
+        let members = loop_members(b.f, place, parents, l.head)
+        // Phi, start and step of each counter.
+        let counters: Vec<(gutted.ir.ValueId, gutted.ir.ValueId, gutted.ir.ValueId)> = []
+        for phi in b.f.blocks[l.head.index].phis.clone() {
+            if b.f.settled(phi) != phi || b.f.width(phi) < 4 { continue }
+            let next = b.f.arg(phi, l.back_edge)
+            let origin = b.f.values[next.index].origin
+            let step = b.make(.Sub, b.f.width(phi), [next, phi], 0, origin)
+            if next == phi || !is_fixed(b.f, members, home, step) { continue }
+            counters.push((phi, b.f.arg(phi, l.in_edge), step))
+        }
+        if counters.len() < 2 { continue }
+        let widest: u8 = 4
+        for counter in counters { widest = std.num.max(widest, b.f.width(counter.0)) }
+        let main = main_counter(b.f, counters, widest)
+        let first = if main is .Some(at) { counters[at].0 } else {
+            let zero = b.constant(8, 0, gutted.ir.NOWHERE)
+            let one = b.constant(8, 1, gutted.ir.NOWHERE)
+            let new = b.f.push(.Phi, 8, [], 0, b.f.values[counters[0].0.index].origin)
+            let next = b.make(.Add, 8, [new, one], 0, b.f.values[counters[0].0.index].origin)
+            b.f.set_args(new, if l.back_edge == 1 { [zero, next] } else { [next, zero] })
+            b.f.blocks[l.head.index].phis.push(new)
+            new
+        }
+        let pace = if main is .Some(at) { b.f.constant(counters[at].2) ?? 1 } else { 1 }
+        for counter in counters {
+            if counter.0 == first { continue }
+            let width = b.f.width(counter.0)
+            if width > b.f.width(first) { continue }
+            let origin = b.f.values[counter.0.index].origin
+            let rounds = b.make(.Truncate, width, [first], 0, origin)
+            let step = if pace == 1 { counter.2 } else {
+                b.constant(width, (gutted.ir.signed(b.f.constant(counter.2) ?? 0, width) / pace.to_i64()).to_u64(), origin)
+            }
+            let grown = b.make(.Mul, width, [rounds, step], 0, origin)
+            b.f.redirect(counter.0, b.make(.Add, width, [counter.1, grown], 0, origin))
+        }
+    }
+}
+
+/// The counter that starts at 0 and goes up by the least, if the steps of all others are multiples of its step.
+priv fn main_counter(f: gutted.ir.Function, counters: [(gutted.ir.ValueId, gutted.ir.ValueId, gutted.ir.ValueId)], widest: u8) -> Option<u64> {
+    for at in 0..counters.len() {
+        let .Some(pace) = f.constant(counters[at].2) else { continue }
+        if f.constant(counters[at].1) != .Some(0) || f.width(counters[at].0) != widest || pace == 0 || pace > 64 { continue }
+        let fits = true
+        for other in counters {
+            let step = f.constant(other.2)
+            if pace != 1 && (step.is_none() || gutted.ir.signed(step ?? 0, f.width(other.0)) % pace.to_i64() != 0) { fits = false }
+        }
+        if fits { return .Some(at) }
+    }
+    .None
+}
+
+/// Lets a counter start where the code uses it. The inner loop of a pair search counts from 0 and reads
+/// `a[i + 1 + k]`, and here it becomes one that counts from `i + 1` and reads `a[k]`.
+priv fn start_counters(mut b: gutted.ir.Builder) {
+    let home = homes(b.f)
+    let order = b.f.order()
+    let place = places_of(b.f, order)
+    let parents = b.f.dominators(order)
+    for l in simple_loops(b.f) {
+        let members = loop_members(b.f, place, parents, l.head)
+        for phi in b.f.blocks[l.head.index].phis.clone() {
+            if b.f.settled(phi) != phi || !counts_by_one(b.f, phi, l) { continue }
+            let .Some(old_start) = b.f.constant(b.f.arg(phi, l.in_edge)) else { continue }
+            let .Some(shift) = index_start(mut b, members, home, phi, old_start) else { continue }
+            let start = b.make(.Add, b.f.width(phi), [shift, b.constant(b.f.width(phi), old_start, gutted.ir.NOWHERE)], 0, gutted.ir.NOWHERE)
+            let origin = b.f.values[phi.index].origin
+            let width = b.f.width(phi)
+            let new = b.f.push(.Phi, width, [], 0, origin)
+            let next = b.make(.Add, width, [new, b.constant(width, 1, origin)], 0, origin)
+            b.f.set_args(new, if l.back_edge == 1 { [start, next] } else { [next, start] })
+            b.f.blocks[l.head.index].phis.push(new)
+            b.f.redirect(phi, b.make(.Sub, width, [new, shift], 0, origin))
+        }
+    }
+}
+
+priv fn counts_by_one(f: gutted.ir.Function, phi: gutted.ir.ValueId, l: SimpleLoop) -> bool {
+    let next = f.arg(phi, l.back_edge)
+    f.op(next) is .Add && f.arg(next, 0) == phi && f.constant(f.arg(next, 1)) == .Some(1)
+}
+
+/// What the loop adds to its counter whenever it uses it as an index, if that is not only a constant.
+@overflow(wrap)
+priv fn index_start(mut b: gutted.ir.Builder, members: [u32], home: [u32], phi: gutted.ir.ValueId, old_start: u64) -> Option<gutted.ir.ValueId> {
+    if b.f.width(phi) != 8 { return .None }
+    for block in members {
+        for effect in b.f.blocks[block].effects.clone() {
+            if !(b.f.op(effect) is .Load | .Store) { continue }
+            let sum = b.sum_of([gutted.ir.Part { value: b.f.arg(effect, 0), times: 1 }], 8)?
+            let .Some(own) = sum.parts.find_index({ p => p.value == phi }) else { continue }
+            let scale = sum.parts[own].times
+            let start = gutted.ir.Sum { parts: [], constant: 0 }
+            for part in sum.parts { if part.value != phi && part.times == scale && is_fixed(b.f, members, home, part.value) { start.parts.push(gutted.ir.Part { value: part.value, times: 1 }) } }
+            // A counter from -1 that is always used with one more is a counter from 0.
+            if old_start != 0 && sum.constant == 0 - old_start * scale { return .Some(b.constant(8, 0 - old_start, gutted.ir.NOWHERE)) }
+            if old_start != 0 { continue }
+            // With a scale of 1, the pointer looks like a part of the index.
+            if start.parts.is_empty() || scale < 2 || scale > 0x1000 { continue }
+            if sum.constant.to_i64() % scale.to_i64() == 0 { start.constant = (sum.constant.to_i64() / scale.to_i64()).to_u64() }
+            return .Some(b.from_sum(start, 8, b.f.values[phi.index].origin))
+        }
+    }
+    .None
+}
+
+/// Finds the test at the start of a loop that ends it when a counter reaches a fixed value, turns `!=` into `<`
+/// if the counter starts below it, and lets the counter have 4 bytes if the end has.
+priv fn count_with_ints(mut b: gutted.ir.Builder) {
+    let home = homes(b.f)
+    let order = b.f.order()
+    let place = places_of(b.f, order)
+    let parents = b.f.dominators(order)
+    for l in simple_loops(b.f) {
+        let .Branch { condition, yes, no } = b.f.blocks[l.head.index].end else { continue }
+        let members = loop_members(b.f, place, parents, l.head)
+        let stays = members.find_index({ m => m == yes.index }).is_some()
+        if stays == members.find_index({ m => m == no.index }).is_some() { continue }
+        let check = if stays { condition } else { b.opposite(condition, b.f.values[condition.index].origin) }
+        if !(b.f.op(check) is .Ne | .SignedLess) { continue }
+        let origin = b.f.values[check.index].origin
+        for phi in b.f.blocks[l.head.index].phis.clone() {
+            if b.f.settled(phi) != phi || !counts_by_one(b.f, phi, l) || b.f.width(phi) != 8 { continue }
+            let (x, y) = (b.f.arg(check, 0), b.f.arg(check, 1))
+            let end = if x == phi { y } else if y == phi && b.f.op(check) is .Ne { x } else { continue }
+            if !is_fixed(b.f, members, home, end) || !(b.f.op(end) is .ZeroExtend | .SignExtend) { continue }
+            let count = b.f.arg(end, 0)
+            if b.f.width(count) != 4 { continue }
+            let is_less = b.f.op(check) is .SignedLess
+            let .Some(start) = small_start(mut b, parents, l, b.f.arg(phi, l.in_edge), count, is_less) else { continue }
+            let new = b.f.push(.Phi, 4, [], 0, b.f.values[phi.index].origin)
+            let next = b.make(.Add, 4, [new, b.constant(4, 1, origin)], 0, origin)
+            b.f.set_args(new, if l.back_edge == 1 { [start, next] } else { [next, start] })
+            b.f.blocks[l.head.index].phis.push(new)
+            b.f.redirect(phi, b.make(.SignExtend, 8, [new], 0, b.f.values[phi.index].origin))
+            let less = b.make(.SignedLess, 1, [new, count], 0, origin)
+            b.f.blocks[l.head.index].end = .Branch { condition: less, yes: if stays { yes } else { no }, no: if stays { no } else { yes } }
+            break
+        }
+    }
+}
+
+/// The start of a counter in 4 bytes, if it is certain that it is not above `count` and not negative.
+priv fn small_start(mut b: gutted.ir.Builder, parents: [u32], l: SimpleLoop, start: gutted.ir.ValueId, count: gutted.ir.ValueId, is_less: bool) -> Option<gutted.ir.ValueId> {
+    let origin = b.f.values[start.index].origin
+    if b.f.constant(start) == .Some(0) {
+        let zero = b.constant(4, 0, origin)
+        // A loop that tests for `<` does not start when the end is negative.
+        let holds = is_less || is_known(mut b, parents, l.head, b.make(.SignedLess, 1, [zero, count], 0, origin)) || is_known(mut b, parents, l.head, b.make(.SignedLessEqual, 1, [zero, count], 0, origin))
+        return if holds { .Some(zero) } else { .None }
+    }
+    // One more than something that is below the end is not above it.
+    if !(b.f.op(start) is .Add) || b.f.constant(b.f.arg(start, 1)) != .Some(1) { return .None }
+    let before = b.f.settled(b.f.arg(start, 0))
+    if !(b.f.op(before) is .SignExtend | .ZeroExtend) { return .None }
+    let small = b.f.arg(before, 0)
+    if b.f.width(small) != 4 || !is_known(mut b, parents, l.head, b.make(.SignedLess, 1, [small, count], 0, origin)) { return .None }
+    if b.f.op(before) is .ZeroExtend && !(b.f.op(small) is .Phi) { return .None }
+    .Some(b.make(.Add, 4, [small, b.constant(4, 1, origin)], 0, origin))
+}
+
+/// Lets the test at the end of a loop ask for the next value of a counter and not for the old one, because the
+/// variable has the next one by then. This is not the normal form, so it has to come last.
+priv fn ask_next(mut f: gutted.ir.Function) {
+    for l in simple_loops(f) {
+        let block = if f.blocks[l.latch.index].end is .Jump(_) && f.blocks[l.latch.index].before.len() == 1 { f.blocks[l.latch.index].before[0] } else { l.latch }
+        let .Branch { condition, yes, no } = f.blocks[block.index].end else { continue }
+        if !(f.op(condition) is .Eq | .Ne) { continue }
+        let phi = f.arg(condition, 0)
+        let .Some(number) = f.constant(f.arg(condition, 1)) else { continue }
+        if !f.blocks[l.head.index].phis.contains(phi) { continue }
+        let next = f.arg(phi, l.back_edge)
+        if !(f.op(next) is .Add) || f.arg(next, 0) != phi { continue }
+        let .Some(step) = f.constant(f.arg(next, 1)) else { continue }
+        let width = f.width(phi)
+        let end = f.push(.Constant, width, [], number.wrapping_add(step) & gutted.ir.mask_of(width), f.values[condition.index].origin)
+        let check = f.push(f.op(condition), 1, [next, end], 0, f.values[condition.index].origin)
+        f.blocks[block.index].end = .Branch { condition: check, yes, no }
+    }
+}

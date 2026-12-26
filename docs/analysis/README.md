@@ -64,15 +64,35 @@ The hard parts are these:
 - **Precision against coverage.** Each speculative analysis finds real code and creates false code. Every guess needs a mark, and guesses must run last.
 - **Repeatable results.** The same input should give the same output, including when several threads do the work.
 
-A sensible order to build in:
+## Try it in Gutted
 
-1. The queue, change events, and ordered phases, with settings for each analysis.
-2. Code from entry points, functions from calls, thunks, and the list of known non-returning functions.
-3. Constant tracking and the references it yields, then stack pointer tracking and stack variables.
-4. Switch recovery from patterns, then evidence for non-returning functions together with flow repair.
-5. Strings, pointers, and address tables.
-6. Byte patterns and speculative discovery, followed by the checks.
-7. Switch recovery by data-flow analysis, once the intermediate representation exists.
+Open `samples/bin/linux-x86_64/control_flow-O0` and run `gut graph flow countdown --format text`. Six computed edges lead to the arms of a switch. Run `gut graph calls countdown --format text` to see the seven calls to `puts` in the same function.
+
+The [flow pass](../../core/analysis/flow.blood) follows branches and calls from known starts. When it reaches an unresolved computed jump in a function with at most 4,096 instructions, it can ask the [decompiler](../../core/decompile/jumps.blood) to recover the table. The decompiler tracks the index, uses a bound from the code and checks the destinations. This works for integer code on x86-64 and little-endian AArch64. If it cannot establish a table within the budget, the first walk still supplies the known instructions. `gut list problems` shows the unresolved jump.
+
+The [analysis engine](../../core/analysis/engine.blood) tracks which answers each unit used. After an edit it revisits the affected units. The library can report progress and check for cancellation between batches. The CLI runs synchronously. See [the project guide](../cli.md#projects) for cache settings and full reanalysis.
+
+### Function discovery and coverage
+
+Run `gut list coverage` to see how much of each executable region belongs to functions. In the control flow sample, the first row describes the `.text` region.
+
+```text
+.text  1750 bytes  1650 in functions (94.2%)  100 padding  0 data  0 unknown
+```
+
+Gutted divides the bytes in function bodies by all bytes in the region and truncates the percentage to one decimal place. A byte shared by several functions counts once. Data and padding take precedence over a function body. The `unknown` column includes any remaining bytes, even decoded instructions outside a function.
+
+Use `gut list coverage --limit 1` for the first row and `gut list coverage --after 1 --limit 1` for the next. The last row totals all executable regions. Find it with `gut list coverage --matching total`.
+
+Run `gut show countdown` to inspect the ranges that make up one function. The sample has one range for `countdown`, from `0x1001e10` through `0x1001e99` inclusive.
+
+The [pointer pass](../../core/analysis/pointers.blood) looks for addresses in readable data backed by the file. Evidence includes a relocation, a known function entry or a second pointer in the next slot. The [code search](../../core/analysis/leftovers.blood) also checks gaps in executable code, including bytes after returns and padding. It uses alignment, function prologues and a trial decode to judge possible entries. A trial that reaches an invalid instruction or data defined by the user fails.
+
+The [prologue matcher](../../core/analysis/prologues.blood) can use library patterns for 32- and 64-bit x86, little-endian AArch64, ARM and MIPS. Analysis still runs when the library lacks patterns for the processor.
+
+These guesses can miss a function that shares its last instructions with another. A case after an unresolved jump can look like a separate function. Check `gut list problems` for unresolved jumps when reviewing a surprising result. Coverage measures how Gutted classified the file. It cannot tell you which functions ran or how many entries are correct.
+
+For the data that instructions use, see [strings and typed data](../disassembly/README.md#strings-and-typed-data-in-gutted).
 
 ## Terms
 

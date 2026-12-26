@@ -1,0 +1,251 @@
+namespace gutted.tools.debuginfo
+
+/// Empty when the format is not known.
+pub fn sections_of(file: [u8]) -> Vec<gutted.debuginfo.Section> {
+    if file.starts_with(b"\x7FELF") && file.len() >= 52 { return elf_sections(file) }
+    if file.starts_with(b"MZ") { return pe_sections(file) }
+    if file.starts_with(b"\0asm") { return wasm_sections(file) }
+    if file.starts_with(b"\xCF\xFA\xED\xFE") { return mach_sections(file) }
+    []
+}
+
+pub fn image_of(file: [u8], role: gutted.debuginfo.ImageRole, sections: [gutted.debuginfo.Section]) -> gutted.debuginfo.Image {
+    let little = Bytes { data: file, big: false }
+    if file.starts_with(b"\x7FELF") && file.len() >= 52 {
+        let b = Bytes { data: file, big: file[5] == 2 }
+        return .{ role, file_size: file.len(), machine: elf_machine(number(b, 18, 2)), is_big_endian: b.big, is_wide: file[4] == 2, has_code_at_zero: number(b, 16, 2) == 1, sections }
+    }
+    if file.starts_with(b"MZ") {
+        let machine = pe_machine(little)
+        return .{ role, file_size: file.len(), machine, is_wide: is_wide_machine(machine), sections }
+    }
+    if file.starts_with(b"\0asm") { return .{ role, file_size: file.len(), machine: .WebAssembly, is_wide: false, has_code_at_zero: true, sections } }
+    let machine: gutted.debuginfo.Machine = match number(little, 4, 4) { 0x0100_0007 => .X86_64, 0x0100_000C => .Aarch64, _ => .Unknown }
+    .{ role, file_size: file.len(), machine, has_code_at_zero: number(little, 12, 4) == 1, sections }
+}
+
+priv fn is_wide_machine(machine: gutted.debuginfo.Machine) -> bool { machine == .X86_64 || machine == .Aarch64 }
+
+priv fn pe_machine(b: Bytes) -> gutted.debuginfo.Machine {
+    match number(b, number(b, 0x3C, 4) + 4, 2) { 0x14c => .X86, 0x8664 => .X86_64, 0xaa64 => .Aarch64, 0x1c4 => .Arm, _ => .Unknown }
+}
+
+@derive(Copy)
+priv struct Bytes { data: [u8], big: bool }
+
+/// 0 past the end.
+priv fn number(b: Bytes, at: u64, size: u64) -> u64 {
+    if at > b.data.len() || size > b.data.len() - at { return 0 }
+    let value: u64 = 0
+    for i in 0..size { value = value << 8 | b.data[if b.big { at + i } else { at + size - 1 - i }].to_u64() }
+    value
+}
+
+priv fn piece(data: [u8], at: u64, size: u64) -> [u8] {
+    if at > data.len() || size > data.len() - at { data[0..0] } else { data[at..at + size] }
+}
+
+priv fn text_at(data: [u8], at: u64) -> [u8] {
+    let start = std.num.min(at, data.len())
+    data[start..std.bytes.find_byte(data, start, data.len(), 0)]
+}
+
+priv fn elf_machine(number: u64) -> gutted.debuginfo.Machine {
+    match number {
+        3 => .X86, 62 => .X86_64, 40 => .Arm, 183 => .Aarch64, 8 => .Mips, 243 => .RiscV, 20 => .PowerPc, 21 => .PowerPc64, 2 | 18 | 43 => .Sparc, 22 => .S390x, _ => .Unknown,
+    }
+}
+
+priv fn elf_sections(file: [u8]) -> Vec<gutted.debuginfo.Section> {
+    let is_wide = file[4] == 2
+    let b = Bytes { data: file, big: file[5] == 2 }
+    let word: u64 = if is_wide { 8 } else { 4 }
+    let headers = number(b, if is_wide { 40 } else { 32 }, word)
+    let size = number(b, if is_wide { 58 } else { 46 }, 2)
+    let count = number(b, if is_wide { 60 } else { 48 }, 2)
+    let names = number(b, if is_wide { 62 } else { 50 }, 2)
+    let sections: Vec<gutted.debuginfo.Section> = []
+    let names_at = number(b, headers + names * size + (if is_wide { 24 } else { 16 }), word)
+    for i in 0..count {
+        let header = headers + i * size
+        let kind = number(b, header + 4, 4)
+        if kind == 8 { continue }
+        sections.push(.{
+            name: text_at(file, names_at + number(b, header, 4))
+            file_offset: .Some(number(b, header + (if is_wide { 24 } else { 16 }), word))
+            data: piece(file, number(b, header + (if is_wide { 24 } else { 16 }), word), number(b, header + (if is_wide { 32 } else { 20 }), word))
+            address: number(b, header + (if is_wide { 16 } else { 12 }), word)
+            is_compressed: number(b, header + 8, word) & 0x800 != 0
+        })
+    }
+    sections
+}
+
+/// Applies the relocations in the debug sections of ELF object files for x86-64 and AArch64. Other
+/// files stay as they are.
+pub fn relocated(file: [u8]) -> Vec<u8> {
+    let out = file.to_vec()
+    let b = Bytes { data: file, big: false }
+    if !file.starts_with(b"\x7FELF\x02\x01") || number(b, 16, 2) != 1 { return out }
+    let headers = number(b, 40, 8)
+    let machine = number(b, 18, 2)
+    for i in 0..number(b, 60, 2) {
+        let header = headers + i * 64
+        if number(b, header + 4, 4) != 4 { continue }
+        let target = headers + number(b, header + 44, 4) * 64
+        let symbols = headers + number(b, header + 40, 4) * 64
+        if number(b, target + 8, 8) & 2 != 0 { continue }
+        let base = number(b, target + 24, 8)
+        for n in 0..number(b, header + 32, 8) / 24 {
+            let entry = number(b, header + 24, 8) + n * 24
+            let info = number(b, entry + 8, 8)
+            let size: u64 = match (machine, info & 0xFFFF_FFFF) { (62, 1) | (183, 257) => 8, (62, 10) | (62, 11) | (183, 258) => 4, _ => 0 }
+            let value = number(b, number(b, symbols + 24, 8) + (info >> 32) * 24 + 8, 8).wrapping_add(number(b, entry + 16, 8))
+            for k in 0..size { out[base + number(b, entry, 8) + k] = (value >> k * 8).to_u8() }
+        }
+    }
+    out
+}
+
+priv fn pe_sections(file: [u8]) -> Vec<gutted.debuginfo.Section> {
+    let b = Bytes { data: file, big: false }
+    let header = number(b, 0x3C, 4)
+    let is_wide = is_wide_machine(pe_machine(b))
+    let base = if is_wide { number(b, header + 24 + 24, 8) } else { number(b, header + 24 + 28, 4) }
+    let names = number(b, header + 12, 4) + number(b, header + 16, 4) * 18
+    let sections: Vec<gutted.debuginfo.Section> = []
+    for i in 0..number(b, header + 6, 2) {
+        let at = header + 24 + number(b, header + 20, 2) + i * 40
+        let short = text_at(piece(file, at, 8), 0)
+        let name = if short.starts_with(b"/") { text_at(file, names + decimal(short[1..])) } else { short }
+        let size = std.num.min(number(b, at + 8, 4), number(b, at + 16, 4))
+        sections.push(.{ name, file_offset: .Some(number(b, at + 20, 4)), data: piece(file, number(b, at + 20, 4), size), address: base + number(b, at + 12, 4) })
+    }
+    sections
+}
+
+priv fn decimal(digits: [u8]) -> u64 {
+    let value: u64 = 0
+    for digit in digits { if digit >= '0' && digit <= '9' { value = value * 10 + (digit - '0').to_u64() } }
+    value
+}
+
+priv fn wasm_sections(file: [u8]) -> Vec<gutted.debuginfo.Section> {
+    let sections: Vec<gutted.debuginfo.Section> = []
+    let at: u64 = 8
+    while at < file.len() {
+        let kind = file[at]
+        at += 1
+        let size = leb(file, mut at)
+        let end = at + size
+        if end > file.len() { break }
+        if kind == 0 {
+            let length = leb(file, mut at)
+            sections.push(.{ name: piece(file, at, length), data: file[at + length..end] })
+        }
+        at = end
+    }
+    sections
+}
+
+priv fn leb(file: [u8], mut at: u64) -> u64 {
+    let value: u64 = 0
+    let shift: u64 = 0
+    while at < file.len() && shift < 35 {
+        let byte = file[at].to_u64()
+        at += 1
+        value |= (byte & 0x7F) << shift
+        shift += 7
+        if byte < 0x80 { break }
+    }
+    value
+}
+
+priv fn mach_sections(file: [u8]) -> Vec<gutted.debuginfo.Section> {
+    let b = Bytes { data: file, big: false }
+    let sections: Vec<gutted.debuginfo.Section> = []
+    let at: u64 = 32
+    for _ in 0..number(b, 16, 4) {
+        if number(b, at, 4) == 0x19 {
+            for i in 0..number(b, at + 64, 4) {
+                let section = at + 72 + i * 80
+                let name = piece(file, section, 16)
+                let length = std.bytes.find_byte(name, 0, name.len(), 0)
+                sections.push(.{
+                    name: name[..length], data: piece(file, number(b, section + 48, 4), number(b, section + 40, 8)), address: number(b, section + 32, 8)
+                })
+            }
+        }
+        at += std.num.max(number(b, at + 4, 4), 8)
+    }
+    sections
+}
+
+pub fn is_coff(file: [u8]) -> bool {
+    let b = Bytes { data: file, big: false }
+    file.len() > 20 && (number(b, 0, 2) is 0x14c | 0x8664 | 0xaa64) && number(b, 16, 2) == 0
+}
+
+pub struct Coff {
+    pub machine: gutted.debuginfo.Machine
+    pub symbols: Vec<Vec<u8>> = []
+    pub types: Vec<u8> = []
+    pub type_file: Vec<u8> = []
+    pub precompiled: Vec<u8> = []
+    pub places: Vec<(u64, u64)> = []
+}
+
+pub fn Coff.pack(object: Coff) -> Vec<u8> {
+    let symbols: Vec<[u8]> = [part.view_of() for part in object.symbols]
+    gutted.debuginfo.pack_object(.{
+        machine: object.machine, symbols, types: object.types, type_file: .Some(object.type_file.view_of()), precompiled: .Some(object.precompiled.view_of()), sections: object.places
+    })
+}
+
+/// Each section gets a place of its own. `other` is the file with types that the object lacks.
+pub fn read_coff(file: [u8], other: [u8]) -> Coff {
+    let b = Bytes { data: file, big: false }
+    let data = file.to_vec()
+    let symbols_at = number(b, 8, 4)
+    let count = number(b, 2, 2)
+    let places: Vec<(u64, u64)> = []
+    let next: u64 = 0x1000
+    let machine: gutted.debuginfo.Machine = match number(b, 0, 2) { 0x14c => .X86, 0x8664 => .X86_64, _ => .Aarch64 }
+    for i in 0..count {
+        let header = 20 + i * 40
+        let size = number(b, header + 16, 4)
+        places.push((next, size))
+        next = (next + size + 15) / 16 * 16
+        for n in 0..number(b, header + 32, 2) {
+            let entry = number(b, header + 24, 4) + n * 10
+            let at = number(b, header + 20, 4) + number(b, entry, 4)
+            let symbol = symbols_at + number(b, entry + 4, 4) * 18
+            let kind = number(b, entry + 8, 2)
+            let is_offset = if machine == .Aarch64 { kind == 8 } else { kind == 11 }
+            let is_section = if machine == .Aarch64 { kind == 13 } else { kind == 10 }
+            if is_offset {
+                let value = (number(b, at, 4) + number(b, symbol + 8, 4)).to_u32()
+                for k in 0..4 { data[at + k] = (value >> k.to_u32() * 8).to_u8() }
+            }
+            if is_section { for k in 0..2 { data[at + k] = (number(b, symbol + 12, 2) >> k * 8).to_u8() } }
+        }
+    }
+    let out = Coff { machine, places: move places, type_file: other.to_vec(), precompiled: coff_section(other, b".debug$P").to_vec() }
+    for i in 0..count {
+        let header = 20 + i * 40
+        let bytes = piece(data, number(b, header + 20, 4), number(b, header + 16, 4))
+        let name = piece(file, header, 8)
+        if name.eq(b".debug$S") { out.symbols.push(bytes.to_vec()) }
+        if name.eq(b".debug$T") { out.types = bytes.to_vec() }
+    }
+    out
+}
+
+priv fn coff_section(file: [u8], wanted: [u8]) -> [u8] {
+    let b = Bytes { data: file, big: false }
+    for i in 0..number(b, 2, 2) {
+        let header = 20 + i * 40
+        if piece(file, header, 8).eq(wanted) { return piece(file, number(b, header + 20, 4), number(b, header + 16, 4)) }
+    }
+    piece(file, 0, 0)
+}

@@ -1,0 +1,125 @@
+namespace gutted
+
+priv fn find(session: Session, request: Request) -> Answer needs { gutted.analysis.Monitor } fails { Refusal } {
+    let .Find { kind, query, function, radix, width, encoding, order, ignore_case, whole_word, wildcard, preview,
+        file, r#region, item, from, through, align, limit, after } = request else { fail Refusal.bad_input("Expected a search.", "") }
+    if query.is_empty() { fail Refusal.bad_input("Enter a nonempty search pattern.", "") }
+    if limit == 0 || limit > 1000 { fail Refusal.bad_input("--limit must be between 1 and 1000.", "") }
+    let bounded = from.is_some() || through.is_some()
+    let byte_scope = file || r#region.is_some() || item.is_some() || align != 1
+    if kind != .Bytes && radix.is_some() { fail Refusal.bad_input("--radix requires a byte pattern.", "") }
+    let instructions = kind is .Instruction | .Mnemonic | .Operand
+    let source = kind is .Pseudocode | .Local
+    if !source && !instructions && function.is_some() { fail Refusal.bad_input("--function requires an instruction, pseudocode or local variable search.", "") }
+    if instructions || source || kind is .Name | .Comment | .String {
+        if query.len() > 4096 { fail Refusal.bad_input("Search for at most 4096 bytes of text.", "") }
+        if byte_scope || preview || width.is_some() || encoding.is_some() || order.is_some() {
+            fail Refusal.bad_input("This option only applies to a byte search.", "Use --ignore-case, --whole-word or --wildcard to match text.")
+        }
+        if instructions {
+            if bounded && function.is_some() { fail Refusal.bad_input("Use either --function or --from and --through.", "") }
+            let scope = instruction_scope(session, function, from, through, after)?
+            let pattern = stored_pattern(query, ignore_case, whole_word, wildcard)
+            return find_instruction(session, kind, pattern, scope, limit)?
+        }
+        if bounded { fail Refusal.bad_input("--from and --through require a byte or instruction search.", "") }
+        if source {
+            if kind == .Local && (function.is_none() || ignore_case || whole_word || wildcard) {
+                fail Refusal.bad_input("A local search needs one function and an exact variable name.", "Use 'gut find local NAME --function PLACE'.")
+            }
+            let needle: SourceNeedle = if kind == .Local { .Local(query.clone()) } else { .Text(stored_pattern(query, ignore_case, whole_word, wildcard)) }
+            return find_source(session, needle, function, limit, after)?
+        }
+        return find_stored(session, kind, query, ignore_case, whole_word, wildcard, limit, after)?
+    }
+    if query.len() > 65536 { fail Refusal.bad_input("The pattern input exceeds 65536 bytes.", "") }
+    if whole_word || wildcard {
+        fail Refusal.bad_input("--whole-word and --wildcard apply to stored text, instructions and pseudocode.", "Use ? directly in byte and bit patterns.")
+    }
+    if !(kind is .Text) && (ignore_case || encoding.is_some()) {
+        fail Refusal.bad_input("Only text has an encoding or case.", "Use 'gut find text' for encoded text.")
+    }
+    let numeric = kind is .Number | .Float | .Pointer | .Rva
+    if !numeric && width.is_some() {
+        fail Refusal.bad_input("--width requires a number, float, pointer or RVA.", "")
+    }
+    if order.is_some() && !numeric && !(encoding is .Some(.Utf16) | .Some(.Utf32)) {
+        fail Refusal.bad_input("--order requires a number, float, pointer, RVA or wide text.", "")
+    }
+    let big = match order ?? .Native { .Native => session.target.big_endian, .Big => true, .Little => false }
+    let pattern = match kind {
+        .Bytes => byte_pattern(query, radix ?? 16)?,
+        .Bits => bit_pattern(query)?,
+        .Number => number_pattern(query, width ?? 4, big)?,
+        .Float => float_pattern(query, width ?? 4, big)?,
+        .Pointer | .Rva => address_pattern(session, kind, query, width, big)?,
+        .Text => text_pattern(query, encoding ?? .Utf8, big, ignore_case)?,
+        _ => fail Refusal.bad_input("Unknown byte pattern.", ""),
+    }
+    if preview {
+        if byte_scope || bounded || after.is_some() { fail Refusal.bad_input("A preview has no search range or cursor.", "Omit --preview to search.") }
+        return .Table(.{ columns: ["bytes", "mask"], rows: [.{ cells: [
+            cell(std.enc.hex_str(pattern.bytes), .Number, .None)
+            cell(std.enc.hex_str(pattern.masks), .Number, .None)
+        ] }] })
+    }
+    if align == 0 { fail Refusal.bad_input("--align must be positive.", "") }
+    let range = search_range(session, file, from, through, after)?
+    if range.start.space == gutted.model.Space.file() && (r#region.is_some() || item.is_some()) {
+        fail Refusal.bad_input("The original file has no memory regions or item types.", "Choose a file range with --from and --through.")
+    }
+    if range.start.space != gutted.model.Space.file() { check_debug_file(session)? }
+    memory_hits(session, pattern, range, r#region, item, align, limit)?
+}
+
+priv fn address_pattern(session: Session, kind: FindKind, place: str, width: Option<u64>, big: bool) -> Pattern fails { Refusal } {
+    let at = session.place(place)?
+    if at.space != gutted.model.Space.main() {
+        fail Refusal.bad_input("The target must be a program address.", "For a file offset, use offset:0x800 to look up its mapping.")
+    }
+    let size = width ?? (if kind == .Rva { 4 } else { session.target.pointer.to_u64() })
+    let value = at.offset()
+    if kind == .Rva {
+        if !(size is 4 | 8) { fail Refusal.bad_input("An RVA search needs a width of 4 or 8 bytes.", "") }
+        let base = image_base(session)?
+        value = at.since(base) ?? fail Refusal.bad_input("$at is below the image base $base.", "")
+    }
+    integer_pattern(value, false, size, big)?
+}
+
+@derive(Copy)
+priv struct SearchRange {
+    start: gutted.model.Address
+    end: u64
+    after: Option<u64>
+}
+
+priv fn search_start(range: SearchRange) -> Option<gutted.model.Address> {
+    let .Some(cursor) = range.after else { return .Some(range.start) }
+    if cursor >= range.end { return .None }
+    .Some(range.start.space.at(std.num.max(range.start.offset(), cursor + 1)))
+}
+
+priv fn search_offset(
+    session: Session, file: bool, bound: Option<str>, mut selected: Option<gutted.model.Space>,
+) -> Option<u64> fails { Refusal } {
+    let .Some(text) = bound else { return .None }
+    if file && gutted.model.parse_offset(text) is .Some(offset) { return .Some(offset) }
+    let at = session.place(text)?
+    if at.space != (selected ?? at.space) { fail Refusal.bad_input("Use one address space for the whole search.", "") }
+    selected = .Some(at.space)
+    .Some(at.offset())
+}
+
+priv fn search_range(
+    session: Session, file: bool, from: Option<str>, through: Option<str>, after: Option<str>,
+) -> SearchRange fails { Refusal } {
+    let selected: Option<gutted.model.Space> = if file { .Some(gutted.model.Space.file()) } else { .None }
+    let start = search_offset(session, file, from, mut selected)? ?? 0
+    let end = search_offset(session, file, through, mut selected)? ?? std.u64.MAX
+    let cursor = search_offset(session, file, after, mut selected)?
+    let space = selected ?? gutted.model.Space.main()
+    if space == gutted.model.Space.external() { fail Refusal.bad_input("An external symbol has no program bytes.", "") }
+    if end < start { fail Refusal.bad_input("--through precedes --from.", "") }
+    SearchRange { start: space.at(start), end, after: cursor }
+}

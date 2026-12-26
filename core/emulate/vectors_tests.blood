@@ -1,0 +1,277 @@
+namespace gutted.emulate
+
+@overflow(wrap)
+priv fn stirred(value: u64) -> u64 {
+    let x = value
+    x = (x ^ x >> 30) * 0xBF58_476D_1CE4_E5B9
+    x = (x ^ x >> 27) * 0x94D0_49BB_1331_11EB
+    x ^ x >> 31
+}
+
+priv const DOUBLES: [u64; 16] = [
+    0x3FF0_0000_0000_0000, 0xBFF0_0000_0000_0000, 0, 0x8000_0000_0000_0000, 0x7FF0_0000_0000_0000, 0xFFF0_0000_0000_0000, 0x7FF8_0000_0000_0001
+    0x7FF4_0000_0000_0002, 0x4004_0000_0000_0000, 0xC00C_0000_0000_0000, 0x41DF_FFFF_FFC0_0000, 0x3FE0_0000_0000_0000, 0x4009_21FB_5444_2D18
+    3, 0x7FEF_FFFF_FFFF_FFFF, 0xC1E0_0000_0020_0000,
+]
+priv const SINGLES: [u32; 16] = [
+    0x3F80_0000, 0xBF80_0000, 0, 0x8000_0000, 0x7F80_0000, 0xFF80_0000, 0x7FC0_0001, 0x7FA0_0002, 0x4020_0000, 0xC060_0000, 0x4EFF_FFFF, 0x3F00_0000
+    0x4049_0FDB, 3, 0x7F7F_FFFF, 0xCF00_0001,
+]
+priv const EDGES: [u8; 8] = [0, 1, 0x7F, 0x80, 0xFF, 0x81, 0x40, 0x0F]
+
+/// What the native program had in vector register `register` too. Register 3 has counts for shifts. The kinds are 0
+/// for whole numbers, 1 for floating point numbers with 32 or 64 bits, 2 for any bits, and 3 for floating point numbers
+/// near 1.
+priv fn vector_input(seed: u64, register: u64, kind: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let is_real = kind == 1
+    let is_whole = kind == 0
+    for part in 0u64..4 {
+        let value = stirred(seed * 1000 + register * 10 + part + 1)
+        if register == 3 {
+            value = value & 0x0000_003F_0000_003F
+            if part == 0 { value = value & 0x1F }
+        } else if kind == 3 {
+            let upper = if seed % 2 == 0 { value & 0x800F_FFFF << 32 | (0x3FF + (value >> 52 & 3)) << 52 } else { value & 0x807F_FFFF << 32 | (0x7F + (value >> 55 & 3)) << 55 }
+            value = upper | value & 0x807F_FFFF | (0x7F + (value >> 23 & 3)) << 23
+        } else if is_real && seed % 3 == 0 {
+            value = DOUBLES[value & 15]
+        } else if is_real && seed % 3 == 1 {
+            value = SINGLES[value & 15].to_u64() | SINGLES[value >> 4 & 15].to_u64() << 32
+        } else if is_whole && seed % 3 == 0 {
+            let bytes: u64 = 0
+            for at in 0u64..8 { bytes = bytes | EDGES[value >> (8 * at) & 7].to_u64() << (8 * at) }
+            value = bytes
+        } else if is_whole && seed % 3 == 1 {
+            value = value & 0x7FFF_7FFF_7FFF_7FFF | value >> 1 & 0x8000_8000_8000_8000
+        }
+        push_lane(mut out, value, 8)
+    }
+    out
+}
+
+/// The kind of a row whose result is in EAX.
+priv const TO_EAX: u64 = 16
+
+/// Why the emulator does not give the results in the row, or an empty text.
+priv fn check_native_row(mut e: Emulator, p: gutted.processors.Processor, row: str) -> str fails { std.Malformed, MemoryFull, NotFound, std.Overflow } {
+    let cells = row.split("\t")
+    let kind = std.num.parse_u64(cells[1])?
+    let code: Vec<u8> = []
+    let _ = code.push_hex_decoded(cells[2])?
+    e.state.write(memory_at(p, CODE, 0), code)?
+    for seed in 0..cells.len() - 3 {
+        for register in 0u64..5 { e.state.write(named(p, "YMM$register")?, vector_input(seed, register, kind & 3))? }
+        let second = vector_input(seed, 2, kind & 3)
+        e.state.write(memory_at(p, 0x5000, 0), second)?
+        e.state.write(named(p, "RCX")?, second.slice(0, 8))?
+        e.state.set(named(p, "RSI")?, 0x5000)?
+        e.state.set(named(p, "RAX")?, 0)?
+        e.jump(p, CODE)
+        let stop = e.run(p, 1)
+        if stop != .Limit { return "${cells[0]} ${cells[2]}: $stop" }
+        let expected: Vec<u8> = []
+        let _ = expected.push_hex_decoded(cells[3 + seed])?
+        // The forms of SSE have their result in the first operand.
+        let has_vex = code[0] == 0xC4 || code[0] == 0xC5
+        let register = if kind & TO_EAX != 0 { "EAX" } else { "${if expected.len() == 16 { "XMM" } else { "YMM" }}${if has_vex { "0" } else { "1" }}" }
+        let result = std.text.to_hex(e.state.read(named(p, register)?) ?? [])
+        if result != cells[3 + seed] { return "${cells[0]} ${cells[2]} seed $seed: $result, not ${cells[3 + seed]}" }
+    }
+    ""
+}
+
+/// The values of an input for each seed. `r1:8` is the start of vector register 1, `#5:4` is a constant with four bytes,
+/// and `=` stands before the bytes for each seed.
+priv fn input_values(text: str, kind: u64) -> Vec<Vec<u8>> fails { std.Malformed, std.Overflow } {
+    let values: Vec<Vec<u8>> = []
+    let rest = text[1..].clone()
+    if text.starts_with("=") {
+        for digits in rest.split(",") {
+            let bytes: Vec<u8> = []
+            let _ = bytes.push_hex_decoded(digits)?
+            values.push(move bytes)
+        }
+        return values
+    }
+    let parts = rest.split(":")
+    let number = std.num.parse_u64(parts[0])?
+    let size = std.num.parse_u64(parts[1])?
+    for seed in 0u64..3 {
+        let bytes: Vec<u8> = []
+        if text.starts_with("#") { push_lane(mut bytes, number, 8) } else { bytes = vector_input(seed, number, kind) }
+        values.push(bytes.slice(0, size))
+    }
+    values
+}
+
+/// Why the operation in the row has another result here, or an empty text. This needs no definition of a processor.
+priv fn check_operation_row(processor: str, row: str) -> str fails { std.Malformed, std.Overflow } {
+    let cells = row.split("\t")
+    let inputs: Vec<gutted.pcode.Varnode> = []
+    let values: Vec<Vec<Vec<u8>>> = []
+    for text in cells[3].split(" ") {
+        let of_seeds = input_values(text, std.num.parse_u64(cells[2])?)?
+        let size = of_seeds[0].len().to_u32()
+        inputs.push(if text.starts_with("#") {
+            gutted.pcode.Varnode { space: gutted.pcode.CONSTANT, offset: load_number(of_seeds[0], 0, size), size }
+        } else {
+            gutted.pcode.Varnode { space: gutted.pcode.SpaceId { index: 1 }, offset: 0, size }
+        })
+        values.push(move of_seeds)
+    }
+    let size = (cells[4].len() / 2).to_u32()
+    let .Some(found) = gutted.emulate.lanes.find_operation(processor, cells[0], cells[1], inputs.view_of(), size) else { return "${cells[1]}: no rule for ${cells[0]}" }
+    for seed in 0u64..3 {
+        let file: Vec<u8> = []
+        let operands: Vec<Place> = []
+        for index in 0..found.operands {
+            operands.push(Place { position: file.len().to_u32(), size: inputs[index].size })
+            file.append_copy(values[index][seed])
+            // A number has at least eight bytes.
+            for _ in 0u64..8 { file.push(0) }
+        }
+        let out = Place { position: file.len().to_u32(), size }
+        for _ in 0..size { file.push(0xA5) }
+        if !run_vector(mut file, found.operation, operands.view_of(), out, .NearestEven) { return "${cells[1]}: the operands do not fit ${cells[0]}" }
+        let result = std.text.to_hex(file.slice(out.position.to_u64(), file.len()))
+        if result != cells[4 + seed] { return "${cells[0]} ${cells[1]} seed $seed: $result, not ${cells[4 + seed]}" }
+    }
+    ""
+}
+
+/// The rows of a file that have other results here.
+priv fn wrong_operations(processor: str, file: str, mut names: Set<str>) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let wrong: Vec<str> = []
+    for row in std.sys.Fs.read_text("core/emulate/testdata/$file-operations.tsv")?.lines() {
+        let difference = check_operation_row(processor, row)?
+        if difference != "" { wrong.push(difference) }
+        let cells = row.split("\t")
+        let _ = names.insert(cells[0].clone())
+    }
+    std.text.join(wrong, "\n")
+}
+
+test "vector operations of x86 give what a processor gives" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        let e = Emulator.new(p, Options {})
+        e.state.set(named(p, "MXCSR")?, 0x1F80)?
+        let names: Set<str> = Set.new()
+        let wrong: Vec<str> = []
+        for row in std.sys.Fs.read_text("core/emulate/testdata/x86-vectors.tsv")?.lines() {
+            let difference = check_native_row(mut e, p, row)?
+            if difference != "" { wrong.push(difference) }
+            let cells = row.split("\t")
+            let _ = names.insert(cells[0].clone())
+        }
+        assert std.text.join(wrong, "\n") == ""
+        let missing = [entry.0.clone() for entry in gutted.emulate.lanes.X86 if !names.contains(entry.0)]
+        // The next test has these.
+        assert missing == ["movntdq", "movntps", "movntpd", "pshufw"]
+    }
+}
+
+test "vector operations of x86 can store and use the registers of MMX" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        // vmovntdq [rdi], xmm1; vmovntps [rdi + 16], xmm1; vmovntpd [rdi + 32], xmm1; pshufw mm0, [rdi], 0x1b
+        let e = start(p, "c5f9e70fc5f82b4f10c5f92b4f200f70071b", "", Options {})?
+        e.state.set(named(p, "RDI")?, 0x5000)?
+        let bytes = [at for at in 1u8..17]
+        e.state.write(named(p, "XMM1")?, bytes)?
+        let stop = loop {
+            match e.run(p, 4 - e.finished_instructions) {
+                .Unset { place } => e.state.set(place, 0)?,
+                stop => break stop,
+            }
+        }
+        assert stop == .Limit
+        for at in 0u64..3 { assert e.state.read(memory_at(p, 0x5000 + 16 * at, 16)) == .Some(bytes.clone()) }
+        assert e.state.read(named(p, "MM0")?) == .Some([7, 8, 5, 6, 3, 4, 1, 2])
+    }
+}
+
+test "vector operations of AArch64 and ARM give what the manual says" {
+    provide { std.sys.Host } {
+        let names: Set<str> = Set.new()
+        assert wrong_operations("AARCH64:LE:64:v8A", "aarch64", mut names)? == ""
+        for entry in gutted.emulate.lanes.AARCH64 { assert names.contains(entry.0) }
+        assert wrong_operations("ARM:LE:32:v8", "arm", mut names)? == ""
+        let missing = [entry.name.clone() for entry in gutted.emulate.lanes.ARM if !names.contains(entry.name)]
+        // The next test has these.
+        assert missing == ["SignedSaturate", "SignedDoesSaturate", "UnsignedSaturate", "UnsignedDoesSaturate"]
+    }
+}
+
+/// The inputs of a named operation, where 0 stands for a value of 16 bytes and other numbers for constants.
+priv fn has_rule(name: str, instruction: str, constants: [(u64, u32)], result: u32) -> bool {
+    let inputs = [if constant.1 == 16 { gutted.pcode.Varnode { space: gutted.pcode.SpaceId { index: 1 }, offset: 0, size: 16 } } else { gutted.pcode.Varnode { space: gutted.pcode.CONSTANT, offset: constant.0, size: constant.1 } } for constant in constants]
+    gutted.emulate.lanes.find_operation("ARM:LE:32:v8", name, instruction, inputs.view_of(), result) is .Some(_)
+}
+
+test "an operation without its width, sign or old destination has no rule" {
+    let vector = (0u64, 16u32)
+    let width = (2u64, 4u32)
+    let kind = (1u64, 1u32)
+    assert has_rule("VectorMax", "", [vector, vector, width, kind], 16)
+    assert !has_rule("VectorMax", "", [vector, vector, width], 16)
+    assert !has_rule("VectorMax", "", [vector, vector], 16)
+    for bytes in [0u64, 3, 16] { assert !has_rule("VectorMax", "", [vector, vector, (bytes, 4), kind], 16) }
+    assert has_rule("VectorMultiplyAccumulate", "", [vector, vector, vector, width], 16)
+    assert !has_rule("VectorMultiplyAccumulate", "", [vector, vector, width], 16)
+    // A shift by a constant has its width in bits.
+    assert has_rule("VectorShiftRight", "", [vector, (3, 8), (16, 8), kind], 16)
+    assert !has_rule("VectorShiftRight", "", [vector, (3, 8)], 16)
+    assert !has_rule("VectorSaturatingShiftLeft", "", [vector, (3, 8), (16, 8), kind], 16)
+    assert has_rule("vrev", "vrev32.16 q0,q1", [vector, width], 16)
+    // Lanes as wide as what should be reversed.
+    assert !has_rule("vrev", "vrev16.16 q0,q1", [vector, width], 16)
+    assert has_rule("VectorGetElement", "", [vector, (0, 1), (4, 1), (0, 1)], 4)
+    assert !has_rule("VectorGetElement", "", [vector, (0, 1), (0, 1), (0, 1)], 4)
+    assert !has_rule("NoSuchOperation", "", [vector], 16)
+}
+
+test "ARM limits numbers to fewer bits, and tells when that changes them" {
+    provide { std.sys.Host } {
+        let p = load_processor("ARM", "ARM.ldefs", "ARM:LE:32:v8")?
+        // ssat r0, #8, r1 and usat r0, #7, r1
+        for sample in [
+            ("1100a7e6", 127u64, 127u64, 0u64), ("1100a7e6", 128, 127, 1), ("1100a7e6", 0xFFFF_FF80, 0xFFFF_FF80, 0), ("1100a7e6", 0xFFFF_FF7F, 0xFFFF_FF80, 1)
+            ("1100e7e6", 127, 127, 0), ("1100e7e6", 128, 127, 1), ("1100e7e6", 0xFFFF_FFFF, 0, 1),
+        ] {
+            let e = start(p, sample.0, "Q CY", Options {})?
+            e.state.set(named(p, "r1")?, sample.1)?
+            assert e.run(p, 1) == .Limit
+            assert number(e, p, "r0") == .Some(sample.2)
+            assert number(e, p, "Q") == .Some(sample.3)
+        }
+    }
+}
+
+test "a sum that already lost its overflow cannot be limited" {
+    // To 32 bits, from eight bytes and from four.
+    for sample in [(8u32, true), (4, false)] {
+        let inputs = [gutted.pcode.Varnode { space: gutted.pcode.SpaceId { index: 1 }, offset: 0, size: sample.0 }, gutted.pcode.Varnode { space: gutted.pcode.CONSTANT, offset: 32, size: 2 }]
+        assert gutted.emulate.lanes.find_operation("ARM:LE:32:v8", "SignedSaturate", "", inputs, 4).is_some() == sample.1
+    }
+}
+
+test "the caller can take a vector operation over" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        // pavgb xmm1, xmm2 as one operation on bytes
+        let e = start(p, "660fe0ca", "XMM1 XMM2", Options {})?
+        e.state.set(named(p, "XMM1")?, 0x0201)?
+        assert e.run(p, 1) == .Limit
+        assert number(e, p, "XMM1_Qa") == .Some(0x0101)
+        e.set_model_named(p, "pavgb", .Missing)
+        e.jump(p, CODE)
+        assert e.run(p, 1) is .NoModel(operation) && p.user_operation(operation.to_u64()) == .Some("pavgb")
+        assert e.input(0) == .Some([1])
+        assert e.answer([9])?
+        e.set_model_named(p, "pavgb", .Default)
+        assert e.run(p, 1) == .Limit
+        assert number(e, p, "XMM1_Qa") == .Some(0x0109)
+    }
+}

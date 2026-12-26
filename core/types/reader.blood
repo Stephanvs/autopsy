@@ -1,0 +1,335 @@
+namespace gutted.types
+
+pub struct Symbol {
+    pub name: str
+    pub of: gutted.model.Type
+    pub never_returns: bool = false
+    pub format: Option<u64> = .None
+    /// One-based parameter numbers, first the buffer and then its length.
+    pub lengths: Vec<(u64, u64)> = []
+}
+
+pub struct Header {
+    pub sizes: Sizes
+    pub declarations: Vec<gutted.model.Declaration> = []
+    pub symbols: Vec<Symbol> = []
+    pub link_names: Map<str, str> = Map.new()
+    pub anonymous: Set<gutted.model.TypeId> = Set.new()
+    pub enum_bases: Set<gutted.model.TypeId> = Set.new()
+    pub vectors: Map<gutted.model.TypeId, u64> = Map.new()
+    pub constants: Map<str, u64> = Map.new()
+    pub problems: Vec<Problem> = []
+    pub names: Map<gutted.model.TypeId, str> = Map.new()
+    pub attributes: Map<gutted.model.TypeId, Attributes> = Map.new()
+    pub member_attributes: Map<gutted.model.TypeId, Vec<Attributes>> = Map.new()
+}
+
+priv struct Reader {
+    tokens: Tokens
+    at: u64 = 0
+    out: Header
+    pack: u64 = 0
+    packs: Vec<u64> = []
+    anonymous: u64 = 0
+    declared: Set<str> = Set.new()
+    abstract: bool = false
+    changes: Vec<Previous> = []
+}
+
+/// A name or layout can be needed before the declaration ends, for example by the
+/// next enumerator. Keep just the entries it replaced until the whole declaration parses.
+priv enum Previous {
+    Name(gutted.model.TypeId, Option<str>)
+    Layout(gutted.model.TypeId, Option<Layout>)
+    Alias(gutted.model.TypeId, Option<gutted.model.TypeId>)
+    Vector(gutted.model.TypeId, Option<u64>)
+    Attributes(gutted.model.TypeId, Option<Attributes>)
+    Members(gutted.model.TypeId, Option<Vec<Attributes>>)
+    Anonymous(gutted.model.TypeId)
+    EnumBase(gutted.model.TypeId)
+    Constant(str, Option<u64>)
+    Link(str, Option<str>)
+}
+
+priv fn restore<K: std.Eq + std.Hash, V>(mut entries: Map<K, V>, move key: K, move previous: Option<V>) {
+    if move previous is .Some(value) { entries.insert(move key, move value) }
+    else { let _ = entries.remove(key) }
+}
+
+priv fn rollback(mut p: Reader) {
+    loop {
+        let change = p.changes.pop() ?? break
+        match move change {
+            .Name(id, old) => restore(mut p.out.names, id, move old),
+            .Layout(id, old) => restore(mut p.out.sizes.known, id, old),
+            .Alias(id, old) => restore(mut p.out.sizes.aliases, id, old),
+            .Vector(id, old) => restore(mut p.out.vectors, id, old),
+            .Attributes(id, old) => restore(mut p.out.attributes, id, old),
+            .Members(id, old) => restore(mut p.out.member_attributes, id, move old),
+            .Anonymous(id) => { let _ = p.out.anonymous.remove(id) },
+            .EnumBase(id) => { let _ = p.out.enum_bases.remove(id) },
+            .Constant(name, old) => restore(mut p.tokens.constants, move name, old),
+            .Link(name, old) => restore(mut p.out.link_names, move name, move old),
+        }
+    }
+}
+
+priv fn note_name(mut p: Reader, id: gutted.model.TypeId, name: str) {
+    p.changes.push(.Name(id, p.out.names.replace(id, name.clone())))
+}
+
+priv fn note_layout(mut p: Reader, id: gutted.model.TypeId, layout: Layout) {
+    p.changes.push(.Layout(id, p.out.sizes.known.replace(id, layout)))
+}
+
+priv fn note_link(mut p: Reader, name: str, move link: str) {
+    p.changes.push(.Link(name.clone(), p.out.link_names.replace(name.clone(), move link)))
+}
+
+priv struct Spec {
+    of: gutted.model.Type = .Void
+    alias: bool = false
+    vector: u64 = 0
+    never_returns: bool = false
+    convention: str = ""
+    attrs: Attributes = Attributes {}
+    format: Option<u64> = .None
+    lengths: Vec<(u64, u64)> = []
+}
+
+priv fn peek(p: Reader) -> view str { word_at(p.tokens.words, p.at) }
+priv fn accept(mut p: Reader, word: str) -> bool {
+    if peek(p) != word { return false }
+    p.at += 1
+    true
+}
+
+priv fn expect(mut p: Reader, word: str) fails { Invalid } {
+    if !accept(mut p, word) { fail Invalid { message: "Expected '$word' before '${peek(p)}'" } }
+}
+
+priv fn take_word(mut p: Reader) -> str fails { Invalid } {
+    if p.at >= p.tokens.words.len() { fail Invalid { message: "Unexpected end of declaration" } }
+    p.at += 1
+    p.tokens.words[p.at - 1].clone()
+}
+
+priv fn skip_group(mut p: Reader, open: str, close: str) fails { Invalid } {
+    let level: u64 = 1
+    while p.at < p.tokens.words.len() {
+        if accept(mut p, open) { level += 1; continue }
+        if accept(mut p, close) {
+            level -= 1
+            if level == 0 { return }
+        } else { p.at += 1 }
+    }
+    fail Invalid { message: "Expected '$close'" }
+}
+
+priv fn constant(mut p: Reader) -> u64 fails { Invalid } {
+    let end = p.at
+    let value = expression(p.tokens.words, mut end, p.tokens.constants, 1, 0) ?? return typed_constant(mut p)?
+    p.at = end
+    value
+}
+
+priv fn check_depth(depth: u64) fails { Invalid } {
+    if depth >= 32 { fail Invalid { message: "C declaration nesting exceeds 32" } }
+}
+
+priv fn pragma_pack(mut p: Reader) fails { Invalid } {
+    expect(mut p, "(")?
+    let push = accept(mut p, "push")
+    let pop = !push && accept(mut p, "pop")
+    if push || pop { let _ = accept(mut p, ",") }
+    let alignment: Option<u64> = .None
+    if peek(p) != ")" {
+        let n = constant(mut p)?
+        if !valid_alignment(n) { fail Invalid { message: "Invalid packing" } }
+        alignment = .Some(n)
+    }
+    expect(mut p, ")")?
+    expect(mut p, ";")?
+    if push { p.packs.push(p.pack) }
+    else if pop { p.pack = p.packs.pop() ?? fail Invalid { message: "Unmatched pack(pop)" } }
+    else { p.pack = 0 }
+    p.pack = alignment ?? p.pack
+}
+
+priv fn skip_initializer(mut p: Reader) fails { Invalid } {
+    while p.at < p.tokens.words.len() && peek(p) != "," && peek(p) != ";" {
+        if accept(mut p, "(") { skip_group(mut p, "(", ")")? }
+        else if accept(mut p, "{") { skip_group(mut p, "{", "}")? }
+        else { p.at += 1 }
+    }
+}
+
+priv fn asm_label(mut p: Reader) -> str fails { Invalid } {
+    expect(mut p, "(")?
+    let link = take_word(mut p)?
+    if link.len() < 3 || !link.starts_with("\"") || !link.ends_with("\"") { fail Invalid { message: "Expected a link name" } }
+    expect(mut p, ")")?
+    link[1..link.len() - 1].clone()
+}
+
+priv fn declare(mut p: Reader) fails { Invalid } {
+    if accept(mut p, ";") { return }
+    if accept(mut p, "#pack") { pragma_pack(mut p)?; return }
+    if accept(mut p, "_Static_assert") || accept(mut p, "static_assert") {
+        expect(mut p, "(")?
+        skip_group(mut p, "(", ")")?
+        expect(mut p, ";")?
+        return
+    }
+    if peek(p) is "__typeof__" | "__typeof" | "typeof" && word_at(p.tokens.words, p.at + 5) is "__asm__" | "asm" {
+        p.at += 1
+        expect(mut p, "(")?
+        let name = take_word(mut p)?
+        expect(mut p, ")")?
+        if !p.declared.contains(name) || take_word(mut p)? != name { fail Invalid { message: "Unknown asm redeclaration" } }
+        p.at += 1
+        let link = asm_label(mut p)?
+        expect(mut p, ";")?
+        note_link(mut p, name, move link)
+        return
+    }
+    let before = p.out.declarations.len()
+    let spec = specifiers(mut p, 0)?
+    if p.abstract && spec.alias { fail Invalid { message: "Expected a type, not a typedef" } }
+    if !p.abstract && accept(mut p, ";") {
+        if spec.of is .Named(_) && (!spec.alias || p.out.declarations.len() > before) { return }
+        fail Invalid { message: "Missing declarator" }
+    }
+    while true {
+        let item = declarator(mut p, spec.of, spec.convention, 0, false)?
+        if item.name.is_empty() && (!p.abstract || spec.alias) { fail Invalid { message: "Expected a name" } }
+        if accept(mut p, "__asm__") || accept(mut p, "asm") {
+            let link = asm_label(mut p)?
+            note_link(mut p, item.name, move link)
+        }
+        annotations(mut p, mut spec)?
+        if p.abstract && peek(p) != ";" { fail Invalid { message: "Expected one type or prototype" } }
+        if spec.alias {
+            if !(peek(p) is "," | ";") { fail Invalid { message: "Expected the end of a typedef" } }
+            let id = gutted.model.TypeId.of(item.name)
+            note_name(mut p, id, item.name)
+            if spec.vector != 0 {
+                let element = p.out.sizes.measure(item.of)?
+                if !valid_alignment(spec.vector) || element.size == 0 || spec.vector % element.size != 0 {
+                    fail Invalid { message: "Invalid vector size" }
+                }
+                item.of = .Array { of: item.of.clone(), count: spec.vector / element.size }
+                if spec.attrs.aligned == 0 { spec.attrs.aligned = spec.vector }
+                p.changes.push(.Vector(id, p.out.vectors.replace(id, spec.vector)))
+            }
+            if spec.attrs.aligned != 0 { p.changes.push(.Attributes(id, p.out.attributes.replace(id, spec.attrs))) }
+            if item.of is .Named(other) { p.changes.push(.Alias(id, p.out.sizes.aliases.replace(id, other))) }
+            if (try p.out.sizes.measure(item.of)).ok() is .Some(layout) {
+                note_layout(mut p, id, .{ alignment: std.num.max(layout.alignment, spec.attrs.aligned), size: layout.size })
+            }
+            p.out.declarations.push(.{ name: item.name.clone(), shape: .Alias(item.of.clone()) })
+        } else {
+            p.out.symbols.push(.{ name: item.name.clone(), of: item.of.clone(), never_returns: spec.never_returns, format: spec.format, lengths: spec.lengths.clone() })
+        }
+        if accept(mut p, "{") { skip_group(mut p, "{", "}")?; return }
+        if accept(mut p, "=") { skip_initializer(mut p)? }
+        if !accept(mut p, ",") { break }
+    }
+    expect(mut p, ";")?
+}
+
+priv fn recover(mut p: Reader, start: u64) {
+    p.at = start
+    let braces: u64 = 0
+    while p.at < p.tokens.words.len() {
+        if accept(mut p, "{") { braces += 1; continue }
+        if accept(mut p, "}") {
+            if braces == 0 { break }
+            braces -= 1
+            continue
+        }
+        if braces == 0 && accept(mut p, ";") { break }
+        p.at += 1
+    }
+}
+
+/// Read the first source. Further sources are available to #include by name.
+/// Types already present in the program can be used without redeclaring them.
+pub fn read(target: Target, sources: [Source], known: [gutted.model.Declaration]) -> Header {
+    read_sources(target, sources, known, false)
+}
+
+/// Accepts a single object type or named prototype, with or without a final semicolon.
+pub fn read_type(target: Target, text: str, known: [gutted.model.Declaration]) -> Header {
+    let source = if text.trim().ends_with(";") { text.clone() } else { "$text;" }
+    read_sources(target, [Source { name: "<type>", text: move source }], known, true)
+}
+
+// The journal retains offsets and sizes but has no slot for an explicit alignment.
+priv fn inferred_alignment(sizes: Sizes, fields: [gutted.model.Field], size: u64) -> u64 {
+    let alignment: u64 = 1
+    for field in fields {
+        if field.name.is_empty() && field.bits.is_some() && sizes.target.rules is .SystemV { continue }
+        let member = sizes.measure(field.of) ?? continue
+        let a = member.alignment
+        while a > 1 && (field.offset % a != 0 || size % a != 0) { a /= 2 }
+        alignment = std.num.max(alignment, a)
+    }
+    alignment
+}
+
+priv fn read_sources(target: Target, sources: [Source], known: [gutted.model.Declaration], abstract: bool) -> Header {
+    let p = Reader { tokens: preprocess(sources, target), abstract, out: .{ sizes: .{ target } } }
+    for declaration in known {
+        let id = gutted.model.TypeId.of(declaration.name)
+        p.out.names.insert(id, declaration.name.clone())
+        match declaration.shape {
+            .Struct { size, .. } | .Union { size, .. } => p.out.sizes.known.insert(id, .{ size, alignment: 1 }),
+            .Enum { size, .. } => p.out.sizes.known.insert(id, natural(target, size.to_u64())),
+            .Alias(of) => { if of is .Named(other) { p.out.sizes.aliases.insert(id, other) } }
+        }
+    }
+    for _ in 0..std.num.min(32, known.len()) {
+        let changed = false
+        for declaration in known {
+            let id = gutted.model.TypeId.of(declaration.name)
+            let layout = match declaration.shape {
+                .Struct { size, fields } | .Union { size, fields } => Layout { size, alignment: inferred_alignment(p.out.sizes, fields, size) },
+                .Alias(of) => p.out.sizes.measure(of) ?? continue,
+                .Enum { .. } => continue,
+            }
+            if p.out.sizes.known.lookup(id) != .Some(layout) {
+                p.out.sizes.known.insert(id, layout)
+                changed = true
+            }
+        }
+        if !changed { break }
+    }
+    while p.at < p.tokens.words.len() {
+        let start = p.at
+        let count = p.out.symbols.len()
+        let declarations = p.out.declarations.len()
+        let anonymous = p.anonymous
+        if (try declare(mut p)) is .Err(problem) {
+            issue(mut p.tokens, sources, p.tokens.locations[start], problem.message)
+        } else if p.abstract && p.at < p.tokens.words.len() {
+            issue(mut p.tokens, sources, p.tokens.locations[p.at], "Expected one type or prototype")
+        } else {
+            p.changes.clear()
+            for item in p.out.symbols[count..] { let _ = p.declared.insert(item.name.clone()) }
+            continue
+        }
+        p.out.symbols.truncate(count)
+        p.out.declarations.truncate(declarations)
+        p.anonymous = anonymous
+        rollback(mut p)
+        if p.abstract { break }
+        recover(mut p, start)
+    }
+    p.out.constants = std.mem.take(mut p.tokens.constants)
+    p.out.problems = std.mem.take(mut p.tokens.problems)
+    let Reader { out, .. } = move p
+    out
+}
+
+pub fn parse(target: Target, text: str) -> Header { read(target, [Source { name: "<input>", text: text.clone() }], []) }

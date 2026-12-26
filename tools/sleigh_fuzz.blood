@@ -1,0 +1,204 @@
+/// Damages processor definitions in many ways and compiles them, to find input that stops the compiler.
+/// Whatever compiles in spite of the damage has to load in the engine and decode bytes there.
+///
+///     blood build gutted.tools.sleigh_fuzz.main -o build/sleigh_fuzz.exe
+///     build/sleigh_fuzz.exe --runs 1000 --seed 1 path/to/cpu.slaspec
+namespace gutted.tools.sleigh_fuzz
+
+/// Numbers that look random and are the same in every run.
+priv fn next_random(mut state: u64, limit: u64) -> u64 {
+    state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    (state >> 33) % std.num.max(limit, 1)
+}
+
+/// Pieces that mean something to the compiler.
+priv const PIECES: [str; 48] = [
+    "{", "}", "[", "]", "(", ")", ";", ":", ",", "=", "&", "|", "...", "*", "<", ">", "<<", ">>", "-", "~", "!", "\"", "#", "\n"
+    " is ", " unimpl ", " export ", " build ", " goto ", " call ", " return ", " if ", " local ", " with ", " macro ", " attach variables "
+    " define ", " define token ", " globalset(", " delayslot(1) ", " crossbuild ", "@include \"", "@define X ", "@if ", "@endif", "$$("
+    " 0xFFFFFFFFFFFFFFFF ", " 4294967295 "
+]
+
+/// A place between two bytes that is not inside a character.
+priv fn random_place(text: str, mut state: u64) -> u64 { text.floor_char_boundary(next_random(mut state, text.len() + 1)) }
+
+/// Numbers at the edges of what the parts of a definition can hold.
+priv const EDGES: [str; 24] = [
+    "0", "1", "2", "3", "4", "5", "7", "8", "9", "15", "16", "31", "32", "33", "63", "64", "65", "255", "256", "257", "65536"
+    "2147483648", "4294967295", "18446744073709551615"
+]
+
+priv fn is_word_byte(c: u8) -> bool { c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c is '_' | '.' }
+
+/// Where the word at `at` starts and ends. It is empty between words.
+priv fn word_around(text: str, at: u64) -> (u64, u64) {
+    let from = at
+    while from > 0 && is_word_byte(text.byte(from - 1)) { from -= 1 }
+    let to = at
+    while to < text.len() && is_word_byte(text.byte(to)) { to += 1 }
+    (from, to)
+}
+
+/// Puts another number or another word of the text in place of up to three. The result is often still a
+/// definition without a mistake in its form, so that it gets to the later stages of the compiler.
+pub fn exchanged(text: str, mut state: u64) -> str {
+    let out = text.clone()
+    for _ in 0..=next_random(mut state, 3) {
+        let (from, to) = word_around(out, random_place(out, mut state))
+        if from == to { continue }
+        let is_number = out.byte(from) >= '0' && out.byte(from) <= '9'
+        let (other, end) = word_around(out, random_place(out, mut state))
+        let word = if is_number { EDGES[next_random(mut state, EDGES.len())].clone() } else { out[other..end].clone() }
+        out = "${out[0..from]}$word${out[to..]}"
+    }
+    out
+}
+
+/// Changes a text in one to four places: it leaves out, repeats, moves or inserts something.
+pub fn damaged(text: str, mut state: u64) -> str {
+    let out = text.clone()
+    for _ in 0..=next_random(mut state, 4) {
+        let from = random_place(out, mut state)
+        let longest = 1u64 << next_random(mut state, 9)
+        let to = out.floor_char_boundary(std.num.min(from + next_random(mut state, longest) + 1, out.len()))
+        let end = std.num.max(from, to)
+        let head = out[0..from].clone()
+        let part = out[from..end].clone()
+        let rest = out[end..].clone()
+        out = match next_random(mut state, 8) {
+            0 => "$head$rest",
+            1 => "$head$part$part$rest",
+            2 => {
+                let other = random_place(rest, mut state)
+                "$head${rest[0..other]}$part${rest[other..]}"
+            },
+            3 => "$head$part${PIECES[next_random(mut state, PIECES.len())]}$rest",
+            4 => {
+                let most = 1u64 << next_random(mut state, 31)
+                "$head$part${next_random(mut state, most)}$rest"
+            },
+            5 => "$head ${random_word(out, mut state)} $rest",
+            6 => "$head${part.repeat(next_random(mut state, 200))}$rest",
+            _ => {
+                let piece = PIECES[next_random(mut state, PIECES.len())].clone()
+                "$head${piece.repeat(next_random(mut state, 2000))}$rest"
+            },
+        }
+    }
+    out
+}
+
+/// A word from somewhere in the text.
+priv fn random_word(text: str, mut state: u64) -> str {
+    let from = random_place(text, mut state)
+    let end = from
+    while end < text.len() && end < from + 24 && !(text.byte(end) is ' ' | '\n' | ';') { end += 1 }
+    text[from..std.num.max(from, text.floor_char_boundary(end))].clone()
+}
+
+priv const LANGUAGES: str = r#"<language_definitions><language processor="x" endian="little" size="32" variant="x" version="1" slafile="x.sla" processorspec="x.pspec" id="x"><description>x</description></language></language_definitions>"#
+priv const PROCESSOR: str = "<processor_spec></processor_spec>"
+
+/// Loads a definition into the engine and lets it decode random bytes. It says why when the engine refuses
+/// the definition.
+pub fn use_definition(file: [u8], mut state: u64) -> Option<gutted.processors.LoadError> {
+    let variants = gutted.processors.read_variants(std.bytes.of_str(LANGUAGES)) ?? []
+    let processor = gutted.processors.Processor.load(variants[0], file, std.bytes.of_str(PROCESSOR)) catch { gutted.processors.LoadError { defect, offset } => return .Some(gutted.processors.LoadError { defect, offset }) }
+    let w = gutted.tools.oracle.Workspace.new()
+    let context = processor.default_context(ADDRESS)
+    for _ in 0u64..64 {
+        let bytes: Vec<u8> = [next_random(mut state, 256).to_u8() for _ in 0u64..24]
+        let _ = w.decode(processor, bytes, ADDRESS, context)
+    }
+    .None
+}
+
+priv const ADDRESS: u64 = 0x1000
+
+/// The files of a definition, in the order in which the compiler asks for them.
+priv struct Files { paths: Vec<str>, texts: Vec<str> }
+
+priv fn read_files(definition: str) -> Files needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files = Files { paths: [], texts: [] }
+    let _ = gutted.sleigh.compile<std.sys.IoError>(definition, gutted.sleigh.Options.new()) { name =>
+        if !std.sys.Fs.exists(name)? { return .None }
+        let bytes = std.sys.Fs.read(name)?
+        files.paths.push(name.clone())
+        files.texts.push(std.bytes.to_str(bytes) ?? "")
+        .Some(move bytes)
+    }?
+    files
+}
+
+/// The contents of a file, where `broken` takes the place of file number `victim`.
+priv fn contents_of(files: Files, path: str, victim: u64, broken: str) -> Option<Vec<u8>> {
+    let .Some(at) = files.paths.find_index({ p => p == path }) else { return .None }
+    .Some(std.bytes.of_str(if at == victim { broken } else { files.texts[at] }))
+}
+
+/// Compile damaged versions of a processor definition
+@derive(cli.Command)
+@cli.Command(name: "sleigh_fuzz")
+priv struct Args {
+    @cli.Command(default: "1000", help: "How many damaged versions to compile")
+    runs: u64
+    @cli.Command(default: "1", help: "Where the random numbers start")
+    seed: u64
+    @cli.Command(help: "Write the damaged file of the last run that went wrong to this place")
+    save: Option<str>
+    @cli.Command(positional: true, help: "The .slaspec file")
+    definition: str
+}
+
+priv fn run(args: Args) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let files = read_files(args.definition)?
+    if files.paths.is_empty() {
+        std.sys.Stdio.eprintln("sleigh_fuzz: cannot read ${args.definition}")
+        return 1
+    }
+    let accepted: u64 = 0
+    let wrong: u64 = 0
+    let slowest: u64 = 0
+    let slowest_run: u64 = 0
+    for number in args.seed..args.seed + args.runs {
+        let state = number.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        let victim = next_random(mut state, files.paths.len())
+        let is_gentle = next_random(mut state, 4) != 0
+        let broken = if is_gentle { exchanged(files.texts[victim], mut state) } else { damaged(files.texts[victim], mut state) }
+        let options = gutted.sleigh.Options { allow_conflicts: next_random(mut state, 2) == 0, ..gutted.sleigh.Options.new() }
+        let start = std.perf.now_ns()
+        let compiled = gutted.sleigh.compile<std.sys.IoError>(args.definition, options) { name =>
+            contents_of(files, name, victim, broken)
+        }
+        let time = std.perf.now_ns() - start
+        if time > slowest {
+            slowest = time
+            slowest_run = number
+        }
+        if compiled.definition is .Some(file) {
+            accepted += 1
+            if use_definition(file, mut state) is .Some(gutted.processors.LoadError { defect, offset }) {
+                std.sys.Stdio.write_out("run $number: the engine refuses what the compiler accepted, $defect at $offset\n")?
+                if args.save is .Some(path) { std.sys.write_text(path, broken)? }
+                wrong += 1
+            }
+        } else if compiled.errors == 0 {
+            std.sys.Stdio.write_out("run $number: nothing compiled, and no error says why\n")?
+            wrong += 1
+        }
+    }
+    std.sys.Stdio.write_out("${args.runs} runs, $accepted compiled, $wrong wrong, the slowest was run $slowest_run with ${slowest / 1_000_000} ms\n")?
+    if wrong == 0 { 0 } else { 1 }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    try {
+        run(cli.parse<Args>(std.os.args())?)?
+    } catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("sleigh_fuzz: $path: $kind")
+            1
+        },
+        usage => cli.report(usage),
+    }
+}

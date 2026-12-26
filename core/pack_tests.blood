@@ -1,0 +1,233 @@
+namespace gutted
+
+priv const SAMPLE: str = "samples/bin/linux-x86_64/control_flow-O0"
+
+/// Everything that a person can ask about, for a program with functions, names, links and problems.
+priv fn answers_of(mut session: Session) -> str needs { gutted.analysis.Monitor, std.tasks.Tasks } {
+    let text = ""
+    for request in [
+        Request.List { kind: .Functions, after: .None }, .List { kind: .Names, after: .None }, .List { kind: .Problems, after: .None }
+        listing("gcd", .None, true), uses_of("gcd", true, 100, .None), uses_of("gcd", false, 100, .None), .Show { place: "main" }
+    ] { text.push(told(mut session, request)) }
+    text
+}
+
+priv fn fresh_answers(saved: Saved) -> str needs { std.sys.Fs, gutted.model.Library, gutted.analysis.Monitor, std.tasks.Tasks } fails { std.sys.IoError, Refusal } {
+    let session = Session.open(std.sys.Fs.read(SAMPLE)?, saved)?
+    let _ = session.analyze()
+    answers_of(mut session)
+}
+
+/// How much the session worked since it was opened.
+priv fn work_of(session: Session) -> u64 { session.engine.cost() - session.cost_before }
+
+test "a packed session gives the same answers and does no work" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let first = sample()?
+        let next = Session.open_packed(std.sys.Fs.read(SAMPLE)?, Saved {}, first.pack())?
+        assert next.analyze() == .Finished
+        assert work_of(first) > 0 && work_of(next) == 0
+        assert answers_of(mut next) == answers_of(mut first)
+    } }
+}
+
+test "a packed session is good for any journal, and only the difference is analyzed" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        for place in ["main", "digits", "rename"] {
+            let first = sample()?
+            let bare = first.pack()
+            let whole = work_of(first)
+            let request = if place == "rename" { Request.Rename { place: "gcd", name: "divisor" } } else { Request.Remove { kind: .Function, place: place.clone() } }
+            let saved = first.ask(request, asker("1"))?.additions.clone()
+            let edited = first.pack()
+            assert answers_of(mut first) == fresh_answers(saved)?
+            for (packed, now) in [(bare.clone(), saved.clone()), (edited.clone(), saved.clone()), (edited.clone(), Saved {})] {
+                let next = Session.open_packed(std.sys.Fs.read(SAMPLE)?, now, packed.clone())?
+                assert next.analyze() == .Finished
+                if !now.journal.is_empty() && packed == edited {
+                    assert work_of(next) == 0
+                } else {
+                    // Restoring main also changes what its callers can reach.
+                    let limit = if place == "rename" { whole / 10 } else { whole / 2 }
+                    assert work_of(next) > 0 && work_of(next) < limit
+                }
+                assert answers_of(mut next) == fresh_answers(now)?
+            }
+        }
+    } }
+}
+
+test "a saved analysis follows both journals through acceptance, undo and redo" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = sample()?
+        let saved = Saved {}
+        let previous = session.pack()
+        let edits = [
+            (Request.Rename { place: "gcd", name: "divisor" }, assistant("1"))
+            (.Accept("divisor"), asker("1"))
+            (.Undo, assistant("2"))
+            (.Remove { kind: .Function, place: "main" }, asker("2"))
+            (.Undo, asker("3"))
+            (.Redo, asker("4"))
+        ]
+        for (request, who) in edits {
+            let reply = session.ask(request, who)?
+            assert reply.additions != Saved {}
+            saved.journal.push(reply.additions.journal)
+            saved.suggestions.push(reply.additions.suggestions)
+            let resumed = Session.open_packed(std.sys.Fs.read(SAMPLE)?, saved, move previous)?
+            assert resumed.analyze() == .Finished
+            let expected = fresh_answers(saved)?
+            assert answers_of(mut resumed) == expected && answers_of(mut session) == expected
+            assert resumed.name_of(at(0x1001f40)) == "divisor"
+            previous = resumed.pack()
+        }
+        let original = Session.open_packed(std.sys.Fs.read(SAMPLE)?, Saved {}, move previous)?
+        assert original.analyze() == .Finished
+        assert original.name_of(at(0x1001f40)) == "gcd" && answers_of(mut original) == fresh_answers(Saved {})?
+    } }
+}
+
+/// The library without its table of functions.
+layer Shelf.Smaller: gutted.model.Library needs { gutted.model.Library } {
+    fn read(name: str) -> Option<Vec<u8>> { if name == gutted.library.FUNCTIONS { .None } else { gutted.model.Library.read(name) } }
+}
+
+test "a session that was packed with another library is of no use" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let first = sample()?
+        let packed = first.pack()
+        provide { Shelf.Smaller } {
+            let next = Session.open_packed(std.sys.Fs.read(SAMPLE)?, Saved {}, packed.clone())?
+            let _ = next.analyze()
+            assert work_of(next) > work_of(first) / 2
+        }
+    } }
+}
+
+layer Shelf.WithoutC: gutted.model.Library needs { gutted.model.Library } {
+    fn read(name: str) -> Option<Vec<u8>> { if name == "types/c.tsv" { .None } else { gutted.model.Library.read(name) } }
+}
+
+layer Shelf.ChangedC: gutted.model.Library needs { gutted.model.Library } {
+    fn read(name: str) -> Option<Vec<u8>> {
+        if name == "types/c.tsv" { .Some(std.bytes.of_str("${gutted.types.INDEX}\nc\tputs\tvoid puts(const char *text);\n")) }
+        else { gutted.model.Library.read(name) }
+    }
+}
+
+test "cache reuse depends on both the presence and the contents of the program's type libraries" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let first = sample()?
+        let puts = first.place("puts")?
+        assert first.program.prototype_at(puts).is_some()
+        let before = first.ask(.Decompile("countdown"), asker("before"))?.answer.clone()
+        assert before.to_text().contains("puts(\"five\")")
+        let older = first.pack()
+        provide { Shelf.ChangedC } {
+            let changed = Session.open_packed(std.sys.Fs.read(SAMPLE)?, Saved {}, older.clone())?
+            assert changed.analyze() == .Finished && work_of(changed) > 0
+            assert changed.ask(.Show { place: "puts" }, asker("signature"))?.answer.to_text().contains("void puts(const char *text)")
+        }
+        let without = provide { Shelf.WithoutC } {
+            let bare = Session.open_packed(std.sys.Fs.read(SAMPLE)?, Saved {}, move older)?
+            assert bare.analyze() == .Finished && work_of(bare) > 0
+            assert bare.program.prototype_at(puts).is_none()
+            let resumed = Session.open_packed(std.sys.Fs.read(SAMPLE)?, Saved {}, bare.pack())?
+            assert resumed.analyze() == .Finished && work_of(resumed) == 0
+            resumed.pack()
+        }
+        let restored = Session.open_packed(std.sys.Fs.read(SAMPLE)?, Saved {}, move without)?
+        assert restored.analyze() == .Finished && work_of(restored) > 0
+        assert restored.ask(.Decompile("countdown"), asker("after"))?.answer == before
+        let _ = restored.ask(.Analyze, asker("fresh"))?
+        assert restored.ask(.Decompile("countdown"), asker("again"))?.answer == before
+    } }
+}
+
+test "a session that depends on the order of the news is only good for a journal that goes on" {
+    provide { gutted.model.Library.Empty, gutted.analysis.Monitor.Silent, std.tasks.PoolTasks } {
+        let session = Session.open(tiny(), Saved { journal: "first\n" })?
+        let _ = session.analyze()
+        let bytes = session.pack()
+        let r = bind.reader_with_limit(bytes, bytes.len())?
+        let origin: Origin = bind.Pack.unpack(bytes, mut r)?
+        assert origin.history.is_none()
+        origin.history = .Some(History { journal: beginning_of("first\n"), suggestions: beginning_of("") })
+        let packed: Vec<u8> = []
+        bind.Pack.pack(origin, mut packed.items)
+        packed.push_bytes(bytes[r.at..bytes.len() - CHECKSUM_BYTES])
+        let good: Vec<bool> = []
+        for journal in ["first\n", "first\nsecond\n", "", "First\n"] {
+            good.push((try unpack(packed.clone(), loader_for(tiny())?, Saved { journal: journal.clone() })).is_ok())
+        }
+        assert good == [true, true, false, false]
+    }
+}
+
+test "a damaged packed session falls back to fresh analysis" (seed: u64) {
+    let state = seed * 7919 + 5
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let first = sample()?
+        let packed = first.pack()
+        let where = next_random(mut state) % packed.len()
+        packed[where] = packed[where] ^ 1
+        if seed % 4 == 0 { packed.truncate(next_random(mut state) % packed.len()) }
+        let next = Session.open_packed(std.sys.Fs.read(SAMPLE)?, Saved {}, move packed)?
+        assert next.analyze() == .Finished && work_of(next) == work_of(first)
+        assert answers_of(mut next) == answers_of(mut first)
+        let journal = next.ask(.Remove { kind: .Function, place: "gcd" }, asker("1"))?.additions.journal.clone()
+        assert answers_of(mut next) == fresh_answers(Saved { journal: move journal })?
+    } }
+}
+
+test "a packed session cannot supply facts for another binary with the same format" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let first = sample()?
+        let file = std.sys.Fs.read("samples/bin/linux-x86_64/control_flow-O2")?
+        let next = Session.open_packed(file.clone(), Saved {}, first.pack())?
+        let fresh = Session.open(move file, Saved {})?
+        assert next.analyze() == .Finished && fresh.analyze() == .Finished
+        assert work_of(next) == work_of(fresh) && work_of(fresh) > 0
+        assert answers_of(mut next) == answers_of(mut fresh)
+    } }
+}
+
+/// The engine ends the payload. Its reads have a header per topic followed by a deferred table.
+priv fn function_reads(bytes: [u8]) -> (u64, u64) fails { Malformed } {
+    let r = (try bind.reader_with_limit(bytes, bytes.len)).ok() ?? fail Malformed { at: 0 }
+    let passes: u64 = bind.Pack.unpack(bytes, mut r)?
+    for _ in 0..passes {
+        let topics: u64 = bind.Pack.unpack(bytes, mut r)?
+        for _ in 0..topics {
+            let topic: gutted.model.Topic = bind.Pack.unpack(bytes, mut r)?
+            let _: u32 = bind.Pack.unpack(bytes, mut r)?
+            let size: u64 = bind.Pack.unpack(bytes, mut r)?
+            if size > bytes.len - r.at { fail Malformed { at: r.at } }
+            if topic == .Function && size > 2 { return (r.at, r.at + size) }
+            r.at += size
+        }
+    }
+    fail Malformed { at: r.at }
+}
+
+test "damage that shows only when the engine wakes up starts the analysis again" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let first = sample()?
+        let packed = first.pack()
+        packed.truncate(packed.len() - CHECKSUM_BYTES)
+        let engine: Vec<u8> = []
+        first.engine.pack(mut engine)
+        let offset = packed.len() - engine.len()
+        let (start, end) = function_reads(engine)?
+        // Two empty tracks leave trailing bytes. Removing gcd forces this table to be decoded.
+        for i in start..end { packed[offset + i] = 0 }
+        // Exercise the decoder independently of the outer checksum.
+        packed.push_bytes(session_checksum(first.program.file, packed))
+        let next = Session.open_packed(std.sys.Fs.read(SAMPLE)?, Saved {}, packed.clone())?
+        assert next.analyze() == .Finished && work_of(next) == 0
+        let journal = next.ask(.Remove { kind: .Function, place: "gcd" }, asker("1"))?.additions.journal.clone()
+        assert work_of(next) > work_of(first) / 2
+        assert answers_of(mut next) == fresh_answers(Saved { journal: move journal })?
+    } }
+}

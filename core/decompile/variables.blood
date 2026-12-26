@@ -1,0 +1,150 @@
+namespace gutted.decompile
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct VariableId { pub index: u32 }
+
+/// Which values share a variable. Two values can only do so if one is no longer needed when the other gets
+/// its value. Values that a phi connects share one whenever that is possible.
+priv struct Variables {
+    /// The variable of each value that has a name.
+    of: Vec<Option<VariableId>>
+    /// The values of each variable, the first one first.
+    values: Vec<Vec<gutted.ir.ValueId>>
+}
+
+/// A range of positions in a block where a value is needed. Statement n reads at 2n and writes at 2n + 1.
+@derive(Copy, Eq, Ord)
+priv struct Span { block: u32, from: u32, to: u32 }
+
+priv const FOREVER: u32 = 0xFFFF_FFF0
+
+priv fn find_variables(plan: Plan, parameters: [(gutted.ir.ValueId, CType)]) -> Variables {
+    let count = plan.f.values.len()
+    let spans = live_spans(plan)
+    // Each value starts with a class of its own. `leader` names the class, and its spans are in `spans`.
+    let leader: Vec<u32> = [at.to_u32() for at in 0..count]
+    let too_narrow: Set<gutted.ir.ValueId> = Set.new()
+    for parameter in parameters {
+        if parameter.0.index != gutted.ir.NOT_THERE && parameter.1.size() > 0 && parameter.1.size() < plan.f.width(parameter.0) { let _ = too_narrow.insert(parameter.0) }
+    }
+    for block in plan.order {
+        for phi in plan.f.blocks[block.index].phis {
+            for arg in plan.f.args(phi) {
+                if too_narrow.contains(arg) { continue }
+                if !plan.is_named[arg.index] || plan.f.op(arg) is .Input && plan.f.width(arg) != plan.f.width(phi) { continue }
+                join_classes(mut leader, mut spans, phi.index, arg.index)
+            }
+        }
+    }
+    let variables = Variables { of: Vec.filled(count, .None), values: [] }
+    let numbers: Map<u32, VariableId> = Map.new()
+    for at in 0..count.to_u32() {
+        if !plan.is_named[at] || spans[find_leader(leader, at)].is_empty() { continue }
+        let class = find_leader(leader, at)
+        let id = numbers.lookup(class) ?? {
+            let new = VariableId { index: variables.values.len().to_u32() }
+            numbers.insert(class, new)
+            variables.values.push([])
+            new
+        }
+        variables.of[at] = .Some(id)
+        variables.values[id.index].push(gutted.ir.ValueId { index: at })
+    }
+    variables
+}
+
+priv fn find_leader(leader: [u32], at: u32) -> u32 {
+    let top = at
+    while leader[top] != top { top = leader[top] }
+    top
+}
+
+priv fn join_classes(mut leader: Vec<u32>, mut spans: Vec<Vec<Span>>, a: u32, b: u32) {
+    let x = find_leader(leader, a)
+    let y = find_leader(leader, b)
+    if x == y || overlap(spans[x], spans[y]) { return }
+    let more = std.mem.take(mut spans[y])
+    let old = std.mem.take(mut spans[x])
+    let all: Vec<Span> = Vec.with_capacity(old.len() + more.len())
+    let (i, j) = (0u64, 0u64)
+    while i < old.len() || j < more.len() {
+        if j == more.len() || (i < old.len() && old[i] < more[j]) {
+            all.push(old[i])
+            i += 1
+        } else {
+            all.push(more[j])
+            j += 1
+        }
+    }
+    spans[x] = move all
+    leader[y] = x
+}
+
+/// Both lists are sorted.
+priv fn overlap(a: [Span], b: [Span]) -> bool {
+    let (i, j) = (0u64, 0u64)
+    while i < a.len() && j < b.len() {
+        if a[i].block == b[j].block && a[i].from <= b[j].to && b[j].from <= a[i].to { return true }
+        if (a[i].block, a[i].to) < (b[j].block, b[j].to) { i += 1 } else { j += 1 }
+    }
+    false
+}
+
+/// Where each named value is needed, sorted.
+priv fn live_spans(plan: Plan) -> Vec<Vec<Span>> {
+    let count = plan.f.values.len()
+    let defined: Vec<(u32, u32)> = Vec.filled(count, (0, 0))
+    // The last read of each value in each block, and `FOREVER` for a value that a later block needs.
+    let last: Vec<Map<u32, u32>> = [Map.new() for _ in 0..count]
+    let found: Vec<gutted.ir.ValueId> = []
+    for block in plan.order {
+        for phi in plan.f.blocks[block.index].phis { defined[phi.index] = (block.index, 0) }
+        for at in 0..plan.blocks[block.index].len() { defined[plan.blocks[block.index][at].value.index] = (block.index, 2 * at.to_u32() + 1) }
+    }
+    for block in plan.order {
+        let steps = plan.blocks[block.index].view_of()
+        for at in 0..steps.len() {
+            found.clear()
+            plan.names_in(steps[at].value, mut found)
+            for id in found { need(plan, mut last, defined, id, block.index, 2 * at.to_u32()) }
+        }
+        let end = 2 * steps.len().to_u32()
+        if plan.f.blocks[block.index].end.reads() is .Some(id) {
+            found.clear()
+            if plan.is_named[id.index] { found.push(id) } else { plan.names_in(id, mut found) }
+            for name in found { need(plan, mut last, defined, name, block.index, end) }
+        }
+        for phi in plan.f.blocks[block.index].phis {
+            for i in 0..plan.f.blocks[block.index].before.len() {
+                let from = plan.f.blocks[block.index].before[i].index
+                let arg = plan.f.arg(phi, i.to_u32())
+                found.clear()
+                if plan.is_named[arg.index] { found.push(arg) } else { plan.names_in(arg, mut found) }
+                for name in found { need(plan, mut last, defined, name, from, 2 * plan.blocks[from].len().to_u32() + 2) }
+            }
+        }
+    }
+    let spans: Vec<Vec<Span>> = [[] for _ in 0..count]
+    for at in 0..count {
+        if !plan.is_named[at] { continue }
+        let (home, start) = defined[at]
+        last[at].for_each { block, to => spans[at].push(Span { block, from: if block == home { start } else { 0 }, to }) }
+        // A value that nobody reads still overwrites its variable.
+        if !last[at].contains(home) { spans[at].push(Span { block: home, from: start, to: start }) }
+        spans[at].sort()
+    }
+    spans
+}
+
+/// Notes a read, and everything that has to keep the value until then.
+priv fn need(plan: Plan, mut last: Vec<Map<u32, u32>>, defined: [(u32, u32)], id: gutted.ir.ValueId, block: u32, at: u32) {
+    let open: Vec<(u32, u32)> = [(block, at)]
+    let (home, start) = defined[id.index]
+    while open.try_pop() is .Some((here, until)) {
+        let known = last[id.index].lookup(here)
+        if known is .Some(old) && old >= until { continue }
+        last[id.index].insert(here, until)
+        if known.is_some() || (here == home && (start <= until || start == 0)) { continue }
+        for before in plan.f.blocks[here].before { open.push((before.index, FOREVER)) }
+    }
+}

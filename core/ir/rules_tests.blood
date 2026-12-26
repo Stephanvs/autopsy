@@ -1,0 +1,145 @@
+namespace gutted.ir
+
+/// One side of a rule as operations on inputs, one for each letter, in the order of `letters`.
+priv struct Side { f: Function, letters: Vec<u8>, width: u8 }
+
+priv fn is_condition(rules: Rules, term: u32) -> bool {
+    match rules.terms[term] {
+        .Letter(letter) => letter >= FIRST_CONDITION && letter < FIRST_CONSTANT,
+        .Apply { op, a, b, .. } => op.compares() || (op is .And | .Or | .Xor && (is_condition(rules, a) || is_condition(rules, b))),
+        _ => false,
+    }
+}
+
+priv fn Side.put(mut side: Side, rules: Rules, term: u32, width: u8) -> ValueId {
+    match rules.terms[term] {
+        .Letter(letter) => {
+            let at = side.letters.find_index({ l => l == letter }) ?? {
+                side.letters.push(letter)
+                side.letters.len() - 1
+            }
+            side.f.input(.Parameter(at.to_u32()), width)
+        },
+        .Number(number) => side.f.push(.Constant, width, [], number.to_u64() & mask_of(width), NOWHERE),
+        .Top(_) => side.f.push(.Constant, width, [], 8 * side.width.to_u64() - 1, NOWHERE),
+        .Apply { op, a, b, count } => {
+            let inside = if is_condition(rules, a) || is_condition(rules, b) { 1u8 } else if op.compares() { side.width } else { width }
+            let left = side.put(rules, a, inside)
+            if count == 1 { return side.f.push(op, width, [left], 0, NOWHERE) }
+            let right = side.put(rules, b, inside)
+            side.f.push(op, width, [left, right], 0, NOWHERE)
+        },
+    }
+}
+
+/// Values that arithmetic goes wrong at.
+priv const EDGES: [u64; 15] = [
+    0, 1, 2, 3, 7, 31, 63, 0x7F, 0x80, 0xFF, 0x7FFF_FFFF, 0x8000_0000, 0xFFFF_FFFF, 0x7FFF_FFFF_FFFF_FFFF, 0x8000_0000_0000_0000
+]
+
+priv fn value_for(index: u64, width: u8, exhaustive: bool) -> u64 { if exhaustive { index } else if index < 15 { EDGES[index] } else { mask_of(width) - (index - 15) } }
+
+/// The first values for which the sides of a rule differ, or `None`.
+priv fn counterexample(rules: Rules, index: u64, width: u8, mut tried: u64) -> Option<Vec<u64>> {
+    let rule = rules.ready[index]
+    let side = Side { f: Function.new(0), letters: [], width }
+    let result = if is_condition(rules, rule.from) { 1u8 } else { width }
+    let left = side.put(rules, rule.from, result)
+    let right = side.put(rules, rule.to, result)
+    let when: Option<ValueId> = if rule.when is .Some(term) { .Some(side.put(rules, term, 1)) } else { .None }
+    let order = [ValueId { index: i.to_u32() } for i in 0..side.f.values.len()]
+    let count = side.letters.len()
+    let exhaustive = width == 1 && count <= 2
+    let choices: u64 = if exhaustive { 256 } else { 16 }
+    let total: u64 = 1
+    for _ in 0..count { total *= choices }
+    let known = Vec.filled(side.f.values.len(), Word {})
+    let inputs: Vec<u64> = Vec.filled(count, 0)
+    for number in 0..total {
+        let rest = number
+        let fits = true
+        for at in 0..count {
+            inputs[at] = value_for(rest % choices, width, exhaustive) & mask_of(width)
+            rest /= choices
+            let letter = side.letters[at]
+            if letter >= FIRST_CONSTANT && inputs[at] == 0 { fits = false }
+            if letter >= FIRST_CONDITION && letter < FIRST_CONSTANT { inputs[at] = inputs[at] & 1 }
+        }
+        if !fits { continue }
+        if compute(side.f, order, inputs, mut known).is_some() { return .Some(move inputs) }
+        if when is .Some(condition) && known[condition.index].low != 1 { continue }
+        tried += 1
+        if known[left.index] != known[right.index] { return .Some(move inputs) }
+    }
+    .None
+}
+
+priv fn wrong_rules(width: u8) -> str fails { BadRule } {
+    let rules = Rules.new(true)?
+    let wrong: Vec<str> = []
+    for index in 0..rules.ready.len() {
+        let tried: u64 = 0
+        if counterexample(rules, index, width, mut tried) is .Some(inputs) { wrong.push("${RULES[index].from} at $inputs") }
+        if tried == 0 { wrong.push("${RULES[index].from} was never tried") }
+    }
+    std.text.join(wrong, "; ")
+}
+
+test "both sides of every rule are equal for all bytes" { assert wrong_rules(1)? == "" }
+
+test "both sides of every rule are equal for wide numbers" {
+    assert wrong_rules(4)? == ""
+    assert wrong_rules(8)? == ""
+}
+
+/// Operations from light to heavy, for terms of the same weight.
+priv const PRECEDENCE: [Op; 23] = [
+    .Eq, .Ne, .SignedLess, .SignedLessEqual, .Less, .LessEqual, .Carry, .SignedCarry, .SignedBorrow, .And, .Or, .Add, .Sub, .Mul, .Xor, .Rem, .SignedRem
+    .Div, .SignedDiv, .Shr, .Sar, .Shl, .PopCount
+]
+
+/// 0 is lighter than any other constant.
+priv fn weight(rules: Rules, term: u32) -> u64 {
+    if is_number(rules, term) { return if rules.terms[term] == .Number(0) { 1 } else { 2 } }
+    match rules.terms[term] {
+        .Apply { op, a, b, count } => (if op is .Mul { 1 } else { 3 }) + weight(rules, a) + (if count == 2 { weight(rules, b) } else { 0 }),
+        _ => 1,
+    }
+}
+
+/// Whether a term folds to a constant.
+priv fn is_number(rules: Rules, term: u32) -> bool {
+    match rules.terms[term] {
+        .Letter(letter) => letter >= FIRST_CONSTANT,
+        .Number(_) | .Top(_) => true,
+        .Apply { a, b, .. } => is_number(rules, a) && is_number(rules, b),
+    }
+}
+
+priv fn count_letter(rules: Rules, term: u32, letter: u8) -> u64 {
+    match rules.terms[term] {
+        .Letter(other) => if other == letter { 1 } else { 0 },
+        .Apply { a, b, count, .. } => count_letter(rules, a, letter) + (if count == 2 { count_letter(rules, b, letter) } else { 0 }),
+        _ => 0,
+    }
+}
+
+priv fn rank(op: Op) -> u64 { PRECEDENCE[..].find_index({ o => o == op }) ?? 99 }
+
+/// The order of Knuth and Bendix. No infinite sequence of terms gets smaller at every step.
+priv fn is_smaller(rules: Rules, small: u32, large: u32) -> bool {
+    for letter in 0u8..FIRST_CONSTANT { if count_letter(rules, small, letter) > count_letter(rules, large, letter) { return false } }
+    let (light, heavy) = (weight(rules, small), weight(rules, large))
+    if light != heavy { return light < heavy }
+    let .Apply { op: heavy_op, a: c, b: d, .. } = rules.terms[large] else { return false }
+    let .Apply { op, a, b, .. } = rules.terms[small] else { return true }
+    if op != heavy_op { return rank(op) < rank(heavy_op) }
+    if rules.terms[a] == rules.terms[c] || (is_number(rules, a) && is_number(rules, c)) { return is_smaller(rules, b, d) }
+    is_smaller(rules, a, c)
+}
+
+test "every rule leads to a smaller term, so rewriting ends" {
+    let rules = Rules.new(true)?
+    let wrong = [RULES[at].from.clone() for at in 0..rules.ready.len() if !is_smaller(rules, rules.ready[at].to, rules.ready[at].from)]
+    assert std.text.join(wrong, "; ") == ""
+}

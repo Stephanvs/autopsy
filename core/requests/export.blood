@@ -1,0 +1,153 @@
+namespace gutted
+
+priv const MOST_EXPORTED_FUNCTIONS: u64 = 1000
+priv const MOST_SOURCE_BYTES: u64 = 8 << 20
+priv const MOST_SOURCE_SPANS: u64 = 500_000
+
+priv fn export_functions(session: Session, request: Request) -> Answer needs { gutted.analysis.Monitor } fails { Refusal } {
+    let .Export { kind, functions, callees, limit, after, bookmarks, no_bytes, no_source, byte_width, comment_column, marker } = request
+        else { fail Refusal.bad_input("Expected an export.", "") }
+    if bookmarks && kind != .Html {
+        fail Refusal.bad_input("--bookmarks requires HTML output.", "Use 'gut export html --bookmarks'.")
+    }
+    if kind != .Listing && (no_bytes || no_source || byte_width.is_some() || comment_column.is_some() || marker.is_some()) {
+        fail Refusal.bad_input("Listing layout options require 'gut export listing'.", "")
+    }
+    if kind == .Html { return export_html(session, functions, callees, limit, after, bookmarks)? }
+    if kind == .C { return export_c(session, functions, callees, limit, after)? }
+    if no_bytes && byte_width.is_some() { fail Refusal.bad_input("--byte-width cannot be combined with --no-bytes.", "") }
+    let format = ListingFormat { bytes: !no_bytes, source: !no_source }
+    if byte_width is .Some(width) { format.byte_width = width }
+    if comment_column is .Some(column) { format.comment_column = column }
+    if marker is .Some(prefix) { format.marker = prefix.clone() }
+    if format.byte_width > 128 { fail Refusal.bad_input("--byte-width must be between 0 and 128.", "") }
+    if format.comment_column > 256 { fail Refusal.bad_input("--comment-column must be between 0 and 256.", "") }
+    if !(format.marker is ";" | "//" | "#" | "@") {
+        fail Refusal.bad_input("Invalid listing comment marker.", "Choose ';', '//', '#' or '@'.")
+    }
+    let (items, more) = export_listing(session, functions, callees, limit, after, format)?
+    .Listing { functions: move items, more: move more, marker: move format.marker }
+}
+
+/// Validate explicit choices before starting any work. A name and an address inside the
+/// same body select that function once, at its first position.
+priv fn export_starts(session: Session, functions: [str], limit: Option<u64>, after: Option<str>) -> Vec<gutted.model.Address> fails { Refusal } {
+    let starts: Vec<gutted.model.Address> = []
+    if !functions.is_empty() {
+        if limit.is_some() || after.is_some() {
+            fail Refusal.bad_input("Paging applies only to a whole project.", "Omit the function names or omit --limit and --after.")
+        }
+        if functions.len > MOST_EXPORTED_FUNCTIONS {
+            fail Refusal.bad_input("Select at most $MOST_EXPORTED_FUNCTIONS functions.", "Split the selection into smaller groups.")
+        }
+        let seen: Set<gutted.model.Address> = Set.new()
+        for place in functions {
+            let at = function_containing(session, session.place(place)?)?
+            if seen.insert(at) { starts.push(at) }
+        }
+        return starts
+    }
+
+    let size = limit ?? MOST_EXPORTED_FUNCTIONS
+    if size == 0 || size > MOST_EXPORTED_FUNCTIONS {
+        fail Refusal.bad_input("--limit must be between 1 and $MOST_EXPORTED_FUNCTIONS.", "")
+    }
+    let from = gutted.model.Address.new(0)
+    if after is .Some(place) {
+        let at = session.place(place)?
+        if at.space != gutted.model.Space.main() { fail Refusal.bad_input("Use a program address after --after.", "") }
+        from = at.plus(1) ?? return starts
+    }
+    // One extra start tells the caller whether to ask for a next page.
+    while starts.len() <= size {
+        let .Some(at) = session.program.function_from(from) else { break }
+        if at.space != gutted.model.Space.main() { break }
+        starts.push(at)
+        from = at.plus(1) ?? break
+    }
+    starts
+}
+
+@derive(Copy)
+priv enum Visit { Enter(gutted.model.Address), Leave(gutted.model.Address) }
+
+/// Depth first in call-site order. Mark on entry to break recursion, then emit on return
+/// so each shared callee appears once, before the first caller that reached it.
+priv fn with_callees(session: Session, roots: [gutted.model.Address]) -> Vec<gutted.model.Address> fails { Refusal } {
+    let order: Vec<gutted.model.Address> = []
+    let pending: Vec<Visit> = []
+    let seen: Set<gutted.model.Address> = Set.new()
+    let index = reference_index(session, false, .None, MOST_CALL_INDEX_ROWS)?
+    let lens = gutted.model.Lens.new(session.program, MOST_REFERENCE_STEPS)
+    for root in roots {
+        pending.push(.Enter(root))
+        while pending.try_pop() is .Some(visit) {
+            if visit is .Leave(at) { order.push(at); continue }
+            let .Enter(at) = visit else { continue }
+            if !seen.insert(at) { continue }
+            if seen.len() > MOST_EXPORTED_FUNCTIONS {
+                fail Refusal.bad_input("The selected call tree exceeds $MOST_EXPORTED_FUNCTIONS functions.", "Select fewer functions or omit --callees.")
+            }
+            pending.push(.Leave(at))
+            let links = links_out(index, session, mut lens, at)?
+            while links.try_pop() is .Some((link, kind)) {
+                if !(kind is .Call) { continue }
+                let to = call_target(session, link.to)
+                if to.space != gutted.model.Space.main() || seen.contains(to) { continue }
+                if session.program.function_at(to).is_some() { pending.push(.Enter(to)) }
+            }
+        }
+    }
+    order
+}
+
+priv fn export_c(session: Session, functions: [str], callees: bool, limit: Option<u64>, after: Option<str>) -> Answer fails { Refusal } {
+    if callees && functions.is_empty() {
+        fail Refusal.bad_input("--callees requires at least one function.", "Choose one or more names or addresses.")
+    }
+    let starts = export_starts(session, functions, limit, after)?
+    if callees { starts = with_callees(session, starts)? }
+    if starts.is_empty() { return .Source { functions: [], more: .None } }
+    if session.program.region_at(starts[0]).is_none() { check_debug_file(session)? }
+    let .Some(processor) = session.knowledge.processor else { fail no_processor() }
+    let decompiler = decompiler_for(processor, session.knowledge.convention, starts[0])?
+    let results: Vec<ExportedFunction> = []
+    let (bytes, spans) = (MOST_SOURCE_BYTES, MOST_SOURCE_SPANS)
+    for at in starts {
+        if results.len() == (limit ?? MOST_EXPORTED_FUNCTIONS) { break }
+        let body = source_body(session, decompiler, at)
+        let (size, count) = source_size(body)
+        if size > bytes || count > spans {
+            if results.is_empty() || !functions.is_empty() {
+                fail Refusal.bad_input("The selected source exceeds the size limit.", "Use 'gut decompile $at' for one function or select fewer functions.")
+            }
+            break
+        }
+        bytes -= size
+        spans -= count
+        results.push(.{ at, body: move body })
+    }
+    let more: Option<str> = if results.len() < starts.len() { .Some(starts[results.len() - 1].offset_text()) } else { .None }
+    .Source { functions: move results, more: move more }
+}
+
+priv fn source_body(session: Session, decompiler: gutted.decompile.Decompiler, at: gutted.model.Address) -> SourceBody {
+    if session.program.region_at(at).is_none() {
+        return .Refused(Refusal { reason: .NotFound, message: "There is no function body at $at." })
+    }
+    match move try recover_function(session, decompiler, at) {
+        .Ok((text, warnings)) => .Recovered { text: move text, warnings: move warnings },
+        .Err(why) => .Refused(move why),
+    }
+}
+
+priv fn source_size(body: SourceBody) -> (u64, u64) {
+    match body {
+        .Recovered { text, warnings } => {
+            let bytes = text.text.len()
+            for warning in warnings { bytes += warning.what.len() + 64 }
+            (bytes, text.spans.len())
+        },
+        .Refused(why) => (why.message.len() + why.hint.len(), 0),
+    }
+}

@@ -1,0 +1,189 @@
+namespace gutted
+
+test "a custom listing marker covers headings, pagination and truncation" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = sample()?
+        let request = cli.parse<Request>(["export", "listing", "--after", "gcd", "--limit", "1", "--marker", "//", "--no-bytes", "--no-source"])?
+        let answer = session.ask(std.json.decode<Request>(std.json.encode(request))?, asker("read"))?.answer
+        assert std.json.decode<Answer>(std.json.encode(answer))? == answer
+        let out = answer.to_text()
+        assert out.starts_with("// Function 0x1001f70  digits\ndigits:")
+        assert out.ends_with("// Continue with --after 0x1001f70\n") && !out.contains("truncated")
+        let short = Answer.Listing { functions: [.{ at: at(1), name: "one", text: .{}, truncated: true }], more: .None, marker: "#" }
+        assert short.to_text() == "# Function 0x1  one\n# Listing truncated.\n"
+    } }
+}
+
+test "unsupported listing options fail before the selection is rendered" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = sample()?
+        for words in [
+            "listing --no-bytes --byte-width 10", "listing --byte-width 129", "listing --comment-column 257"
+            "listing --marker abc", "listing --bookmarks", "html --no-source", "html --byte-width 0"
+            "c --marker //", "c --no-bytes", "c --comment-column 20"
+        ] {
+            let request = cli.parse<Request>("export $words".split(" "))?
+            assert (try session.ask(request, asker("read"))).err() is .Some(why) && why.reason == .BadInput
+        }
+        assert refusal_of(mut session, .Export { kind: .Listing, marker: .Some(";\n") }).contains("Invalid listing comment marker")
+        let widest = Request.Export { kind: .Listing, functions: ["gcd"], byte_width: .Some(128), comment_column: .Some(256), marker: .Some("@") }
+        assert session.ask(widest, asker("read"))?.answer.to_text().contains("@ used by 0x1002267")
+    } }
+}
+
+test "selected listings retain the bytes, comments and links of individual disassemblies" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = sample()?
+        let _ = session.ask(.Comment { place: "0x1001f55", text: "rémainder" }, asker("comment"))?
+        let request = cli.parse<Request>(["export", "listing", "gcd", "classify", "0x1001f55"])?
+        let reply = session.ask(request, asker("read"))?
+        assert reply.additions == Saved {} && std.json.decode<Answer>(std.json.encode(reply.answer))? == reply.answer
+        let .Listing { functions, more: .None, marker: ";" } = reply.answer else { fail NotFound {} }
+        assert [item.name.clone() for item in functions] == ["gcd", "classify"]
+        for item in functions {
+            let code = Request.Disassemble { place: item.name.clone(), count: .None, bytes: true, source: true }
+            assert !item.truncated && session.ask(code, asker("assembly"))?.answer == .Page(item.text.clone())
+        }
+        let text = functions[0].text
+        assert text.text.contains("0x1001f55  f775f8                DIV dword ptr [RBP + -0x8]")
+        let note = text.span_at(text.text.find("rémainder")?) ?? fail NotFound {}
+        assert note.at == .Some(at(0x1001f55)) && note.about == .Some(.Comment(.{ at: at(0x1001f55), place: .Beside }))
+        assert reply.answer.to_text().starts_with("; Function 0x1001f40  gcd\ngcd:")
+    } }
+}
+
+test "listing export keeps each source position once and links it to the instruction" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let file = debug_sample("data_types-x86_64-v5-O0")?
+        let offset = file.len()
+        file.push_bytes(b"\x90\x90\xc3")
+        let session = Session.open(move file, Saved {})?
+        let push = session.place("push")?
+        let draft = gutted.model.Draft.new()
+        draft.say(.Region { at: push, mapped: .{ name: ".text", size: 3, file_offset: offset, file_size: 3, access: .{ execute: true, read: true } } })
+        draft.body(push, gutted.model.Extent.new(push, 3) ?? fail NotFound {})
+        draft.say(.Comment { remark: .{ at: at(0x201322), place: .After }, text: "fin  " })
+        tell(mut session, PERSON, move draft)
+        let answer = session.ask(.Export { kind: .Listing, functions: ["data_types.c:49"] }, asker("read"))?.answer
+        let .Listing { functions, more: .None, marker: ";" } = answer else { fail NotFound {} }
+        assert functions.len() == 1 && functions[0].at == push
+        let text = functions[0].text
+        assert text.text.starts_with("push:\n; /src/data_types.c:49\n0x201320  90")
+        assert text.text.split("/src/data_types.c:49").len() == 2 && text.text.ends_with("RET\n; fin")
+        let source = text.span_at(text.text.find("/src/data_types.c")?) ?? fail NotFound {}
+        assert source.at == .Some(push) && source.ink == .Comment
+        assert text.spans[text.spans.len() - 1].to == text.text.len()
+    } }
+}
+
+test "whole project listings resume after the last printed address and finish exactly once" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = sample()?
+        let .Table(table) = session.ask(.List { kind: .Functions, after: .None }, asker("list"))?.answer else { fail NotFound {} }
+        let places: Vec<str> = []
+        let after: Option<str> = .None
+        for _ in 0..table.rows.len() {
+            let part = session.ask(.Export { kind: .Listing, limit: .Some(4), after: after.clone() }, asker("page"))?.answer
+            let .Listing { functions, more, marker: ";" } = part else { fail NotFound {} }
+            assert !functions.is_empty() && functions.len() <= 4
+            for item in functions { places.push(item.at.offset_text()) }
+            after = more.clone()
+            let .Some(last) = more else { break }
+            assert functions.len() == 4 && last == functions[3].at.offset_text()
+            assert part.to_text().ends_with("; Continue with --after $last\n")
+        }
+        assert places.len() > 4 && after.is_none() && places == [row.cells[0].text.clone() for row in table.rows]
+        let end = session.ask(.Export { kind: .Listing, after: .Some("0xffffffffffffffff") }, asker("end"))?.answer
+        assert end == .Listing { functions: [], more: .None }
+    } }
+}
+
+test "listing export follows local calls once, validates the whole request and honours cancellation" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = sample()?
+        let command = cli.parse<Request>(["export", "listing", "main", "fibonacci", "--callees"])?
+        let .Listing { functions, more: .None, marker: ";" } = session.ask(command, asker("read"))?.answer else { fail NotFound {} }
+        assert [item.name.clone() for item in functions] == [
+            "classify", "days_in_month", "countdown", "http_reason", "gcd", "digits",
+            "first_pair_with_sum", "in_box", "fibonacci", "copy_twice", "main"
+        ]
+        for words in ["--limit 0", "--limit 1001", "--callees", "gcd --after classify", "gcd --limit 3", "gcd nowhere"] {
+            let request = cli.parse<Request>("export listing $words".split(" "))?
+            assert (try session.ask(request, asker("invalid"))).is_err()
+        }
+        provide { Monitor.Stopping } {
+            let cancelled = try session.ask(command, asker("cancel"))
+            assert cancelled is .Err(why) && why.reason == .Cancelled
+        }
+    } }
+}
+
+test "overlapping ranges merge and missing bytes mark just their function as incomplete" {
+    provide { gutted.model.Library.Empty, Desk } {
+        let session = Session.open(tiny(), Saved {})?
+        let draft = gutted.model.Draft.new()
+        let first = at(0x2000)
+        let second = at(0x3000)
+        coverage_region(mut draft, "left", first, 32)
+        coverage_region(mut draft, "right", second, 2)
+        draft.say(.Function(first))
+        draft.say(.Function(second))
+        draft.say(.Byte { at: first, value: 0x41 })
+        draft.say(.Byte { at: second, value: 0x42 })
+        draft.body(first, gutted.model.Extent.new(first, 16) ?? fail NotFound {})
+        draft.body(first, gutted.model.Extent.new(at(0x2008), 24) ?? fail NotFound {})
+        draft.body(second, gutted.model.Extent.new(second, 4) ?? fail NotFound {})
+        tell(mut session, PERSON, move draft)
+        let answer = session.ask(.Export { kind: .Listing, functions: ["0x2000", "0x3000"] }, asker("both"))?.answer
+        let .Listing { functions, more: .None, marker: ";" } = answer else { fail NotFound {} }
+        assert functions.len() == 2 && !functions[0].truncated && functions[1].truncated
+        assert functions[0].text.text.contains("0x2000  41 00") && functions[0].text.text.contains("0x2010  00 00")
+        assert !functions[0].text.text.contains("0x2008") && functions[1].text.text.contains("0x3000  42 00")
+        assert answer.to_text().ends_with("; Listing truncated.\n")
+        let .Listing { functions: single, .. } = session.ask(.Export { kind: .Listing, functions: ["0x2000"] }, asker("one"))?.answer else { fail NotFound {} }
+        assert single.len() == 1 && single[0] == functions[0]
+    }
+}
+
+test "listing budgets keep complete instructions, including all their annotations" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = sample()?
+        let parts = body_of(session, session.place("gcd")?)
+        let .Page(first) = disassemble(session, "gcd", .Some(1), true, true)? else { fail NotFound {} }
+        for (lines, bytes, spans) in [(1u64, 4096u64, 100u64), (100, first.text.len() + 1, 100), (100, 4096, first.spans.len())] {
+            let page = new_listing(true)
+            page.with_source = true
+            page.most = lines
+            page.most_bytes = bytes
+            page.most_spans = spans
+            print_parts(session, mut page, parts)?
+            assert page.truncated && finish_listing(move page) == first
+        }
+    } }
+}
+
+test "a full listing page defers whole functions and a single oversized annotation never stalls the cursor" {
+    provide { gutted.model.Library.Empty, Desk } {
+        let session = Session.open(tiny(), Saved {})?
+        let draft = gutted.model.Draft.new()
+        for offset in [0x2000u64, 0x3000, 0x4000] {
+            let entry = at(offset)
+            coverage_region(mut draft, "text", entry, 1)
+            draft.say(.Function(entry))
+            draft.body(entry, gutted.model.Extent.new(entry, 1) ?? fail NotFound {})
+            let size: u64 = if offset == 0x3000 { 8 << 20 } else { 4 << 20 }
+            draft.say(.Comment { remark: .{ at: entry, place: .Before }, text: "x".repeat(size) })
+        }
+        tell(mut session, PERSON, move draft)
+        let first = session.ask(.Export { kind: .Listing, after: .Some("0x1000") }, asker("first"))?.answer
+        let .Listing { functions, more, marker: ";" } = first else { fail NotFound {} }
+        assert functions.len() == 2 && more == .Some("0x3000")
+        assert !functions[0].truncated && functions[0].text.text.len() > (4 << 20)
+        assert functions[1].truncated && functions[1].text.text.is_empty()
+        let last = session.ask(.Export { kind: .Listing, after: more.clone() }, asker("last"))?.answer
+        let .Listing { functions: rest, more: .None, marker: ";" } = last else { fail NotFound {} }
+        assert rest.len() == 1 && rest[0].at == at(0x4000) && !rest[0].truncated
+        let request = Request.Export { kind: .Listing, functions: ["0x2000", "0x4000"] }
+        assert refusal_of(mut session, request) == "The selected listing exceeds the size limit."
+    }
+}

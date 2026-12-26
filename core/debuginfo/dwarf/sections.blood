@@ -1,0 +1,272 @@
+namespace gutted.debuginfo
+
+/// The DWARF of one program can be in several files.
+@derive(Copy, Eq, Show)
+pub enum ImageRole {
+    Program
+    /// The file that `dwz` made for what several programs share.
+    Supplement
+    /// A `.dwo` or `.dwp` file.
+    Split
+}
+
+/// The sections of one file, as the loader found them, with their relocations applied.
+@derive(Copy)
+pub struct Image {
+    pub role: ImageRole = .Program
+    pub machine: Machine
+    pub is_big_endian: bool = false
+    /// Whether an address has 64 bits.
+    pub is_wide: bool = true
+    /// Whether something can be at address 0, as in an object file or in firmware. Everywhere else, a
+    /// linker writes 0 for code that it threw away.
+    pub has_code_at_zero: bool = false
+    /// Supply the file length when several headers name the same kind of section. Without it
+    /// the reader allows two sections of the largest size of each kind.
+    pub file_size: u64 = 0
+    pub sections: [Section]
+}
+
+@derive(Copy)
+pub struct Section {
+    /// As in `.debug_info`, `.zdebug_info`, `__debug_info` or `.debug_info.dwo`.
+    pub name: [u8]
+    pub data: [u8]
+    /// The byte offset in the file, so overlapping headers cannot count the same bytes twice.
+    pub file_offset: Option<u64> = .None
+    /// Where the program has the section in memory. Only `.eh_frame` needs it.
+    pub address: u64 = 0
+    /// Whether the section starts with a compression header, which ELF says with the flag 0x800.
+    pub is_compressed: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum Part { Abbreviations, Addresses, Info, Line, LineText, Locations, LocationLists, Ranges, RangeLists, Text, TextOffsets, Types, UnitIndex, TypeIndex, Frames, UnwindFrames }
+
+priv const PARTS: [(str, Part); 17] = [
+    ("abbrev", .Abbreviations), ("addr", .Addresses), ("info", .Info), ("line", .Line), ("line_str", .LineText), ("loc", .Locations),
+    ("loclists", .LocationLists), ("ranges", .Ranges), ("rnglists", .RangeLists), ("str", .Text), ("str_offsets", .TextOffsets),
+    // Mach-O cuts the names of sections after 16 letters.
+    ("str_offs", .TextOffsets),
+    ("types", .Types), ("cu_index", .UnitIndex), ("tu_index", .TypeIndex), ("frame", .Frames), ("eh_frame", .UnwindFrames),
+]
+priv const PART_COUNT: u64 = 16
+
+pub fn Part.index(part: Part) -> u64 {
+    match part {
+        .Abbreviations => 0, .Addresses => 1, .Info => 2, .Line => 3, .LineText => 4, .Locations => 5, .LocationLists => 6, .Ranges => 7,
+        .RangeLists => 8, .Text => 9, .TextOffsets => 10, .Types => 11, .UnitIndex => 12, .TypeIndex => 13, .Frames => 14, .UnwindFrames => 15,
+    }
+}
+
+/// An image with sections of a `.dwo` file counts as two files, and the one for its other sections
+/// can be empty.
+pub struct Sections {
+    files: Vec<FileFacts> = []
+    /// `PART_COUNT` for each file, in the order of `Part.index`.
+    given: Vec<Given> = []
+    /// The unpacked section, or empty when `given` is not compressed.
+    unpacked: Vec<Vec<u8>> = []
+    problems: Vec<gutted.model.Problem> = []
+}
+
+@derive(Copy)
+priv struct FileFacts {
+    role: ImageRole
+    machine: Machine
+    is_big: bool
+    has_code_at_zero: bool
+    is_split: bool
+    /// The file that has everything except `.debug_info` and `.debug_types`. An object file can have
+    /// a section of its own for each type unit, and each counts as a file.
+    rest: u32
+}
+
+@derive(Copy)
+priv struct Given { data: [u8], address: u64 }
+
+pub fn Sections.part(s: Sections, file: u32, part: Part) -> [u8] {
+    let owner = if part is .Info | .Types { file } else { s.files[file].rest }
+    let index = owner.to_u64() * PART_COUNT + part.index()
+    if s.unpacked[index].is_empty() { s.given[index].data } else { s.unpacked[index].view_of() }
+}
+
+pub fn Sections.cursor(s: Sections, file: u32, part: Part, at: u64) -> Cursor { Cursor { data: s.part(file, part), at, big: s.files[file].is_big } }
+
+pub fn Sections.address(s: Sections, file: u32, part: Part) -> u64 { s.given[file.to_u64() * PART_COUNT + part.index()].address }
+
+pub fn Sections.size(s: Sections) -> u64 {
+    let total: u64 = 0
+    for i in 0..s.given.len() { total += std.num.max(s.given[i].data.len(), s.unpacked[i].len()) }
+    total
+}
+
+@derive(Copy, Eq)
+priv struct SectionName { part: Part, split: bool = false, has_old_header: bool = false }
+
+priv fn part_named(name: [u8]) -> Option<SectionName> {
+    let rest = name
+    let is_split = rest.ends_with(b".dwo")
+    if is_split { rest = rest[..rest.len() - 4] }
+    if rest.eq(b".eh_frame") || rest.eq(b"__eh_frame") { return .Some(.{ part: .UnwindFrames }) }
+    for (prefix, packed) in [(".debug_", false), ("__debug_", false), (".zdebug_", true), ("__zdebug_", true)] {
+        if !rest.starts_with(prefix) { continue }
+        for (own, part) in PARTS {
+            // Only packages have an index, and its name does not say `.dwo`.
+            if rest[prefix.len()..].eq(own) { return .Some(.{ part, split: is_split || part is .UnitIndex | .TypeIndex, has_old_header: packed }) }
+        }
+    }
+    .None
+}
+
+/// Unpacked sections may be this much larger than all sections of the file together.
+priv const MOST_EXPANSION: u64 = 32
+priv const SMALLEST_EXPANSION: u64 = 1 << 20
+
+pub fn Sections.line_bytes(s: Sections) -> u64 {
+    let total: u64 = 0
+    for i in 0..s.given.len() {
+        if i % PART_COUNT == Part.Line.index() {
+            total += std.num.max(s.given[i].data.len(), s.unpacked[i].len())
+        }
+    }
+    total
+}
+
+priv fn check_sections(image: Image, mut known: Vec<Option<SectionName>>, mut problems: Vec<gutted.model.Problem>) -> u64 {
+    let offsets: Vec<(u64, u64)> = []
+    let largest: [u64; 32] = [0; 32]
+    for i in 0..known.len() {
+        let .Some(SectionName { part, split, .. }) = known[i] else { continue }
+        let section = image.sections[i]
+        let index = part.index() + if split { PART_COUNT } else { 0 }
+        largest[index] = std.num.max(largest[index], section.data.len())
+        if section.file_offset is .Some(at) && !section.data.is_empty() { offsets.push((at, i)) }
+    }
+    offsets.sort()
+    let end: u64 = 0
+    let bad = false
+    for (at, i) in offsets {
+        let size = image.sections[i].data.len()
+        if at < end || size > std.u64.MAX - at || image.file_size > 0 && at + size > image.file_size {
+            bad = true
+            known[i] = .None
+        } else { end = at + size }
+    }
+    let limit = image.file_size
+    if limit == 0 { for n in largest { limit = limit.saturating_add(n.saturating_add(n)) } }
+    let total: u64 = 0
+    for i in 0..known.len() {
+        if known[i].is_none() { continue }
+        let n = image.sections[i].data.len()
+        if n > limit - total {
+            known[i] = .None
+            bad = true
+        } else { total += n }
+    }
+    if bad { problems.push(.{ cause: .Contradiction, subject: "overlapping debug sections" }) }
+    total
+}
+
+priv fn collect_sections(images: [Image]) -> Sections {
+    let out = Sections {}
+    for i in 0..images.len() {
+        let image = images[i]
+        let known = [part_named(section.name) for section in image.sections]
+        let left = std.num.min(check_sections(image, mut known, mut out.problems), 1 << 50) * MOST_EXPANSION + SMALLEST_EXPANSION
+        for is_split in [false, true] {
+            if is_split && !has_split_part(known) { continue }
+            let rest = out.files.len().to_u32()
+            let facts = FileFacts { role: image.role, machine: image.machine, is_big: image.is_big_endian, has_code_at_zero: image.has_code_at_zero, is_split, rest }
+            out.files.push(facts)
+            let taken: Vec<u64> = []
+            for index in 0..PART_COUNT {
+                let (section, bytes) = find_part(image, known, index, is_split, left, mut out.problems)
+                left -= bytes.len()
+                out.unpacked.push(move bytes)
+                if section is .Some(n) { taken.push(n) }
+                out.given.push(if section is .Some(n) { Given { data: images[i].sections[n].data, address: image.sections[n].address } } else { Given { data: b"", address: 0 } })
+            }
+            for n in 0..known.len() {
+                let .Some(SectionName { part, split: belongs_to_split, has_old_header }) = known[n] else { continue }
+                let section = images[i].sections[n]
+                if !(part is .Info | .Types) || belongs_to_split != is_split || section.data.is_empty() || taken.contains(n) { continue }
+                let bytes: Vec<u8> = []
+                if has_old_header || section.is_compressed {
+                    match move unpack(section, has_old_header, image, left) { .Ok(unpacked) => bytes = move unpacked, .Err(_) => continue }
+                    left -= bytes.len()
+                }
+                out.files.push(facts)
+                for index in 0..PART_COUNT {
+                    let is_here = index == part.index()
+                    out.given.push(if is_here { Given { data: images[i].sections[n].data, address: 0 } } else { Given { data: b"", address: 0 } })
+                    out.unpacked.push(if is_here { std.mem.take(mut bytes) } else { [] })
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn has_split_part(known: [Option<SectionName>]) -> bool {
+    for part in known { if part is .Some(SectionName { split: true, .. }) { return true } }
+    false
+}
+
+/// The index of a section, and its bytes when they were compressed. Object files can have the same
+/// section several times, and the first one that can be read counts. `left` limits the unpacked
+/// bytes.
+priv fn find_part(
+    image: Image, known: [Option<SectionName>], index: u64, is_split: bool, left: u64, mut problems: Vec<gutted.model.Problem>,
+) -> (Option<u64>, Vec<u8>) {
+    for i in 0..known.len() {
+        let .Some(SectionName { part, split: belongs_to_split, has_old_header }) = known[i] else { continue }
+        let section = image.sections[i]
+        if part.index() != index || belongs_to_split != is_split || section.data.is_empty() { continue }
+        if !has_old_header && !section.is_compressed { return (.Some(i), []) }
+        match move unpack(section, has_old_header, image, left) {
+            .Ok(bytes) => return (.Some(i), move bytes),
+            .Err(cause) => problems.push(.{ cause, subject: "compressed section ${std.text.from_utf8_lossy(section.name)}" }),
+        }
+    }
+    (.None, [])
+}
+
+priv const ZLIB: u32 = 1
+priv const ZSTD: u32 = 2
+
+priv fn unpack(section: Section, has_old_header: bool, image: Image, limit: u64) -> Result<Vec<u8>, gutted.model.Cause> {
+    let c = Cursor { data: section.data, at: 0, big: image.is_big_endian }
+    let kind = ZLIB
+    let size: u64 = 0
+    if has_old_header {
+        // "ZLIB" and the size, always as a big-endian number.
+        if !section.data.starts_with(b"ZLIB") { return .Err(.Unreadable) }
+        c.big = true
+        c.skip(4)
+        size = c.u64()
+    } else {
+        kind = c.u32()
+        if image.is_wide {
+            c.skip(4)
+            size = c.u64()
+            c.skip(8)
+        } else {
+            size = c.u32().to_u64()
+            c.skip(4)
+        }
+    }
+    if c.broken { return .Err(.Truncated) }
+    if size > limit { return .Err(.TooMany) }
+    let packed = section.data[c.at..]
+    let hint = std.num.min(size, packed.len() * 8)
+    let bytes = match kind {
+        ZLIB => (try std.compress.deflate.inflate_zlib(packed, .{ max_out: size, size_hint: hint })).ok(),
+        ZSTD => (try std.compress.zstd.decompress(packed, size)).ok(),
+        _ => return .Err(.Unsupported),
+    }
+    match move bytes {
+        .Some(unpacked) => if unpacked.len() == size { .Ok(move unpacked) } else { .Err(.Contradiction) },
+        .None => .Err(.Unreadable),
+    }
+}

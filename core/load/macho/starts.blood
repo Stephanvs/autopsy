@@ -1,0 +1,269 @@
+/// Where code begins, and what in it is no code.
+namespace gutted.load.macho
+
+/// The table has the distance from each function to the next one, and the first one counts from the header.
+/// Answers whether it knows any function, because some linkers only write an empty one.
+priv fn say_starts(known: Known, range: gutted.load.FileRange, mut loaded: gutted.load.Loaded) -> bool {
+    let cursor = gutted.load.Cursor.over(known.header.fields, range)
+    let at = known.base
+    let (inside, outside): (u64, u64) = (0, 0)
+    while cursor.at < cursor.end {
+        let .Some(distance) = cursor.leb(false) else {
+            loaded.problem(.Truncated, "function start distance", cursor.at)
+            break
+        }
+        // Zeros fill the table up to a full word.
+        if distance == 0 { break }
+        if distance > std.u64.MAX - at {
+            loaded.problem(.OutOfRange, "function start address", cursor.at)
+            break
+        }
+        at += distance
+        let start = in_space(known.header, at)
+        if known.header.processor == ARM { at &= ~1u64 }
+        if !known.image.is_code(start & ~1u64) {
+            outside += 1
+            continue
+        }
+        let _ = say_function(known, start, false, mut loaded)
+        inside += 1
+    }
+    if outside > 0 { loaded.problem(.OutOfRange, "$outside functions of the table of function starts", range.start) }
+    inside > 0
+}
+
+/// What a compiler put between instructions, by the numbers of the table.
+priv const JUMPS_1: u64 = 2
+priv const JUMPS_2: u64 = 3
+priv const JUMPS_4: u64 = 4
+
+/// Each row has 32 bits for the distance from the header, then 16 for the size and 16 for the kind.
+priv fn say_data_in_code(known: Known, range: gutted.load.FileRange, mut loaded: gutted.load.Loaded) {
+    let fields = known.header.fields
+    if range.size % 8 != 0 { loaded.problem(.Truncated, "data between instructions", range.start + range.size - range.size % 8) }
+    // An object file counts from the first section, which is at 0.
+    for i in 0..range.size / 8 {
+        let row = range.start + 8 * i
+        let at = in_space(known.header, known.base.wrapping_add(fields.number(row, 4) ?? return))
+        let (size, kind) = (fields.number(row + 4, 2) ?? 0, fields.number(row + 6, 2) ?? 0)
+        if size == 0 || !known.image.holds(at, size) {
+            loaded.problem(.OutOfRange, "data between instructions, row $i", row)
+            continue
+        }
+        let step: u64 = match kind {
+            JUMPS_1 => 1,
+            JUMPS_2 => 2,
+            JUMPS_4 => 4,
+            _ => 0,
+        }
+        let of: gutted.model.Type = if step == 0 || size % step != 0 { .Unknown(size.to_u32()) } else { .Array { of: .Integer { size: step.to_u8(), signed: true }, count: size / step } }
+        loaded.draft.say(.Cover { at: gutted.model.Address.new(at), cover: .Data { size, of: move of } })
+    }
+}
+
+/// Two kinds of pages in the compact table: with 8 bytes for each function, and with 4 of them.
+priv const LONG_PAGE: u64 = 2
+priv const SHORT_PAGE: u64 = 3
+
+/// The table for exceptions that replaced `.eh_frame`. It has a page for each 4096 bytes of the table, and a row
+/// where a function begins or where the way to leave it changes. All distances count from the header.
+priv fn compact_starts(known: Known, section: Section, mut loaded: gutted.load.Loaded) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let fields = known.header.fields
+    let table = known.image.range_at(section.at) ?? return out
+    let end = std.num.min(table.size, section.size)
+    if end < 28 || fields.number(table.start, 4) != .Some(1) {
+        loaded.problem(if end < 28 { .Truncated } else { .Unsupported }, "compact unwind header", table.start)
+        return out
+    }
+    let index = fields.number(table.start + 20, 4) ?? return out
+    let pages = fields.number(table.start + 24, 4) ?? return out
+    // Many pages can lie over each other in a damaged file.
+    let left = end / 4
+    let present = std.num.min(pages, end.saturating_sub(index) / 12)
+    if present != pages { loaded.problem(.Truncated, "compact unwind index", table.start + 20) }
+    for i in 0..present {
+        let row = table.start + index + 12 * i
+        let first = fields.number(row, 4) ?? return out
+        let page = fields.number(row + 4, 4) ?? return out
+        if page == 0 { continue }
+        if page + 8 > end {
+            loaded.problem(.OutOfRange, "compact unwind page", row)
+            continue
+        }
+        let at = table.start + page
+        let kind = fields.number(at, 4) ?? return out
+        if kind != LONG_PAGE && kind != SHORT_PAGE {
+            loaded.problem(.Unsupported, "compact unwind page kind $kind", at)
+            continue
+        }
+        let rows = fields.number(at + 4, 2) ?? return out
+        let count = fields.number(at + 6, 2) ?? return out
+        let stride: u64 = if kind == LONG_PAGE { 8 } else { 4 }
+        if count > left || page + rows + count * stride > end {
+            loaded.problem(.OutOfRange, "compact unwind entries", at)
+            continue
+        }
+        for n in 0..count {
+            let distance = if kind == LONG_PAGE { fields.number(at + rows + 8 * n, 4) ?? return out } else { first + ((fields.number(at + rows + 4 * n, 4) ?? return out) & 0xFF_FFFF) }
+            out.push(in_space(known.header, known.base.wrapping_add(distance)))
+        }
+        left = left.saturating_sub(count)
+    }
+    out
+}
+
+/// Only for an image without a table of function starts, because the rows of these can begin inside of a function.
+priv fn say_unwound(known: Known, mut loaded: gutted.load.Loaded) {
+    let left = known.header.fields.len()
+    for section in known.sections {
+        if section.name != "__unwind_info" && section.name != "__eh_frame" { continue }
+        let range = known.image.range_at(section.at) ?? continue
+        let size = std.num.min(section.size, range.size)
+        if size > left {
+            loaded.problem(.TooMany, "unwind tables", section.from)
+            return
+        }
+        left -= size
+        let starts = match section.name {
+            "__unwind_info" => compact_starts(known, section, mut loaded),
+            "__eh_frame" => {
+                let table = gutted.load.FrameTable { at: .Some(section.at), size: .Some(size) }
+                table.functions(known.header.fields, known.header.word, known.image)
+            }
+            _ => continue,
+        }
+        for start in starts { if known.image.is_code(start & ~1u64) { let _ = say_function(known, start, false, mut loaded) } }
+    }
+}
+
+/// The registers of a thread, by processor and kind of record, and which one has the next instruction.
+priv struct Registers { names: Vec<str>, size: u64, next: str }
+
+priv fn numbered(before: str, start: str, count: u64, behind: str) -> Vec<str> {
+    let out: Vec<str> = if before.is_empty() { [] } else { before.split(" ") }
+    for i in 0..count { out.push("$start$i") }
+    out.append_move(behind.split(" "))
+    out
+}
+
+priv fn registers_of(processor: u64, kind: u64) -> Option<Registers> {
+    .Some(match (processor, kind) {
+        (X86, 1) => Registers { names: "eax ebx ecx edx edi esi ebp esp ss eflags eip cs ds es fs gs".split(" "), size: 4, next: "eip" },
+        (X86_64, 4) => Registers { names: "rax rbx rcx rdx rdi rsi rbp rsp r8 r9 r10 r11 r12 r13 r14 r15 rip rflags cs fs gs".split(" "), size: 8, next: "rip" },
+        (ARM, 1) => Registers { names: numbered("", "r", 13, "sp lr pc cpsr"), size: 4, next: "pc" },
+        (ARM64, 6) => Registers { names: numbered("", "x", 29, "fp lr sp pc"), size: 8, next: "pc" },
+        (POWERPC, 1) => Registers { names: numbered("pc msr", "r", 32, "cr xer lr ctr mq vrsave"), size: 4, next: "pc" },
+        (POWERPC64, 5) => Registers { names: numbered("pc msr", "r", 32, "cr"), size: 8, next: "pc" },
+        _ => return .None,
+    })
+}
+
+/// The registers with which a thread starts or stopped, each with its name.
+priv fn thread_state(header: Header, command: Command) -> Option<(Vec<(str, u64)>, u64)> {
+    let at: u64 = 8
+    while at + 8 <= command.size {
+        let kind = header.fields.number(command.at + at, 4)?
+        let size = 4 * header.fields.number(command.at + at + 4, 4)?
+        at += 8
+        if size > command.size - at { return .None }
+        if registers_of(header.processor, kind) is .Some(registers) {
+            let out: Vec<(str, u64)> = []
+            let next: Option<u64> = .None
+            for i in 0..registers.names.len() {
+                if (i + 1) * registers.size > size { break }
+                let value = header.fields.number(command.at + at + i * registers.size, registers.size)?
+                if registers.names[i] == registers.next { next = .Some(value) }
+                out.push((registers.names[i].clone(), value))
+            }
+            return .Some((move out, next?))
+        }
+        at += size
+    }
+    .None
+}
+
+/// Where the program begins: a distance from the header since macOS 10.8, and all registers before that.
+priv fn say_entry(known: Known, mut work: Work, mut loaded: gutted.load.Loaded) {
+    let header = known.header
+    let (command, value) = if find_command(known.commands, MAIN) is .Some(command) {
+        (command, known.base.wrapping_add(header.fields.number(command.at + 8, 8) ?? return))
+    } else {
+        let thread = find_command(known.commands, FIRST_THREAD) ?? find_command(known.commands, THREAD) ?? return
+        let .Some((registers, pc)) = thread_state(header, thread) else {
+            loaded.problem(.Unsupported, "entry thread state", thread.at)
+            return
+        }
+        let thumb = header.processor == ARM && registers.any({ item => item.0 == "cpsr" && item.1 & 32 != 0 })
+        (thread, if thumb { pc | 1 } else { pc })
+    }
+    let at = gutted.model.Address.new(if header.processor == ARM { value & ~1u64 } else { value })
+    if say_function(known, value, false, mut loaded).is_none() {
+        loaded.problem(.OutOfRange, "entry point, which is not in memory", command.at)
+        loaded.draft.say(.Function(at))
+    }
+    work.names.add(at, 3, "entry", .Export)
+}
+
+/// Memory whose words are the addresses of functions that run before or after the program.
+priv fn starters_of(header: Header, sections: [Section], mut loaded: gutted.load.Loaded) -> Vec<gutted.model.Extent> {
+    let out: Vec<gutted.model.Extent> = []
+    let left = header.fields.len()
+    for section in sections {
+        let kind = kind_of(section)
+        if kind != INITIALIZERS && kind != FINALIZERS && kind != THREAD_INITIALIZERS { continue }
+        if section.size == 0 { continue }
+        if section.size > left {
+            loaded.problem(.TooMany, "initializer pointers", section.from)
+            break
+        }
+        left -= section.size
+        if gutted.model.Extent.new(gutted.model.Address.new(section.at), section.size) is .Some(extent) { out.push(extent) } else { loaded.problem(.OutOfRange, "initializer pointers", section.from) }
+    }
+    out.sort_by { a, b => a.start.cmp(b.start) }
+    let last: Option<gutted.model.Address> = .None
+    let sorted: Vec<gutted.model.Extent> = []
+    for extent in out {
+        if last is .Some(end) && extent.start <= end {
+            loaded.problem(.Contradiction, "overlapping initializer pointers", header.start)
+            continue
+        }
+        sorted.push(extent)
+        last = .Some(extent.last())
+    }
+    sorted
+}
+
+/// Functions that the system calls before and after the program.
+priv fn say_starters(known: Known, mut work: Work, mut loaded: gutted.load.Loaded) {
+    let (fields, word) = (known.header.fields, known.header.word)
+    work.filled.sort_by { a, b => a.0.cmp(b.0) }
+    for extent in work.starters {
+        let start = extent.start.offset()
+        for i in 0..(extent.last().offset() - start + 1) / word {
+            let at = start + i * word
+            let value = gutted.load.find_row(work.filled, at) ?? known.image.number_at(fields, at, word)
+            if value != 0 && known.image.is_code(value & ~1u64) { let _ = say_function(known, value, false, mut loaded) }
+        }
+    }
+    let left = fields.len()
+    for section in known.sections {
+        if kind_of(section) != INITIALIZER_OFFSETS { continue }
+        let there = if known.image.range_at(section.at) is .Some(range) { std.num.min(range.size, section.size) } else { 0 }
+        if there > left {
+            loaded.problem(.TooMany, "initializer offsets", section.from)
+            break
+        }
+        left -= there
+        for i in 0..there / 4 {
+            let value = known.base.wrapping_add(known.image.number_at(fields, section.at + 4 * i, 4))
+            if known.image.is_code(value & ~1u64) { let _ = say_function(known, value, false, mut loaded) }
+        }
+    }
+    // Before C++, a library named one function for that.
+    for command in known.commands {
+        if command.kind != ROUTINES && command.kind != WIDE_ROUTINES { continue }
+        let value = fields.number(command.at + 8, if command.kind == WIDE_ROUTINES { 8 } else { 4 }) ?? continue
+        if known.image.is_code(value & ~1u64) { let _ = say_function(known, value, false, mut loaded) }
+    }
+}

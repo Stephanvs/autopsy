@@ -1,0 +1,134 @@
+namespace gutted.emulate
+
+/// Why the emulator does not give the result of a processor in this row, or an empty text. The code for SSE computes with
+/// XMM0 to XMM2, and that for the x87 with numbers of ten bytes in memory.
+priv fn check_rounding(mut e: Emulator, p: gutted.processors.Processor, row: str) -> str fails { std.Malformed, MemoryFull, NotFound, std.Overflow } {
+    let cells = row.split("\t")
+    let values: Vec<Vec<u8>> = []
+    for cell in cells[4..8] {
+        let bytes: Vec<u8> = []
+        let _ = bytes.push_hex_decoded(cell)?
+        values.push(move bytes)
+    }
+    let code: Vec<u8> = []
+    let _ = code.push_hex_decoded(cells[2])?
+    e.state.write(memory_at(p, CODE, 0), code)?
+    e.jump(p, CODE)
+    e.finish_at(CODE + code.len())
+    let is_sse = cells[1] == "sse"
+    e.state.set(named(p, if is_sse { "MXCSR" } else { "FPUControlWord" })?, std.num.parse_u64_radix(cells[3], 16)?)?
+    let out = memory_at(p, 0x5020, 16)
+    if is_sse {
+        for at in 0u64..3 { e.state.write(named(p, "XMM$at")?, values[at])? }
+    } else {
+        for register in [("RDI", 0x5000u64), ("RSI", 0x5010), ("RDX", 0x5020)] { e.state.set(named(p, register.0)?, register.1)? }
+        for at in 0u64..2 { e.state.write(memory_at(p, 0x5000 + 16 * at, 0), values[at])? }
+        for at in 0u64..8 { e.state.write(named(p, "ST$at")?, [0u8; 10])? }
+    }
+    let stop = e.run(p, 10)
+    if stop != .Finished { return "${cells[0]} ${cells[2]}: $stop" }
+    let place = if is_sse { named(p, "XMM0")? } else { gutted.pcode.Varnode { size: (cells[7].len() / 2).to_u32(), ..out } }
+    let result = std.text.to_hex(e.state.read(place) ?? [])
+    if result == cells[7] || is_inexact(cells[0]) && is_next(result, cells[7])? { "" } else { "$row: $result" }
+}
+
+/// The processor can be off by one in the last place of these results.
+priv fn is_inexact(name: str) -> bool { name is "fpatan" | "f2xm1" | "fyl2x" }
+
+priv fn is_next(result: str, expected: str) -> bool fails { std.Malformed } {
+    let distance = std.bytes.load_u64_le(std.text.from_hex(result)?, 0).wrapping_sub(std.bytes.load_u64_le(std.text.from_hex(expected)?, 0))
+    result[16..] == expected[16..] && distance.wrapping_add(1) <= 2
+}
+
+test "arithmetic rounds the way that the control registers of x86 say" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        let e = Emulator.new(p, Options {})
+        let wrong: Vec<str> = []
+        for file in ["rounding", "x87"] {
+            for row in std.sys.Fs.read_text("core/emulate/testdata/x86-$file.tsv")?.lines() {
+                let difference = check_rounding(mut e, p, row)?
+                if difference != "" { wrong.push(difference) }
+            }
+        }
+        assert std.text.join(wrong.slice(0, std.num.min(wrong.len(), 5)), "\n") == ""
+    }
+}
+
+/// 1 and 1 + 2^-52.
+priv const ONE: u64 = 0x3FF0_0000_0000_0000
+priv const NEXT: u64 = 0x3FF0_0000_0000_0001
+/// 1.5 * 2^-53, which is above the middle between them.
+priv const REST_ABOVE_MIDDLE: u64 = 0x3CA8_0000_0000_0000
+priv const SIGN: u64 = 0x8000_0000_0000_0000
+
+test "each processor has its own numbers for the rounding directions" {
+    provide { std.sys.Host } {
+        // The sums of both numbers and of their negatives, for each number in the control register.
+        let nearest = (NEXT, SIGN | NEXT)
+        let up = (NEXT, SIGN | ONE)
+        let down = (ONE, SIGN | NEXT)
+        let toward_zero = (ONE, SIGN | ONE)
+        for sample in [
+            // fadd d0, d0, d1
+            ("AARCH64", "AARCH64.ldefs", "AARCH64:LE:64:v8A", "0028611e", "fpcr", 22u64, "d0", "d1", [nearest, up, down, toward_zero])
+            // vadd.f64 d0, d0, d1
+            ("ARM", "ARM.ldefs", "ARM:LE:32:v8", "010b30ee", "fpscr", 22, "d0", "d1", [nearest, up, down, toward_zero])
+            // add.d f0, f0, f2
+            ("MIPS", "mips.ldefs", "MIPS:BE:32:default", "46220000", "fcsr", 0, "f0_1", "f2_3", [nearest, toward_zero, up, down])
+            // fadd.d fa0, fa0, fa1
+            ("RISCV", "riscv.ldefs", "RISCV:LE:64:default", "5375b502", "frm", 0, "fa0", "fa1", [nearest, toward_zero, down, up]),
+        ] {
+            let p = load_processor(sample.0, sample.1, sample.2)?
+            for mode in 0u64..4 {
+                let control = mode << sample.5
+                let sum = after_one(p, sample.3, [(sample.4.clone(), control), (sample.6.clone(), ONE), (sample.7.clone(), REST_ABOVE_MIDDLE)], sample.6)?
+                let negative = after_one(p, sample.3, [(sample.4.clone(), control), (sample.6.clone(), SIGN | ONE), (sample.7.clone(), SIGN | REST_ABOVE_MIDDLE)], sample.6)?
+                assert "${sample.2} $mode $sum $negative" == "${sample.2} $mode ${Option.Some(sample.8[mode].0)} ${Option.Some(sample.8[mode].1)}"
+            }
+        }
+    }
+}
+
+test "RISC-V can round the middle away from 0, and stops for a number that means nothing" {
+    provide { std.sys.Host } {
+        let p = load_processor("RISCV", "riscv.ldefs", "RISCV:LE:64:default")?
+        // fadd.d fa0, fa0, fa1 on 1 and 2^-53, which is half of the last place
+        let middle: u64 = 0x3CA0_0000_0000_0000
+        for sample in [(0u64, ONE), (4, NEXT)] {
+            let inputs = [("frm", sample.0), ("fa0", ONE), ("fa1", middle)]
+            assert after_one(p, "5375b502", inputs, "fa0")? == .Some(sample.1)
+            let negative = [("frm", sample.0), ("fa0", SIGN | ONE), ("fa1", SIGN | middle)]
+            assert after_one(p, "5375b502", negative, "fa0")? == .Some(SIGN | sample.1)
+        }
+        assert after_one(p, "5375b502", [("frm", 4), ("fa0", ONE), ("fa1", middle - 1)], "fa0")? == .Some(ONE)
+        let e = start(p, "5375b502", "fa0 fa1", Options {})?
+        e.state.set(named(p, "frm")?, 5)?
+        assert e.run(p, 1) == .Unsupported(.FloatAdd)
+    }
+}
+
+test "without corrections, the control register has no effect" {
+    provide { std.sys.Host } {
+        let p = load_processor("AARCH64", "AARCH64.ldefs", "AARCH64:LE:64:v8A")?
+        // fadd d0, d0, d1, rounding up
+        let e = start(p, "0028611e", "", Options { corrects: false })?
+        for input in [("d0", ONE), ("d1", 1u64), ("fpcr", 1 << 22)] { e.state.set(named(p, input.0)?, input.1)? }
+        assert e.run(p, 1) == .Limit
+        assert number(e, p, "d0") == .Some(ONE)
+    }
+}
+
+test "a function of the x87 stops where it is not defined" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        // f2xm1 on 1 and on 2
+        for sample in [(0x3FFFu64, true), (0x4000, false)] {
+            let e = start(p, "d9f0", "", Options {})?
+            let place = named(p, "ST0")?
+            e.state.set(gutted.pcode.Varnode { size: 8, ..place }, 1 << 63)?
+            e.state.set(gutted.pcode.Varnode { size: 2, offset: place.offset + 8, ..place }, sample.0)?
+            assert (e.run(p, 1) == .Limit) == sample.1
+        }
+    }
+}

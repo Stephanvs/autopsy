@@ -4,6 +4,64 @@ A decompiler turns machine code back into something that reads like C source. It
 
 The complete list of features is in [features.tsv](features.tsv).
 
+## Try it in Gutted
+
+After you [open a project](../cli.md#projects), run `gut decompile NAME`. You can also give the start address or an address inside a function. When two functions share the same instructions, use the start address. To inspect an imported function, open the library that defines it.
+
+`gut --json decompile NAME` returns a `Pseudocode` object. Its `at` field identifies the function. The `text` object contains the code and a list of spans. A span gives byte offsets into the text, the kind of token and, when available, the contributing instruction and the fact you can edit. The `warnings` array lists incomplete parts. The terminal prints those warnings above the function.
+
+In the control flow sample, run `gut rename-local gcd b divisor` and decompile `gcd` again. The parameter and each use of it now read `divisor`. Select a variable by its current spelling in the output. Names that would break C syntax get a valid spelling in the output. The original names stay in the project. A rename applies only to that function and supports `undo`, `redo` and `--suggest`.
+
+Use `gut comment gcd "Greatest common divisor"` to annotate the function. Comments follow the function entry and the instructions behind expressions and branches. A comment on an instruction that disappeared during simplification can be absent from the pseudocode.
+
+The [decompiler](../design/decompiler.md) uses the program's calling convention to recover integer and pointer arguments on x86-64 and little-endian AArch64. It follows typedefs and uses the width and signedness of enums. For example, `gut show push` can retain `uint32_t id` from DWARF while the pseudocode prints `unsigned id`. The output omits `const` and `volatile`.
+
+When a parameter or local points to a known structure, Gutted can print a scalar access as `group->bonus`. It checks the offsets, alignment, widths and signedness against the program's declarations. Conflicting layouts, bit fields, indexed accesses and partial reads can leave the generic pointer expression in place.
+
+For known `printf` family prototypes, a literal format can tell Gutted how many arguments to recover from registers and stack slots. It counts width and precision arguments such as the two stars in `%*.*s`. It reads the compiler's size of `long` and accounts for the macOS arm64 rule that puts all unnamed arguments on the stack. Positional arguments, floating-point conversions and formats computed at run time can leave a call incomplete.
+
+The decompiler refuses known signatures with unsupported values, including floating-point parameters and structures passed by value. Pointers to unsupported types can appear as `void *`. Missing declarations, unusual stack layouts and many vector operations can give incomplete results. A function without warnings can still contain mistakes. Use `gut disassemble NAME` to check a result.
+
+## Search pseudocode
+
+Open `samples/bin/linux-x86_64/control_flow-O0` and try these searches.
+
+```sh
+gut find pseudocode snprintf --whole-word
+gut find pseudocode "a % b" --function gcd
+gut find local b --function gcd --limit 2
+gut find local b --function gcd --limit 2 --after 0x1001f40/2
+```
+
+The first command finds the two calls in `copy_twice` and the declaration in the `snprintf` stub. The second returns the line that computes the remainder. Each row gives the function's entry address, name, line number and full line of pseudocode. Line numbers start at one. Use `--function` with a name or an address inside the function to search just that body.
+
+`find pseudocode` includes comments and declarations. It accepts the same [wildcards, word boundaries and case options](../search/README.md#names-comments-and-instructions) as a name search. A match stays within one line. Each matching line appears once.
+
+`find local` looks up one parameter or local variable by its current exact name. It needs `--function`. On the sample it returns five lines for `b`, including the declaration. After `gut rename-local gcd b divisor`, use `gut find local divisor --function gcd`. The search follows the same variable through its uses and ignores unrelated text in comments or other identifiers. It does not distinguish reads from writes.
+
+In JSON, `SourceMatches.table` holds the rows and the `more` cursor. The last cell keeps the [token spans](#export-pseudocode) from the decompiler, with UTF-8 byte offsets relative to the line. `SourceMatches.diagnostics` reports incomplete or skipped functions separately. Read those diagnostics before concluding that a search found every use. A request for a single function fails if the decompiler cannot recover it.
+
+Pass the cursor back with `--after` and the same query. It records a function address and the number of lines already scanned. A page examines up to 64 functions, 8 MiB of source and diagnostics, and 500,000 spans. It returns up to 1,000 matching lines or 2 MiB of row text. Follow the cursor even if a page has no matches. Restart the search after editing the project.
+
+## Export pseudocode
+
+Use `gut export c` to write the project's functions in address order. To choose the order yourself, give a list of function names or addresses. If two choices refer to the same body, only the first counts.
+
+```sh
+gut export c gcd classify > selected.c
+gut export c main --callees > from-main.c
+gut export c > program.c
+gut --json export c --limit 50 > page.json
+```
+
+Add `--callees` to follow known calls from one or more selected functions. Gutted visits call sites in order and writes each local function once, before the caller that first reached it. Recursive calls can refer to a function later in the listing. Imported functions and their stubs stay as calls. Unresolved indirect calls can leave functions out. The control flow sample exports eleven functions from `main`, including just one copy of `fibonacci`.
+
+This is a listing for review. Functions can have missing declarations or duplicate structure definitions. Check each `// Incomplete` or `// Skipped` comment before reusing the text. An unknown name in an explicit selection stops the request. A function that the decompiler cannot recover gets a reason of its own, so the rest of the selection remains available.
+
+Each project page holds at most 1,000 functions, 8 MiB of source and diagnostics, and 500,000 linked spans. Use `--limit N` to request a smaller page. When more functions remain, the last comment gives the `--after ADDRESS` argument for the next page. Paging options apply only to the whole project. An explicit selection must fit in one page, including any callees. Following calls also uses the [call graph lookup limits](../graphs/README.md#draw-a-graph).
+
+The JSON response has a `Source.functions` array and a `Source.more` cursor. Each function has a start address and a `Recovered` or `Refused` body. A recovered body uses the same text, byte offsets and warnings as `gut --json decompile`. An absent cursor means the export is complete.
+
 ## What it covers
 
 **Representation and lifting.** The engine first rewrites every instruction as a few simple operations that mean the same thing on every processor. All later work happens on those operations.

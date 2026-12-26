@@ -1,0 +1,661 @@
+namespace gutted.emulate
+
+/// Instructions that ran one after another, as one list of steps without those whose result nothing reads. The
+/// state is complete again wherever a run leaves the block, so nobody can see that they were left out.
+@derive(Copy)
+priv struct Block {
+    first: u32
+    end: u32
+    /// In `BlockStore.plans`. An instruction can be there several times, because a loop goes round in a block.
+    first_plan: u32
+    end_plan: u32
+    /// In `BlockStore.exits`, by their steps in order.
+    first_exit: u32
+    end_exit: u32
+    /// In `BlockStore.pages`.
+    first_page: u32
+    end_page: u32
+    /// Like `Plan.approved_at`.
+    approved_at: u64
+}
+
+/// A step before the end of a block where the run can stop or jump away.
+@derive(Copy)
+priv struct Exit {
+    step: u32
+    /// The instruction of the step, by its number in the block.
+    index: u32
+    /// The same step in the instruction's own plan.
+    plan_step: u32
+    /// Where the block has the temporaries of the instruction, in bytes after their usual place.
+    scratch: u32
+    /// Steps that compute what the block has left out and what the state still needs here.
+    first_repair: u32
+    end_repair: u32
+}
+
+@derive(Copy)
+priv struct PageVersion { page: u32, version: u32 }
+
+priv struct BlockStore {
+    blocks: Vec<Block>
+    plans: Vec<u32>
+    exits: Vec<Exit>
+    pages: Vec<PageVersion>
+    joiner: Joiner
+}
+
+/// Runs of an instruction outside a block before one starts with it.
+priv const USUAL_HEAT: u32 = 100
+priv const MOST_JOINED: u64 = 24
+priv const MOST_JOINED_STEPS: u64 = 300
+priv const MOST_FACTS: u64 = 24
+
+priv fn new_block_store() -> BlockStore { BlockStore { blocks: [], plans: [], exits: [], pages: [], joiner: new_joiner() } }
+
+priv fn clear_blocks(mut b: BlockStore) {
+    b.blocks.clear()
+    b.plans.clear()
+    b.exits.clear()
+    b.pages.clear()
+}
+
+priv fn is_block_valid(b: BlockStore, m: Memory, block: Block) -> bool {
+    for at in block.first_page..block.end_page { if m.pages[b.pages[at].page].code_version != b.pages[at].version { return false } } else { true }
+}
+
+priv fn exit_at(b: BlockStore, block: Block, step: u32) -> Option<Exit> {
+    let exits = b.exits.view_of()[block.first_exit.to_u64()..block.end_exit.to_u64()]
+    let at = exits.partition_point { exit => exit.step < step }
+    if at < exits.len() && exits[at].step == step { .Some(exits[at]) } else { .None }
+}
+
+/// How the instructions of a block follow each other.
+@derive(Copy, Eq)
+priv enum Way { Falls, Jumps, Ends }
+
+/// `scratch` is where its temporaries start in the block, in bytes after their usual place.
+@derive(Copy)
+priv struct Joined { plan: u32, way: Way, scratch: u32 }
+
+/// A segment has the bytes that every step of the block uses together or not at all.
+@derive(Copy)
+priv struct Segments { first: u32, count: u32 }
+
+/// What a step reads, as a range in `Joiner.reads`, and what it writes.
+@derive(Copy)
+priv struct Uses { first_read: u32, end_read: u32, written: Segments }
+
+priv const NO_USES: Uses = Uses { first_read: 0, end_read: 0, written: Segments { first: 0, count: 0 } }
+
+/// One step on its way into a block.
+@derive(Copy)
+priv struct Candidate {
+    step: Step
+    uses: Uses
+    /// The number of the instruction in the block.
+    index: u32
+    plan_step: u32
+    /// It only computes a value from others, so it can also run later or not at all.
+    is_pure: bool
+    /// A jump inside the instruction can pass it.
+    is_conditional: bool
+    is_kept: bool
+}
+
+/// The bytes of `place` are those at `source`, which can be a constant.
+@derive(Copy)
+priv struct Fact { place: Place, source: u32 }
+
+/// The memory for making a block, which the next one uses again.
+priv struct Joiner {
+    joined: Vec<Joined>
+    candidates: Vec<Candidate>
+    /// The steps of the candidates as the plans have them, before they were made simpler.
+    own_steps: Vec<Step>
+    own_uses: Vec<Uses>
+    facts: Vec<Fact>
+    places: Vec<Place>
+    /// A bit for each position in `State.file` where a segment starts, and the number of bits before each word.
+    starts: Vec<u64>
+    ranks: Vec<u32>
+    reads: Vec<Segments>
+    /// Candidates where a run can leave before the end.
+    exits: Vec<u32>
+    /// Candidates that repair the state, and for each exit where its own end.
+    repairs: Vec<u32>
+    repair_ends: Vec<u32>
+    /// Sets of segments.
+    registers: Vec<u64>
+    live: Vec<u64>
+    changed: Vec<u64>
+}
+
+priv fn new_joiner() -> Joiner {
+    Joiner {
+        joined: [], candidates: [], own_steps: [], own_uses: [], facts: [], places: [], starts: [], ranks: [], reads: [], exits: [], repairs: [], repair_ends: []
+        registers: [], live: [], changed: []
+    }
+}
+
+/// Joins the instructions that follow `head` by the links between plans. `None` means that there are fewer than two.
+priv fn build_block(mut c: CodeCache, mut s: State, models: Vec<Model>, replaced_calls: Vec<u64>, head: u32) -> Option<u32> {
+    choose_instructions(mut c, s.memory, models, replaced_calls, head)
+    let count = c.blocks.joiner.joined.len()
+    if count < 2 { return .None }
+    c.blocks.joiner.joined[count - 1].way = .Ends
+    collect_steps(mut c, s)
+    simplify(mut s, mut c.blocks.joiner)
+    number_segments(mut c.blocks.joiner, c.t, s.map.size)
+    find_exits(mut c.blocks.joiner)
+    choose_steps(mut c.blocks.joiner)
+    .Some(store_block(mut c, s.memory))
+}
+
+priv fn choose_instructions(mut c: CodeCache, m: Memory, models: Vec<Model>, replaced_calls: Vec<u64>, head: u32) {
+    c.blocks.joiner.joined.clear()
+    let steps: u64 = 0
+    let scratch: u32 = 0
+    let plan = head
+    loop {
+        steps += (c.plans[plan].end - c.plans[plan].first).to_u64()
+        if steps > MOST_JOINED_STEPS || scratch + c.plans[plan].scratch_size > SCRATCH_SIZE || !can_join(c, m, models, plan) { return }
+        let way = way_after(c, replaced_calls, plan)
+        c.blocks.joiner.joined.push(Joined { plan, way, scratch })
+        if way is .Ends || c.blocks.joiner.joined.len() == MOST_JOINED { return }
+        scratch += c.plans[plan].scratch_size
+        plan = if way is .Falls { c.plans[plan].next_plan } else { c.plans[plan].last_jump.plan }
+    }
+}
+
+priv fn can_join(c: CodeCache, m: Memory, models: Vec<Model>, plan: u32) -> bool {
+    if !c.plans[plan].can_repeat || !is_plan_valid(c, m, plan) { return false }
+    for at in c.plans[plan].first..c.plans[plan].end {
+        let step = c.t.steps[at]
+        match step.kind {
+            // These use registers that the step does not name, change how the next instructions run, or take from the budget.
+            .LoadRegister | .StoreRegister | .UserOperation | .Replaced | .Refuse => return false,
+            .Vector => if !(models[c.t.vector_operations[step.c].number] is .Default) { return false },
+            .Skip | .SkipIf => if step.out <= at { return false },
+            .Wide => if is_slow(step) { return false },
+            _ => {},
+        }
+    }
+    true
+}
+
+priv fn is_jump(kind: Kind) -> bool { kind is .Jump | .JumpIf | .JumpUnless | .JumpIndirect | .Call | .CallIndirect }
+
+/// Where the instruction went the last time, if a block can follow it there.
+priv fn way_after(c: CodeCache, replaced_calls: Vec<u64>, plan: u32) -> Way {
+    let end = c.plans[plan].end
+    let has_jump = false
+    for at in c.plans[plan].first..end {
+        if c.t.steps[at].kind is .Skip | .SkipIf && is_jump(c.t.steps[end - 1].kind) { return .Ends }
+        if !is_jump(c.t.steps[at].kind) { continue }
+        if at + 1 < end { return .Ends }
+        has_jump = true
+    }
+    let falls: Way = if c.plans[plan].next_plan == NO_INDEX { .Ends } else { .Falls }
+    if !has_jump { return falls }
+    let jumps: Way = if c.plans[plan].last_jump.plan == NO_INDEX { .Ends } else { .Jumps }
+    match c.t.steps[end - 1].kind {
+        .Jump => jumps,
+        .Call => if replaced_calls.contains(c.plans[plan].last_jump.target) { .Ends } else { jumps },
+        .JumpIf => if c.plans[plan].jumped_last { jumps } else { falls },
+        _ => .Ends,
+    }
+}
+
+/// The steps of all instructions, each with its temporaries in a place of its own.
+priv fn collect_steps(mut c: CodeCache, s: State) {
+    c.blocks.joiner.candidates.clear()
+    c.blocks.joiner.own_steps.clear()
+    for index in 0..c.blocks.joiner.joined.len() {
+        let joined = c.blocks.joiner.joined[index]
+        let first = c.plans[joined.plan].first
+        let end = c.plans[joined.plan].end
+        let start = c.blocks.joiner.candidates.len().to_u32()
+        let has_skip = for at in first..end { if c.t.steps[at].kind is .Skip | .SkipIf { break true } } else { false }
+        for at in first..end {
+            let step = moved_step(mut c.t, s, c.t.steps[at], joined.scratch)
+            if step.kind is .Skip | .SkipIf { step.out = start + (step.out - first) }
+            if at + 1 == end && !(joined.way is .Ends) {
+                // The block goes on where these lead.
+                if step.kind is .Jump | .Call { step = Step { kind: .Clear, a_size: 0, b: 0, out: 0, ..step } }
+                if step.kind is .JumpIf && joined.way is .Jumps { step.kind = .JumpUnless }
+            }
+            c.blocks.joiner.own_steps.push(step)
+            c.blocks.joiner.candidates.push(Candidate {
+                step, uses: NO_USES, index: index.to_u32(), plan_step: at, is_pure: is_pure(step), is_conditional: has_skip, is_kept: false
+            })
+        }
+    }
+}
+
+priv fn moved(s: State, position: u32, by: u32) -> u32 { if position >= s.map.size && position < s.map.size + SCRATCH_SIZE { position + by } else { position } }
+
+priv fn moved_step(mut t: Translator, s: State, step: Step, by: u32) -> Step {
+    let out = step
+    if step.kind is .Vector | .Fused {
+        out.a = t.arguments.len().to_u32()
+        for at in step.a..step.a + step.b { t.arguments.push(Place { position: moved(s, t.arguments[at].position, by), size: t.arguments[at].size }) }
+        if step.kind is .Vector {
+            let vector = t.vector_operations[step.c]
+            let first_operand = t.arguments.len().to_u32()
+            for at in vector.first_operand..vector.first_operand + vector.operands {
+                t.arguments.push(Place { position: moved(s, t.arguments[at].position, by), size: t.arguments[at].size })
+            }
+            out.c = t.vector_operations.len().to_u32()
+            t.vector_operations.push(NamedVector { first_operand, ..vector })
+        }
+    } else {
+        if step.a_size > 0 { out.a = moved(s, step.a, by) }
+        if step.b_size > 0 { out.b = moved(s, step.b, by) }
+    }
+    if step.out_size > 0 || step.kind is .Clear { out.out = moved(s, step.out, by) }
+    out
+}
+
+/// Whether the step never stops and only writes `out`.
+priv fn is_pure(step: Step) -> bool {
+    match step.kind {
+        .Divide | .SignedDivide | .Remainder | .SignedRemainder => false,
+        .Wide => !(step.opcode is .IntDiv | .IntSignedDiv | .IntRem | .IntSignedRem),
+        .Float => is_plain_float(step),
+        .Clear => true,
+        _ => is_narrow(step.kind) || step.kind is .CopyWide | .XorWide | .AndWide | .OrWide,
+    }
+}
+
+/// Whether the operation has a result for these sizes. The software would stop for others.
+priv fn is_plain_float(step: Step) -> bool {
+    let out = step.out_size == 4 || step.out_size == 8
+    if step.opcode is .FloatFromInt { return step.a_size <= 8 && out }
+    if !(step.a_size == 4 || step.a_size == 8) || step.b_size != 0 && step.b_size != step.a_size { return false }
+    if gives_same_format(step.opcode) { return step.out_size == step.a_size }
+    if step.opcode is .FloatFromFloat { return out }
+    step.out_size <= 8
+}
+
+/// Finds the places that a step reads. `Clear` and jumps without a condition read nothing that can change.
+priv fn places_read(t: Translator, step: Step, mut into: Vec<Place>) {
+    into.clear()
+    if step.kind is .Vector | .Fused | .Float {
+        for control in t.roundings { if control.position != NO_INDEX { into.push(Place { position: control.position, size: control.register.size }) } }
+    }
+    if step.kind is .Vector | .Fused {
+        for at in step.a..step.a + step.b { into.push(t.arguments[at]) }
+        return
+    }
+    if step.a_size > 0 { into.push(Place { position: step.a, size: step.a_size.to_u32() }) }
+    if step.b_size > 0 { into.push(Place { position: step.b, size: step.b_size.to_u32() }) }
+    if step.kind is .Store { into.push(Place { position: step.out, size: step.out_size.to_u32() }) }
+}
+
+priv fn place_written(step: Step) -> Place {
+    if step.kind is .Clear { return Place { position: step.out, size: step.b } }
+    Place { position: step.out, size: if has_output(step.kind) { step.out_size.to_u32() } else { 0 } }
+}
+
+priv fn meets(a: Place, position: u32, size: u32) -> bool { a.position < position + size && position < a.position + a.size }
+
+/// Reads through copies and computes what is constant.
+priv fn simplify(mut s: State, mut j: Joiner) {
+    j.facts.clear()
+    let constants = s.map.size + SCRATCH_SIZE
+    for at in 0..j.candidates.len() {
+        let step = j.candidates[at].step
+        let is_straight = !j.candidates[at].is_conditional
+        if is_straight && !(step.kind is .Vector | .Fused) {
+            if step.a_size > 0 { step.a = source_of(j.facts, step.a, step.a_size.to_u32()) }
+            if step.b_size > 0 { step.b = source_of(j.facts, step.b, step.b_size.to_u32()) }
+            if step.kind is .Store { step.out = source_of(j.facts, step.out, step.out_size.to_u32()) }
+            step = simpler(mut s, step, constants)
+            j.candidates[at].step = step
+        }
+        let written = place_written(step)
+        if written.size == 0 { continue }
+        forget_facts(mut j.facts, written)
+        if !is_straight || !(step.kind is .Copy | .CopyWide) { continue }
+        let size = std.num.min(step.a_size, step.out_size).to_u32()
+        if meets(written, step.a, size) { continue }
+        learn(mut j.facts, Fact { place: Place { position: written.position, size }, source: step.a })
+        // A longer copy has zeros above.
+        if written.size > size {
+            learn(mut j.facts, Fact { place: Place { position: written.position + size, size: written.size - size }, source: constant_place(mut s, 0, written.size - size) })
+        }
+    }
+}
+
+priv fn forget_facts(mut facts: Vec<Fact>, written: Place) {
+    let kept: u64 = 0
+    for at in 0..facts.len() {
+        let fact = facts[at]
+        if meets(written, fact.place.position, fact.place.size) || meets(written, fact.source, fact.place.size) { continue }
+        facts[kept] = fact
+        kept += 1
+    }
+    facts.truncate(kept)
+}
+
+/// The oldest fact makes room.
+priv fn learn(mut facts: Vec<Fact>, fact: Fact) {
+    if facts.len() == MOST_FACTS {
+        for at in 1..facts.len() { facts[at - 1] = facts[at] }
+        facts.truncate(MOST_FACTS - 1)
+    }
+    facts.push(fact)
+}
+
+priv fn source_of(facts: Vec<Fact>, position: u32, size: u32) -> u32 {
+    for fact in facts {
+        if position >= fact.place.position && position + size <= fact.place.position + fact.place.size { return fact.source + (position - fact.place.position) }
+    }
+    position
+}
+
+/// The same step, or a copy when the result is a constant or one of the operands. `constants` is where they start in
+/// `State.file`.
+priv fn simpler(mut s: State, step: Step, constants: u32) -> Step {
+    if !is_narrow(step.kind) || step.kind is .Copy | .Divide | .SignedDivide | .Remainder | .SignedRemainder { return step }
+    let a_size = step.a_size.to_u32()
+    let b_size = step.b_size.to_u32()
+    let is_a_known = step.a >= constants
+    let is_b_known = b_size == 0 || step.b >= constants
+    let b = if is_b_known && b_size > 0 { load_number(s.file, step.b.to_u64(), b_size) } else { 0 }
+    if is_a_known && is_b_known {
+        let value = compute(step.kind, load_number(s.file, step.a.to_u64(), a_size), b, a_size, b_size) & byte_mask(step.out_size.to_u32())
+        return Step { kind: .Copy, a: constant_place(mut s, value, 8), a_size: 8, b_size: 0, ..step }
+    }
+    let copy_of_a = Step { kind: .Copy, b_size: 0, ..step }
+    let copy_of_b = Step { kind: .Copy, a: step.b, a_size: step.b_size, b_size: 0, ..step }
+    let nothing = Step { kind: .Copy, a: constant_place(mut s, 0, 8), a_size: 8, b_size: 0, ..step }
+    let fits = step.out_size <= step.a_size
+    if is_b_known && b_size > 0 {
+        return match step.kind {
+            .Add | .Subtract | .Or | .Xor if b == 0 => copy_of_a,
+            .Left | .Right if b == 0 => copy_of_a,
+            .SignedRight if b == 0 && fits => copy_of_a,
+            .And | .Multiply if b == 0 => nothing,
+            .And if b == byte_mask(a_size) => copy_of_a,
+            .Multiply if b == 1 => copy_of_a,
+            .SubPiece if b == 0 => copy_of_a,
+            _ => step,
+        }
+    }
+    if !is_a_known { return step }
+    let a = load_number(s.file, step.a.to_u64(), a_size)
+    match step.kind {
+        .Add | .Or | .Xor if a == 0 => copy_of_b,
+        .And | .Multiply if a == 0 => nothing,
+        .And if a == byte_mask(b_size) => copy_of_b,
+        .Multiply if a == 1 => copy_of_b,
+        _ => step,
+    }
+}
+
+/// Divides the places of all steps into segments. Constants have none, because they never change.
+priv fn number_segments(mut j: Joiner, t: Translator, registers: u32) {
+    let limit = registers + SCRATCH_SIZE
+    j.starts.clear()
+    for _ in 0..limit / 64 + 2 { j.starts.push(0) }
+    mark_start(mut j.starts, registers)
+    for at in 0..j.candidates.len() {
+        for step in [j.own_steps[at], j.candidates[at].step] {
+            places_read(t, step, mut j.places)
+            j.places.push(place_written(step))
+            for place in j.places {
+                if place.size == 0 || place.position >= limit { continue }
+                mark_start(mut j.starts, place.position)
+                mark_start(mut j.starts, place.position + place.size)
+            }
+        }
+    }
+    j.ranks.clear()
+    let count: u32 = 0
+    for word in j.starts {
+        j.ranks.push(count)
+        count += word.popcount().to_u32()
+    }
+    let words = count.to_u64() / 64 + 1
+    j.registers.clear()
+    j.live.clear()
+    j.changed.clear()
+    for _ in 0..words {
+        j.registers.push(0)
+        j.live.push(0)
+        j.changed.push(0)
+    }
+    set_segments(mut j.registers, Segments { first: 0, count: rank_of(j, registers) })
+    j.reads.clear()
+    j.own_uses.clear()
+    for at in 0..j.candidates.len() {
+        let own_uses = uses_of(mut j, t, j.own_steps[at], limit)
+        j.own_uses.push(own_uses)
+        j.candidates[at].uses = uses_of(mut j, t, j.candidates[at].step, limit)
+    }
+}
+
+priv fn mark_start(mut starts: Vec<u64>, position: u32) { starts[position / 64] = starts[position / 64] | 1u64 << (position % 64) }
+
+/// The number of the segment that starts at `position`.
+priv fn rank_of(j: Joiner, position: u32) -> u32 {
+    let below = j.starts[position / 64] & (1u64 << (position % 64)) - 1
+    j.ranks[position / 64] + below.popcount().to_u32()
+}
+
+priv fn segments_of(j: Joiner, place: Place, limit: u32) -> Segments {
+    if place.size == 0 || place.position >= limit { return Segments { first: 0, count: 0 } }
+    let first = rank_of(j, place.position)
+    Segments { first, count: rank_of(j, place.position + place.size) - first }
+}
+
+priv fn uses_of(mut j: Joiner, t: Translator, step: Step, limit: u32) -> Uses {
+    places_read(t, step, mut j.places)
+    let first_read = j.reads.len().to_u32()
+    for at in 0..j.places.len() {
+        let read = segments_of(j, j.places[at], limit)
+        if read.count > 0 { j.reads.push(read) }
+    }
+    Uses { first_read, end_read: j.reads.len().to_u32(), written: segments_of(j, place_written(step), limit) }
+}
+
+priv fn set_segments(mut set: Vec<u64>, s: Segments) { if s.count > 0 { set_bits(mut set, 0, s.first.to_u64(), s.count.to_u64()) } }
+priv fn clear_segments(mut set: Vec<u64>, s: Segments) { if s.count > 0 { clear_bits(mut set, 0, s.first.to_u64(), s.count.to_u64()) } }
+priv fn has_segments(set: Vec<u64>, s: Segments) -> bool { s.count > 0 && has_bits(set, 0, s.first.to_u64(), s.count.to_u64()) }
+
+priv fn find_exits(mut j: Joiner) {
+    j.exits.clear()
+    for at in 0..j.candidates.len() {
+        let kind = j.candidates[at].step.kind
+        let is_last_jump = at + 1 == j.candidates.len() && is_jump(kind)
+        if !j.candidates[at].is_pure && !(kind is .Skip | .SkipIf) && !is_last_jump { j.exits.push(at.to_u32()) }
+    }
+}
+
+/// Marks the steps that the block needs, and finds the steps that repair the state at each exit.
+priv fn choose_steps(mut j: Joiner) {
+    for candidate in mut j.candidates { candidate.is_kept = !candidate.is_pure || candidate.is_conditional }
+    loop {
+        keep_sources(mut j)
+        j.repairs.clear()
+        j.repair_ends.clear()
+        let is_done = true
+        for at in 0..j.exits.len() {
+            if !find_repairs(mut j, j.exits[at]) { is_done = false }
+            j.repair_ends.push(j.repairs.len().to_u32())
+        }
+        if is_done { return }
+    }
+}
+
+/// Keeps the steps whose result a kept one or the end of the block needs.
+priv fn keep_sources(mut j: Joiner) {
+    for at in 0..j.live.len() { j.live[at] = j.registers[at] }
+    let at = j.candidates.len()
+    while at > 0 {
+        at -= 1
+        let uses = j.candidates[at].uses
+        if !j.candidates[at].is_kept {
+            if !has_segments(j.live, uses.written) { continue }
+            j.candidates[at].is_kept = true
+        }
+        if !j.candidates[at].is_conditional { clear_segments(mut j.live, uses.written) }
+        for read in uses.first_read..uses.end_read { set_segments(mut j.live, j.reads[read]) }
+    }
+}
+
+/// Appends the steps before `exit` that were left out and whose result the state needs there. `false` means that one
+/// of them cannot run so late, because a kept step has changed what it reads or writes. It is then kept too.
+priv fn find_repairs(mut j: Joiner, exit: u32) -> bool {
+    set_needed(mut j, exit)
+    for word in mut j.changed { word = 0 }
+    let first = j.repairs.len()
+    let is_possible = true
+    let at = exit
+    while at > 0 {
+        at -= 1
+        let uses = j.candidates[at].uses
+        if j.candidates[at].is_kept {
+            if !j.candidates[at].is_conditional { clear_segments(mut j.live, uses.written) }
+            set_segments(mut j.changed, uses.written)
+            continue
+        }
+        if !has_segments(j.live, uses.written) { continue }
+        let is_late = has_segments(j.changed, uses.written)
+        for read in uses.first_read..uses.end_read { if has_segments(j.changed, j.reads[read]) { is_late = true } }
+        if is_late {
+            j.candidates[at].is_kept = true
+            is_possible = false
+        }
+        clear_segments(mut j.live, uses.written)
+        for read in uses.first_read..uses.end_read { set_segments(mut j.live, j.reads[read]) }
+        j.repairs.push(at)
+    }
+    // In the order in which they would have run.
+    let end = j.repairs.len()
+    for at in 0..(end - first) / 2 { j.repairs.swap(first + at, end - 1 - at) }
+    is_possible
+}
+
+/// Puts into `live` what the state needs at an exit: the registers, and the temporaries that the rest of the
+/// instruction reads when it goes on in its own plan.
+priv fn set_needed(mut j: Joiner, exit: u32) {
+    for word in mut j.live { word = 0 }
+    let from = j.candidates[exit]
+    if !is_jump(from.step.kind) {
+        let at = exit + 1
+        while at < j.candidates.len() && j.candidates[at].index == from.index { at += 1 }
+        while at > exit {
+            at -= 1
+            let uses = j.own_uses[at]
+            if !from.is_conditional { clear_segments(mut j.live, uses.written) }
+            for read in uses.first_read..uses.end_read { set_segments(mut j.live, j.reads[read]) }
+        }
+    }
+    for at in 0..j.live.len() { j.live[at] = j.live[at] | j.registers[at] }
+}
+
+priv fn store_block(mut c: CodeCache, m: Memory) -> u32 {
+    let count = c.blocks.joiner.candidates.len()
+    let first = c.t.steps.len().to_u32()
+    // The new places of the kept steps, for the jumps between them.
+    c.blocks.joiner.ranks.clear()
+    let next = first
+    for at in 0..count {
+        c.blocks.joiner.ranks.push(next)
+        if c.blocks.joiner.candidates[at].is_kept { next += 1 }
+    }
+    c.blocks.joiner.ranks.push(next)
+    for at in 0..count {
+        let candidate = c.blocks.joiner.candidates[at]
+        if !candidate.is_kept { continue }
+        let step = candidate.step
+        if step.kind is .Skip | .SkipIf { step.out = c.blocks.joiner.ranks[step.out] }
+        c.t.steps.push(step)
+    }
+    let first_exit = c.blocks.exits.len().to_u32()
+    let repair: u32 = 0
+    for at in 0..c.blocks.joiner.exits.len() {
+        let number = c.blocks.joiner.exits[at]
+        let candidate = c.blocks.joiner.candidates[number]
+        let first_repair = c.t.steps.len().to_u32()
+        while repair < c.blocks.joiner.repair_ends[at] {
+            c.t.steps.push(c.blocks.joiner.candidates[c.blocks.joiner.repairs[repair]].step)
+            repair += 1
+        }
+        c.blocks.exits.push(Exit {
+            step: c.blocks.joiner.ranks[number], index: candidate.index, plan_step: candidate.plan_step
+            scratch: c.blocks.joiner.joined[candidate.index].scratch, first_repair, end_repair: c.t.steps.len().to_u32()
+        })
+    }
+    let first_plan = c.blocks.plans.len().to_u32()
+    let first_page = c.blocks.pages.len().to_u32()
+    for at in 0..c.blocks.joiner.joined.len() {
+        let plan = c.blocks.joiner.joined[at].plan
+        c.blocks.plans.push(plan)
+        // Usually it no longer runs on its own, and then it needs no block.
+        c.plans[plan].heat = 0
+        for page in [c.plans[plan].first_page, c.plans[plan].last_page] {
+            let known = c.blocks.pages.view_of()[first_page.to_u64()..]
+            if !known.any({ entry => entry.page == page }) { c.blocks.pages.push(PageVersion { page, version: m.pages[page].code_version }) }
+        }
+    }
+    c.blocks.blocks.push(Block {
+        first, end: next, first_plan, end_plan: c.blocks.plans.len().to_u32(), first_exit, end_exit: c.blocks.exits.len().to_u32()
+        first_page, end_page: c.blocks.pages.len().to_u32(), approved_at: 0
+    })
+    (c.blocks.blocks.len() - 1).to_u32()
+}
+
+/// Whether the block can run without a look at its registers, its code and the end of the run. The budget no longer
+/// has the first instruction.
+priv fn can_run_block(mut e: Emulator, number: u32) -> bool {
+    let block = e.cache.blocks.blocks[number]
+    if e.budget + 1 < (block.end_plan - block.first_plan).to_u64() || !e.watches.is_empty() || !is_block_valid(e.cache.blocks, e.state.memory, block) { return false }
+    if block.approved_at == e.state.register_version { return true }
+    for at in block.first_plan..block.end_plan {
+        let plan = e.cache.blocks.plans[at]
+        if e.cache.plans[plan].approved_at != e.state.register_version { approve(mut e, plan) }
+        if e.cache.plans[plan].approved_at != e.state.register_version { return false }
+    }
+    e.cache.blocks.blocks[number].approved_at = e.state.register_version
+    true
+}
+
+/// Runs a block for which `can_run_block` holds, and counts all its instructions but the last one that ran, which is
+/// `Emulator.plan` then. A run that has to stop does so in the plan of that instruction, at `Emulator.step`.
+priv fn run_block(mut e: Emulator, p: gutted.processors.Processor, number: u32) -> Outcome {
+    let block = e.cache.blocks.blocks[number]
+    // A call at the end stops with the address after its instruction.
+    e.plan = e.cache.blocks.plans[block.end_plan - 1]
+    e.next_step = block.end
+    e.state.memory.keeps_code = true
+    let outcome = run_unchecked(mut e, p, block.first, block.end)
+    e.state.memory.keeps_code = false
+    let index = block.end_plan - block.first_plan - 1
+    let left_at = if outcome is .Stopped { e.step } else { e.next_step }
+    let exit = if left_at == block.end { Option<Exit>.None } else { exit_at(e.cache.blocks, block, left_at) }
+    if exit is .Some(place) {
+        index = place.index
+        let _ = run_unchecked(mut e, p, place.first_repair, place.end_repair)
+    }
+    e.plan = e.cache.blocks.plans[block.first_plan + index]
+    e.pc = e.cache.plans[e.plan].address
+    e.context = e.cache.plans[e.plan].context
+    e.next_context = e.context
+    e.finished_instructions += index.to_u64()
+    e.budget -= index.to_u64()
+    if !(outcome is .Stopped) { return outcome }
+    let .Some(place) = exit else { return outcome }
+    let scratch = e.state.map.size.to_u64()
+    if place.scratch > 0 {
+        for at in 0..e.cache.plans[e.plan].scratch_size.to_u64() { e.state.file[scratch + at] = e.state.file[scratch + place.scratch.to_u64() + at] }
+    }
+    // The reason to stop comes up again there, or was only that the block must not change its own code.
+    e.step = place.plan_step
+    outcome = run_checked(mut e, p, e.step, e.cache.plans[e.plan].end, false)
+    if !(outcome is .Stopped) { e.step = NO_INDEX }
+    outcome
+}

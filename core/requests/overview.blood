@@ -1,0 +1,205 @@
+namespace gutted
+
+priv const OVERVIEW_LIMIT: u64 = 1_000_000
+
+priv fn check_overview() needs { gutted.analysis.Monitor } fails { Refusal } {
+    if gutted.analysis.Monitor.cancelled() { fail Refusal { reason: .Cancelled, message: "Overview cancelled." } }
+}
+
+priv fn overview_row(mut table: Table, key: str, move value: gutted.model.Text) {
+    table.rows.push(Row { cells: [cell(key, .Text, .None), move value] })
+}
+
+priv fn overview_address(session: Session, place: Option<gutted.model.Address>) -> gutted.model.Text {
+    let at = place ?? return cell("unknown", .Text, .None)
+    let text = gutted.model.Text {}
+    text.write(session.address_text(at), .Address, .Some(at), .None)
+    text
+}
+
+priv fn overview_count(count: u64, complete: bool) -> gutted.model.Text {
+    if complete { cell("$count", .Number, .None) } else { cell("at least $count (work limit)", .Text, .None) }
+}
+
+/// The loader can give the entry a better name and keep "entry" as an alias.
+/// A label that somebody added later does not make a new entry point.
+priv fn overview_entry(session: Session, loader: gutted.load.Loader) -> Option<gutted.model.Address> {
+    let claims: u64 = 0
+    for layer in session.layers {
+        let facts = session.program.layer(layer).facts
+        claims += facts.names.len() + facts.aliases.len()
+        if claims > OVERVIEW_LIMIT { return .None }
+    }
+    let found: Option<gutted.model.Address> = .None
+    for name in session.program.find_names("entry") {
+        if name.at.space != gutted.model.Space.main() || session.program.layer(name.by).author != loader.author { continue }
+        if found.is_some() { return .None }
+        found = .Some(name.at)
+    }
+    found
+}
+
+priv fn overview_processor(session: Session) -> str {
+    if session.knowledge.processor is .Some(cpu) { return cpu.id.clone() }
+    if session.program.property("machine") is .Some(machine) { return machine.value.value.clone() }
+    if session.machine is .Some(machine) { return "${machine.container.name()} machine ${machine.number}" }
+    "unknown"
+}
+
+priv fn overview_regions(session: Session, mut table: Table) needs { gutted.analysis.Monitor } fails { Refusal } {
+    let first: Option<gutted.model.Address> = .None
+    let last: Option<gutted.model.Address> = .None
+    let next: Option<gutted.model.Address> = .Some(gutted.model.Address.new(0))
+    let count: u64 = 0
+    let complete = true
+    while next is .Some(from) && session.program.region_from(from) is .Some(found) {
+        check_overview()?
+        if count == OVERVIEW_LIMIT {
+            complete = false
+            if found.extent.start.space == gutted.model.Space.main() { last = .None }
+            break
+        }
+        if found.extent.start.space == gutted.model.Space.main() {
+            if first.is_none() { first = .Some(found.extent.start) }
+            last = .Some(found.extent.last())
+        }
+        count += 1
+        next = gutted.model.next_address(found.extent.last())
+    }
+    overview_row(mut table, "memory start", overview_address(session, first))
+    overview_row(mut table, "memory end", overview_address(session, last))
+    overview_row(mut table, "regions", overview_count(count, complete))
+}
+
+priv fn overview_places(
+    start: gutted.model.Address, next_place: gutted.model.Address -> Option<gutted.model.Address>, include: gutted.model.Address -> bool,
+) -> gutted.model.Text needs { gutted.analysis.Monitor } fails { Refusal } {
+    let next: Option<gutted.model.Address> = .Some(start)
+    let count: u64 = 0
+    let steps: u64 = 0
+    while next is .Some(from) && next_place(from) is .Some(at) {
+        check_overview()?
+        if steps == OVERVIEW_LIMIT { return overview_count(count, false) }
+        steps += 1
+        if include(at) { count += 1 }
+        next = gutted.model.next_address(at)
+    }
+    overview_count(count, true)
+}
+
+priv struct OverviewItems {
+    data: u64 = 0
+    strings: u64 = 0
+    instructions: u64 = 0
+    unreadable: bool = false
+    limited: bool = false
+    left: u64
+    bytes: Vec<u8>
+    instruction: gutted.processors.Instruction = gutted.processors.Instruction.new()
+}
+
+/// A stronger layer can hide the start of a run or cut through an instruction.
+/// Decode from the original boundary and count only whole visible instructions.
+priv fn overview_code(
+    session: Session, found: gutted.model.Visible<gutted.model.Cover>, context: [u32], mut totals: OverviewItems,
+) needs { gutted.analysis.Monitor } fails { Refusal } {
+    let .Some(processor) = session.knowledge.processor else { totals.unreadable = true; return }
+    let at = found.begins
+    let end = found.extent.last()
+    let mode = gutted.processors.Context.from_words(context)
+    let offset = LONGEST_INSTRUCTION
+    let count: u64 = 0
+    while at <= end {
+        check_overview()?
+        if totals.left == 0 { totals.limited = true; return }
+        totals.left -= 1
+        // Read a normal run once. Keep a full instruction of lookahead in longer runs.
+        if offset >= LONGEST_INSTRUCTION {
+            let size = std.num.min(totals.bytes.len() - 1, end.offset() - at.offset()) + 1
+            count = session.program.read(at, mut totals.bytes[..size])
+            offset = 0
+        }
+        if context.is_empty() { mode = default_context(session, at) }
+        let bytes = totals.bytes[offset..std.num.min(count, offset + LONGEST_INSTRUCTION)]
+        if (try processor.decode(bytes, at.offset(), mode, mut totals.instruction)).is_err() {
+            totals.unreadable = true
+            return
+        }
+        let length = totals.instruction.length().to_u64()
+        if length == 0 || length > bytes.len() { totals.unreadable = true; return }
+        if at >= found.extent.start { totals.instructions += 1 }
+        offset += length
+        at = at.plus(length) ?? break
+    }
+}
+
+priv fn overview_items(session: Session, mut table: Table) needs { gutted.analysis.Monitor } fails { Refusal } {
+    // A small file can declare nearly an entire address space of zero-filled code.
+    let budget = std.num.min(OVERVIEW_LIMIT, 4096 + 8 * std.num.min(OVERVIEW_LIMIT, session.program.file.len()))
+    let totals = OverviewItems { left: budget, bytes: Vec.filled(2 * LONGEST_INSTRUCTION, 0) }
+    let next: Option<gutted.model.Address> = .Some(gutted.model.Address.new(0))
+    let steps: u64 = 0
+    while next is .Some(at) && steps < OVERVIEW_LIMIT {
+        check_overview()?
+        steps += 1
+        let .Some(found) = session.program.cover_at(at) else {
+            next = cover_after(session, at)
+            continue
+        }
+        next = gutted.model.next_address(found.extent.last())
+        match found.value {
+            .Code { context, .. } => overview_code(session, found, context, mut totals)?,
+            .Data { size, of } => if found.begins == found.extent.start && size > 0 {
+                totals.data += 1
+                if text_width(session.program, of, size).is_some() { totals.strings += 1 }
+            },
+            .Nothing(_) => (),
+        }
+    }
+    let complete = next.is_none()
+    let instructions = if session.knowledge.processor.is_none() { cell("unknown (no processor)", .Text, .None) }
+        else if totals.unreadable { cell("at least ${totals.instructions} (undecodable code)", .Text, .None) }
+        else { overview_count(totals.instructions, complete && !totals.limited) }
+    overview_row(mut table, "instructions", move instructions)
+    overview_row(mut table, "data items", overview_count(totals.data, complete))
+    overview_row(mut table, "strings", overview_count(totals.strings, complete))
+}
+
+priv fn overview_problems(session: Session) -> gutted.model.Text {
+    let claims: u64 = 0
+    for layer in session.layers {
+        claims += session.program.layer(layer).facts.problems.len()
+        if claims > OVERVIEW_LIMIT { return cell("unknown (work limit)", .Text, .None) }
+    }
+    let count: u64 = 0
+    session.program.for_each_problem { _, _, _ => count += 1 }
+    overview_count(count, true)
+}
+
+priv fn overview(session: Session) -> Answer needs { gutted.analysis.Monitor } fails { Refusal } {
+    check_overview()?
+    let loader = loader_for(session.program.file)?
+    let table = Table { columns: ["property", "value"], rows: [] }
+    overview_row(mut table, "format", cell(loader.format.label(), .Text, .None))
+    overview_row(mut table, "processor", cell(overview_processor(session), .Text, .None))
+    let width = if session.machine.is_some() { cell("${session.target.pointer.to_u64() * 8}", .Number, .None) } else { cell("unknown", .Text, .None) }
+    overview_row(mut table, "pointer bits", move width)
+    let order = if session.machine.is_none() { "unknown" } else if session.target.big_endian { "big" } else { "little" }
+    overview_row(mut table, "byte order", cell(order, .Text, .None))
+    overview_row(mut table, "file bytes", cell("${session.program.file.len()}", .Number, .None))
+    overview_row(mut table, "entry", overview_address(session, overview_entry(session, loader)))
+    overview_row(mut table, "image base", overview_address(session, (try image_base(session)).ok()))
+    overview_regions(session, mut table)?
+    let zero = gutted.model.Address.new(0)
+    let functions = overview_places(zero, { from => session.program.function_from(from) }, { at => !is_import(at) })?
+    overview_row(mut table, "functions", move functions)
+    overview_items(session, mut table)?
+    let symbols = overview_places(zero, { from => session.program.name_from(from) }, { _ => true })?
+    overview_row(mut table, "symbols", move symbols)
+    let external = gutted.model.Space.external().at(0)
+    let imports = overview_places(external, { from => first_import(session, from) }, { at => is_import(at) })?
+    overview_row(mut table, "imports", move imports)
+    overview_row(mut table, "problems", overview_problems(session))
+    check_overview()?
+    .Table(move table)
+}

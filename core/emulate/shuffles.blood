@@ -1,0 +1,225 @@
+namespace gutted.emulate
+
+/// Vector operations that move lanes instead of computing with them.
+priv fn run_shuffle(
+    file: Vec<u8>, operation: gutted.emulate.lanes.VectorOperation, operands: [Place], out_size: u32, direction: Rounding, mut result: Vec<u8>,
+) -> bool {
+    let size = out_size.to_u64()
+    let last = operands[operands.len() - 1]
+    let selector = low_number(file, last)
+    let values = [file.slice(place.position.to_u64(), (place.position + place.size).to_u64()) for place in operands]
+    let first: view Vec<u8> = values[0]
+    let is_alone = operands.len() == 1
+    match operation {
+        .Copy => result.append_copy(values[values.len() - 1]),
+        .Interleave { lane, upper } => {
+            if is_alone { return false }
+            let part = std.num.min(size, 16)
+            for from in 0..size / part {
+                for at in 0..part / lane.to_u64() / 2 {
+                    let index = from * (part / lane.to_u64()) + at + if upper { part / lane.to_u64() / 2 } else { 0 }
+                    for value in values { push_lane(mut result, lane_in(value, index, lane), lane) }
+                }
+            }
+        },
+        .Shuffle { lane, selection } => {
+            if is_alone || (selection is .TwoOperands && operands.len() < 3) { return false }
+            shuffle_by_number(values, lane, selection, selector, size, mut result)
+        },
+        .LookUp => {
+            if is_alone { return false }
+            let part = std.num.min(size, 16)
+            for at in 0..size {
+                let index = values[values.len() - 1][at].to_u64()
+                result.push(if index >= 128 { 0 } else { values[values.len() - 2][at / part * part + index % part] })
+            }
+        },
+        .LookUpTable { extends } => {
+            let at_numbers = bit(extends)
+            if operands.len() != at_numbers + 3 { return false }
+            let table: view Vec<u8> = values[at_numbers + 1]
+            let count = std.num.min(8 * std.num.min(selector, 4), table.len())
+            for at in 0..size {
+                let index = values[at_numbers][at].to_u64()
+                result.push(if index < count { table[index] } else if extends { first[at] } else { 0 })
+            }
+        },
+        .Unzip { lane, odd } => {
+            if operands.len() != 2 { return false }
+            for value in values { for at in 0..size / lane.to_u64() / 2 { push_lane(mut result, lane_in(value, 2 * at + bit(odd), lane), lane) } }
+        },
+        .Transpose { lane, odd } => {
+            if operands.len() != 2 { return false }
+            for at in 0..size / lane.to_u64() / 2 { for value in values { push_lane(mut result, lane_in(value, 2 * at + bit(odd), lane), lane) } }
+        },
+        .ExtractBytes { second_is_lower } => {
+            if operands.len() < 3 { return false }
+            let part = std.num.min(size, 16)
+            let (lower, upper) = if second_is_lower { (1u64, 0u64) } else { (0u64, 1u64) }
+            for from in 0..size / part {
+                for at in 0..part {
+                    let index = at + std.num.min(selector, 64)
+                    result.push(if index < part { values[lower][from * part + index] } else if index < 2 * part { values[upper][from * part + index - part] } else { 0 })
+                }
+            }
+        },
+        .ShiftBytes { left } => {
+            if is_alone { return false }
+            let count = std.num.min(selector, 16)
+            for at in 0..size {
+                let place = at % 16
+                let stays = if left { place >= count } else { place + count < 16 }
+                result.push(if !stays { 0 } else if left { values[values.len() - 2][at - count] } else { values[values.len() - 2][at + count] })
+            }
+        },
+        .Reverse { group, lane } => {
+            let count = (group / lane).to_u64()
+            for at in 0..size / lane.to_u64() { push_lane(mut result, lane_in(first, at / count * count + (count - 1 - at % count), lane), lane) }
+        },
+        .Blend { lane } => {
+            if operands.len() < 3 { return false }
+            for at in 0..size / lane.to_u64() { push_lane(mut result, lane_in(values[selector >> (at % 8) & 1], at, lane), lane) }
+        },
+        .BlendBySign { lane } => {
+            if operands.len() < 3 { return false }
+            for at in 0..size / lane.to_u64() { push_lane(mut result, lane_in(values[sign_bit(lane_in(values[2], at, lane), lane)], at, lane), lane) }
+        },
+        .SelectBits(mask) => {
+            if operands.len() != 3 { return false }
+            for at in 0..size {
+                let (x, y, z) = (values[0][at], values[1][at], values[2][at])
+                result.push(match mask {
+                    .First => y & x | z & ~x,
+                    .Last => y & z | x & ~z,
+                    .LastInverted => x & z | y & ~z,
+                })
+            }
+        },
+        .SignBits { lane } => {
+            let bits: u64 = 0
+            for at in 0..(last.size / lane).to_u64() { bits = bits | sign_bit(lane_in(values[values.len() - 1], at, lane), lane) << at }
+            push_lane(mut result, bits, std.num.min(out_size, 8))
+        },
+        .PermuteHalves => {
+            if operands.len() < 3 { return false }
+            for half in 0u64..2 {
+                let from = selector >> (4 * half)
+                for at in 0u64..16 { result.push(if from & 8 != 0 { 0 } else { values[from >> 1 & 1][16 * (from & 1) + at] }) }
+            }
+        },
+        .PermuteFour => {
+            if is_alone { return false }
+            for at in 0u64..4 { push_lane(mut result, lane_in(values[values.len() - 2], selector >> (2 * at) & 3, 8), 8) }
+        },
+        .Permute { lane } => {
+            if is_alone { return false }
+            let count = size / lane.to_u64()
+            for at in 0..count { push_lane(mut result, lane_in(values[1], lane_in(first, at, lane) % count, lane), lane) }
+        },
+        .Insert { lane } => {
+            if operands.len() < 3 { return false }
+            for at in 0..size / lane.to_u64() { push_lane(mut result, if at == selector % (size / lane.to_u64()) { lane_in(values[1], 0, lane) } else { lane_in(first, at, lane) }, lane) }
+        },
+        .InsertSingle { from_memory } => {
+            if operands.len() < 3 { return false }
+            let from = if from_memory { 0 } else { selector >> 6 & 3 }
+            for at in 0u64..4 {
+                let value = if at == selector >> 4 & 3 { lane_in(values[1], from, 4) } else { lane_in(first, at, 4) }
+                push_lane(mut result, if selector >> at & 1 == 1 { 0 } else { value }, 4)
+            }
+        },
+        .Element { lane } => {
+            if is_alone || lane > first.len() { return false }
+            push_lane(mut result, lane_in(first, selector % (first.len() / lane.to_u64()), lane), std.num.min(out_size, 8))
+        },
+        .Duplicate { lane } => {
+            for _ in 0..size / lane.to_u64() { push_lane(mut result, lane_in(first, 0, lane), lane) }
+        },
+        .DuplicateHalf { lane, odd } => for at in 0..size / lane.to_u64() { push_lane(mut result, lane_in(values[values.len() - 1], at / 2 * 2 + bit(odd), lane), lane) },
+        .JoinHalves { upper } => {
+            if is_alone { return false }
+            push_lane(mut result, if upper { lane_in(values[1], 1, 8) } else { lane_in(first, 0, 8) }, 8)
+            push_lane(mut result, if upper { lane_in(first, 1, 8) } else { lane_in(values[1], 0, 8) }, 8)
+        },
+        .ReplaceHalf { upper } => {
+            if is_alone {
+                push_lane(mut result, lane_in(first, bit(upper), 8), 8)
+            } else {
+                push_lane(mut result, if upper { lane_in(first, 0, 8) } else { lane_in(values[1], 0, 8) }, 8)
+                push_lane(mut result, if upper { lane_in(values[1], 0, 8) } else { lane_in(first, 1, 8) }, 8)
+            }
+        },
+        .Compare { lane, only_lowest } => {
+            if operands.len() < 3 { return false }
+            for at in 0..size / lane.to_u64() { push_lane(mut result, if only_lowest && at > 0 { lane_in(first, at, lane) } else { compare_lane(values, at, lane, selector) }, lane) }
+        },
+        .Round { lane, only_lowest } => {
+            if is_alone { return false }
+            for at in 0..size / lane.to_u64() {
+                let source = lane_in(values[values.len() - 2], at, lane)
+                push_lane(mut result, if only_lowest && at > 0 { lane_in(first, at, lane) } else { round_lane(source, lane, selector, direction) }, lane)
+            }
+        },
+        .SmallestWord => {
+            let best: u64 = 0
+            for at in 1u64..8 { if lane_in(values[values.len() - 1], at, 2) < lane_in(values[values.len() - 1], best, 2) { best = at } }
+            push_lane(mut result, lane_in(values[values.len() - 1], best, 2) | best << 16, 8)
+        },
+        .LimitBits { number, tells_change } => {
+            let value = extend_to_u128(low_number(file, operands[0]), std.num.min(operands[0].size, 8), .Signed)
+            let bits = if number is .Signed { selector - 1 } else { selector }
+            let top = U128 { high: 0, low: (1u64 << bits) - 1 }
+            let bottom = if number is .Signed { negate_u128(U128 { high: 0, low: 1u64 << bits }) } else { ZERO }
+            let limited = if less_signed_u128(top, value) { top } else if less_signed_u128(value, bottom) { bottom } else { value }
+            push_lane(mut result, if tells_change { bit(limited != value) } else { limited.low }, std.num.min(out_size, 8))
+        },
+        .Lanes(_) | .Convert(_) => return false,
+    }
+    true
+}
+
+/// 0 for a lane that the operand does not have.
+priv fn lane_in(value: Vec<u8>, index: u64, size: u32) -> u64 {
+    let at = index * size.to_u64()
+    if at + size.to_u64() > value.len() { 0 } else { load_number(value, at, size) }
+}
+
+priv fn shuffle_by_number(
+    values: Vec<Vec<u8>>, lane: u32, selection: gutted.emulate.lanes.Selection, selector: u64, size: u64, mut result: Vec<u8>,
+) {
+    let part = 16 / lane.to_u64()
+    let source = values.len() - 2
+    for at in 0..size / lane.to_u64() {
+        let place = at % part
+        let first = at - place
+        // Numbers of two bits start again in each part, and those of one bit go on.
+        let number = if lane == 8 { selector >> at & 1 } else { selector >> (2 * (place % 4)) & 3 }
+        let from = match selection {
+            .All => lane_in(values[source], first + number, lane),
+            .LowerHalf => lane_in(values[source], first + if place < 4 { number } else { place }, lane),
+            .UpperHalf => lane_in(values[source], first + if place < 4 { place } else { 4 + number }, lane),
+            .TwoOperands => lane_in(values[if place < part / 2 { 0u64 } else { 1 }], first + number, lane),
+        }
+        push_lane(mut result, from, lane)
+    }
+}
+
+/// For each comparison of x86, when it holds: 1 for less, 2 for equal, 4 for greater, 8 when one is a NaN.
+priv const COMPARISONS: [u8; 16] = [2, 1, 3, 8, 13, 14, 12, 7, 10, 9, 11, 0, 5, 6, 4, 15]
+
+priv fn compare_lane(values: Vec<Vec<u8>>, at: u64, lane: u32, selector: u64) -> u64 {
+    let .Some(format) = float_format(lane) else { return 0 }
+    let relation: u8 = match compare_bits(lane_in(values[0], at, lane), lane_in(values[1], at, lane), format) {
+        .Some(.Less) => 1,
+        .Some(.Equal) => 2,
+        .Some(.Greater) => 4,
+        .None => 8,
+    }
+    if COMPARISONS[selector % 16] & relation != 0 { byte_mask(lane) } else { 0 }
+}
+
+priv fn round_lane(bits: u64, lane: u32, selector: u64, direction: Rounding) -> u64 {
+    let .Some(format) = float_format(lane) else { return 0 }
+    if is_nan_bits(bits, format) { return bits | quiet_bit(format) }
+    encode_float(format, round_to_whole(decode_float(format, low_u128(bits)), selected_direction(selector, direction))).low
+}

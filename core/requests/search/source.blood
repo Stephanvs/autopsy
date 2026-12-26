@@ -1,0 +1,134 @@
+namespace gutted
+
+priv enum SourceNeedle { Text(StoredPattern), Local(str) }
+
+priv struct SourcePage {
+    table: Table = Table { columns: ["address", "function", "line", "pseudocode"], rows: [] }
+    diagnostics: Vec<SourceDiagnostic> = []
+    limit: u64
+    output: u64 = MAX_STORED_OUTPUT
+    comparisons: u64 = 67_108_864
+}
+
+/// The cursor names the next function to visit and the number of lines already
+/// scanned in it. Zero lets a bounded page end between two functions.
+@derive(Copy)
+priv struct SourceCursor { at: gutted.model.Address, scanned: u64 = 0 }
+
+priv fn bad_source_cursor() -> Refusal {
+    Refusal.bad_input("Invalid pseudocode search cursor.", "Use the --after value from the previous page of the same search.")
+}
+
+priv fn source_start(session: Session, function: Option<str>, after: Option<str>) -> Option<SourceCursor> fails { Refusal } {
+    let choice: Option<gutted.model.Address> = .None
+    if function is .Some(place) { choice = .Some(function_containing(session, session.place(place)?)?) }
+    if after is .Some(text) {
+        if text.len() > 39 { fail bad_source_cursor() }
+        let slash = text.find("/") catch { _ => fail bad_source_cursor() }
+        let offset = gutted.model.parse_offset(text[..slash]) ?? fail bad_source_cursor()
+        let number = text[slash + 1..]
+        if number.starts_with("+") { fail bad_source_cursor() }
+        let scanned = std.num.parse_u64(number) catch { _ => fail bad_source_cursor() }
+        let at = gutted.model.Address.new(offset)
+        if at != (choice ?? at) || session.program.function_at(at).is_none() { fail bad_source_cursor() }
+        return .Some(.{ at, scanned })
+    }
+    let at = choice ?? session.program.function_from(gutted.model.Address.new(0)) ?? return .None
+    if at.space == gutted.model.Space.main() { .Some(.{ at }) } else { .None }
+}
+
+priv fn find_source(
+    session: Session, needle: SourceNeedle, function: Option<str>, limit: u64, after: Option<str>,
+) -> Answer needs { gutted.analysis.Monitor } fails { Refusal } {
+    check_stored_cancelled()?
+    check_debug_file(session)?
+    let page = SourcePage { limit }
+    let cursor = source_start(session, function, after)? ?? return .SourceMatches { table: move page.table, diagnostics: [] }
+    let .Some(processor) = session.knowledge.processor else { fail no_processor() }
+    let decompiler = decompiler_for(processor, session.knowledge.convention, cursor.at)?
+    let (bytes, spans) = (MOST_SOURCE_BYTES, MOST_SOURCE_SPANS)
+    let visited: u64 = 0
+    loop {
+        check_stored_cancelled()?
+        let at = cursor.at
+        if visited == 64 { page.table.more = .Some("$at/0"); break }
+        let body = source_body(session, decompiler, at)
+        let (size, count) = source_size(body)
+        if size > bytes || count > spans {
+            if visited == 0 { fail Refusal.bad_input("The source for $at exceeds the search limit.", "Use 'gut decompile $at' to inspect it.") }
+            page.table.more = .Some("$at/0")
+            break
+        }
+        bytes -= size
+        spans -= count
+        visited += 1
+        match move body {
+            .Refused(why) => {
+                if function.is_some() { fail move why }
+                if cursor.scanned > 0 { fail bad_source_cursor() }
+                page.diagnostics.push(.Skipped { at, refusal: move why })
+            },
+            .Recovered { text, warnings } => {
+                let scanned = source_lines(session, needle, cursor, text, mut page)?
+                if !warnings.is_empty() && cursor.scanned == 0 && scanned > 0 {
+                    page.diagnostics.push(.Incomplete { at, warnings: move warnings })
+                }
+                if page.table.more.is_some() { break }
+            },
+        }
+        if function.is_some() { break }
+        let next = session.program.function_from(at.plus(1) ?? break) ?? break
+        if next.space != gutted.model.Space.main() { break }
+        cursor = SourceCursor { at: next }
+    }
+    .SourceMatches { table: move page.table, diagnostics: move page.diagnostics }
+}
+
+priv fn source_lines(
+    session: Session, needle: SourceNeedle, cursor: SourceCursor, text: gutted.model.Text, mut page: SourcePage,
+) -> u64 needs { gutted.analysis.Monitor } fails { Refusal } {
+    let at = cursor.at
+    let name = session.name_of(at)
+    let local: Option<gutted.model.Local> = if needle is .Local(variable) { .Some(printed_local(text, variable)?) } else { .None }
+    let start: u64 = 0
+    let number: u64 = 0
+    while start < text.text.len() {
+        if number % 256 == 0 { check_stored_cancelled()? }
+        let end = (try text.text.find_from("\n", start)).ok() ?? text.text.len()
+        number += 1
+        if number > cursor.scanned && source_matches(needle, local, text, start, end, mut page.comparisons)? {
+            let cost = end - start + name.len() + 40
+            if cost > MAX_STORED_OUTPUT { fail Refusal.bad_input("One pseudocode line exceeds the search limit.", "Use 'gut decompile $at' to inspect it.") }
+            if page.table.rows.len() == page.limit || cost > page.output {
+                page.table.more = .Some("$at/${number - 1}")
+                return number - 1
+            }
+            page.output -= cost
+            let line = text.slice(start, end) ?? fail bad_source_cursor()
+            let address = gutted.model.Text {}
+            address.write("$at", .Address, .Some(at), .Some(.Function(at)))
+            page.table.rows.push(.{ cells: [
+                move address, cell(name, .Name, .Some(.Name(at))), cell("$number", .Number, .None), move line
+            ] })
+        }
+        start = end + 1
+    }
+    if cursor.scanned > number { fail bad_source_cursor() }
+    number
+}
+
+priv fn source_matches(
+    needle: SourceNeedle, local: Option<gutted.model.Local>, text: gutted.model.Text, start: u64, end: u64, mut left: u64,
+) -> bool needs { gutted.analysis.Monitor } fails { Refusal } {
+    if needle is .Text(pattern) {
+        return stored_matches(text.text[start..end], pattern, mut left)?
+    }
+    let .Some(slot) = local else { return false }
+    let first = text.spans.view_of().partition_point { span => span.to <= start }
+    for i in first..text.spans.len() {
+        let span = text.spans[i]
+        if span.from >= end { break }
+        if span.about == .Some(.LocalName(slot)) { return true }
+    }
+    false
+}

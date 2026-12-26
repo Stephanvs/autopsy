@@ -1,0 +1,253 @@
+namespace gutted.analysis
+
+/// Finds functions that nobody refers to, between those that are known.
+///
+/// Compilers write one function after another. So where a function ends, padding follows or the next
+/// function. One unit goes through a piece of the memory in this way. It says every function that it judges to be
+/// one, also when others say so too: they can rest on what this unit says, and would then hold each other up.
+pub fn leftovers_pass() -> Pass {
+    Pass { name: "leftover code", about: "Find functions between known ones", strength: .Guess, phase: .Speculate, wakes: each_region, scans_regions: true, run: leftovers_run }
+}
+
+/// Where the search is, and what it knows about the code before.
+priv struct Search {
+    at: gutted.model.Address
+    /// Where this unit begins to speak.
+    first: gutted.model.Address
+    before: Neighbour
+    /// The context in which the code before runs.
+    context: gutted.processors.Context
+    /// The bytes before made no sense.
+    is_lost: bool
+    /// There was padding right before `at`.
+    is_padded: bool
+    is_collecting: bool
+    known_entries: u64 = 0
+    /// The first byte after the most recent unresolved jump.
+    dispatch: Option<gutted.model.Address> = .None
+}
+
+/// How far ahead of its piece a unit begins. Code that is read from a wrong place falls into step after a
+/// function or two. The start may not depend on what others found, because that can rest on this analysis.
+priv const HEAD_START: u64 = 0x800
+
+priv fn leftovers_run(mut work: Work) {
+    let .Place(piece) = work.unit else { return }
+    if work.knowledge.processor.is_none() { return }
+    let mapped = work.lens.region_at(piece) ?? return
+    if !program_code(mapped.value) || mapped.value.name.starts_with(".plt") || mapped.value.name == ".iplt" { return }
+    let extent = gutted.model.Extent.new(piece, piece_size(piece, mapped)) ?? return
+    search_region(mut work, piece, extent.last(), mapped.extent.start)
+}
+
+priv fn search_region(mut work: Work, first: gutted.model.Address, last: gutted.model.Address, beginning: gutted.model.Address) {
+    let distance = first.since(beginning) ?? return
+    let start = if distance <= HEAD_START { beginning } else { first.space.at(first.offset() - HEAD_START) }
+    // The first time, it only collects what the code calls. A function that ends in a call of one that never
+    // comes back would otherwise go on in the next function.
+    work.scratch.starts.clear()
+    // A guessed Thumb mode can change the body of an existing ARM function. Decode those
+    // entries independently, just as we do for the rest of the block.
+    work.scratch.tries_thumb = if work.knowledge.processor is .Some(processor) { processor.id.starts_with("ARM:") } else { false }
+    let known_entries: u64 = 0
+    for is_collecting in [true, false] {
+        let search = Search {
+            at: start, first, before: no_neighbour(start != beginning), context: work.knowledge.default_context(start)
+            is_lost: false, is_padded: start == beginning, is_collecting, known_entries
+        }
+        while search.at <= last && work.lens.step() {
+            let known = work.lens.given_function_at(search.at)
+            if known && is_collecting { search.known_entries += 1 }
+            let next = if known && !work.scratch.tries_thumb || work.lens.given_cover_at(search.at).is_some() {
+                pass_given(mut work, mut search)
+            } else { pass_candidate(mut work, mut search, known) }
+            if next.is_none() { break }
+        }
+        known_entries = search.known_entries
+    }
+}
+
+/// Goes behind a function or data that the file or a person names. `None` ends the search.
+priv fn pass_given(mut work: Work, mut search: Search) -> Option<gutted.model.Address> {
+    let start = search.at
+    let is_function = work.lens.given_function_at(start)
+    if !is_function && work.lens.given_cover_at(start) is .Some(found) { search.at = found.extent.last().plus(1)? } else { search.at = start.plus(unit_of_code(work.knowledge))? }
+    while is_function && work.lens.step() && work.lens.cover_at(search.at) is .Some(found) && found.value is .Code { .. } && work.lens.functions_in(gutted.model.Extent.new(search.at, 1)?).contains(start) {
+        if found.value is .Code { context, .. } && !context.is_empty() { search.context = gutted.processors.Context.from_words(context) }
+        search.at = found.extent.last().plus(1)?
+    }
+    search.before = no_neighbour(true)
+    search.dispatch = .None
+    search.is_lost = false
+    search.is_padded = false
+    .Some(search.at)
+}
+
+/// Looks at what begins at `search.at`, and goes behind it. `None` ends the search.
+priv fn pass_candidate(mut work: Work, mut search: Search, known: bool) -> Option<gutted.model.Address> {
+    let at = search.at
+    let after_padding = search.is_padded && at.offset() % USUAL_ALIGNMENT == 0
+    if search.before.pool.contains(at) || has_place(search.before.places, at) && !after_padding && !begins_after_jump(search, at) {
+        search.is_padded = false
+        search.at = at.plus(unit_of_code(work.knowledge))?
+        return .Some(search.at)
+    }
+    if !known && size_of_filler(mut work, at, search.context) is .Some(size) {
+        let count = size
+        while count < 256 && at.plus(count) is .Some(next) && next.offset() / PIECE == at.offset() / PIECE
+            && work.lens.step() && !work.lens.given_function_at(next) && work.lens.given_cover_at(next).is_none() {
+            count += size_of_filler(mut work, next, search.context) ?? break
+        }
+        if !search.is_collecting && at >= search.first { work.draft.say(.Cover { at, cover: .Nothing(count) }) }
+        search.at = at.plus(count)?
+        search.is_padded = true
+        return .Some(search.at)
+    }
+    let context = search.context.clone()
+    // A conditional tail call can lead over the return and the alignment padding.
+    if after_padding && has_place(search.before.places, at) { search.before = no_neighbour(true) }
+    let spent = work.lens.spent()
+    let candidate = judge(mut work, at, context, search.before, search.is_collecting)
+    if !(candidate.verdict is .Sound) && other_mode(work.knowledge, context) is .Some(other) {
+        let again = judge(mut work, at, other, search.before, search.is_collecting)
+        if again.verdict is .Sound || candidate.verdict is .Unsound && !(again.verdict is .Unsound) {
+            candidate = move again
+            context = move other
+        }
+    }
+    if !(candidate.verdict is .Unsound) { search.context = context.clone() }
+    if known || candidate.has_prologue || after_padding || work.scratch.starts.contains(at) { search.dispatch = .None }
+    if search.is_collecting {
+        if !(candidate.verdict is .Unsound) { candidate.walk.functions.for_each { called => { let _ = work.scratch.starts.insert(called) } } }
+    } else if candidate.verdict is .Sound && at >= search.first && (known || is_convincing(work.knowledge, search, candidate)) {
+        if !known { work.draft.say(.Function(at)) }
+        say_modes(work.knowledge, mut work.draft, at, context)
+    }
+    search.is_lost = candidate.verdict is .Unsound
+    search.is_padded = false
+    search.at = if !search.is_lost && candidate.end > at {
+        candidate.end
+    } else if (candidate.end.since(at) ?? 0) > 256 {
+        // A bad instruction after a long straight run would otherwise be retried from every alignment.
+        next_start(work.knowledge, at.space.at(candidate.end.offset() - 64))?
+    } else if work.lens.spent() - spent >= STEPS_TO_JUDGE / 16 {
+        at.plus(USUAL_ALIGNMENT - at.offset() % USUAL_ALIGNMENT)?
+    } else { next_start(work.knowledge, at)? }
+    match candidate.verdict {
+        .Sound => {
+            let is_open = candidate.walk.problems.any({ problem => problem.1.cause is .Unsupported })
+            if is_open { search.dispatch = .Some(search.at) }
+            let last_jumps = last_jumps_of(candidate.walk)
+            let Candidate { walk, pool, .. } = move candidate
+            let Reached { places, .. } = move walk
+            search.before = Neighbour { entry: at, end: search.at, places: move places, pool: move pool, last_jumps: move last_jumps, is_open }
+        }
+        // Another case of the same `switch` can jump to this one.
+        .PartOfAnother => {
+            for node in candidate.walk.instructions { set_number(mut search.before.places, node.at, 0) }
+            search.before.is_open = true
+        }
+        .Unsound => (),
+    }
+    .Some(search.at)
+}
+
+/// Whether code of the function before looks like another function that it ends in. No compiler jumps to the
+/// very next instruction, or over padding, to go on with the same function.
+priv fn begins_after_jump(search: Search, at: gutted.model.Address) -> bool {
+    search.before.last_jumps.contains(at) && at == search.before.end
+}
+
+priv fn no_neighbour(is_open: bool) -> Neighbour {
+    let nowhere = gutted.model.Address.new(std.u64.MAX)
+    Neighbour { entry: nowhere, end: nowhere, places: new_places(), pool: std.BTreeSet.new(), last_jumps: std.BTreeSet.new(), is_open }
+}
+
+/// Whether there is enough reason to say that a sound candidate is a function.
+priv fn is_convincing(knowledge: Knowledge, search: Search, candidate: Candidate) -> bool {
+    let at = candidate.walk.entry
+    let is_placed = search.is_padded && at.offset() % USUAL_ALIGNMENT == 0
+    // With aligned instructions, returning switch cases can look like consecutive entries.
+    // On x86 a return followed immediately by an aligned entry is itself evidence of a boundary.
+    if search.dispatch is .Some(start) && unit_of_code(knowledge) > 1 && (at.since(start) ?? 256) < 256 { return false }
+    // A chain of short unaligned blocks ending in jumps is often a switch dispatch.
+    if knowledge.processor is .Some(processor) && processor.id.starts_with("x86:") && at.offset() % USUAL_ALIGNMENT != 0
+        && !candidate.matches_pattern && !(search.is_padded && at.offset() % 4 == 0) { return false }
+    // Among entries identified by unwind records, short blocks between them are often exception handlers.
+    if search.known_entries > 1 && !candidate.has_prologue && !is_placed && knowledge.processor is .Some(processor)
+        && (processor.id.starts_with("AARCH64:") || processor.id.starts_with("MIPS:") || processor.id.starts_with("ARM:") && !candidate.returns) { return false }
+    if !is_placed && !candidate.has_prologue && candidate.walk.jumps.any({ jump => jump.0 == at }) { return false }
+    // After bytes that made no sense, the next ones can make sense by chance.
+    if search.is_lost {
+        if at.offset() % USUAL_ALIGNMENT != 0 { return false }
+        return candidate.matches_pattern || candidate.has_prologue && candidate.knows_others || is_placed && (candidate.has_prologue || candidate.knows_others)
+    }
+    if candidate.walk.instructions.len() == 1 && !candidate.knows_others && !is_placed { return false }
+    // A case of a `switch` can return by itself. Behind a function that no walk has seen as a whole, it looks
+    // like the next function.
+    !search.before.is_open || is_placed || candidate.has_prologue
+}
+
+/// Where compilers for most processors like functions to begin.
+priv const USUAL_ALIGNMENT: u64 = 16
+
+priv fn unit_of_code(knowledge: Knowledge) -> u64 { if knowledge.processor is .Some(processor) { std.num.max(processor.alignment().to_u64(), 1) } else { 1 } }
+
+/// The next place where a function can begin, after one where nothing makes sense.
+priv fn next_start(knowledge: Knowledge, at: gutted.model.Address) -> Option<gutted.model.Address> {
+    let unit = unit_of_code(knowledge)
+    at.plus(if unit == 1 { USUAL_ALIGNMENT - at.offset() % USUAL_ALIGNMENT } else { unit })
+}
+
+/// Bytes that fill holes between functions, by the start of the language. Zeros do so everywhere.
+priv const FILLERS: [(str, u8); 1] = [("x86:", 0xCC)]
+
+/// MOV EDI,EDI reserves two bytes at a Windows function entry for a short jump.
+priv fn hot_patch(knowledge: Knowledge, bytes: [u8]) -> bool {
+    if bytes.len() < 2 || bytes[0] != 0x8b || bytes[1] != 0xff { return false }
+    if knowledge.processor is .Some(processor) { processor.id.starts_with("x86:LE:32:") } else { false }
+}
+
+/// The size of one piece of padding at `at`: a filler, or an instruction that does nothing.
+priv fn size_of_filler(mut work: Work, at: gutted.model.Address, context: gutted.processors.Context) -> Option<u64> {
+    let unit = unit_of_code(work.knowledge)
+    let filler = filler_byte(work.knowledge)
+    let from = look_at(mut work.scratch.window, mut work.lens, at, std.num.max(unit, 2))
+    if unit > work.scratch.window.count - from { return .None }
+    if hot_patch(work.knowledge, work.scratch.window.bytes.view_of()[from..work.scratch.window.count]) { return .None }
+    let bytes = work.scratch.window.bytes.view_of()[from..from + unit]
+    if bytes.all({ byte => byte == 0 }) || filler == .Some(bytes[0]) { return .Some(unit) }
+    let step = work.decode(at, context)?
+    if !(step.kind is .Next) || step.size == 0 { return .None }
+    work.scratch.state.held.clear()
+    let _ = run_step(work.knowledge, mut work.lens, mut work.scratch, at, context)
+    // Before the start of a function, Microsoft's compiler leaves an instruction like that for patches.
+    if work.scratch.code.ops.is_empty() || at.offset() % USUAL_ALIGNMENT != 0 && changes_nothing(work.knowledge, mut work.lens, work.scratch.code, at) { .Some(step.size) } else { .None }
+}
+
+priv fn filler_byte(knowledge: Knowledge) -> Option<u8> {
+    let .Some(processor) = knowledge.processor else { return .None }
+    for filler in FILLERS { if processor.id.starts_with(filler.0) { return .Some(filler.1) } }
+    .None
+}
+
+/// Whether an instruction leaves every register as it was, as `lea esi,[esi]` does.
+priv fn changes_nothing(knowledge: Knowledge, mut lens: gutted.model.Lens, code: gutted.pcode.Code, at: gutted.model.Address) -> bool {
+    let .Some(processor) = knowledge.processor else { return false }
+    let read: Vec<gutted.pcode.Varnode> = []
+    for op in code.ops {
+        if op.opcode is .Load | .Store | .CallOther { return false }
+        for input in code.inputs(op) { if processor.spaces()[input.space.index].kind is .Register && !read.contains(input) { read.push(input) } }
+    }
+    let state = new_state()
+    for i in 0..read.len() { set_held(mut state, read[i].space.index, read[i].offset, read[i].size, .Some(marked(i))) }
+    let _ = run_code(processor, mut lens, code, at, mut state)
+    for i in 0..read.len() {
+        let held = find_held(state, read[i].space.index, read[i].offset, read[i].size) ?? return false
+        if held.known.value != marked(i).value { return false }
+    }
+    code.ops.all({ op => if op.output is .Some(out) { !(processor.spaces()[out.space.index].kind is .Register) || read.contains(out) } else { true } })
+}
+
+/// A number that stands for whatever a register holds.
+priv fn marked(number: u64) -> Known { Known { value: Value { base: .Space(gutted.model.Space.of("register")), number: number << 32 }, made_at: .None } }

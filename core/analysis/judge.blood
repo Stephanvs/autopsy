@@ -1,0 +1,302 @@
+/// Tells code that somebody wrote as a function from everything else that decodes.
+///
+/// This only looks at the bytes of the program and at functions of the file or a person. Other analyses follow
+/// the functions that this one finds. If what they say had a part in it, candidates would come and go forever.
+namespace gutted.analysis
+
+/// What there is to say about code that begins at a place which nobody calls.
+priv struct Candidate {
+    walk: Reached
+    /// Behind the last instruction of the piece that begins with the entry.
+    end: gutted.model.Address
+    verdict: Verdict
+    /// It saves registers of its caller or makes room on the stack.
+    has_prologue: bool
+    matches_pattern: bool = false
+    returns: bool = false
+    /// It calls a function that others know, or ends in one.
+    knows_others: bool
+    /// Where it reads numbers that lie between its own instructions or right behind them.
+    pool: std.BTreeSet<gutted.model.Address>
+}
+
+/// The function that ends before a candidate. Nobody else may know it yet.
+priv struct Neighbour {
+    entry: gutted.model.Address
+    end: gutted.model.Address
+    places: Places
+    pool: std.BTreeSet<gutted.model.Address>
+    /// Places that only jumps lead to, and no other instruction of this function.
+    last_jumps: std.BTreeSet<gutted.model.Address>
+    /// There can be code of it that no walk reaches, because nobody resolved one of its jumps.
+    is_open: bool
+}
+
+/// The places among the targets of `walk` where another function can begin: a function that ends in a jump
+/// to the next one looks as if it went on there.
+priv fn last_jumps_of(walk: Reached) -> std.BTreeSet<gutted.model.Address> {
+    let out: std.BTreeSet<gutted.model.Address> = std.BTreeSet.new()
+    for (_, to) in walk.jumps {
+        if to != walk.entry { let _ = out.insert(to) }
+    }
+    for node in walk.instructions {
+        if node.jumps { continue }
+        for i in node.first_successor..node.first_successor + node.successor_count { let _ = out.remove(walk.successors[i]) }
+    }
+    out
+}
+
+@derive(Copy, Eq)
+priv enum Verdict {
+    /// It does nothing that a function would not do.
+    Sound
+    /// It goes on in the middle of a function, uses registers that nobody gave to it, or returns with another
+    /// stack than it got. The cases of a `switch` do so.
+    PartOfAnother
+    /// It runs into something that is no instruction, or never ends.
+    Unsound
+}
+
+/// Stop chasing branches long before one candidate can use the budget of the whole block.
+priv const STEPS_TO_JUDGE: u64 = 16_384
+priv const INSTRUCTIONS_TO_RUN: u64 = 128
+
+/// How far behind its code a function keeps its numbers.
+priv const POOL_REACH: u64 = 4096
+
+/// Judges the code at `entry`, without a word about where it begins. When `is_quick`, nothing runs. `neighbour` is the function before it,
+/// which others may not know yet.
+priv fn judge(mut work: Work, entry: gutted.model.Address, context: gutted.processors.Context, neighbour: Neighbour, is_quick: bool) -> Candidate {
+    let walk = new_walk(entry, context.clone(), .None)
+    walk.stops_at_starts = true
+    let out = Candidate { walk: move walk, end: entry, verdict: .Sound, has_prologue: false, knows_others: false, pool: std.BTreeSet.new() }
+    let start = work.lens.spent()
+    // ARM may need a second trial in Thumb mode at the same address.
+    let budget = if work.knowledge.processor is .Some(processor) && processor.id.starts_with("ARM:") { STEPS_TO_JUDGE / 2 } else { STEPS_TO_JUDGE }
+    let seen: u64 = 0
+    let is_going = true
+    while is_going && work.lens.spent() - start < budget && !work.lens.is_exhausted() {
+        walk_on(mut work, mut out.walk, STEPS_AT_ONCE) { mut work, move at =>
+            let extent = if work.scratch.executable is .Some(near) && near.contains(at) { near } else {
+                let found = executable_bytes(mut work.lens, at)?
+                work.scratch.executable = .Some(found)
+                found
+            }
+            let step = decode_here(mut work, at)?
+            if step.size > 0 && step.size - 1 <= extent.last().since(at)? { .Some(move step) } else { .None }
+        }
+        // A case of a `switch` soon leads to the large function around it, which nobody has to walk through again.
+        out.verdict = verdict_on_targets(mut work, mut out, seen, neighbour)
+        seen = out.walk.entered.len()
+        if !(out.verdict is .Sound) || has_nonsense(out.walk) { break }
+        is_going = !out.walk.waiting.is_empty()
+        for one in std.mem.replace(mut out.walk.stuck, []) {
+            // Nobody knows yet whether most of these functions come back.
+            if work.lens.returns_at(one.function) == .Some(false) {
+                out.walk.has_way_back = true
+                continue
+            }
+            if one.next is .Some(next) { out.walk.waiting.push(next) } else { out.walk.has_way_back = true }
+            is_going = true
+        }
+    }
+    out.end = end_of_piece(mut out.walk)
+    if has_nonsense(out.walk) || out.walk.instructions.is_empty() {
+        out.verdict = .Unsound
+    } else if out.verdict is .Sound && !out.walk.waiting.is_empty() {
+        // Retry at the next gap. Restarting at each alignment would visit the same long run thousands of times.
+        out.verdict = .PartOfAnother
+    } else if !out.walk.has_way_back { out.verdict = .Unsound }
+    if out.verdict is .Sound && runs_into_another(mut work, mut out, neighbour) { out.verdict = .PartOfAnother }
+    if out.verdict is .Sound && !is_quick && !work.knowledge.prologues.is_empty() {
+        let first = look_at(mut work.scratch.window, mut work.lens, entry, 64)
+        let bytes = work.scratch.window.bytes.view_of()[first..work.scratch.window.count]
+        out.matches_pattern = matches_prologue(work.knowledge.prologues, bytes) || hot_patch(work.knowledge, bytes)
+        out.has_prologue = out.matches_pattern
+    }
+    if out.verdict is .Sound && !is_quick && !runs_soundly(work.knowledge, mut work.lens, mut work.scratch, mut out) { out.verdict = .PartOfAnother }
+    out
+}
+
+/// A walk into virtual zero fill or a non-executable region cannot establish an entry.
+priv fn executable_bytes(mut lens: gutted.model.Lens, at: gutted.model.Address) -> Option<gutted.model.Extent> {
+    let mapped = lens.region_at(at)?
+    if !program_code(mapped.value) { return .None }
+    let bytes = gutted.model.Extent.new(mapped.extent.start, std.num.min(mapped.value.size, mapped.value.file_size))?
+    if bytes.contains(at) { .Some(bytes) } else { .None }
+}
+
+/// How many steps a walk takes before somebody looks where it went.
+priv const STEPS_AT_ONCE: u64 = 256
+
+priv fn has_nonsense(walk: Reached) -> bool { walk.problems.any({ problem => problem.1.cause is .BadInstruction | .Truncated }) }
+
+/// Behind the last instruction that follows the entry without a hole, or without a jump to the very next one.
+priv fn end_of_piece(mut walk: Reached) -> gutted.model.Address {
+    let at = walk.entry
+    while number_at(mut walk.places, at) is .Some(number) {
+        let next = at.plus(walk.instructions[number].size.to_u64()) ?? return at
+        if walk.instructions[number].jumps && walk.instructions[number].successor_count == 1 && walk.successors[walk.instructions[number].first_successor] == next { return next }
+        at = next
+    }
+    at
+}
+
+/// Whether a function starts at `at`, or a part of one is there.
+@derive(Copy, Eq)
+priv enum Owner { Nobody, Start, Middle }
+
+priv fn owner_of(
+    mut work: Work, at: gutted.model.Address, entry: gutted.model.Address, neighbour: Neighbour,
+) -> Owner {
+    if work.scratch.starts.contains(at) || work.lens.given_function_at(at) { return .Start }
+    if has_place(neighbour.places, at) { return if at == neighbour.entry || neighbour.last_jumps.contains(at) { .Start } else { .Middle } }
+    // A guessed Thumb mode can change the body even of a function named by the file.
+    if work.scratch.tries_thumb { return .Nobody }
+    for owner in work.lens.functions_in(gutted.model.Extent.new(at, 1) ?? return .Nobody) { if owner != entry && work.lens.given_function_at(owner) { return .Middle } }
+    .Nobody
+}
+
+/// Looks at the targets of jumps and calls, from number `first` on.
+priv fn verdict_on_targets(
+    mut work: Work, mut candidate: Candidate, first: u64, neighbour: Neighbour,
+) -> Verdict {
+    let entry = candidate.walk.entry
+    for i in first..candidate.walk.entered.len() {
+        let to = candidate.walk.entered[i].0
+        if to == entry || number_at(mut candidate.walk.places, to).is_some() && !candidate.walk.functions.contains(to) { continue }
+        match owner_of(mut work, to, entry, neighbour) {
+            .Start => candidate.knows_others = true,
+            .Middle => return if candidate.walk.functions.contains(to) { .Unsound } else { .PartOfAnother },
+            .Nobody => if to.space == entry.space && work.lens.region_at(to).is_none() { return .Unsound },
+        }
+    }
+    .Sound
+}
+
+/// Whether the code goes on in the middle of another function without a jump.
+priv fn runs_into_another(
+    mut work: Work, mut candidate: Candidate, neighbour: Neighbour,
+) -> bool {
+    let entry = candidate.walk.entry
+    let last = entry
+    while number_at(mut candidate.walk.places, last) is .Some(number) {
+        let next = last.plus(candidate.walk.instructions[number].size.to_u64()) ?? break
+        if next == candidate.end { break }
+        last = next
+    }
+    last != entry && owner_of(mut work, last, entry, neighbour) is .Middle
+}
+
+/// Registers that every function may read: they say where to return to, or belong to the whole program.
+priv const SHARED_REGISTERS: [str; 9] = ["lr", "x30", "ra", "pc", "gp", "tp", "DF", "GS_OFFSET", "FS_OFFSET"]
+
+priv fn is_shared(processor: gutted.processors.Processor, register: gutted.pcode.Varnode) -> bool {
+    let name = processor.register_name(register) ?? return false
+    SHARED_REGISTERS.any({ shared => shared == name })
+}
+
+/// Runs the first instructions, and answers `false` when they use a register of the caller, or leave with
+/// another stack than they got.
+priv fn runs_soundly(knowledge: Knowledge, mut lens: gutted.model.Lens, mut scratch: Scratch, mut candidate: Candidate) -> bool {
+    let .Some(processor) = knowledge.processor else { return true }
+    let .Some(convention) = knowledge.convention else { return true }
+    let preserved = [register for register in convention.preserved if register != convention.stack_pointer && !is_shared(processor, register)]
+    let registers: Vec<Preserved> = [.Incoming for _ in preserved]
+    let is_done: Vec<bool> = Vec.filled(candidate.walk.instructions.len(), false)
+    let start = number_at(mut candidate.walk.places, candidate.walk.entry) ?? return false
+    let waiting: Vec<(u32, Vec<Held>)> = [(start, entry_state(knowledge, candidate.walk.entry).held)]
+    let left = INSTRUCTIONS_TO_RUN
+    while left > 0 && waiting.try_pop() is .Some(next) {
+        let (number, held) = move next
+        scratch.state.held = move held
+        while left > 0 && !is_done[number] && lens.step() {
+            is_done[number] = true
+            left -= 1
+            let node = candidate.walk.instructions[number]
+            let effects = run_step(knowledge, mut lens, mut scratch, node.at, candidate.walk.contexts[node.context]) ?? return false
+            match use_of_registers(processor, scratch.code, preserved, mut registers) {
+                .Takes => return false,
+                .Saves => candidate.has_prologue = true,
+                .None => (),
+            }
+            for used in effects.uses {
+                if used.kind is .Read && used.to >= node.at && (used.to.since(node.at) ?? POOL_REACH) < POOL_REACH { let _ = candidate.pool.insert(used.to) }
+            }
+            if effects.returns {
+                if !gives_stack_back(convention, scratch.state) { return false }
+                candidate.returns = true
+            }
+            let first = node.first_successor.to_u64()
+            let last = first + node.successor_count.to_u64()
+            if effects.calls && !candidate.walk.successors.view_of()[first..last].any({ to => effects.callee == .Some(to) }) { forget_after_call(knowledge, mut scratch.state) }
+            let next: Option<u32> = .None
+            for i in first..last {
+                let to = number_at(mut candidate.walk.places, candidate.walk.successors[i]) ?? continue
+                if candidate.walk.instructions[to].only_in_delay_slot { continue }
+                if next is .Some(other) { waiting.push((other, scratch.state.held.clone())) }
+                next = .Some(to)
+            }
+            number = next ?? break
+        }
+    }
+    true
+}
+
+/// What an instruction does with registers that its function has to give back.
+@derive(Copy, Eq)
+priv enum RegisterUse { None, Saves, Takes }
+
+/// Saving a register protects the caller's value but does not make it an input to this routine.
+@derive(Copy, Eq)
+priv enum Preserved { Incoming, Saved, Assigned }
+
+priv fn use_of_registers(
+    processor: gutted.processors.Processor, code: gutted.pcode.Code, preserved: Vec<gutted.pcode.Varnode>, mut registers: Vec<Preserved>,
+) -> RegisterUse {
+    let found: RegisterUse = .None
+    for op in code.ops {
+        let inputs = code.inputs(op)
+        if op.opcode is .Copy && inputs.len() == 1 && op.output == .Some(inputs[0]) { continue }
+        for i in 0..inputs.len() {
+            let index = overlapping(preserved, inputs[i]) ?? continue
+            if registers[index] is .Assigned || is_same_for_every_value(op.opcode, inputs) { continue }
+            let is_copy_for_memory = op.opcode is .Copy && if op.output is .Some(out) { !(processor.spaces()[out.space.index].kind is .Register) } else { false }
+            if op.opcode is .Store && i == 2 || is_copy_for_memory {
+                found = .Saves
+                registers[index] = .Saved
+            } else if !(op.opcode is .Return) { return .Takes }
+        }
+        if op.output is .Some(out) && overlapping(preserved, out) is .Some(index) {
+            if registers[index] is .Incoming { return .Takes }
+            registers[index] = .Assigned
+        }
+    }
+    found
+}
+
+priv fn overlapping(registers: Vec<gutted.pcode.Varnode>, place: gutted.pcode.Varnode) -> Option<u64> {
+    registers.find_index({ register =>
+        register.space == place.space && place.offset.saturating_sub(register.offset) < register.size.to_u64() && register.offset.saturating_sub(place.offset) < place.size.to_u64()
+    })
+}
+
+/// Whether the result does not depend on what the register held, as when code clears it.
+priv fn is_same_for_every_value(opcode: gutted.pcode.Opcode, inputs: [gutted.pcode.Varnode]) -> bool {
+    if inputs.len() != 2 { return false }
+    if opcode is .IntXor | .IntSub && inputs[0] == inputs[1] { return true }
+    let is_number = inputs[1].space == gutted.pcode.CONSTANT
+    is_number && (opcode is .IntAnd && inputs[1].offset == 0 || opcode is .IntOr && inputs[1].offset & ones(inputs[1].size) == ones(inputs[1].size))
+}
+
+/// The most bytes of arguments that a function takes from the stack for its caller.
+priv const MOST_POPPED: u64 = 1024
+
+priv fn gives_stack_back(convention: gutted.library.Convention, state: State) -> bool {
+    let place = convention.stack_pointer
+    let popped = convention.popped ?? return true
+    let held = find_held(state, place.space.index, place.offset, place.size) ?? return true
+    if !(held.known.value.base is .Stack) { return true }
+    let number = held.known.value.number
+    number == popped || popped > 0 && number > popped && number - popped <= MOST_POPPED && number % popped == 0
+}

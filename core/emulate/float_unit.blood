@@ -1,0 +1,247 @@
+namespace gutted.emulate
+
+priv const QUIET_DOUBLE: u64 = 0x7FF8_0000_0000_0000
+priv const QUIET_SINGLE: u64 = 0x7FC0_0000
+
+/// How a processor differs from others in floating point operations.
+@derive(Copy)
+priv struct FloatRules { limits: Limits, nans: Option<NanRule> }
+
+/// Without `rules`, the result is that of Ghidra's emulator.
+priv fn run_float(mut file: Vec<u8>, step: Step, rules: Option<FloatRules>, manner: Manner) -> Verdict {
+    let size = step.a_size.to_u32()
+    let out_size = step.out_size.to_u32()
+    if size > 16 || out_size > 16 || (step.b_size != 0 && step.b_size != step.a_size) { return .Unsupported }
+    let a = load_u128(file, step.a, size)
+    if step.opcode is .FloatTruncate && rules is .Some(own) {
+        let .Some(format) = float_format(size) else { return .Unsupported }
+        store_u128(mut file, step.out, out_size, truncate_within(format, a, out_size, step.c == UNSIGNED, own.limits))
+        return .Done
+    }
+    let b = if step.b_size == 0 { ZERO } else { load_u128(file, step.b, size) }
+    let .Some(result) = compute_float(step.opcode, a, b, size, out_size, manner) else { return .Unsupported }
+    if rules is .Some(own) { result = with_rules(result, step, a, b, own) }
+    store_u128(mut file, step.out, out_size, result)
+    .Done
+}
+
+/// `result` with the NaN that the processor gives.
+priv fn with_rules(result: U128, step: Step, a: U128, b: U128, rules: FloatRules) -> U128 {
+    let size = step.a_size.to_u32()
+    let out_size = step.out_size.to_u32()
+    // These only change the sign, whatever the other bits are.
+    if step.opcode is .FloatNegate | .FloatAbs { return change_sign(step.opcode, a, size) }
+    if step.opcode is .FloatEqual | .FloatNotEqual | .FloatLess | .FloatLessEqual | .FloatIsNan | .FloatFromInt  { return result }
+    let .Some(rule) = rules.nans else { return result }
+    if (size == 10 || out_size == 10) && rule.default_is_negative { return with_x87_nan(result, step, a, b) }
+    if size > 8 || out_size > 8 { return result }
+    let .Some(format) = float_format(out_size) else { return result }
+    if !is_nan_bits(result.low & byte_mask(out_size), format) { return result }
+    if step.opcode is .FloatFromFloat {
+        let .Some(from) = float_format(size) else { return result }
+        return low_u128(moved_nan(a.low, from, format, rule))
+    }
+    low_u128(result_nan(if step.b_size == 0 { [a.low, a.low] } else { [a.low, b.low] }, format, rule))
+}
+
+/// Like `with_rules`, for operations with a number of ten bytes.
+priv fn with_x87_nan(result: U128, step: Step, a: U128, b: U128) -> U128 {
+    let (Option.Some(from), Option.Some(to)) = (float_format(step.a_size.to_u32()), float_format(step.out_size.to_u32())) else { return result }
+    if !(decode_float(to, result) is .Nan(_)) { return result }
+    if step.opcode is .FloatFromFloat { return if from == to { extended_nan([a]) } else { moved_extended_nan(a, from, to) } }
+    extended_nan([a, if step.b_size == 0 { a } else { b }])
+}
+
+priv fn change_sign(opcode: gutted.pcode.Opcode, a: U128, size: u32) -> U128 {
+    let sign = if size > 8 { U128 { high: 1u64 << (8 * size - 65), low: 0 } } else { U128 { high: 0, low: 1u64 << (8 * size - 1) } }
+    if opcode is .FloatNegate { U128 { high: a.high ^ sign.high, low: a.low ^ sign.low } } else { U128 { high: a.high & ~sign.high, low: a.low & ~sign.low } }
+}
+
+/// The host is quicker, and most numbers fit.
+priv fn truncate_within(format: FloatFormat, bits: U128, size: u32, is_unsigned: bool, limits: Limits) -> U128 {
+    let native = match format {
+        .Double => std.f64.from_bits(bits.low),
+        .Single => std.f32.from_bits(bits.low.to_u32()).to_f64(),
+        _ => std.f64.NAN,
+    }
+    if size == 8 && native.abs() < 9.0e18 && !(is_unsigned && native < 0.0) { return low_u128(native.to_i64().to_u64()) }
+    if size == 4 && native.abs() < 2.0e9 && !(is_unsigned && native < 0.0) { return low_u128(native.to_i64().to_u64()) }
+    convert_to_whole(decode_float(format, bits), size, is_unsigned, limits)
+}
+
+/// The sum of the third argument and the product of the first two. The numbers have up to ten bytes, so that the
+/// product is exact.
+priv fn run_fused(mut file: Vec<u8>, step: Step, arguments: [Place], nans: Option<NanRule>, direction: Rounding) -> Verdict {
+    let size = step.a_size.to_u32()
+    let .Some(format) = float_format(size) else { return .Unsupported }
+    if size > 10 { return .Unsupported }
+    let numbers = [decode_float(format, load_u128(file, argument.position, size)) for argument in arguments]
+    let sum = fuse(numbers[0], numbers[1], numbers[2], step.c & NEGATES_PRODUCT != 0, step.c & NEGATES_ADDEND != 0, direction)
+    let result = encode_rounded(format, sum, Manner { direction, precision: 64 })
+    if sum is .Nan(_) && size <= 8 && nans is .Some(rule) {
+        let bits = [load_number(file, argument.position.to_u64(), size) for argument in arguments]
+        // Arm looks at the number that is added first.
+        let ordered = if rule.keeps is .SignalingFirst { [bits[2], bits[0], bits[1]] } else { [bits[0], bits[1], bits[2]] }
+        result = low_u128(result_nan(ordered, format, rule))
+    }
+    store_u128(mut file, step.out, size, result)
+    .Done
+}
+
+/// a * b + c, or with the other sign for the product or for `c`.
+priv fn fuse(a: Real, b: Real, c: Real, negates_product: bool, negates_addend: bool, direction: Rounding) -> Real {
+    let product = multiply_floats(a, b)
+    add_in(if negates_product { negate_float(product) } else { product }, if negates_addend { negate_float(c) } else { c }, direction)
+}
+
+/// `None` means that no format has this size. Bits above the size of the output can be set. The host computes
+/// the two formats that it has, unless another manner than its own counts.
+priv fn compute_float(opcode: gutted.pcode.Opcode, a: U128, b: U128, size: u32, out_size: u32, manner: Manner) -> Option<U128> {
+    if size != out_size && gives_same_format(opcode) { return .None }
+    if manner != USUAL { return compute_in_software(opcode, a, b, size, out_size, manner) }
+    let is_small = size <= 8 && out_size <= 8
+    match opcode {
+        .FloatFromInt => if is_small && out_size >= 4 {
+            let whole = signed(a.low, size)
+            return match out_size {
+                8 => .Some(low_u128(whole.to_f64().to_bits())),
+                4 => .Some(low_u128(whole.to_f32().to_bits().to_u64())),
+                _ => .None,
+            }
+        },
+        .FloatFromFloat => if is_small && size >= 4 && out_size >= 4 {
+            let .Some(bits) = convert_native(a.low, size, out_size) else { return .None }
+            return .Some(low_u128(bits))
+        },
+        _ => {
+            if is_small && size == 8 { return .Some(low_u128(run_double(opcode, a.low, b.low))) }
+            if is_small && size == 4 { return .Some(low_u128(run_single(opcode, a.low, b.low))) }
+        },
+    }
+    compute_in_software(opcode, a, b, size, out_size, manner)
+}
+
+priv fn gives_same_format(opcode: gutted.pcode.Opcode) -> bool {
+    opcode is .FloatAdd | .FloatSub | .FloatMult | .FloatDiv | .FloatNegate | .FloatAbs | .FloatSqrt | .FloatCeil | .FloatFloor | .FloatRound
+}
+
+priv fn convert_native(bits: u64, size: u32, out_size: u32) -> Option<u64> {
+    match (size, out_size) {
+        (4, 8) => {
+            let value = std.f32.from_bits(bits.to_u32())
+            .Some(if value.is_nan() { QUIET_DOUBLE } else { value.to_f64().to_bits() })
+        },
+        (8, 4) => {
+            let value = std.f64.from_bits(bits)
+            .Some(if value.is_nan() { QUIET_SINGLE | bits >> 63 << 31 } else { value.to_f32().to_bits().to_u64() })
+        },
+        (4, 4) => .Some(if std.f32.from_bits(bits.to_u32()).is_nan() { QUIET_SINGLE } else { bits }),
+        (8, 8) => .Some(if std.f64.from_bits(bits).is_nan() { QUIET_DOUBLE | bits >> 63 << 63 } else { bits }),
+        _ => .None,
+    }
+}
+
+/// A NaN loses its payload and has the sign of its operand, or of `a` if both are NaN. That of an invalid
+/// operation is negative, as on x86.
+priv fn double_bits(result: f64, a: f64, b: f64) -> u64 {
+    if !result.is_nan() { return result.to_bits() }
+    let source = if a.is_nan() { a.to_bits() } else if b.is_nan() { b.to_bits() } else { TOP_BIT }
+    QUIET_DOUBLE | source >> 63 << 63
+}
+
+priv fn single_bits(result: f32, a: f32, b: f32) -> u64 {
+    if !result.is_nan() { return result.to_bits().to_u64() }
+    if a.is_nan() || b.is_nan() { QUIET_SINGLE } else { QUIET_SINGLE | 1 << 31 }
+}
+
+priv fn run_double(opcode: gutted.pcode.Opcode, left: u64, right: u64) -> u64 {
+    let a = std.f64.from_bits(left)
+    let b = std.f64.from_bits(right)
+    match opcode {
+        .FloatEqual => bit(a == b),
+        .FloatNotEqual => bit(a != b),
+        .FloatLess => bit(a < b),
+        .FloatLessEqual => bit(a <= b),
+        .FloatIsNan => bit(a.is_nan()),
+        // Ghidra keeps the second NaN here, and the first one elsewhere.
+        .FloatAdd => double_bits(a + b, b, a),
+        .FloatMult => double_bits(a * b, b, a),
+        .FloatSub => double_bits(a - b, a, b),
+        .FloatDiv => double_bits(a / b, a, b),
+        .FloatNegate => double_bits(a, a, a) ^ TOP_BIT,
+        .FloatAbs => double_bits(a, a, a) & ~TOP_BIT,
+        .FloatSqrt => double_bits(a.sqrt(), a, a),
+        .FloatCeil => double_bits(a.ceil(), a, a),
+        .FloatFloor => double_bits(a.floor(), a, a),
+        .FloatRound => {
+            let below = a.floor()
+            double_bits(below + if a - below >= 0.5 { 1.0 } else { 0.0 }, a, a)
+        },
+        _ => a.to_i64().to_u64(),
+    }
+}
+
+priv fn run_single(opcode: gutted.pcode.Opcode, left: u64, right: u64) -> u64 {
+    let a = std.f32.from_bits(left.to_u32())
+    let b = std.f32.from_bits(right.to_u32())
+    match opcode {
+        .FloatEqual => bit(a == b),
+        .FloatNotEqual => bit(a != b),
+        .FloatLess => bit(a < b),
+        .FloatLessEqual => bit(a <= b),
+        .FloatIsNan => bit(a.is_nan()),
+        .FloatAdd => single_bits(a + b, a, b),
+        .FloatSub => single_bits(a - b, a, b),
+        .FloatMult => single_bits(a * b, a, b),
+        .FloatDiv => single_bits(a / b, a, b),
+        .FloatNegate => single_bits(a, a, a) ^ 0x8000_0000,
+        .FloatAbs => single_bits(a, a, a) & 0x7FFF_FFFF,
+        .FloatSqrt => single_bits(a.sqrt(), a, a),
+        .FloatCeil => single_bits(a.ceil(), a, a),
+        .FloatFloor => single_bits(a.floor(), a, a),
+        .FloatRound => {
+            let below = a.floor()
+            single_bits(below + if a - below >= 0.5 { 1.0 } else { 0.0 }, a, a)
+        },
+        _ => a.to_i64().to_u64(),
+    }
+}
+
+priv fn compute_in_software(opcode: gutted.pcode.Opcode, a: U128, b: U128, size: u32, out_size: u32, manner: Manner) -> Option<U128> {
+    if opcode is .FloatFromInt {
+        let negative = is_negative_u128(sign_extend_u128(a, size))
+        return encode_as(out_size, float_from_whole(negative, clip(if negative { negate_u128(a) } else { a }, size)), Manner { precision: 64, ..manner })
+    }
+    let .Some(format) = float_format(size) else { return .None }
+    let left = decode_float(format, a)
+    let right = decode_float(format, b)
+    match opcode {
+        .FloatIsNan => .Some(low_u128(bit(left is .Nan(_)))),
+        .FloatEqual => .Some(low_u128(bit(compare_floats(left, right) == .Some(.Equal)))),
+        .FloatNotEqual => .Some(low_u128(bit(compare_floats(left, right) != .Some(.Equal)))),
+        .FloatLess => .Some(low_u128(bit(compare_floats(left, right) == .Some(.Less)))),
+        .FloatLessEqual => .Some(low_u128(bit(compare_floats(left, right) is .Some(order) && !(order is .Greater)))),
+        .FloatTruncate => {
+            let limbs = whole_limbs(left, limbs_for(out_size))
+            .Some(U128 { low: limbs[0], high: if limbs.len() > 1 { limbs[1] } else { 0 } })
+        },
+        .FloatAdd => encode_as(out_size, add_in(left, right, manner.direction), manner),
+        .FloatSub => encode_as(out_size, if left is .Nan(_) || right is .Nan(_) { subtract_floats(left, right) } else { add_in(left, negate_float(right), manner.direction) }, manner),
+        .FloatMult => encode_as(out_size, multiply_floats(left, right), manner),
+        .FloatDiv => encode_as(out_size, divide_floats(left, right), manner),
+        .FloatNegate => encode_as(out_size, negate_float(left), USUAL),
+        .FloatAbs => encode_as(out_size, absolute_float(left), USUAL),
+        .FloatSqrt => encode_as(out_size, root_float(left), manner),
+        .FloatCeil => encode_as(out_size, round_to_whole(left, .Up), USUAL),
+        .FloatFloor => encode_as(out_size, round_to_whole(left, .Down), USUAL),
+        .FloatRound => encode_as(out_size, round_float(left), USUAL),
+        .FloatFromFloat => encode_as(out_size, left, Manner { precision: 64, ..manner }),
+        _ => .None,
+    }
+}
+
+priv fn encode_as(size: u32, value: Real, manner: Manner) -> Option<U128> {
+    let .Some(format) = float_format(size) else { return .None }
+    .Some(encode_rounded(format, value, manner))
+}
+

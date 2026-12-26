@@ -1,0 +1,112 @@
+namespace gutted.load.ar
+
+/// A member as `ar` writes it, whose size can be another one than that of its content.
+priv fn member(name: str, claimed: u64, content: str) -> str {
+    let out = name.clone()
+    while out.len() < 16 { out.push(" ") }
+    out.push("0           0     0     644     ")
+    let size = "$claimed"
+    while size.len() < 10 { size.push(" ") }
+    out.push("$size`\n$content")
+    if content.len() % 2 == 1 { out.push("\n") }
+    out
+}
+
+priv fn listed(archive: gutted.load.Contents) -> Vec<str> { ["${member.name} ${member.offset}+${member.size}" for member in archive.members] }
+
+test "an archive of GNU has long names in a member of their own" {
+    let text = "!<arch>\n"
+    text.push(member("/", 4, "\0\0\0\0"))
+    text.push(member("//", 35, "a_name_that_is_long.o/\nanother one/"))
+    text.push(member("short.o/", 3, "abc"))
+    text.push(member("/0", 2, "de"))
+    text.push(member("/23", 1, "f"))
+    let archive = read(text)
+    assert listed(archive) == ["short.o 228+3", "a_name_that_is_long.o 292+2", "another one 354+1"]
+    assert archive.damage == .None && !archive.is_thin
+    assert text[228..231] == "abc"
+}
+
+test "an archive of BSD has long names before the content" {
+    let archive = read("!<arch>\n${member("__.SYMDEF SORTED", 2, "xx")}${member("#1/12", 15, "long name.o\0abc")}${member("b.o", 1, "x")}")
+    assert listed(archive) == ["long name.o 142+3", "b.o 206+1"]
+}
+
+test "a thin archive only has paths" {
+    let archive = read("!<thin>\n${member("//", 10, "dir/a.o/\n\n")}${member("/0", 5000, "")}${member("b.o/", 7, "")}")
+    assert archive.is_thin && archive.damage == .None
+    assert listed(archive) == ["dir/a.o 138+5000", "b.o 198+7"]
+}
+
+test "of members with one name, a number tells which" {
+    let archive = read("!<arch>\n${member("a.o/", 1, "x")}${member("b.o/", 1, "y")}${member("a.o/", 1, "z")}")
+    let offsets = [if archive.find(name) is .Some(found) { archive.members[found].offset } else { 0 } for name in ["a.o", "a.o#1", "a.o#2", "a.o#3", "b.o", "c.o"]]
+    assert offsets == [68, 68, 192, 0, 130, 0]
+}
+
+test "an archive that ends early gives the members before that" {
+    let archive = read("!<arch>\n${member("a.o/", 2, "xy")}${member("b.o/", 100, "yz")}")
+    assert listed(archive) == ["a.o 68+2", "b.o 130+2"] && archive.damage == .Some(70)
+    let cut = read("!<arch>\n${member("a.o/", 2, "xy")}garbage")
+    assert listed(cut) == ["a.o 68+2"] && cut.damage == .Some(70)
+}
+
+priv fn padded(number: u64, width: u64) -> str {
+    let out = "$number"
+    while out.len() < width { out.push(" ") }
+    out
+}
+
+priv fn aix(next_of_second: u64, last: u64) -> str {
+    let text = "<bigaf>\n"
+    for number in [0u64, 0, 0, 128, last, 0] { text.push(padded(number, 20)) }
+    for (name, content, next) in [("a.o", "12345", 252u64), ("b.o", "xy", next_of_second)] {
+        text.push("${padded(content.len(), 20)}${padded(next, 20)}${padded(0, 20)}${padded(0, 48)}${padded(name.len(), 4)}$name\0`\n$content")
+        if content.len() % 2 == 1 { text.push("\0") }
+    }
+    text
+}
+
+test "an archive of AIX is a list, which can have a circle" {
+    let archive = read(aix(0, 252))
+    assert listed(archive) == ["a.o 246+5", "b.o 370+2"] && archive.damage == .None
+    let text = aix(128, 9999)
+    let circle = read(text)
+    assert circle.damage.is_some() && circle.members.len() <= text.len() / 112
+}
+
+test "no damage makes the reader trap" (seed: u64) {
+    let state = seed * 31 + 7
+    let good = [std.bytes.of_str("!<arch>\n${member("//", 10, "dir/a.o/\n\n")}${member("/0", 5, "12345")}${member("#1/3", 7, "abc1234")}"), std.bytes.of_str(aix(0, 252))]
+    let members: u64 = 0
+    for round in 0..500 {
+        let bad = good[round % 2].clone()
+        for _ in 0..1 + state % 4 {
+            state = (state * 48271 + 11) % 2_147_483_647
+            bad[state % bad.len()] = match state / 512 % 3 { 0 => '9', 1 => ' ', _ => (state >> 12).to_u8() }
+        }
+        for member in read(bad).members {
+            assert member.offset <= bad.len() && member.size <= bad.len() - member.offset
+            members += 1
+        }
+    }
+    assert members > 500
+}
+
+test "selectors distinguish literal separators from duplicate names" {
+    let archive = read("!<arch>\n${member("a.o/", 1, "x")}${member("a.o#2/", 1, "y")}${member("a.o/", 1, "z")}${member("a%3A:b/", 2, "ab")}")
+    assert archive.names() == ["a.o", "a.o%232", "a.o#2", "a%253A%3Ab"]
+    assert [archive.find(name) ?? 99 for name in archive.names()] == [0, 1, 2, 3]
+    assert archive.names(2) == ["a.o", "a.o%232"]
+    assert archive.find("a.o#0").is_none() && archive.find("a.o#2x").is_none()
+}
+
+test "malformed archive names and sizes have an offset" {
+    for name in ["#1/999", "#1/1x", "/999", ""] {
+        assert read("!<arch>\n${member(name, 2, "xx")}").damage == .Some(8)
+    }
+    assert read("!<arch>\n${member("//", 6, "abc.o/")}${member("/0x", 2, "xx")}").damage == .Some(74)
+    let bytes = std.bytes.of_str("!<arch>\n${member("a.o/", 2, "xx")}")
+    bytes[56] = 'x'
+    assert read(bytes).damage == .Some(8)
+}

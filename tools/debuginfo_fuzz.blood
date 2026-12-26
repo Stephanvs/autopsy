@@ -1,0 +1,169 @@
+namespace gutted.tools.debuginfo
+
+pub struct Costs { pub rows: Vec<Cost> = [], priv bytes: u64 = 0, priv start: u64 = 0 }
+
+pub struct Cost { pub question: str, pub ns: u64, pub bytes: u64 }
+
+/// Counts what happened since the last call for this question.
+pub fn Costs.count(mut costs: Costs, question: str) {
+    let ns = std.perf.now_ns() - costs.start
+    let bytes = std.perf.heap_bytes() - costs.bytes
+    let found = Option<u64>.None
+    for i in 0..costs.rows.len() { if costs.rows[i].question == question { found = .Some(i) } }
+    if found is .Some(i) {
+        costs.rows[i].ns += ns
+        costs.rows[i].bytes += bytes
+    } else { costs.rows.push(Cost { question: question.clone(), ns, bytes }) }
+    costs.reset()
+}
+
+pub fn Costs.reset(mut costs: Costs) {
+    costs.bytes = std.perf.heap_bytes()
+    costs.start = std.perf.now_ns()
+}
+
+/// The number keeps the compiler from leaving the work out.
+pub fn exercise(info: gutted.debuginfo.Info, mut costs: Costs) -> u64 {
+    costs.reset()
+    let session = info.new_session()
+    let sources = info.new_sources()
+    let total = info.problems().len() + info.missing_files(mut session).len()
+    costs.count("missing files")
+    for index in 0..info.unit_count() {
+        let id: gutted.debuginfo.UnitId = .{ index }
+        let unit = info.unit(mut session, id)
+        total += unit.name.len() + unit.extents.len()
+        costs.count("unit")
+        let lines = info.lines(mut session, id)
+        lines.each { row => total += row.position.line.to_u64() & 1 }
+        costs.count("lines")
+        for extent in unit.extents {
+            if lines.at(extent.start) is .Some(row) { total += lines.code_of(row.position.file, row.position.line).len() }
+            costs.count("line at")
+            let place = info.source_of(mut sources, extent.start)
+            costs.count("source of")
+            if place is .Some(line) { total += info.code_of(mut sources, line.path, line.line).len() }
+            costs.count("code of")
+        }
+        for of in info.types_in(mut session, id) {
+            total ^= info.size_of(mut session, of) ?? 1
+            if info.describe(mut session, of, true) is .Composite(composite) { total += composite.members.len() }
+            total &= 0xFFFF_FFFF
+        }
+        costs.count("types")
+    }
+    total += info.source_files(mut sources).len()
+    costs.count("source files")
+    let registers: Vec<gutted.debuginfo.RegisterPlace> = [.{ name: "RAX", at: gutted.model.Space.of("register").at(0), size: 8 }]
+    total += info.facts(.{ types: .All }, registers).facts().len()
+    costs.count("facts")
+    total
+}
+
+pub fn damaged(data: [u8], mut random: std.rand.Rng) -> Vec<u8> {
+    let out = data.to_vec()
+    for _ in 0..1 + random.below(4) {
+        if out.len() < 16 { break }
+        // Most of what decides over everything else is near the start.
+        let at = random.below(if random.below(3) == 0 { 64 } else { out.len() }) % (out.len() - 8)
+        match random.below(8) {
+            0 => out[at] = random.below(256).to_u8(),
+            1 => out[at] ^= 1u8 << random.below(8).to_u8(),
+            2 => for i in 0..4 { out[at + i] = 0xFF },
+            3 => for i in 0..4 { out[at + i] = 0 },
+            4 => {
+                // A number that is nearly right.
+                let old = std.bytes.load_u32_le(out, at)
+                let new = old.wrapping_add(random.below(17).to_u32()).wrapping_sub(8)
+                for i in 0..4 { out[at + i] = (new >> i.to_u32() * 8).to_u8() }
+            }
+            5 => {
+                let from = random.below(out.len() - 8)
+                for i in 0..1 + random.below(std.num.min(64, out.len() - std.num.max(at, from))) { out[at + i] = out[from + i] }
+            }
+            6 => {
+                let value: u8 = [0x80u8, 0x7F, 0x01, 0xFE, 0x40][random.below(5)]
+                for i in 0..std.num.min(1 + random.below(24), out.len() - at) { out[at + i] = value }
+            }
+            _ => if random.below(4) == 0 { out.truncate(at + 8) },
+        }
+    }
+    out
+}
+
+/// The slowest run, and the one that allocated the most.
+pub struct Damage { pub runs: u64 = 0, pub slowest_ns: u64 = 0, pub slowest_run: u64 = 0, pub most_bytes: u64 = 0, pub most_run: u64 = 0, pub answers: u64 = 0, pub total_ns: u64 = 0, pub costs: Costs = Costs {} }
+
+/// Damages the file, or the parts of `object`, `count` times. Each run has a seed of its own, so that
+/// one can run again alone.
+pub fn fuzz(file: [u8], split: [u8], object: Option<Coff>, count: u64, seed: u64) -> Damage {
+    let out = Damage {}
+    let is_pdb = file.starts_with(b"Microsoft C/C++")
+    for run in 0..count {
+        let random = std.rand.seeded(seed + run)
+        let bytes = std.perf.heap_bytes()
+        let start = std.perf.now_ns()
+        if object is .Some(whole) {
+            let broken = whole.clone()
+            for _ in 0..1 + random.below(3) {
+                match random.below(4) {
+                    0 => broken.types = damaged(broken.types, mut random),
+                    1 => broken.type_file = damaged(broken.type_file, mut random),
+                    2 => broken.precompiled = damaged(broken.precompiled, mut random),
+                    _ => if !broken.symbols.is_empty() {
+                        let i = random.below(broken.symbols.len())
+                        broken.symbols[i] = damaged(broken.symbols[i], mut random)
+                    },
+                }
+            }
+            bytes = std.perf.heap_bytes()
+            start = std.perf.now_ns()
+            let packed = broken.pack()
+            if gutted.debuginfo.open_pdb(packed, 0) is .Some(info) { out.answers += exercise(info, mut out.costs) }
+        } else if is_pdb {
+            let broken = damaged_pages(file, mut random)
+            bytes = std.perf.heap_bytes()
+            start = std.perf.now_ns()
+            if gutted.debuginfo.open_pdb(broken, 0x1_4000_0000) is .Some(info) { out.answers += exercise(info, mut out.costs) }
+        } else {
+            let own = sections_of(file)
+            let apart = sections_of(split)
+            let broken: Vec<Vec<u8>> = [section.data.to_vec() for section in own]
+            for _ in 0..1 + random.below(3) {
+                let i = random.below(broken.len())
+                broken[i] = damaged(broken[i], mut random)
+            }
+            let sections: Vec<gutted.debuginfo.Section> = []
+            for i in 0..own.len() { sections.push(.{ name: own[i].name, data: broken[i], address: own[i].address, is_compressed: own[i].is_compressed }) }
+            bytes = std.perf.heap_bytes()
+            start = std.perf.now_ns()
+            let info = gutted.debuginfo.open_dwarf([image_of(file, .Program, sections), image_of(split, .Split, apart)])
+            out.answers += exercise(info, mut out.costs)
+        }
+        let time = std.perf.now_ns() - start
+        let used = std.perf.heap_bytes() - bytes
+        out.runs += 1
+        out.total_ns += time
+        if time > out.slowest_ns {
+            out.slowest_ns = time
+            out.slowest_run = seed + run
+        }
+        if used > out.most_bytes {
+            out.most_bytes = used
+            out.most_run = seed + run
+        }
+    }
+    out
+}
+
+/// Damages a few pages of a PDB, so that the lists of streams and pages get their share.
+priv fn damaged_pages(file: [u8], mut random: std.rand.Rng) -> Vec<u8> {
+    let out = file.to_vec()
+    for _ in 0..1 + random.below(3) {
+        let at = random.below(file.len() / 4096) * 4096
+        let page = damaged(file[at..std.num.min(at + 4096, file.len())], mut random)
+        for i in 0..page.len() { out[at + i] = page[i] }
+    }
+    if random.below(16) == 0 { out.truncate(random.below(out.len())) }
+    out
+}

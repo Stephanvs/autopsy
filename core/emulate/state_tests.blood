@@ -1,0 +1,285 @@
+namespace gutted.emulate
+
+test "one write can fill all registers and go on in the pages behind them" {
+    provide { std.sys.Host } {
+        for which in [("x86", "x86.ldefs", "x86:LE:64:default", "EAX"), ("MIPS", "mips.ldefs", "MIPS:BE:32:default", "at")] {
+            let p = load_processor(which.0, which.1, which.2)?
+            let s = State.new(p, 0x10_0000)
+            let register = named(p, which.3)?
+            let bytes = [(at % 251).to_u8() for at in 0u64..0x2_0000]
+            let all = gutted.pcode.Varnode { space: register.space, size: 0x2_0000, offset: 0 }
+            s.write(all, bytes)?
+            assert s.read(all) == .Some(bytes)
+            let first = (register.offset % 251).to_u8()
+            assert s.read(register) == .Some([first, first + 1, first + 2, first + 3])
+            assert s.known_ranges(register.space) == [(0, 0x2_0000)]
+            s.unset(all)?
+            assert s.known_ranges(register.space) == []
+        }
+    }
+}
+
+test "a place that ends past the registers is one place" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        let e = start(p, "90", "", Options {})?
+        let eax = named(p, "EAX")?
+        let end = e.state.map.blocks[eax.space.index].1.to_u64()
+        let last = gutted.pcode.Varnode { offset: end - 4, ..eax }
+        let both = gutted.pcode.Varnode { size: 8, ..last }
+        e.state.set(last, 1)?
+        e.state.set(both, 0x33_0000_0022)?
+        assert e.state.get(last) == .Some(0x22)
+        assert e.state.get(gutted.pcode.Varnode { offset: end, ..eax }) == .Some(0x33)
+        assert e.state.get(both) == .Some(0x33_0000_0022)
+    }
+}
+
+test "bytes next to the last named register are registers too" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        let last = named(p, "EAX")?
+        for register in p.registers.registers {
+            let end = register.offset + register.size.to_u64()
+            if register.space == last.space.index && end > last.offset { last = gutted.pcode.Varnode { offset: end, ..last } }
+        }
+        let s = State.new(p, 0x10_0000)
+        s.set(gutted.pcode.Varnode { size: 1, offset: last.offset + 63, ..last }, 5)?
+        assert s.memory_used() == 0
+    }
+}
+
+test "a number for a place with more than eight bytes has zeros above" {
+    provide { std.sys.Host } {
+        for which in [("x86", "x86.ldefs", "x86:LE:64:default"), ("MIPS", "mips.ldefs", "MIPS:BE:32:default")] {
+            let p = load_processor(which.0, which.1, which.2)?
+            let s = State.new(p, 0x10_0000)
+            let place = memory_at(p, 0x5000, 12)
+            s.set(place, 0x0102)?
+            let expected: Vec<u8> = [2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            if p.registers.big_endian { expected.reverse() }
+            assert s.read(place) == .Some(expected)
+            assert s.get(place) == .None
+        }
+    }
+}
+
+test "taking the value from a part of memory leaves its neighbors" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        let s = State.new(p, 0x10_0000)
+        s.write(memory_at(p, 0x5FFE, 0), [1, 2, 3, 4])?
+        s.unset(memory_at(p, 0x5FFF, 2))?
+        assert s.known_ranges(p.code_space()) == [(0x5FFE, 1), (0x6001, 1)]
+        assert s.read(memory_at(p, 0x6001, 1)) == .Some([4])
+    }
+}
+
+test "copies for checkpoints count for the limit" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        // loop: inc eax; jmp loop, and loop: mov [rdi], al; jmp loop
+        for code in ["ffc0ebfc", "8807ebfc"] {
+            let e = start(p, code, "RAX", Options { memory: 0x1_0000 })?
+            e.state.set(named(p, "RDI")?, 0x5000)?
+            e.state.set(memory_at(p, 0x5000, 1), 0)?
+            let steps: u64 = 0
+            while (try e.checkpoint()).is_ok() && e.run(p, 1) == .Limit { steps += 1 }
+            assert e.state.memory_used() <= 0x1_0000
+            assert e.state.memory_used() > 0xE000
+            assert steps > 10
+        }
+        let e = start(p, "90", "", Options { memory: 0x1_0000 })?
+        let checkpoints: u64 = 0
+        while (try e.checkpoint()).is_ok() { checkpoints += 1 }
+        assert e.state.memory_used() <= 0x1_0000
+        assert checkpoints > 1000
+    }
+}
+
+test "differences name each run of bytes, up to the number that the caller wants" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        let a = State.new(p, 0x10_0000)
+        a.write(memory_at(p, 0x4FFE, 0), [1, 2, 3, 4])?
+        a.set(named(p, "EAX")?, 5)?
+        let b = a.clone()
+        assert a.differences(b, 1) == []
+        b.write(memory_at(p, 0x4FFF, 0), [9, 9])?
+        b.unset(memory_at(p, 0x5001, 1))?
+        b.write(memory_at(p, 0x9000, 0), [0])?
+        b.set(named(p, "AH")?, 1)?
+        let eax = named(p, "EAX")?
+        let expected: Vec<Difference> = [
+            Difference { space: p.code_space(), offset: 0x4FFF, length: 3 }, Difference { space: p.code_space(), offset: 0x9000, length: 1 }
+            Difference { space: eax.space, offset: eax.offset + 1, length: 1 },
+        ]
+        assert a.differences(b, 9) == expected
+        assert b.differences(a, 3) == expected
+        assert a.differences(b, 2) == expected.slice(0, 2)
+        assert a.differences(b, 0) == []
+    }
+}
+
+test "equal states of eight megabytes compare at once" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        let a = State.new(p, 0x100_0000)
+        let sevens: Vec<u8> = Vec.filled(0x80_0000, 7)
+        a.write(memory_at(p, 0x10_0000, 0), sevens)?
+        let b = a.clone()
+        assert a.differences(b, 1) == []
+        b.write(memory_at(p, 0x10_0000, 0), [8])?
+        assert a.differences(b, 1) == [Difference { space: p.code_space(), offset: 0x10_0000, length: 1 }]
+    }
+}
+
+/// A state as a list of bytes that have a value, which is slow and simple.
+priv struct Plain { cells: Map<u64, u8> }
+
+@derive(Copy)
+priv struct Rolls { at: u64 }
+priv fn Rolls.next(mut r: Rolls, sides: u64) -> u64 {
+    r.at += 1
+    mixed(r.at) % sides
+}
+
+/// Offsets at both ends of a space, around the borders of pages and at words of a mask.
+priv fn corner(mut r: Rolls, extent: u64) -> u64 {
+    let base: [u64; 6] = [0, 0x1000, 0x1FC0, 0x7000, 0x2_0000, 0]
+    let near = base[r.next(6)].wrapping_add(r.next(40)).wrapping_sub(20)
+    if extent == 0 { near } else { near % extent }
+}
+
+priv fn cell(space: u64, offset: u64) -> u64 { space << 60 ^ offset }
+
+priv fn check_random_state(p: gutted.processors.Processor, seed: u64, steps: u64) -> str fails { MemoryFull } {
+    let r = Rolls { at: seed * 1_000_000 }
+    let s = State.new(p, 0x100_0000)
+    let plain = Plain { cells: [] }
+    let old: Vec<(Checkpoint, Map<u64, u8>)> = []
+    let spaces: Vec<u64> = []
+    for index in 1..p.spaces().len() { if p.spaces()[index].kind is .Memory | .Register { spaces.push(index) } }
+    for step in 0..steps {
+        let index = spaces[r.next(spaces.len())]
+        let space = gutted.pcode.SpaceId { index: index.to_u32() }
+        let is_register = p.spaces()[index].kind is .Register
+        let extent = p.spaces()[index].extent
+        let offset = if is_register { r.next(64) } else { corner(mut r, extent) }
+        let size = if is_register { 1 + r.next(24) } else { 1 + r.next(if r.next(4) == 0 { 0x1100 } else { 20 }) }
+        let place = gutted.pcode.Varnode { space, size: size.to_u32(), offset }
+        match r.next(12) {
+            0 | 1 | 2 | 3 => {
+                let bytes: Vec<u8> = [r.next(256).to_u8() for _ in 0..size]
+                s.write(place, bytes)?
+                for at in 0..size { plain.cells.insert(cell(index, p.spaces()[index].wrap(offset.wrapping_add(at))), bytes[at]) }
+            },
+            4 => {
+                s.unset(place)?
+                for at in 0..size { let _ = plain.cells.remove(cell(index, p.spaces()[index].wrap(offset.wrapping_add(at)))) }
+            },
+            5 => old.push((s.checkpoint()?, plain.cells.clone())),
+            6 => if !old.is_empty() {
+                let at = r.next(old.len())
+                if !s.go_back(old[at].0) { return "step $step: go_back refused" }
+                plain.cells = old[at].1.clone()
+                if at + 1 < old.len() && s.go_back(old[at + 1].0) { return "step $step: a later checkpoint is still there" }
+                old.truncate(at + 1)
+            },
+            7 => if r.next(12) == 0 {
+                s.forget_checkpoints()
+                if !old.is_empty() && s.go_back(old[0].0) { return "step $step: a forgotten checkpoint" }
+                old.clear()
+            },
+            8 => if !is_register && size <= 8 {
+                // The way that the interpreter goes.
+                let value = mixed(r.next(1 << 40))
+                store_memory(mut s.memory, space.index, offset, size.to_u32(), value) catch { _ => fail MemoryFull {} }
+                for at in 0..size {
+                    let from = if p.registers.big_endian { size - 1 - at } else { at }
+                    plain.cells.insert(cell(index, p.spaces()[index].wrap(offset.wrapping_add(at))), (value >> (8 * from)).to_u8())
+                }
+            },
+            9 => s = s.clone(),
+            _ => {
+                let expected: Option<Vec<u8>> = .Some([])
+                let bytes: Vec<u8> = []
+                let known = true
+                for at in 0..size { if plain.cells.lookup(cell(index, p.spaces()[index].wrap(offset.wrapping_add(at)))) is .Some(b) { bytes.push(b) } else { known = false } }
+                expected = if known { .Some(bytes.clone()) } else { .None }
+                if s.read(place) != expected { return "step $step: read $index $offset $size" }
+                if !is_register && size <= 8 {
+                    let quick = (try load_memory(mut s.memory, space.index, offset, size.to_u32())).ok()
+                    if quick.is_some() != known { return "step $step: load $index $offset $size" }
+                    if quick is .Some(value) && s.get(place) != .Some(value) { return "step $step: load gives another value" }
+                }
+            },
+        }
+        if step % 16 == 0 {
+            // Every byte with a value, and nothing else.
+            let count: u64 = 0
+            for index in spaces { for run in s.known_ranges(gutted.pcode.SpaceId { index: index.to_u32() }) {
+                count += run.1
+                for at in 0..run.1 { if !plain.cells.contains(cell(index, run.0 + at)) { return "step $step: $index ${run.0 + at} has a value" } }
+            } }
+            if count != plain.cells.len() { return "step $step: $count bytes, not ${plain.cells.len()}" }
+        }
+    }
+    ""
+}
+
+test "a state does the same as a slow and simple one" {
+    provide { std.sys.Host } {
+        for which in [("x86", "x86.ldefs", "x86:LE:64:default"), ("ARM", "ARM.ldefs", "ARM:LE:32:v8"), ("MIPS", "mips.ldefs", "MIPS:BE:32:default"), ("x86", "x86.ldefs", "x86:LE:16:Real Mode")] {
+            let p = load_processor(which.0, which.1, which.2)?
+            for seed in 1u64..25 { assert check_random_state(p, seed, 500)? == "" }
+        }
+    }
+}
+
+test "differences between random states" {
+    provide { std.sys.Host } {
+        for which in [("x86", "x86.ldefs", "x86:LE:64:default"), ("MIPS", "mips.ldefs", "MIPS:BE:32:default")] {
+            let p = load_processor(which.0, which.1, which.2)?
+            for seed in 1u64..60 {
+                let r = Rolls { at: seed * 77_000 }
+                let a = State.new(p, 0x100_0000)
+                let b = State.new(p, 0x100_0000)
+                let spaces: Vec<u64> = []
+                for index in 1..p.spaces().len() { if p.spaces()[index].kind is .Memory | .Register { spaces.push(index) } }
+                for _ in 0..30 {
+                    let index = spaces[r.next(spaces.len())]
+                    let is_register = p.spaces()[index].kind is .Register
+                    let offset = if is_register { r.next(64) } else { corner(mut r, p.spaces()[index].extent) }
+                    let place = gutted.pcode.Varnode { space: gutted.pcode.SpaceId { index: index.to_u32() }, size: 1 + r.next(24).to_u32(), offset }
+                    let bytes: Vec<u8> = [r.next(3).to_u8() for _ in 0..place.size]
+                    let who = r.next(3)
+                    if who != 0 { if r.next(6) == 0 { a.unset(place)? } else { a.write(place, bytes)? } }
+                    if who != 1 { if r.next(6) == 0 { b.unset(place)? } else { b.write(place, bytes)? } }
+                }
+                let expected: Vec<Difference> = []
+                for index in spaces {
+                    let space = gutted.pcode.SpaceId { index: index.to_u32() }
+                    let all: Vec<u64> = []
+                    for s in [a.clone(), b.clone()] { for run in s.known_ranges(space) { for at in 0..run.1 { all.push(run.0 + at) } } }
+                    all.sort()
+                    let last: Option<u64> = .None
+                    for offset in all {
+                        if last == .Some(offset) { continue }
+                        last = .Some(offset)
+                        if a.read(gutted.pcode.Varnode { space, size: 1, offset }) == b.read(gutted.pcode.Varnode { space, size: 1, offset }) { continue }
+                        let n = expected.len()
+                        if n > 0 && expected[n - 1].space == space && expected[n - 1].offset + expected[n - 1].length - 1 == offset.wrapping_sub(1) {
+                            expected[n - 1].length += 1
+                        } else {
+                            expected.push(Difference { space, offset, length: 1 })
+                        }
+                    }
+                }
+                expected.sort_by { x, y => x.space.index.cmp(y.space.index).then(x.offset.cmp(y.offset)) }
+                assert a.differences(b, 10_000) == expected
+                assert b.differences(a, 10_000) == expected
+            }
+        }
+    }
+}

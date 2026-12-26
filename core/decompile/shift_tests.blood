@@ -1,0 +1,94 @@
+namespace gutted.decompile
+
+priv fn shift_source(move f: gutted.ir.Function, result: gutted.ir.ValueId, width: u8, effects: [gutted.ir.ValueId]) -> str {
+    f.blocks.push(.{ effects: effects.to_vec(), end: .Return { value: .Some(result) } })
+    assert f.faults() == []
+    let program = gutted.model.Program.new([], [("debug", .Debug)])
+    let number = gutted.model.Type.Integer { size: width, signed: true }
+    says(mut program, "debug", 0, [
+        named("shifted")
+        .Name { at: at(80), name: .{ text: "read_word" } }
+        .Name { at: at(96), name: .{ text: "read_count" } }
+        .Prototype { at: at(64), prototype: .{ result: .Integer { size: f.width(result), signed: true }, parameters: [
+            .{ name: "x", of: number.clone() }, .{ name: "n", of: number.clone() }
+        ] } }
+    ])
+    let abi = Convention { registers: .{ index: 0 }, arguments: [0, 1], result: 2, stack_pointer: 3, kept: [], popped: 0, stack_arguments: 0 }
+    let (tree, source) = make_tree(mut gutted.model.Lens.new(program), abi, false, [], move f)
+    tree.write_c(source).text.clone()
+}
+
+priv fn shifted(op: gutted.ir.Op, width: u8, count: Option<u64>) -> str {
+    let f = gutted.ir.Function.new(64)
+    let x = f.input(.Register(0), width)
+    let n = if count is .Some(amount) { f.push(.Constant, width, [], amount, gutted.ir.NOWHERE) } else { f.input(.Register(1), width) }
+    let result = f.push(op, width, [x, n], 0, gutted.ir.NOWHERE)
+    shift_source(move f, result, width, [])
+}
+
+test "a left shift cannot shift a negative signed value or overflow the signed result" {
+    assert shifted(.Shl, 4, .Some(1)).contains("return (unsigned)x << 1;")
+    assert shifted(.Shl, 8, .Some(63)).contains("return (uint64_t)x << 63;")
+    let f = gutted.ir.Function.new(64)
+    let x = f.input(.Register(0), 4)
+    let wide = f.push(.SignExtend, 8, [x], 0, gutted.ir.NOWHERE)
+    let two = f.push(.Constant, 8, [], 2, gutted.ir.NOWHERE)
+    let product = f.push(.Mul, 8, [wide, two], 0, gutted.ir.NOWHERE)
+    let mask = f.push(.Constant, 8, [], 0x1fffffffe, gutted.ir.NOWHERE)
+    let result = f.push(.And, 8, [product, mask], 0, gutted.ir.NOWHERE)
+    assert shift_source(move f, result, 4, []).contains("(uint64_t)x << 1")
+}
+
+test "a nonnegative left operand can still shift into the sign bit" {
+    for amount in [8u64, 24] {
+        let f = gutted.ir.Function.new(64)
+        let x = f.input(.Register(0), 4)
+        let mask = f.push(.Constant, 4, [], 255, gutted.ir.NOWHERE)
+        let byte = f.push(.And, 4, [x, mask], 0, gutted.ir.NOWHERE)
+        let n = f.push(.Constant, 4, [], amount, gutted.ir.NOWHERE)
+        let result = f.push(.Shl, 4, [byte, n], 0, gutted.ir.NOWHERE)
+        let text = shift_source(move f, result, 4, [])
+        if amount == 8 { assert text.contains("return (x & 255) << 8;") }
+        else { assert text.contains("return (unsigned)(x & 255) << 24;") }
+    }
+}
+
+test "unbounded shift counts use zero or sign fill and a masked count needs no guard" {
+    assert shifted(.Shl, 4, .None).contains("(unsigned)n < 32 ? (unsigned)x << n : 0")
+    assert shifted(.Shr, 8, .None).contains("(uint64_t)n < 64 ? (uint64_t)x >> n : 0")
+    assert shifted(.Sar, 4, .None).contains("x >> ((unsigned)n < 32 ? n : 31)")
+    assert shifted(.Shl, 2, .None).contains("(uint16_t)n < 16 ? (uint16_t)x << n : 0")
+    assert shifted(.Shl, 4, .Some(32)).contains("return 0;")
+    assert shifted(.Shr, 8, .Some(std.u64.MAX)).contains("return 0;")
+    assert shifted(.Sar, 8, .Some(64)).contains("return x >> 63;")
+    let f = gutted.ir.Function.new(64)
+    let x = f.input(.Register(0), 4)
+    let n = f.input(.Register(1), 4)
+    let mask = f.push(.Constant, 4, [], 31, gutted.ir.NOWHERE)
+    let count = f.push(.And, 4, [n, mask], 0, gutted.ir.NOWHERE)
+    let result = f.push(.Shl, 4, [x, count], 0, gutted.ir.NOWHERE)
+    assert shift_source(move f, result, 4, []).contains("return (unsigned)x << (n & 31);")
+}
+
+test "a guarded shift executes its two calls once in source order even for a large count" {
+    let f = gutted.ir.Function.new(64)
+    f.calls.push(.{ target: .Some(80), instruction: 65, is_jump: false })
+    f.calls.push(.{ target: .Some(96), instruction: 66, is_jump: false })
+    let first = f.push(.Call, 4, [], 0, gutted.ir.NOWHERE)
+    let second = f.push(.Call, 4, [], 1, gutted.ir.NOWHERE)
+    let shifted = f.push(.Shr, 4, [first, second], 0, gutted.ir.NOWHERE)
+    let text = shift_source(move f, shifted, 4, [first, second])
+    assert text.split("read_word()").len() == 2 && text.split("read_count()").len() == 2
+    assert text.find("read_word()")? < text.find("read_count()")? && text.find("read_count()")? < text.find("return ")?
+    assert text.contains(" < 32 ? ") && text.contains(" : 0;")
+}
+
+test "a discarded shift result still evaluates its operand" {
+    let f = gutted.ir.Function.new(64)
+    f.calls.push(.{ target: .Some(80), instruction: 65, is_jump: false })
+    let word = f.push(.Call, 4, [], 0, gutted.ir.NOWHERE)
+    let count = f.push(.Constant, 4, [], 32, gutted.ir.NOWHERE)
+    let result = f.push(.Shl, 4, [word, count], 0, gutted.ir.NOWHERE)
+    let text = shift_source(move f, result, 4, [word])
+    assert text.split("read_word()").len() == 2 && text.contains(" & 0;") && !text.contains("<<")
+}

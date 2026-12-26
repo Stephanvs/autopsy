@@ -1,10 +1,42 @@
 # Emulation
 
-Emulation runs the code of a program on a processor that exists only in software. Nothing starts on the real machine, so you can run a function from a firmware image, a program for another operating system, or code that you do not trust. This area answers the question "what does this code do when it runs?" for a person who has only the file. It also covers two relatives of emulation. Symbolic execution computes with unknown inputs, and data flow analysis computes facts that hold for every run.
+`gut emulate` evaluates one function from the open program. Each call starts with a fresh copy of the loaded bytes, a simulated stack and the arguments you supply. Gutted interprets the instructions in memory. It never starts the program or calls host libraries on its behalf.
 
-The full list of features is in [features.tsv](features.tsv).
+## Try a function
 
-## What it covers
+After [building Gutted](../../README.md), open the unoptimized Linux sample from the repository root and ask for the greatest common divisor of 48 and 18.
+
+```sh
+./gut open samples/bin/linux-x86_64/control_flow-O0
+./gut emulate gcd 48 18
+```
+
+```text
+function      gcd
+entry         0x1001f40
+instructions  42
+register      RAX
+status        returned
+return        6
+hex           0x6
+```
+
+In [the C source](../../samples/src/control_flow.c), `gcd` takes successive remainders of 12, 6 and 0. The last nonzero remainder is 6. The optimized Linux samples omit the name `gcd`. For the same call on Linux AArch64 `control_flow-O2`, use `./gut emulate 0x1010a64 48 18` after opening that file.
+
+Check `status` before using the result. Try `./gut emulate gcd 48 18 --steps 1` on the first sample. The call stops at `0x1001f41` with `step limit reached`. A stopped call reports the reason and address and omits the return value.
+
+## Limits
+
+- The command uses Linux calling conventions for supported ELF files. It refuses PE and Mach-O files, even for the same processor.
+- Pass up to 64 integers or addresses in decimal or `0x` notation. Put `--` before a negative argument, as in `./gut emulate classify -- -7`. A fixed prototype supplies the width and signedness of the result. Without one, the command prints the unsigned contents of the integer return register. In this example, `0xffffffff` represents the C `int` value `-1`.
+- Each call has 64 MiB of guest memory and a default budget of 100,000 steps. Set `--steps` from 1 to 1,000,000. Repeated operations inside a single instruction can consume extra steps.
+- An external call, an unsupported instruction or a read of an unset value can stop the run. For example, `./gut emulate countdown 2` on the first sample stops at `puts`. On x86-64, pushing a full register onto the stack preserves any unset bytes. The call stops if it later reads one of those bytes.
+
+Run `blood test core/requests/emulation_sample_tests.blood` to check the [sample builds](../../samples/README.md) against the source.
+
+## What the feature index covers
+
+The [feature index](features.tsv) tracks both implemented and planned capabilities.
 
 - **The engine.** It executes instructions, holds registers and memory, and supports several processors.
 - **State before a run.** A run needs a start address, a stack, a heap, and values for registers and memory.

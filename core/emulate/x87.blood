@@ -1,0 +1,143 @@
+namespace gutted.emulate
+
+/// What the x87 computes in an instruction for which p-code only has a name.
+@derive(Copy, Eq, Show)
+pub enum X87Function {
+    /// The angle of the point (second, first) from the positive x-axis.
+    ArcTangent
+    /// 2 to the power of the operand, minus 1.
+    PowerMinusOne
+    Logarithm
+    /// The first operand times 2 to the power of the second one, whose fraction does not count.
+    Scale
+    Significand, Exponent
+}
+
+/// The results are the nearest numbers of ten bytes. A processor can be off by one in the last place. `false` means that
+/// the operands do not fit, or that the instruction is not defined for them.
+priv fn run_x87(mut file: Vec<u8>, function: X87Function, inputs: [Place], out: Place, direction: Rounding) -> bool {
+    let count: u64 = if function is .ArcTangent | .Scale { 2 } else { 1 }
+    if inputs.len() != count || out.size != 10 || inputs.any({ input => input.size != 10 }) { return false }
+    let bits = [load_u128(file, input.position, 10) for input in inputs]
+    let operands = [decode_float(.Extended, value) for value in bits]
+    let a = operands[0]
+    let result: Real = match function {
+        .ArcTangent => angle_of(a, operands[1]),
+        .PowerMinusOne => {
+            let .Some(value) = power_minus_one(a) else { return false }
+            value
+        },
+        .Logarithm => binary_logarithm(a),
+        .Scale => scale_float(a, operands[1]),
+        .Significand => if a is .Finite { negative, significand, .. } { Real.Finite { negative, exponent: 0, significand } } else { a },
+        .Exponent => match a {
+            .Finite { exponent, .. } => whole_float(exponent.to_i64()),
+            .Zero(_) => .Infinite(true),
+            .Infinite(_) => .Infinite(false),
+            .Nan(_) => a,
+        },
+    }
+    let value = if result is .Nan(_) { extended_nan(bits.view_of()) } else { encode_rounded(.Extended, result, Manner { direction, precision: 64 }) }
+    store_u128(mut file, out.position, 10, value)
+    true
+}
+
+priv const ONE_FLOAT: Real = Real.Finite { negative: false, exponent: 0, significand: U128 { high: 0x8000_0000_0000_0000, low: 0 } }
+priv const PI: Real = Real.Finite { negative: false, exponent: 1, significand: U128 { high: 0xC90F_DAA2_2168_C234, low: 0xC4C6_628B_80DC_1CD1 } }
+priv const LOGARITHM_OF_TWO: Real = Real.Finite { negative: false, exponent: -1, significand: U128 { high: 0xB172_17F7_D1CF_79AB, low: 0xC9E3_B398_03F2_F6AF } }
+/// The binary logarithm of e.
+priv const LOGARITHM_OF_E: Real = Real.Finite { negative: false, exponent: 0, significand: U128 { high: 0xB8AA_3B29_5C17_F0BB, low: 0xBE87_FED0_691D_3E89 } }
+
+priv fn whole_float(value: i64) -> Real { float_from_whole(value < 0, U128 { high: 0, low: value.unsigned_abs() }) }
+
+/// The sum of the first `count` terms x^(2n+1) / (2n+1), whose signs can alternate.
+priv fn odd_series(x: Real, count: i64, alternates: bool) -> Real {
+    let square = multiply_floats(x, x)
+    let power = x
+    let sum = x
+    for index in 1..count {
+        power = multiply_floats(power, if alternates { negate_float(square) } else { square })
+        sum = add_floats(sum, divide_floats(power, whole_float(2 * index + 1)))
+    }
+    sum
+}
+
+/// The arc tangent of a number from 0 to 1.
+priv fn arc_tangent(x: Real) -> Real {
+    // Each round halves the angle, and leaves at most 0.099 in the end.
+    let reduced = x
+    for _ in 0..3 { reduced = divide_floats(reduced, add_floats(ONE_FLOAT, root_float(add_floats(ONE_FLOAT, multiply_floats(reduced, reduced))))) }
+    scaled(odd_series(reduced, 20, true), 3)
+}
+
+priv fn angle_of(y: Real, x: Real) -> Real {
+    if y is .Nan(_) { return y }
+    if x is .Nan(_) { return x }
+    let quarter = scaled(PI, -1)
+    let is_steep = y is .Infinite(_) && !(x is .Infinite(_)) || x is .Zero(_) && !(y is .Zero(_))
+    let size: Real = if is_steep {
+        quarter
+    } else if y is .Infinite(_) {
+        scaled(PI, -2)
+    } else if y is .Zero(_) || x is .Infinite(_) {
+        .Zero(false)
+    } else {
+        let (height, width) = (absolute_float(y), absolute_float(x))
+        if compare_floats(height, width) == .Some(.Greater) {
+            subtract_floats(quarter, arc_tangent(divide_floats(width, height)))
+        } else {
+            arc_tangent(divide_floats(height, width))
+        }
+    }
+    let angle = if is_minus(x) && !is_steep { subtract_floats(PI, size) } else { size }
+    if is_minus(y) { negate_float(angle) } else { angle }
+}
+
+/// `None` for numbers beyond 1 and -1.
+priv fn power_minus_one(x: Real) -> Option<Real> {
+    if x is .Nan(_) | .Zero(_) { return .Some(x) }
+    if compare_floats(absolute_float(x), ONE_FLOAT) == .Some(.Greater) { return .None }
+    let term = multiply_floats(x, LOGARITHM_OF_TWO)
+    let sum = term
+    for index in 2i64..36 {
+        term = divide_floats(multiply_floats(term, multiply_floats(x, LOGARITHM_OF_TWO)), whole_float(index))
+        sum = add_floats(sum, term)
+    }
+    .Some(sum)
+}
+
+priv fn binary_logarithm(x: Real) -> Real {
+    let .Finite { negative, exponent, significand } = x else {
+        return match x {
+            .Zero(_) => .Infinite(true),
+            .Infinite(true) => INVALID,
+            other => other,
+        }
+    }
+    if negative { return INVALID }
+    // Between the root of one half and that of 2.
+    let halves = significand.high > 0xB504_F333_F9DE_6484
+    let rest = Real.Finite { negative: false, exponent: if halves { -1 } else { 0 }, significand }
+    let power = whole_float((exponent + if halves { 1 } else { 0 }).to_i64())
+    let ratio = divide_floats(subtract_floats(rest, ONE_FLOAT), add_floats(rest, ONE_FLOAT))
+    if ratio is .Zero(_) { return power }
+    add_floats(power, multiply_floats(scaled(odd_series(ratio, 27, false), 1), LOGARITHM_OF_E))
+}
+
+priv fn scale_float(a: Real, by: Real) -> Real {
+    if a is .Nan(_) { return a }
+    let minus = is_minus(a)
+    match by {
+        .Nan(_) => by,
+        .Infinite(true) => if a is .Infinite(_) { INVALID } else { .Zero(minus) },
+        .Infinite(false) => if a is .Zero(_) { INVALID } else { .Infinite(minus) },
+        .Zero(_) => a,
+        .Finite { negative, .. } => {
+            // Further than from the smallest number to the largest.
+            let most: u64 = 0x1_0000
+            let limbs = whole_limbs(absolute_float(by), 1)
+            let distance = if compare_floats(absolute_float(by), whole_float(most.to_i64())) == .Some(.Less) { limbs[0] } else { most }.to_i32()
+            scaled(a, if negative { -distance } else { distance })
+        },
+    }
+}

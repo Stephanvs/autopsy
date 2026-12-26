@@ -1,0 +1,512 @@
+namespace gutted.sleigh
+
+// Writes a definition the way Ghidra does. Symbols that only the source needs are left out, and the others
+// get new numbers in the same order.
+
+priv struct Output {
+    r: Records
+    /// The new number of each symbol, or `NONE`.
+    symbols: Vec<u32>
+    /// The new number of each scope, or `NONE`.
+    scopes: Vec<u32>
+    symbol_count: u32
+    last: Place = EVERYWHERE
+    scope_count: u32
+}
+
+priv fn write_definition(mut c: Compiler, tree: Tree) -> Vec<u8> fails { Stopped } {
+    let o = Output { r: Records { data: std.bytes.Bytes.new() }, symbols: [], scopes: Vec.filled(c.scope_parents.len(), NONE), symbol_count: 0, scope_count: 0 }
+    number_symbols(c, mut o)
+    open_record(mut o.r, REC_DEFINITION)
+    put_count(mut o.r, ATT_VERSION, FORMAT_VERSION.to_u32())
+    put_flag(mut o.r, ATT_BIG_ENDIAN, c.big_endian)
+    put_count(mut o.r, ATT_ALIGN, c.alignment)
+    put_unsigned(mut o.r, ATT_UNIQUE_BASE, unique_base(c))
+    if c.longest_delay_slot > 0 { put_unsigned(mut o.r, ATT_LONGEST_DELAY, c.longest_delay_slot) }
+    if c.has_cross_build { put_unsigned(mut o.r, ATT_UNIQUE_MASK, CROSS_BUILD_MASK) }
+    if !c.sections.is_empty() { put_unsigned(mut o.r, ATT_SECTION_COUNT, c.sections.len()) }
+    open_record(mut o.r, REC_SOURCE_FILES)
+    for at in 0..c.constructor_files.len() {
+        open_record(mut o.r, REC_SOURCE_FILE)
+        put_text(mut o.r, ATT_NAME, c.constructor_files[at])
+        put_count(mut o.r, ATT_INDEX, at.to_u32())
+        close_record(mut o.r, REC_SOURCE_FILE)
+    }
+    close_record(mut o.r, REC_SOURCE_FILES)
+    write_spaces(c, mut o.r)
+    write_symbols(c, tree, mut o)
+    close_record(mut o.r, REC_DEFINITION)
+    if o.r.data.len() > MOST_OUTPUT {
+        error_at(mut c, o.last, "the definition is larger than the compiler can handle")
+        fail Stopped {}
+    }
+    let Output { r, .. } = move o
+    let Records { data } = move r
+    std.bytes.Bytes.into_vec(move data)
+}
+
+/// An instruction that another one inserts with `crossbuild` needs temporaries of its own. The engine
+/// tells them apart by the bits of `CROSS_BUILD_MASK`, so all offsets leave these bits free.
+priv const CROSS_BUILD_MASK: u64 = 0xFF
+priv const CROSS_BUILD_SHIFT: u64 = 8
+
+priv fn unique_offset(c: Compiler, offset: u64) -> u64 {
+    if c.has_cross_build { (offset & ~CROSS_BUILD_MASK) << CROSS_BUILD_SHIFT | offset & CROSS_BUILD_MASK } else { offset }
+}
+
+/// Where the offsets start that no temporary uses.
+priv fn unique_base(c: Compiler) -> u64 {
+    if c.has_cross_build { (c.next_temporary + CROSS_BUILD_MASK + 1) << CROSS_BUILD_SHIFT } else { c.next_temporary }
+}
+
+priv fn number_symbols(c: Compiler, mut o: Output) {
+    let is_needed: Vec<bool> = Vec.filled(c.symbols.len(), false)
+    for at in 0..c.symbols.len() {
+        is_needed[at] = c.symbols[at].scope == 0 && match c.symbols[at].meaning {
+            .Space(_) | .Token(_) | .Epsilon | .Section(_) | .BitRange { .. } | .Macro(_) => false,
+            .Table(table) => c.tables[table].progress is .Done,
+            _ => true,
+        }
+    }
+    for operand in c.operands {
+        if operand.constructor != NONE && c.tables[c.constructors[operand.constructor].table].progress is .Done { is_needed[operand.symbol] = true }
+    }
+    let has_symbols: Vec<bool> = Vec.filled(c.scope_parents.len(), false)
+    has_symbols[0] = true
+    for at in 0..c.symbols.len() {
+        if is_needed[at] {
+            has_symbols[c.symbols[at].scope] = true
+            o.symbols.push(o.symbol_count)
+            o.symbol_count += 1
+        } else {
+            o.symbols.push(NONE)
+        }
+    }
+    for at in 0..has_symbols.len() {
+        if has_symbols[at] {
+            o.scopes[at] = o.scope_count
+            o.scope_count += 1
+        }
+    }
+}
+
+priv fn write_spaces(c: Compiler, mut r: Records) {
+    open_record(mut r, REC_SPACES)
+    put_text(mut r, ATT_DEFAULT_SPACE, c.names[c.spaces[c.default_space].name])
+    for at in 1..c.spaces.len() {
+        let space = c.spaces[at]
+        let kind = if at == OTHER_SPACE { REC_SPACE_OTHER } else if at == UNIQUE_SPACE { REC_SPACE_UNIQUE } else { REC_SPACE }
+        open_record(mut r, kind)
+        put_text(mut r, ATT_NAME, c.names[space.name])
+        put_count(mut r, ATT_INDEX, at.to_u32())
+        put_flag(mut r, ATT_BIG_ENDIAN, c.big_endian)
+        // Registers and temporaries exist at once, and memory only after the decompiler has looked at the registers.
+        put_count(mut r, ATT_DELAY, if kind == REC_SPACE && space.kind is .Memory { 1 } else { 0 })
+        put_count(mut r, ATT_SIZE, space.size)
+        if space.word_size > 1 { put_count(mut r, ATT_WORD_SIZE, space.word_size) }
+        put_flag(mut r, ATT_PHYSICAL, at != OTHER_SPACE)
+        close_record(mut r, kind)
+    }
+    close_record(mut r, REC_SPACES)
+}
+
+/// The kind of the record of a symbol. The next number is that of its head.
+priv fn record_kind(meaning: Meaning) -> u32 {
+    match meaning {
+        .UserOperation(_) => REC_USER_OPERATION,
+        .Value { .. } => REC_VALUE,
+        .Context { .. } => REC_CONTEXT,
+        .Numbers { .. } => REC_VALUE_MAP,
+        .Labels { .. } => REC_NAMES,
+        .Registers { .. } => REC_VARNODE_LIST,
+        .Varnode { .. } => REC_VARNODE,
+        .Operand(_) => REC_OPERAND,
+        .Start => REC_START_SYMBOL,
+        .Next => REC_NEXT_SYMBOL,
+        .Next2 => REC_NEXT2_SYMBOL,
+        .Table(_) => REC_TABLE,
+        _ => REC_NULL,
+    }
+}
+
+priv fn write_symbols(c: Compiler, tree: Tree, mut o: Output) {
+    open_record(mut o.r, REC_SYMBOLS)
+    put_count(mut o.r, ATT_SCOPE_COUNT, o.scope_count)
+    put_count(mut o.r, ATT_SYMBOL_COUNT, o.symbol_count)
+    for at in 0..o.scopes.len() {
+        if o.scopes[at] == NONE { continue }
+        open_record(mut o.r, REC_SCOPE)
+        put_unsigned(mut o.r, ATT_ID, o.scopes[at].to_u64())
+        put_unsigned(mut o.r, ATT_PARENT, o.scopes[c.scope_parents[at]].to_u64())
+        close_record(mut o.r, REC_SCOPE)
+    }
+    for at in 0..c.symbols.len() {
+        if o.symbols[at] == NONE { continue }
+        if o.r.data.len() > MOST_OUTPUT { return }
+        o.last = c.symbols[at].place
+        let head = record_kind(c.symbols[at].meaning) + 1
+        open_record(mut o.r, head)
+        put_text(mut o.r, ATT_NAME, c.symbols[at].name)
+        put_unsigned(mut o.r, ATT_ID, o.symbols[at].to_u64())
+        put_unsigned(mut o.r, ATT_SCOPE, o.scopes[c.symbols[at].scope].to_u64())
+        close_record(mut o.r, head)
+    }
+    for at in 0..c.symbols.len() {
+        // A definition that is too large is refused later. This only saves the memory.
+        if o.symbols[at] != NONE && o.r.data.len() <= MOST_OUTPUT { write_symbol(c, tree, mut o, at.to_u32()) }
+    }
+    close_record(mut o.r, REC_SYMBOLS)
+}
+
+priv fn write_symbol(c: Compiler, tree: Tree, mut o: Output, symbol: u32) {
+    o.last = c.symbols[symbol].place
+    let meaning = c.symbols[symbol].meaning
+    let kind = record_kind(meaning)
+    open_record(mut o.r, kind)
+    put_unsigned(mut o.r, ATT_ID, o.symbols[symbol].to_u64())
+    match meaning {
+        .UserOperation(index) => put_count(mut o.r, ATT_INDEX, index),
+        .Value { formula } => write_formula(c, mut o, formula),
+        .Context { formula, register, low, high, follows_flow } => {
+            put_unsigned(mut o.r, ATT_VARNODE, o.symbols[register].to_u64())
+            put_count(mut o.r, ATT_LOW, low)
+            put_count(mut o.r, ATT_HIGH, high)
+            put_flag(mut o.r, ATT_FLOW, follows_flow)
+            write_formula(c, mut o, formula)
+        },
+        .Numbers { formula, entries } => {
+            write_formula(c, mut o, formula)
+            for at in entries.first..entries.first + entries.count {
+                open_record(mut o.r, REC_MAPPED_VALUE)
+                put_signed(mut o.r, ATT_VALUE, c.numbers[at] ?? NO_VALUE)
+                close_record(mut o.r, REC_MAPPED_VALUE)
+            }
+        },
+        .Labels { formula, entries } => {
+            write_formula(c, mut o, formula)
+            for at in entries.first..entries.first + entries.count {
+                open_record(mut o.r, REC_NAME)
+                if c.labels[at] is .Some(label) { put_text(mut o.r, ATT_NAME, label) }
+                close_record(mut o.r, REC_NAME)
+            }
+        },
+        .Registers { formula, entries } => {
+            write_formula(c, mut o, formula)
+            for at in entries.first..entries.first + entries.count {
+                if c.choices[at] == NONE {
+                    put_empty(mut o.r, REC_NULL)
+                    continue
+                }
+                open_record(mut o.r, REC_VARNODE_REFERENCE)
+                put_unsigned(mut o.r, ATT_ID, o.symbols[c.choices[at]].to_u64())
+                close_record(mut o.r, REC_VARNODE_REFERENCE)
+            }
+        },
+        .Varnode { space, offset, size } => {
+            put_space(mut o.r, space)
+            put_unsigned(mut o.r, ATT_OFFSET, offset)
+            put_count(mut o.r, ATT_SIZE, size)
+        },
+        .Operand(operand) => write_operand(c, mut o, operand),
+        .Table(table) => {
+            put_count(mut o.r, ATT_CONSTRUCTOR_COUNT, c.tables[table].constructors.len().to_u32())
+            for constructor in c.tables[table].constructors {
+                o.last = c.constructors[constructor].place
+                write_constructor(c, mut o, constructor)
+                if o.r.data.len() > MOST_OUTPUT { return }
+            }
+            write_node(c, tree, mut o.r, c.tables[table].root)
+        },
+        _ => {},
+    }
+    close_record(mut o.r, kind)
+}
+
+priv fn write_operand(c: Compiler, mut o: Output, operand: u32) {
+    let own = c.operands[operand]
+    if own.definition is .Symbol(symbol) { put_unsigned(mut o.r, ATT_SUBSYMBOL, o.symbols[symbol].to_u64()) }
+    put_count(mut o.r, ATT_OFFSET, own.offset)
+    put_index(mut o.r, ATT_BASE, if own.base == NONE { NONE } else { c.operands[own.base].index })
+    put_count(mut o.r, ATT_MIN_LENGTH, own.min_length)
+    if own.is_code { put_flag(mut o.r, ATT_CODE, true) }
+    put_count(mut o.r, ATT_INDEX, own.index)
+    write_operand_value(c, mut o, operand)
+    if own.definition is .Formula(formula) { write_formula(c, mut o, formula) }
+}
+
+priv fn write_operand_value(c: Compiler, mut o: Output, operand: u32) {
+    let own = c.operands[operand]
+    let constructor: view Constructor = c.constructors[own.constructor]
+    open_record(mut o.r, REC_OPERAND_VALUE)
+    put_count(mut o.r, ATT_INDEX, own.index)
+    put_unsigned(mut o.r, ATT_TABLE, o.symbols[c.tables[constructor.table].symbol].to_u64())
+    put_unsigned(mut o.r, ATT_CONSTRUCTOR, constructor.index.to_u64())
+    close_record(mut o.r, REC_OPERAND_VALUE)
+}
+
+priv fn arithmetic_kind(how: Arithmetic) -> u32 {
+    match how {
+        .Add => REC_ADD,
+        .Subtract => REC_SUBTRACT,
+        .Multiply => REC_MULTIPLY,
+        .Divide => REC_DIVIDE,
+        .ShiftLeft => REC_SHIFT_LEFT,
+        .ShiftRight => REC_SHIFT_RIGHT,
+        .And => REC_AND,
+        .Or => REC_OR,
+        .Xor => REC_XOR,
+    }
+}
+
+priv fn write_formula(c: Compiler, mut o: Output, formula: u32) {
+    match c.formulas[formula] {
+        .Field { token, low, high, signed } => {
+            let big_endian = c.tokens[token].big_endian
+            let bits = 8 * c.token_sizes[token]
+            open_record(mut o.r, REC_TOKEN_FIELD)
+            put_flag(mut o.r, ATT_BIG_ENDIAN, big_endian)
+            put_flag(mut o.r, ATT_SIGN_BIT, signed)
+            put_count(mut o.r, ATT_START_BIT, low)
+            put_count(mut o.r, ATT_END_BIT, high)
+            put_count(mut o.r, ATT_START_BYTE, if big_endian { (bits - high - 1) / 8 } else { low / 8 })
+            put_count(mut o.r, ATT_END_BYTE, if big_endian { (bits - low - 1) / 8 } else { high / 8 })
+            put_count(mut o.r, ATT_SHIFT, low % 8)
+            close_record(mut o.r, REC_TOKEN_FIELD)
+        },
+        .Context { first, last, signed } => {
+            open_record(mut o.r, REC_CONTEXT_FIELD)
+            put_flag(mut o.r, ATT_SIGN_BIT, signed)
+            put_count(mut o.r, ATT_START_BIT, first)
+            put_count(mut o.r, ATT_END_BIT, last)
+            put_count(mut o.r, ATT_START_BYTE, first / 8)
+            put_count(mut o.r, ATT_END_BYTE, last / 8)
+            put_count(mut o.r, ATT_SHIFT, 7 - last % 8)
+            close_record(mut o.r, REC_CONTEXT_FIELD)
+        },
+        .Constant(value) => {
+            open_record(mut o.r, REC_INTEGER)
+            put_signed(mut o.r, ATT_VALUE, value)
+            close_record(mut o.r, REC_INTEGER)
+        },
+        .Operand(operand) => write_operand_value(c, mut o, operand),
+        .Start => put_empty(mut o.r, REC_START_VALUE),
+        .Next => put_empty(mut o.r, REC_NEXT_VALUE),
+        .Next2 => put_empty(mut o.r, REC_NEXT2_VALUE),
+        .Binary { how, left, right } => {
+            open_record(mut o.r, arithmetic_kind(how))
+            write_formula(c, mut o, left)
+            write_formula(c, mut o, right)
+            close_record(mut o.r, arithmetic_kind(how))
+        },
+        .Negate(inner) => {
+            open_record(mut o.r, REC_NEGATE)
+            write_formula(c, mut o, inner)
+            close_record(mut o.r, REC_NEGATE)
+        },
+        .Not(inner) => {
+            open_record(mut o.r, REC_NOT)
+            write_formula(c, mut o, inner)
+            close_record(mut o.r, REC_NOT)
+        },
+    }
+}
+
+/// The bits `first..=last` of a word, which lie in one word of the context.
+priv fn word_mask(first: u32, last: u32) -> u64 { low_bits(last - first + 1) << (31 - last % 32) }
+
+priv fn write_constructor(c: Compiler, mut o: Output, constructor: u32) {
+    let own: view Constructor = c.constructors[constructor]
+    open_record(mut o.r, REC_CONSTRUCTOR)
+    put_unsigned(mut o.r, ATT_PARENT, o.symbols[c.tables[own.table].symbol].to_u64())
+    put_index(mut o.r, ATT_FIRST, own.first_blank)
+    put_count(mut o.r, ATT_LENGTH, own.min_length)
+    put_count(mut o.r, ATT_SOURCE, own.source)
+    put_count(mut o.r, ATT_LINE, if c.options.omit_lines { 0 } else { own.place.line })
+    for operand in own.operands {
+        open_record(mut o.r, REC_OPERAND_REFERENCE)
+        put_unsigned(mut o.r, ATT_ID, o.symbols[c.operands[operand].symbol].to_u64())
+        close_record(mut o.r, REC_OPERAND_REFERENCE)
+    }
+    for print in own.prints {
+        if print is .Text(text) {
+            open_record(mut o.r, REC_PRINT)
+            put_text(mut o.r, ATT_PIECE, text)
+            close_record(mut o.r, REC_PRINT)
+        } else if print is .Operand(operand) {
+            open_record(mut o.r, REC_PRINT_OPERAND)
+            put_count(mut o.r, ATT_ID, c.operands[operand].index)
+            close_record(mut o.r, REC_PRINT_OPERAND)
+        }
+    }
+    for change in own.changes {
+        write_change(c, mut o, change)
+        if o.r.data.len() > MOST_OUTPUT { return }
+    }
+    if own.effect is .Some(template) { write_template(c, mut o.r, template, NONE) }
+    for section in 0..own.sections.len() {
+        if own.sections[section] is .Some(template) { write_template(c, mut o.r, template, section.to_u32()) }
+    }
+    close_record(mut o.r, REC_CONSTRUCTOR)
+}
+
+priv fn write_change(c: Compiler, mut o: Output, change: Change) {
+    match change {
+        .Set { formula, first, last } => {
+            open_record(mut o.r, REC_CONTEXT_CHANGE)
+            put_count(mut o.r, ATT_I, first / 32)
+            put_count(mut o.r, ATT_SHIFT, 31 - last % 32)
+            put_unsigned(mut o.r, ATT_MASK, word_mask(first, last))
+            write_formula(c, mut o, formula)
+            close_record(mut o.r, REC_CONTEXT_CHANGE)
+        },
+        .Commit { symbol, first, last, follows_flow } => {
+            open_record(mut o.r, REC_COMMIT)
+            put_unsigned(mut o.r, ATT_ID, o.symbols[symbol].to_u64())
+            put_count(mut o.r, ATT_NUMBER, first / 32)
+            put_unsigned(mut o.r, ATT_MASK, word_mask(first, last))
+            put_flag(mut o.r, ATT_FLOW, follows_flow)
+            close_record(mut o.r, REC_COMMIT)
+        },
+    }
+}
+
+priv fn write_template(c: Compiler, mut r: Records, template: Template, section: u32) {
+    open_record(mut r, REC_TEMPLATE)
+    if section != NONE { put_count(mut r, ATT_SECTION, section) }
+    if template.delay_slot > 0 { put_count(mut r, ATT_DELAY, template.delay_slot.to_u32()) }
+    if template.labels > 0 { put_count(mut r, ATT_LABELS, template.labels) }
+    if template.result is .Some(result) { write_export(c, mut r, result) } else { put_empty(mut r, REC_NULL) }
+    for step in template.steps { write_step(c, mut r, step) }
+    close_record(mut r, REC_TEMPLATE)
+}
+
+priv fn write_export(c: Compiler, mut r: Records, result: Export) {
+    let unique = Part.Space(UNIQUE_SPACE)
+    let in_unique = result.pointer_space == unique || (result.space == unique && result.pointer_space is .Real(_))
+    open_record(mut r, REC_HANDLE_TEMPLATE)
+    write_part(c, mut r, result.space)
+    write_part(c, mut r, result.size)
+    write_part(c, mut r, result.pointer_space)
+    write_offset(c, mut r, result.pointer_offset, in_unique)
+    write_part(c, mut r, result.pointer_size)
+    write_part(c, mut r, result.temporary_space)
+    write_offset(c, mut r, result.temporary_offset, result.temporary_space == unique)
+    close_record(mut r, REC_HANDLE_TEMPLATE)
+}
+
+priv fn write_offset(c: Compiler, mut r: Records, offset: Part, in_unique: bool) {
+    if in_unique && offset is .Real(value) { write_part(c, mut r, .Real(unique_offset(c, value))) } else { write_part(c, mut r, offset) }
+}
+
+priv fn write_part(c: Compiler, mut r: Records, part: Part) {
+    match part {
+        .Real(value) => {
+            open_record(mut r, REC_REAL)
+            put_unsigned(mut r, ATT_VALUE, value)
+            close_record(mut r, REC_REAL)
+        },
+        .Handle { operand, field, plus } => {
+            open_record(mut r, REC_HANDLE_PART)
+            put_count(mut r, ATT_VALUE, c.operands[operand].index)
+            put_count(mut r, ATT_SELECT, match field {
+                .Space => 0,
+                .Offset => 1,
+                .Size => 2,
+                .OffsetPlus => 3,
+            })
+            if field is .OffsetPlus { put_unsigned(mut r, ATT_PLUS, plus) }
+            close_record(mut r, REC_HANDLE_PART)
+        },
+        .Space(space) => {
+            open_record(mut r, REC_SPACE_PART)
+            put_space(mut r, space)
+            close_record(mut r, REC_SPACE_PART)
+        },
+        .Start => put_empty(mut r, REC_START_PART),
+        .Next => put_empty(mut r, REC_NEXT_PART),
+        .Next2 => put_empty(mut r, REC_NEXT2_PART),
+        .CurrentSpace => put_empty(mut r, REC_CURRENT_SPACE),
+        .CurrentSpaceSize => put_empty(mut r, REC_CURRENT_SPACE_SIZE),
+        .Label(label) => {
+            open_record(mut r, REC_RELATIVE)
+            put_unsigned(mut r, ATT_VALUE, label.to_u64())
+            close_record(mut r, REC_RELATIVE)
+        },
+    }
+}
+
+priv fn write_varnode(c: Compiler, mut r: Records, v: Varnode) {
+    open_record(mut r, REC_VARNODE_TEMPLATE)
+    write_part(c, mut r, v.space)
+    write_offset(c, mut r, v.offset, is_temporary(v))
+    write_part(c, mut r, v.size)
+    close_record(mut r, REC_VARNODE_TEMPLATE)
+}
+
+/// The number of an opcode in compiled definitions, the inverse of `gutted.pcode.Opcode.from_code`.
+priv fn code_of(opcode: gutted.pcode.Opcode) -> u64 {
+    let code: u64 = 1
+    while code < 128 && gutted.pcode.Opcode.from_code(code) != .Some(opcode) { code += 1 }
+    code
+}
+
+priv fn write_step(c: Compiler, mut r: Records, step: Step) {
+    let (code, number): (u64, Option<u64>) = match step.action {
+        .Operation(opcode) => (code_of(opcode), .None),
+        .Build(operand) => (CODE_BUILD, .Some(c.operands[operand].index.to_u64())),
+        .DelaySlot(bytes) => (CODE_DELAY_SLOT, .Some(bytes)),
+        .Label(label) => (CODE_LABEL, .Some(label.to_u64())),
+        .CrossBuild { section } => (CODE_CROSS_BUILD, .Some(section.to_u64())),
+        .Macro(_) => return,
+    }
+    open_record(mut r, REC_OPERATION)
+    put_signed(mut r, ATT_CODE, code.to_i64())
+    if step.output is .Some(output) { write_varnode(c, mut r, output) } else { put_empty(mut r, REC_NULL) }
+    for input in step.inputs { write_varnode(c, mut r, input) }
+    if number is .Some(value) { write_varnode(c, mut r, constant(value, 4)) }
+    close_record(mut r, REC_OPERATION)
+}
+
+priv fn write_node(c: Compiler, tree: Tree, mut r: Records, node: u32) {
+    let own = tree.nodes[node]
+    open_record(mut r, REC_DECISION)
+    put_count(mut r, ATT_NUMBER, own.count)
+    put_flag(mut r, ATT_CONTEXT, own.on_context)
+    put_count(mut r, ATT_START_BIT, own.start)
+    put_count(mut r, ATT_SIZE, own.bits)
+    if own.bits > 0 {
+        for child in own.first..own.first + (1u32 << own.bits) { write_node(c, tree, mut r, child) }
+    } else {
+        for at in own.first..own.first + own.count {
+            let candidate = tree.candidates[tree.leaves[at]]
+            open_record(mut r, REC_PAIR)
+            put_count(mut r, ATT_ID, c.constructors[candidate.constructor].index)
+            write_match(mut r, candidate.pattern)
+            close_record(mut r, REC_PAIR)
+        }
+    }
+    close_record(mut r, REC_DECISION)
+}
+
+priv fn write_match(mut r: Records, m: Match) {
+    if m.sight is .Both { open_record(mut r, REC_COMBINED_PATTERN) }
+    if !(m.sight is .Bytes) { write_bits(mut r, REC_CONTEXT_PATTERN, m.context) }
+    if !(m.sight is .Context) { write_bits(mut r, REC_INSTRUCTION_PATTERN, m.bytes) }
+    if m.sight is .Both { close_record(mut r, REC_COMBINED_PATTERN) }
+}
+
+priv fn write_bits(mut r: Records, kind: u32, b: Bits) {
+    let length = end_of(b) - b.at
+    open_record(mut r, kind)
+    open_record(mut r, REC_PATTERN_BLOCK)
+    put_count(mut r, ATT_OFFSET, b.at)
+    put_signed(mut r, ATT_NONZERO, if b.never { -1 } else { length.to_i64() })
+    for word in 0..(length + 3) / 4 {
+        open_record(mut r, REC_MASK_WORD)
+        put_unsigned(mut r, ATT_MASK, bits_at(b.mask, b.at, 8 * b.at + 32 * word, 32).to_u64())
+        put_unsigned(mut r, ATT_VALUE, bits_at(b.value, b.at, 8 * b.at + 32 * word, 32).to_u64())
+        close_record(mut r, REC_MASK_WORD)
+    }
+    close_record(mut r, REC_PATTERN_BLOCK)
+    close_record(mut r, kind)
+}

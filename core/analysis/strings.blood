@@ -1,0 +1,162 @@
+namespace gutted.analysis
+
+pub fn strings_pass() -> Pass {
+    Pass { name: "strings", about: "Recognize terminated text in data", strength: .Guess, phase: .Shape, wakes: each_region, scans_regions: true, run: strings_run }
+}
+
+priv const LONGEST_STRING: u64 = 16_384
+
+/// Returns one Unicode scalar and its size in bytes. UTF-16 and UTF-32 use the program's byte order.
+pub fn character(bytes: [u8], width: u64, big: bool) -> Option<(u32, u64)> {
+    if bytes.len() < width || width == 0 { return .None }
+    if width == 1 {
+        let first = bytes[0]
+        if first < 128 { return .Some((first.to_u32(), 1)) }
+        let size: u64 = if first < 0xc2 || first > 0xf4 { return .None } else if first < 0xe0 { 2 } else if first < 0xf0 { 3 } else { 4 }
+        if bytes.len() < size || !bytes[..size].is_valid_utf8() { return .None }
+        let value = first.to_u32() & (0x7fu32 >> size.to_u32())
+        for i in 1..size { value = value << 6 | (bytes[i] & 0x3f).to_u32() }
+        return .Some((value, size))
+    }
+    if width != 2 && width != 4 { return .None }
+    let value = word_at(bytes[..width], big).to_u32()
+    if width == 2 && value >= 0xd800 && value < 0xdc00 && bytes.len() >= 4 {
+        let low = word_at(bytes[2..4], big).to_u32()
+        if low >= 0xdc00 && low < 0xe000 { return .Some((0x10000 + ((value - 0xd800) << 10) + (low - 0xdc00), 4)) }
+    }
+    if value > 0x10ffff || value >= 0xd800 && value < 0xe000 { .None } else { .Some((value, width)) }
+}
+
+priv fn printable(value: u32) -> bool {
+    value == 9 || value == 10 || value == 13 || value >= 32 && value < 127 || value >= 0xa0 && value <= 0x10ffff
+        && !(value >= 0xe000 && value < 0xf900) && value & 0xffff < 0xfffe
+}
+
+@derive(Copy)
+priv struct TextRun {
+    bytes: u64 = 0
+    letters: u64 = 0
+    words: u64 = 0
+    ascii: u64 = 0
+    terminated: bool = false
+}
+
+priv fn scan_text(bytes: [u8], width: u64, big: bool) -> TextRun {
+    let run = TextRun {}
+    let previous: u32 = 0
+    let changes: u64 = 0
+    while run.bytes < bytes.len() && run.bytes < LONGEST_STRING {
+        let (value, size) = character(bytes[run.bytes..], width, big) ?? break
+        if value == 0 {
+            run.terminated = true
+            run.bytes += width
+            break
+        }
+        if !printable(value) { break }
+        // Unrelated pairs of bytes usually alternate between distant Unicode blocks.
+        if width > 1 && value >= 128 {
+            let block = if value >= 0x4e00 && value <= 0x9fff { 0x4e } else { value >> 8 }
+            if previous != 0 && previous != block { changes += 1 }
+            previous = block
+            if run.letters >= 8 && changes * 2 > run.letters { break }
+        }
+        run.bytes += size
+        run.letters += 1
+        if value < 128 { run.ascii += 1 }
+        if value >= 'a' && value <= 'z' || value >= 'A' && value <= 'Z' || value >= '0' && value <= '9' || value >= 0xa0 { run.words += 1 }
+    }
+    run
+}
+
+/// A reference supports short format strings and strings without Latin letters.
+priv fn convincing(run: TextRun, width: u64, used: bool, boundary: bool) -> bool {
+    if !run.terminated || run.letters == 0 { return false }
+    if used { return run.letters >= 2 || run.words == 1 }
+    if !boundary || run.letters < 4 || run.words < 2 { return false }
+    width == 1 || run.ascii * 2 >= run.letters
+}
+
+/// Positive offsets in a relative jump table can spell valid UTF-32. Look for two distinct
+/// destinations of the same jump, allowing several cases to share the first destination.
+priv fn relative_jump_prefix(mut lens: gutted.model.Lens, base: gutted.model.Address, units: [u8], big: bool) -> Option<u64> {
+    let first = base.plus(word_at(units[..4], big))?
+    let mapped = lens.region_at(first)?
+    if !mapped.value.access.execute { return .None }
+    let sources: std.BTreeSet<gutted.model.Address> = std.BTreeSet.new()
+    for (link, kind) in move lens.links_to(first) {
+        if kind is .Jump { let _ = sources.insert(link.from) }
+    }
+    if sources.is_empty() { return .None }
+    for i in 1..std.num.min(8, units.len() / 4) {
+        let next = base.plus(word_at(units[i * 4..i * 4 + 4], big))?
+        if next == first { continue }
+        if lens.links_to(next).any({ source => source.1 is .Jump && sources.contains(source.0.from) }) {
+            return .Some((i + 1) * 4)
+        }
+        break
+    }
+    .None
+}
+
+priv fn strings_run(mut work: Work) {
+    let .Place(first) = work.unit else { return }
+    let mapped = work.lens.region_at(first) ?? return
+    if !is_program_data(mapped.value) { return }
+    let size = piece_size(first, mapped)
+    if size == 0 { return }
+    let big = if work.knowledge.processor is .Some(processor) { processor.is_big_endian() } else { false }
+    let skipped = first.since(mapped.extent.start) ?? return
+    let before = std.num.min(skipped, 4)
+    let available = mapped.value.file_size.saturating_sub(skipped)
+    let bytes: Vec<u8> = Vec.filled(before + std.num.min(available, size + LONGEST_STRING), 0)
+    let start = first.space.at(first.offset() - before)
+    let count = work.lens.read(start, mut bytes)
+    let checked: [u64; 5] = [0, 0, 0, 0, 0]
+    let i = before
+    while i < count && i < before + size && work.lens.step() {
+        let at = start.plus(i) ?? break
+        if bytes[i] == 0 && !big {
+            i += 1
+            continue
+        }
+        let rest = bytes.view_of()[i..count]
+        let narrow = scan_text(rest, 1, big)
+        let boundary = i == 0 || bytes[i - 1] == 0
+        let looks_wide = at.offset() % 2 == 0 && rest.len() >= 4 && (if big { rest[0] == 0 } else { rest[1] == 0 })
+        let strong = convincing(narrow, 1, false, boundary)
+        let used = !strong && (narrow.letters > 0 || looks_wide || boundary && at.offset() % 2 == 0)
+            && work.lens.links_to(at).any({ source => source.1 is .Pointer })
+        let width: u64 = 1
+        let run = narrow
+        if (looks_wide || used && !narrow.terminated) && at.offset() % 2 == 0 {
+            for w in [4u64, 2] {
+                if i < checked[w] || at.offset() % w != 0 || rest.len() < w * 2 { continue }
+                if !used && (word_at(rest[..w], big) >= 128 || word_at(rest[w..2 * w], big) >= 128) { continue }
+                let candidate = scan_text(rest, w, big)
+                checked[w] = i + candidate.bytes
+                if !candidate.terminated && candidate.bytes >= LONGEST_STRING {
+                    work.draft.say(.Problem { at, problem: .{ cause: .TooMany, subject: "bytes in a possible wide string" } })
+                }
+                if candidate.ascii > 0 && candidate.ascii * 3 < candidate.letters { continue }
+                if candidate.letters >= 2 && convincing(candidate, w, used, boundary) {
+                    width = w
+                    run = candidate
+                    break
+                }
+            }
+        }
+        if width == 4 && relative_jump_prefix(mut work.lens, at, rest[..run.bytes - 4], big) is .Some(prefix) {
+            // The zero may terminate a real string after the table. Reconsider later starts.
+            i += prefix
+            checked[4] = i
+            continue
+        }
+        if convincing(run, width, used, boundary) && work.lens.given_cover_at(at).is_none() {
+            work.draft.say(.Cover { at, cover: .Data { size: run.bytes, of: .Array { of: .Character(width.to_u8()), count: run.bytes / width } } })
+        }
+        if !run.terminated && run.bytes >= LONGEST_STRING {
+            work.draft.say(.Problem { at, problem: .{ cause: .TooMany, subject: "bytes in a possible string" } })
+        }
+        i += std.num.max(1, run.bytes)
+    }
+}

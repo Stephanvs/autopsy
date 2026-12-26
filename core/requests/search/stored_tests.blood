@@ -1,0 +1,96 @@
+namespace gutted
+
+test "stored search pages through names and aliases even without a primary name" {
+    provide { gutted.model.Library.Empty, gutted.analysis.Monitor.Silent, std.tasks.PoolTasks } {
+        let session = Session.open(tiny(), Saved {})?
+        let draft = gutted.model.Draft.new()
+        draft.say(.Name { at: at(0x1100), name: .{ text: "ReadItem" } })
+        draft.say(.Alias { at: at(0x1100), name: .{ text: "READ_ALIAS" } })
+        draft.say(.Alias { at: at(0x1110), name: .{ text: "readOnly" } })
+        tell(mut session, PERSON, move draft)
+        let first = session.ask(.Find { kind: .Name, query: "read", ignore_case: true, limit: 1 }, asker("a"))?.answer
+        let .Table(page) = first else { fail NotFound {} }
+        assert page.rows.len() == 1 && page.rows[0].cells[2].text == "ReadItem" && page.more.is_some()
+        assert page.rows[0].cells[0].spans[0].at == .Some(at(0x1100))
+        let rest = find(session, .Find { kind: .Name, query: "read", ignore_case: true, after: page.more.clone() })?
+        let .Table(more) = rest else { fail NotFound {} }
+        assert more.more.is_none()
+        assert [row.cells[2].text.clone() for row in more.rows] == ["READ_ALIAS", "readOnly"]
+        assert more.rows[0].cells[0].text == "0x1100" && more.rows[0].cells[2].spans[0].about is .Some(.Alias(_))
+        assert find(session, .Find { kind: .Name, query: "read", whole_word: true, ignore_case: true })?.to_text().is_empty()
+        assert find(session, .Find { kind: .Name, query: "readOnly" })?.to_text().contains("0x1110")
+    }
+}
+
+test "stored search respects comment precedence and Unicode word boundaries" {
+    provide { gutted.model.Library.Empty, gutted.analysis.Monitor.Silent } {
+        let session = Session.open(tiny(), Saved {})?
+        let before = gutted.model.Remark { at: at(0x1000), place: .Before }
+        let weaker = gutted.model.Draft.new()
+        weaker.say(.Comment { remark: before, text: "stale" })
+        tell(mut session, ASSISTANT, move weaker)
+        let draft = gutted.model.Draft.new()
+        draft.say(.Comment { remark: before, text: "βcat, CAT_chase, cat!" })
+        draft.say(.Comment { remark: .{ at: at(0x1000), place: .Beside }, text: "the Cat" })
+        tell(mut session, PERSON, move draft)
+        assert find(session, .Find { kind: .Comment, query: "stale" })?.to_text().is_empty()
+        assert find(session, .Find { kind: .Comment, query: "CAT", whole_word: true })?.to_text().is_empty()
+        assert find(session, .Find { kind: .Comment, query: "cat,", whole_word: true })?.to_text().is_empty()
+        let answer = find(session, .Find { kind: .Comment, query: "Cat", ignore_case: true, whole_word: true, limit: 1 })?
+        let .Table(page) = answer else { fail NotFound {} }
+        assert page.more == .Some("1") && page.rows[0].cells[2].spans[0].about == .Some(.Comment(before))
+        let rest = find(session, .Find { kind: .Comment, query: "Cat", ignore_case: true, whole_word: true, after: page.more.clone() })?
+        assert rest.to_text() == "0x1000  beside  the Cat\n"
+    }
+}
+
+test "stored search decodes strings beyond listing previews and wildcards count Unicode scalars" {
+    provide { gutted.model.Library.Empty, gutted.analysis.Monitor.Silent } {
+        let file = tiny()
+        file.append_copy(Vec.filled(300, 'x'))
+        file.append_copy(b" end\n\x00")
+        file.append_copy([65, 0, 0x3c, 0xd8, 0x0d, 0xdf, 90, 0, 0, 0])
+        let session = Session.open(move file, Saved {})?
+        let draft = gutted.model.Draft.new()
+        draft.say(.Region { at: at(0x3000), mapped: .{ name: ".rodata", size: 316, access: .{}, file_offset: 64, file_size: 316 } })
+        draft.say(.Cover { at: at(0x3000), cover: .Data { size: 306, of: .Array { of: .Character(1), count: 306 } } })
+        draft.say(.Cover { at: at(0x3132), cover: .Data { size: 10, of: .Array { of: .Character(2), count: 5 } } })
+        tell(mut session, PERSON, move draft)
+        assert find(session, .Find { kind: .String, query: "end\n" })?.to_text().contains("0x3000")
+        assert find(session, .Find { kind: .String, query: "\\x0a" })?.to_text().is_empty()
+        assert find(session, .Find { kind: .String, query: "A?Z" })?.to_text().is_empty()
+        assert find(session, .Find { kind: .String, query: "a?z", wildcard: true, ignore_case: true })?.to_text() == "0x3132  string  A🌍Z\n"
+        assert find(session, .Find { kind: .String, query: "A**Z", wildcard: true, whole_word: true })?.to_text().contains("A🌍Z")
+    }
+}
+
+test "stored search refuses invalid cursors, enforces comparison limits and honours cancellation" {
+    provide { gutted.model.Library.Empty } {
+        let session = Session.open(tiny(), Saved {})?
+        provide { gutted.analysis.Monitor.Silent } {
+            for cursor in ["-1", "+1", "0x12", "oops", "18446744073709551616", "99999"] {
+                let refusal = (try find(session, .Find { kind: .Name, query: "entry", after: .Some(cursor.clone()) })).err() ?? fail NotFound {}
+                assert refusal.reason == .BadInput
+            }
+            let left: u64 = 20
+            let pattern = stored_pattern("a*????b", false, false, true)
+            assert (try stored_matches("aaaaaaaaaaaaaaaaa", pattern, mut left)).is_err()
+        }
+        provide { Monitor.Stopping } {
+            let refusal = (try find(session, .Find { kind: .Name, query: "entry" })).err() ?? fail NotFound {}
+            assert refusal.reason == .Cancelled
+        }
+    }
+}
+
+test "stored search matches wildcard parts in order and keeps word boundaries at the edges" {
+    provide { gutted.analysis.Monitor.Silent } {
+        let left: u64 = 10_000
+        let flags = stored_pattern("ab**?*cd", false, true, true)
+        assert stored_matches("grab. ab🌏cded cd!", flags, mut left)?
+        assert !stored_matches("grab. abcd", flags, mut left)?
+        assert !stored_matches("ab🌏cded", flags, mut left)?
+        assert stored_matches("grab. ab🌏cded", stored_pattern("*ab??*", false, true, true), mut left)?
+        assert stored_matches("text", stored_pattern("***", false, true, true), mut left)?
+    }
+}

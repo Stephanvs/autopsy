@@ -1,0 +1,455 @@
+namespace gutted.sleigh
+
+// The statements between the braces of a constructor or a macro.
+
+priv const SIZES_DISAGREE: str = "a temporary has two different sizes"
+
+/// Reads the effect of the current constructor, with its named sections.
+priv fn read_effect(mut c: Compiler) fails { Broken, Stopped } {
+    let templates: Vec<Template> = []
+    // The section that each template is for. The main one has none.
+    let owners: Vec<u32> = []
+    let owner = NONE
+    let place = c.constructors[c.constructor].place
+    let template = new_template(place)
+    let has_error = false
+    c.section_labels = []
+    while !(c.token.kind is .RightBrace) {
+        if c.token.kind is .ShiftLeft {
+            advance(mut c)
+            let name = read_name(mut c, "the name of a section")?
+            expect(mut c, .ShiftRight, "\">>\"")?
+            check_labels(mut c)
+            let finished = std.mem.replace(mut template, new_template(name.place))
+            templates.push(move finished)
+            owners.push(owner)
+            if owner != NONE { close_scope(mut c) }
+            owner = section_named(mut c, name)?
+            open_scope(mut c)
+            continue
+        }
+        read_statement_safely(mut c, mut template, owner != NONE, mut has_error)?
+    }
+    check_labels(mut c)
+    templates.push(move template)
+    owners.push(owner)
+    if owner != NONE { close_scope(mut c) }
+    if has_error { return }
+    let at: u64 = 0
+    for finished in move templates {
+        if finished.steps.is_empty() && finished.result is .None { note_empty(mut c, finished.place) }
+        attach_template(mut c, owners[at], move finished)
+        at += 1
+    }
+    let constructor = c.constructor
+    if std.mem.replace(mut c.constructors[constructor].effect, .None) is .Some(main) {
+        let own = main.clone()
+        finish_template(mut c, mut own)?
+        c.constructors[constructor].effect = .Some(move own)
+    }
+    for section in 0..c.constructors[constructor].sections.len() {
+        if std.mem.replace(mut c.constructors[constructor].sections[section], .None) is .Some(named) {
+            let own = named.clone()
+            finish_template(mut c, mut own)?
+            c.constructors[constructor].sections[section] = .Some(move own)
+        }
+    }
+}
+
+priv fn attach_template(mut c: Compiler, owner: u32, move template: Template) {
+    let constructor = c.constructor
+    c.longest_delay_slot = std.num.max(c.longest_delay_slot, template.delay_slot)
+    if owner == NONE {
+        if template.result is .Some(_) && c.constructors[constructor].table == 0 {
+            error_at(mut c, c.constructors[constructor].place, "an instruction cannot export anything, only the constructors of other tables can")
+        }
+        c.constructors[constructor].effect = .Some(move template)
+        return
+    }
+    while c.constructors[constructor].sections.len() <= owner { c.constructors[constructor].sections.push(.None) }
+    if c.constructors[constructor].sections[owner] is .Some(_) {
+        error_at(mut c, template.place, "the section \"${c.symbols[c.sections[owner]].name}\" is twice in this constructor")
+    }
+    c.constructors[constructor].sections[owner] = .Some(move template)
+}
+
+priv fn note_empty(mut c: Compiler, place: Place) {
+    c.empty_effects += 1
+    if c.options.list_empty_effects { warn(mut c.report, place, "this constructor has no effect") }
+}
+
+priv fn section_named(mut c: Compiler, name: Name) -> u32 fails { Broken } {
+    let symbol = find(mut c, name.text)
+    if symbol != NONE {
+        if c.symbols[symbol].meaning is .Section(section) { return section }
+        wrong_symbol(mut c, name.place, name.text, symbol, "the name of a section")
+        fail Broken {}
+    }
+    if c.sections.len() == MOST_SECTIONS {
+        error_at(mut c, name.place, "a definition can have at most $MOST_SECTIONS sections")
+        fail Broken {}
+    }
+    let section = c.sections.len().to_u32()
+    c.sections.push(add_symbol_to(mut c, 0, name.text.clone(), name.place, .Section(section)))
+    section
+}
+
+/// Reads the body of the current macro.
+priv fn read_macro_effect(mut c: Compiler, place: Place) -> Template fails { Broken, Stopped } {
+    let template = new_template(place)
+    let has_error = false
+    c.section_labels = []
+    while !(c.token.kind is .RightBrace) {
+        if c.token.kind is .ShiftLeft { fail unexpected(mut c, "a statement, because a macro has no sections,") }
+        if sees(c, "export") { fail unexpected(mut c, "a statement, because a macro cannot export,") }
+        read_statement_safely(mut c, mut template, false, mut has_error)?
+    }
+    check_labels(mut c)
+    if has_error { return template }
+    expand_macros(mut c, mut template)?
+    let _ = settle_sizes(mut c, mut template)?
+    template
+}
+
+/// Reads a statement. After an error it goes on behind the next semicolon.
+priv fn read_statement_safely(mut c: Compiler, mut template: Template, in_section: bool, mut has_error: bool) fails { Broken, Stopped } {
+    spend(mut c, 16)?
+    let nesting = c.nesting
+    if c.token.kind is .End { fail unexpected(mut c, "\"}\"") }
+    try {
+        let is_done = template.result is .Some(_)
+        let place = place_of(c, c.token)
+        if is_done && !(c.token.kind is .Semicolon) { error_at(mut c, place, "nothing can follow \"export\"") }
+        let steps = read_statement(mut c, mut template, in_section)?
+        add_steps(mut c, mut template, move steps, place)?
+    } catch {
+        Broken { .. } => {
+            has_error = true
+            c.nesting = nesting
+            while !(c.token.kind is .Semicolon | .RightBrace | .End) { advance(mut c) }
+            let _ = takes_kind(mut c, .Semicolon)
+        },
+    }
+}
+
+priv fn add_steps(mut c: Compiler, mut template: Template, move steps: Vec<Step>, place: Place) fails { Broken } {
+    for step in steps {
+        if step.inputs.len() > MOST_PARTS {
+            error_at(mut c, place, "a pcodeop can have at most ${MOST_PARTS - 1} arguments besides its operation number")
+            fail Broken {}
+        }
+        template.cost += 1 + step.inputs.len()
+        if step.action is .DelaySlot(bytes) {
+            if template.delay_slot != 0 { error_at(mut c, place, "a constructor can have only one \"delayslot\"") }
+            template.delay_slot = bytes
+        }
+        if step.action is .Label(_) { template.labels += 1 }
+    }
+    check_length(mut c, template.cost, place)?
+    template.steps.append_move(move steps)
+}
+
+priv fn read_statement(mut c: Compiler, mut template: Template, in_section: bool) -> Vec<Step> fails { Broken } {
+    let place = place_of(c, c.token)
+    if c.token.kind is .Less {
+        let label = read_label(mut c)?
+        if c.section_labels[label].is_placed {
+            error_at(mut c, place, "the label \"${c.symbols[c.section_labels[label].symbol].name}\" is placed twice")
+        }
+        c.section_labels[label].is_placed = true
+        return [Step { action: .Label(label), output: .None, inputs: [], place }]
+    }
+    let steps = read_simple_statement(mut c, mut template, in_section, place)?
+    expect(mut c, .Semicolon, "\";\" or an operator")?
+    steps
+}
+
+priv fn read_simple_statement(mut c: Compiler, mut template: Template, in_section: bool, place: Place) -> Vec<Step> fails { Broken } {
+    if c.token.kind is .Semicolon { fail unexpected(mut c, "a statement") }
+    if c.token.kind is .Star {
+        let star = read_star(mut c)?
+        let pointer = read_value(mut c)?
+        expect(mut c, .Assign, "\"=\" or an operator")?
+        let value = read_value(mut c)?
+        return store(mut c, star, move pointer, move value, place)
+    }
+    if takes_word(mut c, "local") { return read_local(mut c)? }
+    if takes_word(mut c, "goto") { return read_jump(mut c, .Branch, .BranchIndirect, place)? }
+    if takes_word(mut c, "call") { return read_jump(mut c, .Call, .CallIndirect, place)? }
+    if takes_word(mut c, "if") {
+        let condition = read_value(mut c)?
+        expect_word(mut c, "goto")?
+        if c.token.kind is .LeftBracket { fail unexpected(mut c, "a fixed target, because a jump with a condition cannot have a computed one,") }
+        let target = read_target(mut c)?
+        let inputs: Vec<Varnode> = []
+        let steps = gather([move target, move condition], mut inputs)
+        steps.push(operation(.BranchIf, .None, move inputs, place))
+        return steps
+    }
+    if takes_word(mut c, "return") {
+        expect(mut c, .LeftBracket, "\"[\" and the address to return to")?
+        let target = read_value(mut c)?
+        expect(mut c, .RightBracket, "\"]\" or an operator")?
+        let inputs: Vec<Varnode> = []
+        let steps = gather([move target], mut inputs)
+        steps.push(operation(.Return, .None, move inputs, place))
+        return steps
+    }
+    if takes_word(mut c, "build") {
+        let name = read_name(mut c, "the name of an operand")?
+        let symbol = find(mut c, name.text)
+        if c.constructor == NONE {
+            error_at(mut c, name.place, "a macro cannot use \"build\"")
+            fail Broken {}
+        }
+        if symbol != NONE {
+            if c.symbols[symbol].meaning is .Operand(operand) { return [Step { action: .Build(operand), output: .None, inputs: [], place }] }
+        }
+        wrong_symbol(mut c, name.place, name.text, symbol, "an operand")
+        fail Broken {}
+    }
+    if takes_word(mut c, "crossbuild") {
+        let target = read_storage(mut c)?
+        expect(mut c, .Comma, "\",\"")?
+        let name = read_name(mut c, "the name of a section")?
+        c.has_cross_build = true
+        return [Step { action: .CrossBuild { section: section_named(mut c, name)? }, output: .None, inputs: [target], place }]
+    }
+    if takes_word(mut c, "export") {
+        if in_section { error_at(mut c, place, "a named section cannot export anything") }
+        template.result = .Some(read_export(mut c)?)
+        return []
+    }
+    read_assignment(mut c, place)?
+}
+
+priv fn store(mut c: Compiler, star: Star, move pointer: Value, move value: Value, place: Place) -> Vec<Step> {
+    let inputs: Vec<Varnode> = [space_constant(star.space)]
+    let own = value.out
+    let steps = gather([move pointer, move value], mut inputs)
+    steps.push(operation(.Store, .None, move inputs, place))
+    if !set_size(mut own, .Real(star.size.to_u64()), mut steps) { error_at(mut c, place, SIZES_DISAGREE.clone()) }
+    let last = steps.len() - 1
+    steps[last].inputs[2] = own
+    steps
+}
+
+/// Declares a temporary that nothing has the name of yet.
+priv fn check_new(mut c: Compiler, name: Name) fails { Broken } {
+    if !is_free(mut c, name) { fail Broken {} }
+}
+
+/// The rest of `local name:size = value`, where the size and the value may be missing.
+priv fn read_local(mut c: Compiler) -> Vec<Step> fails { Broken } {
+    let name = read_name(mut c, "the name of a temporary")?
+    check_new(mut c, name)?
+    let size = if takes_kind(mut c, .Colon) { read_size(mut c)? } else { 0 }
+    if takes_kind(mut c, .Assign) {
+        let value = read_value(mut c)?
+        return assign_new(mut c, name, size, move value)
+    }
+    let v = temporary(mut c, .Real(size.to_u64()))
+    let _ = add_temporary(mut c, name, v)
+    []
+}
+
+priv fn add_temporary(mut c: Compiler, name: Name, v: Varnode) -> u32 {
+    let offset = if v.offset is .Real(offset) { offset } else { 0 }
+    let size = if v.size is .Real(size) { size.to_u32() } else { 0 }
+    add_symbol(mut c, name.text.clone(), name.place, .Varnode { space: UNIQUE_SPACE, offset, size })
+}
+
+/// Puts a value into a new temporary. Without a size of its own, it takes that of the value.
+priv fn assign_new(mut c: Compiler, name: Name, size: u32, move value: Value) -> Vec<Step> {
+    let v = Varnode { is_nameless: false, ..temporary(mut c, .Real(size.to_u64())) }
+    if size == 0 && value.out.size is .Real(own) { v.size = .Real(own) }
+    store_in(mut value, v, name.place)
+    let _ = add_temporary(mut c, name, v)
+    let Value { steps, .. } = move value
+    steps
+}
+
+/// Reads an assignment, or a call that has no result.
+priv fn read_assignment(mut c: Compiler, place: Place) -> Vec<Step> fails { Broken } {
+    let name = read_name(mut c, "a statement")?
+    if c.token.kind is .LeftParen {
+        let arguments = read_arguments(mut c)?
+        return call_statement(mut c, name, move arguments, place)?
+    }
+    if takes_kind(mut c, .Colon) {
+        check_new(mut c, name)?
+        let size = read_size(mut c)?
+        expect(mut c, .Assign, "\"=\"")?
+        let value = read_value(mut c)?
+        return assign_new(mut c, name, size, move value)
+    }
+    if takes_kind(mut c, .LeftBracket) {
+        let target = storage_named(mut c, name)?
+        let range = read_range(mut c)?
+        let at = place_of(c, c.token)
+        expect(mut c, .Assign, "\"=\"")?
+        let value = read_value(mut c)?
+        return assign_bits(mut c, target, range.0, range.1, move value, at)?
+    }
+    let at = place_of(c, c.token)
+    expect(mut c, .Assign, "\"=\", \":\", \"[\" or \"(\" after \"${name.text}\"")?
+    let value = read_value(mut c)?
+    let symbol = find(mut c, name.text)
+    if symbol == NONE {
+        if c.options.require_local { error_at(mut c, name.place, "\"${name.text}\" is new, so \"local\" has to come before it") }
+        return assign_new(mut c, name, 0, move value)
+    }
+    if c.symbols[symbol].meaning is .BitRange { register, first, count } {
+        let target = storage_of(c, register) ?? constant(0, 0)
+        return assign_bits(mut c, target, first, count, move value, at)?
+    }
+    let target = storage_named(mut c, name)?
+    store_in(mut value, target, at)
+    let Value { steps, .. } = move value
+    steps
+}
+
+priv fn call_statement(mut c: Compiler, name: Name, move arguments: Vec<Value>, place: Place) -> Vec<Step> fails { Broken } {
+    if name.text == "delayslot" {
+        check_count(mut c, name, arguments.len(), 1)?
+        let bytes = if arguments[0].out.offset is .Real(bytes) && is_constant(arguments[0].out) { bytes } else { std.u64.MAX }
+        if bytes == 0 || bytes > LONGEST_DELAY_SLOT {
+            error_at(mut c, name.place, "\"delayslot\" needs a number of bytes between 1 and $LONGEST_DELAY_SLOT")
+            fail Broken {}
+        }
+        return [Step { action: .DelaySlot(bytes), output: .None, inputs: [], place }]
+    }
+    let symbol = find(mut c, name.text)
+    if symbol != NONE && c.symbols[symbol].meaning is .UserOperation(index) {
+        return call_user_operation(index, move arguments, place)
+    }
+    if symbol != NONE && c.symbols[symbol].meaning is .Macro(index) {
+        if c.constructor == NONE && index + 1 == c.macros.len() {
+            error_at(mut c, name.place, "the macro \"${name.text}\" cannot use itself")
+            fail Broken {}
+        }
+        check_count(mut c, name, arguments.len(), c.macros[index].parameters.len())?
+        for at in 0..arguments.len() {
+            let is_code = c.operands[c.macros[index].parameters[at]].is_code
+            if is_code && arguments[at].out.offset is .Handle { operand, .. } { c.operands[operand].is_code = true }
+        }
+        let inputs: Vec<Varnode> = []
+        let steps = gather(move arguments, mut inputs)
+        steps.push(Step { action: .Macro(index), output: .None, inputs: move inputs, place })
+        return steps
+    }
+    if built_in(name.text) is .Some(_) || name.text is "cpool" | "newobject" || storage_of(c, symbol) is .Some(_) {
+        error_at(mut c, name.place, "nothing uses the result of \"${name.text}\"")
+    } else {
+        wrong_symbol(mut c, name.place, name.text, symbol, "a pcodeop or a macro")
+    }
+    fail Broken {}
+}
+
+// Jumps.
+
+/// Reads the target of a jump or call, and makes the operation for a fixed or a computed one.
+priv fn read_jump(
+    mut c: Compiler, direct: gutted.pcode.Opcode, computed: gutted.pcode.Opcode, place: Place,
+) -> Vec<Step> fails { Broken } {
+    let is_computed = takes_kind(mut c, .LeftBracket)
+    let target = if is_computed { read_value(mut c)? } else { read_target(mut c)? }
+    if is_computed { expect(mut c, .RightBracket, "\"]\" or an operator")? }
+    let inputs: Vec<Varnode> = []
+    let steps = gather([move target], mut inputs)
+    steps.push(operation(if is_computed { computed } else { direct }, .None, move inputs, place))
+    steps
+}
+
+priv fn read_target(mut c: Compiler) -> Value fails { Broken } {
+    if c.token.kind is .Less {
+        let label = read_label(mut c)?
+        c.section_labels[label].uses += 1
+        return value_of(Varnode { offset: .Label(label), ..constant(0, 4) })
+    }
+    let here = Varnode { space: .CurrentSpace, offset: ZERO, size: .CurrentSpaceSize, is_nameless: false }
+    if is_number(c.token.kind) {
+        let number = read_number(mut c, "an address")?
+        if !takes_kind(mut c, .LeftBracket) { return value_of(Varnode { offset: .Real(number), ..here }) }
+        let name = read_name(mut c, "the name of a space")?
+        expect(mut c, .RightBracket, "\"]\"")?
+        let space = space_named(mut c, name)?
+        return value_of(Varnode {
+            space: .Space(space), offset: .Real(number), size: .Real(c.spaces[space].size.to_u64()), is_nameless: false
+        })
+    }
+    let name = read_name(mut c, "an operand, an address, a label in \"<\" and \">\", or an expression in brackets")?
+    let symbol = find(mut c, name.text)
+    let meaning: Meaning = if symbol == NONE { .Epsilon } else { c.symbols[symbol].meaning }
+    match meaning {
+        .Start => value_of(Varnode { offset: .Start, ..here }),
+        .Next => value_of(Varnode { offset: .Next, ..here }),
+        .Next2 => value_of(Varnode { offset: .Next2, ..here }),
+        .Operand(operand) => {
+            c.operands[operand].is_code = true
+            value_of(operand_storage(c, operand))
+        },
+        _ => {
+            wrong_symbol(mut c, name.place, name.text, symbol, "an operand or an address, and computed targets are in brackets")
+            fail Broken {}
+        },
+    }
+}
+
+/// Reads `<name>` and returns the index of the label, which is new when nothing has the name yet.
+priv fn read_label(mut c: Compiler) -> u32 fails { Broken } {
+    expect(mut c, .Less, "\"<\"")?
+    let name = read_name(mut c, "the name of a label")?
+    expect(mut c, .Greater, "\">\"")?
+    let symbol = find(mut c, name.text)
+    if symbol == NONE {
+        let label = c.section_labels.len().to_u32()
+        if label.to_u64() == MOST_PARTS {
+            error_at(mut c, name.place, "an effect can have at most $MOST_PARTS labels")
+            fail Broken {}
+        }
+        let added = add_symbol(mut c, name.text.clone(), name.place, .Label(label))
+        c.section_labels.push(Label { symbol: added, is_placed: false, uses: 0 })
+        return label
+    }
+    if c.symbols[symbol].meaning is .Label(label) {
+        if label < c.section_labels.len() && c.section_labels[label].symbol == symbol { return label }
+        error_at(mut c, name.place, "the label \"${name.text}\" belongs to another section")
+        fail Broken {}
+    }
+    wrong_symbol(mut c, name.place, name.text, symbol, "a label")
+    fail Broken {}
+}
+
+/// Reports the labels of a section that nothing uses or places, and forgets them.
+priv fn check_labels(mut c: Compiler) {
+    let labels = std.mem.replace(mut c.section_labels, [])
+    for label in labels {
+        let place = c.symbols[label.symbol].place
+        let name = c.symbols[label.symbol].name.clone()
+        if label.uses == 0 {
+            error_at(mut c, place, "nothing jumps to the label \"$name\"")
+        } else if !label.is_placed {
+            error_at(mut c, place, "the label \"$name\" is not in this section")
+        }
+    }
+}
+
+priv fn read_export(mut c: Compiler) -> Export fails { Broken } {
+    let empty = Export {
+        space: ZERO, size: ZERO, pointer_space: ZERO, pointer_offset: ZERO, pointer_size: ZERO
+        temporary_space: ZERO, temporary_offset: ZERO
+    }
+    if c.token.kind is .Star {
+        let star = read_star(mut c)?
+        let name = read_name(mut c, "the name of the varnode that holds the address")?
+        let pointer = storage_named(mut c, name)?
+        return Export {
+            space: .Space(star.space), size: .Real(star.size.to_u64())
+            pointer_space: pointer.space, pointer_offset: pointer.offset, pointer_size: pointer.size
+            temporary_space: .Space(UNIQUE_SPACE), temporary_offset: .Real(new_temporary(mut c))
+        }
+    }
+    let v = read_storage(mut c)?
+    Export { space: v.space, size: v.size, pointer_offset: v.offset, ..empty }
+}

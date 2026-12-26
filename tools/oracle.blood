@@ -7,6 +7,10 @@
 /// the bytes, the kind of flow, the address after the instruction or `-`, the targets, the bits of
 /// the opcode, and for each operand its type in Ghidra's numbers and its bits.
 ///
+/// Our own library has corrections of some definitions. Rows with the instructions that a correction names
+/// may differ from Ghidra, and the tool counts them. In all other rows, only the numbers of temporaries and
+/// of named operations may differ.
+///
 /// With `--sample`, the tool writes a small set of rows that covers many constructors. The tests of
 /// the core library use such a set.
 namespace gutted.tools.oracle
@@ -24,6 +28,8 @@ pub struct Score {
     pub pcode: u64 = 0
     /// Matching rows that needed `ANALYZER_VARIABLE`.
     pub assisted: u64 = 0
+    /// Rows that differ because a correction changed the instruction.
+    pub corrected: u64 = 0
 }
 
 /// The memory for one decoder, which every row uses again.
@@ -32,12 +38,13 @@ pub struct Workspace {
     code: gutted.pcode.Code
     text: std.bytes.Bytes
     pcode: std.bytes.Bytes
+    numbers: gutted.pcode.Renumbering
 }
 
 pub fn Workspace.new() -> Workspace {
     Workspace {
         instruction: gutted.processors.Instruction.new(), code: gutted.pcode.Code.new()
-        text: std.bytes.Bytes.new(), pcode: std.bytes.Bytes.new()
+        text: std.bytes.Bytes.new(), pcode: std.bytes.Bytes.new(), numbers: gutted.pcode.Renumbering.new()
     }
 }
 
@@ -67,8 +74,30 @@ priv fn hex_bytes(text: str) -> Vec<u8> fails { std.Malformed } {
     bytes
 }
 
+/// The name of the correction that changes the instruction with this text.
+pub fn correction_of(corrections: Vec<gutted.tools.sleigh.Correction>, text: str) -> Option<str> {
+    for correction in corrections { if gutted.tools.sleigh.is_named(correction.instructions, text) { return .Some(correction.name.clone()) } }
+    .None
+}
+
+/// A branch includes the effect of its delay slot. A correction there can change the p-code
+/// of the branch, but cannot account for a different length or text.
+priv fn Workspace.correction(
+    mut w: Workspace, processor: gutted.processors.Processor, bytes: [u8], row: Row, corrections: Vec<gutted.tools.sleigh.Correction>,
+) -> Option<str> {
+    if corrections.is_empty() { return .None }
+    let text = w.text.to_str() ?? ""
+    if correction_of(corrections, text) is .Some(name) { return .Some(name.clone()) }
+    if text != row.text { return correction_of(corrections, row.text) }
+    if row.length == 0 || w.instruction.length() != row.length { return .None }
+    let slot = gutted.tools.sleigh.delay_slot_text(mut w.instruction, processor, bytes, row.address)
+    correction_of(corrections, slot)
+}
+
 /// Compares every row of one random file. It appends up to `show` differences to `report`.
-pub fn compare_random(processor: gutted.processors.Processor, rows: str, show: u64, mut report: str) -> Score fails { std.Malformed } {
+pub fn compare_random(
+    processor: gutted.processors.Processor, corrections: Vec<gutted.tools.sleigh.Correction>, rows: str, show: u64, mut report: str,
+) -> Score fails { std.Malformed } {
     let w = Workspace.new()
     let score = Score {}
     let context = processor.default_context(RANDOM_ADDRESS)
@@ -90,7 +119,7 @@ pub fn compare_random(processor: gutted.processors.Processor, rows: str, show: u
             score.matched += 1
         } else {
             let before = report.len()
-            compare_row(row, row.text, length, w, show, mut score, mut report)?
+            compare_row(processor, bytes, row, row.text, length, mut w, corrections, show, mut score, mut report)?
             if report.len() > before { report.push("    bytes   ${cells[0]}\n") }
         }
     }
@@ -99,7 +128,9 @@ pub fn compare_random(processor: gutted.processors.Processor, rows: str, show: u
 
 /// Compares the flow and the operands of each instruction in a facts file. `Score.text` counts wrong
 /// flows here, and `Score.pcode` counts wrong operands.
-pub fn compare_facts(processor: gutted.processors.Processor, rows: str, show: u64, mut report: str) -> Score fails { std.Malformed } {
+pub fn compare_facts(
+    processor: gutted.processors.Processor, corrections: Vec<gutted.tools.sleigh.Correction>, rows: str, show: u64, mut report: str,
+) -> Score fails { std.Malformed } {
     let instruction = gutted.processors.Instruction.new()
     let score = Score {}
     let context = processor.default_context(RANDOM_ADDRESS)
@@ -123,11 +154,15 @@ pub fn compare_facts(processor: gutted.processors.Processor, rows: str, show: u6
             score.matched += 1
             continue
         }
-        if flow != expected_flow { score.text += 1 }
-        if !same_operands { score.pcode += 1 }
-        if score.rows - score.matched > show { continue }
         let text = std.bytes.Bytes.new()
         processor.write_text(mut instruction, mut text)
+        if correction_of(corrections, text.to_str()?).is_some() {
+            score.corrected += 1
+            continue
+        }
+        if flow != expected_flow { score.text += 1 }
+        if !same_operands { score.pcode += 1 }
+        if score.rows - score.matched - score.corrected > show { continue }
         report.push("  ${text.to_str()?}\n    ghidra  $expected_flow\t${std.text.join(expected_operands, "\t")}\n")
         report.push("    gutted  $flow\t${std.text.join(operands, "\t")}\n    bytes   ${cells[0]}\n")
     }
@@ -198,8 +233,11 @@ priv const SAMPLE_BYTES: u64 = 30_000
 priv const SAMPLE_REFUSED: u64 = 12
 
 /// Picks rows of a random file so that they cover many constructors in few bytes. Each row keeps only
-/// the bytes that its result depends on.
-pub fn sample_rows(processor: gutted.processors.Processor, rows: str) -> Vec<str> fails { std.Malformed } {
+/// the bytes that its result depends on. A row that a correction changed has what the instruction does now,
+/// and the name of the correction.
+pub fn sample_rows(
+    processor: gutted.processors.Processor, corrections: Vec<gutted.tools.sleigh.Correction>, rows: str,
+) -> Vec<str> fails { std.Malformed } {
     let w = Workspace.new()
     let context = processor.default_context(RANDOM_ADDRESS)
     let picked: Vec<str> = []
@@ -219,8 +257,14 @@ pub fn sample_rows(processor: gutted.processors.Processor, rows: str) -> Vec<str
             for constructor in form { if !covered.contains(constructor) { fresh += 1 } }
             if fresh == 0 || lines[at].len() - cells[0].len() > most * fresh { continue }
             let row = Row { place: "", address: RANDOM_ADDRESS, length: length.to_u64(), text: cells[2].clone(), pcode: cells[3].clone(), start: 0 }
+            let mark = ""
+            if !w.matches(row, row.text, length) && w.correction(processor, bytes, row, corrections) is .Some(name) {
+                let text = w.text.to_str()?
+                mark = "\tcorrected by $name"
+                row = Row { text: move text, pcode: w.pcode.to_str()?, ..row }
+            }
             let kept = needed_bytes(mut w, processor, bytes, row, context)
-            let line = "${std.text.to_hex(bytes.slice(0, kept))}\t${cells[1]}\t${cells[2]}\t${cells[3]}"
+            let line = "${std.text.to_hex(bytes.slice(0, kept))}\t${row.length}\t${row.text}\t${row.pcode}$mark"
             if size + line.len() > SAMPLE_BYTES { continue }
             size += line.len()
             for constructor in form { let _ = covered.insert(constructor) }
@@ -247,7 +291,7 @@ priv fn needed_bytes(
     let flow = flow_text(processor, mut w.instruction) ?? ""
     for count in row.length..bytes.len() {
         let length = w.decode(processor, bytes.view_of()[0..count], RANDOM_ADDRESS, context)
-        if is_match(row, row.text, length, w) && (flow_text(processor, mut w.instruction) ?? "") == flow { return count }
+        if w.matches(row, row.text, length) && (flow_text(processor, mut w.instruction) ?? "") == flow { return count }
     }
     bytes.len()
 }
@@ -281,8 +325,8 @@ priv fn count_constructors(processor: gutted.processors.Processor, rows: Vec<str
     used.len()
 }
 
-priv fn write_sample(processor: gutted.processors.Processor, rows: str, facts: Option<str>, folder: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
-    let picked = sample_rows(processor, rows)?
+priv fn write_sample(processor: gutted.processors.Processor, corrections: Vec<gutted.tools.sleigh.Correction>, rows: str, facts: Option<str>, folder: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let picked = sample_rows(processor, corrections, rows)?
     std.sys.Fs.make_dir_all(std.path.join(folder, "random"))?
     std.sys.write_text(std.path.join(folder, std.path.join("random", file_name(processor.id))), "${std.text.join(picked, "\n")}\n")?
     if facts is .Some(text) {
@@ -351,13 +395,20 @@ priv fn matches_with_analyzer(
         let changed = context.clone()
         changed.set(variable, 1)
         let length = w.decode(processor, bytes, row.address, changed)
-        if is_match(row, text, length, w) { return true }
+        if w.matches(row, text, length) { return true }
     }
     false
 }
 
-priv fn is_match(row: Row, text: str, length: u32, w: Workspace) -> bool {
-    length == row.length && w.text.view_of().eq(std.bytes.of_str(text)) && w.pcode.view_of().eq(std.bytes.of_str(row.pcode))
+/// Whether the last instruction is that of a row, apart from the numbers of temporaries and named operations.
+priv fn Workspace.matches(mut w: Workspace, row: Row, text: str, length: u32) -> bool {
+    length == row.length && w.text.view_of().eq(std.bytes.of_str(text)) && w.same_pcode(row)
+}
+
+priv fn Workspace.same_pcode(mut w: Workspace, row: Row) -> bool {
+    if w.pcode.view_of().eq(std.bytes.of_str(row.pcode)) { return true }
+    let own = w.pcode.to_str() ?? ""
+    w.numbers.agrees(own, row.pcode)
 }
 
 /// How often to go over a program so that every change of the context reaches its address. Changes
@@ -367,7 +418,8 @@ priv const PASSES: u64 = 4
 /// Decodes every instruction of a program and compares it. The context starts with the defaults and
 /// then follows the changes that the instructions make.
 pub fn compare_program(
-    processor: gutted.processors.Processor, instructions: str, pcode: str, show: u64, mut report: str,
+    processor: gutted.processors.Processor, corrections: Vec<gutted.tools.sleigh.Correction>, instructions: str, pcode: str, show: u64
+    mut report: str,
 ) -> Score fails { std.Malformed } {
     let word_size = processor.spaces()[processor.code_space().index].word_size
     let listing = read_listing(instructions, pcode, word_size.to_u64())?
@@ -402,20 +454,20 @@ pub fn compare_program(
             let in_delay_slot = row.address < delay_end && row.text.starts_with("_")
             let expected: view str = if in_delay_slot { row.text[1..] } else { row.text[0..] }
             let bytes = listing.bytes.view_of()[row.start..end]
-            if !is_match(row, expected, length, w) && matches_with_analyzer(mut w, processor, bytes, row, expected, context) {
+            if !w.matches(row, expected, length) && matches_with_analyzer(mut w, processor, bytes, row, expected, context) {
                 score.assisted += 1
                 length = row.length.to_u32()
-            } else if !is_match(row, expected, length, w) {
+            } else if !w.matches(row, expected, length) {
                 length = w.decode(processor, bytes, row.address, context)
             }
-            compare_row(row, expected, length, w, show, mut score, mut differences)?
+            compare_row(processor, bytes, row, expected, length, mut w, corrections, show, mut score, mut differences)?
         }
         // Ghidra may have decoded an instruction before a later one changed its context.
         if pass == 0 || score.matched > best.matched {
             best = score
             report = move differences
         }
-        if best.matched == best.rows || changes.len() == known { break }
+        if best.matched + best.corrected == best.rows || changes.len() == known { break }
     }
     best
 }
@@ -441,19 +493,26 @@ priv fn run_end(listing: Listing, at: u64) -> u64 {
     end
 }
 
-priv fn compare_row(row: Row, text: str, length: u32, w: Workspace, show: u64, mut score: Score, mut report: str) fails { std.Malformed } {
+priv fn compare_row(
+    processor: gutted.processors.Processor, bytes: [u8],
+    row: Row, text: str, length: u32, mut w: Workspace, corrections: Vec<gutted.tools.sleigh.Correction>, show: u64, mut score: Score, mut report: str,
+) fails { std.Malformed } {
     score.rows += 1
-    if is_match(row, text, length, w) {
+    if w.matches(row, text, length) {
         score.matched += 1
+        return
+    }
+    if w.correction(processor, bytes, row, corrections).is_some() {
+        score.corrected += 1
         return
     }
     let same_length = length == row.length
     let same_text = w.text.view_of().eq(std.bytes.of_str(text))
-    let same_pcode = w.pcode.view_of().eq(std.bytes.of_str(row.pcode))
+    let same_pcode = w.same_pcode(row)
     if !same_length { score.length += 1 }
     if same_length && !same_text { score.text += 1 }
     if same_length && !same_pcode { score.pcode += 1 }
-    if score.rows - score.matched > show { return }
+    if score.rows - score.matched - score.corrected > show { return }
     report.push("  ${row.place}\n    ghidra  ${row.length} $text\n    gutted  $length ${w.text.to_str()?}\n")
     if same_length && !same_pcode { report.push("    ghidra  ${row.pcode}\n    gutted  ${w.pcode.to_str()?}\n") }
 }
@@ -492,6 +551,20 @@ pub fn load(language: Language) -> gutted.processors.Processor needs { std.sys.F
     gutted.processors.Processor.load(language.variant, definition, specification)?
 }
 
+/// The corrections next to the definitions of a library. Ghidra's own folder has none.
+pub fn find_corrections(definitions: str) -> Vec<gutted.tools.sleigh.Correction> needs { std.sys.Fs } fails {
+    std.sys.IoError, std.Malformed, gutted.tools.sleigh.BadCorrection,
+} {
+    let folder = std.path.normalize(std.path.join(definitions, "../corrections"))
+    if std.sys.Fs.exists(folder)? { gutted.tools.sleigh.read_corrections(folder)? } else { [] }
+}
+
+/// The corrections that change sources of the family of a language.
+pub fn corrections_of(all: Vec<gutted.tools.sleigh.Correction>, language: Language) -> Vec<gutted.tools.sleigh.Correction> {
+    let folder = language.folder.replace("\\", "/")
+    [c.clone() for c in all if c.changes.any({ change => folder.contains("/${change.path.split("/")[0]}/data/") })]
+}
+
 /// Compare the processor engine with Ghidra
 @derive(cli.Command)
 @cli.Command(name: "oracle")
@@ -510,7 +583,8 @@ priv struct Args {
 
 priv fn print_score(name: str, score: Score, report: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
     let line = "$name ${score.matched} of ${score.rows}"
-    if score.matched != score.rows {
+    if score.corrected > 0 { line.push(", ${score.corrected} corrected") }
+    if score.matched + score.corrected != score.rows {
         line.push(", wrong length ${score.length}, text ${score.text}, p-code ${score.pcode}")
     }
     if score.assisted > 0 { line.push(", ${score.assisted} of them with context from an analyzer") }
@@ -525,7 +599,7 @@ priv fn language_of(program: str) -> str {
 }
 
 /// Compares every program below `folder`, which has a folder for each target.
-priv fn run_programs(args: Args, languages: Vec<Language>, folder: str) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, gutted.processors.LoadError } {
+priv fn run_programs(args: Args, languages: Vec<Language>, corrections: Vec<gutted.tools.sleigh.Correction>, folder: str) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, gutted.processors.LoadError } {
     let total = Score {}
     let missing: u64 = 0
     if !std.sys.Fs.exists(folder)? { return true }
@@ -544,17 +618,18 @@ priv fn run_programs(args: Args, languages: Vec<Language>, folder: str) -> bool 
             let instructions = std.sys.Fs.read_text(std.path.join(place, "instructions.tsv"))?
             let pcode = std.sys.Fs.read_text(std.path.join(place, "pcode.tsv"))?
             let report = ""
-            let score = compare_program(load(languages[at])?, instructions, pcode, args.show, mut report)?
+            let score = compare_program(load(languages[at])?, corrections_of(corrections, languages[at]), instructions, pcode, args.show, mut report)?
             print_score(name, score, report)?
             total.rows += score.rows
             total.matched += score.matched
+            total.corrected += score.corrected
         }
     }
-    std.sys.Stdio.write_out("programs: ${total.matched} of ${total.rows} instructions match, $missing programs were not compared\n")?
-    total.matched == total.rows && missing == 0
+    std.sys.Stdio.write_out("programs: ${total.matched} of ${total.rows} instructions match, ${total.corrected} are corrected, $missing programs were not compared\n")?
+    total.matched + total.corrected == total.rows && missing == 0
 }
 
-priv fn run(args: Args) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+priv fn run(args: Args) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, gutted.tools.sleigh.BadCorrection } {
     let languages = find_languages(args.definitions) catch {
         gutted.processors.LoadError { defect, offset } => {
             std.sys.Stdio.eprintln("oracle: a list of languages is damaged: $defect at $offset")
@@ -562,6 +637,7 @@ priv fn run(args: Args) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sy
         },
         _ => ?,
     }
+    let corrections = find_corrections(args.definitions)?
     let total = Score {}
     let failed: u64 = 0
     let compared: Set<str> = Set.new()
@@ -587,20 +663,23 @@ priv fn run(args: Args) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sy
         let facts_path = std.path.join(args.oracle, std.path.join("facts", file_name(id)))
         let facts: Option<str> = if std.sys.Fs.exists(facts_path)? { .Some(std.sys.Fs.read_text(facts_path)?) } else { .None }
         let report = ""
-        let score = compare_random(processor, rows, args.show, mut report)?
+        let own = corrections_of(corrections, language)
+        let score = compare_random(processor, own, rows, args.show, mut report)?
         print_score(id, score, report)?
         if args.sample is .Some(folder) {
-            for sampled in SAMPLED { if sampled == id { write_sample(processor, rows, facts, folder)? } }
+            for sampled in SAMPLED { if sampled == id { write_sample(processor, own, rows, facts, folder)? } }
         }
         if facts is .Some(text) {
             report = ""
-            let facts_score = compare_facts(processor, text, args.show, mut report)?
+            let facts_score = compare_facts(processor, own, text, args.show, mut report)?
             print_score("$id flow and operands", facts_score, report)?
             total.rows += facts_score.rows
             total.matched += facts_score.matched
+            total.corrected += facts_score.corrected
         }
         total.rows += score.rows
         total.matched += score.matched
+        total.corrected += score.corrected
     }
     if args.only is .None {
         for entry in std.sys.Fs.list(std.path.join(args.oracle, "random"))? {
@@ -609,15 +688,15 @@ priv fn run(args: Args) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sy
             failed += 1
         }
     }
-    std.sys.Stdio.write_out("random: ${total.matched} of ${total.rows} rows match, $failed languages were not compared\n")?
-    let programs_match = run_programs(args, languages, std.path.join(args.oracle, "out")) catch {
+    std.sys.Stdio.write_out("random: ${total.matched} of ${total.rows} rows match, ${total.corrected} are corrected, $failed languages were not compared\n")?
+    let programs_match = run_programs(args, languages, corrections, std.path.join(args.oracle, "out")) catch {
         gutted.processors.LoadError { defect, offset } => {
             std.sys.Stdio.eprintln("oracle: a definition does not load: $defect at $offset")
             false
         },
         _ => ?,
     }
-    if total.matched == total.rows && failed == 0 && programs_match { 0 } else { 1 }
+    if total.matched + total.corrected == total.rows && failed == 0 && programs_match { 0 } else { 1 }
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
@@ -630,6 +709,10 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
         },
         std.Malformed { .. } => {
             std.sys.Stdio.eprintln("oracle: a file is not valid UTF-8")
+            1
+        },
+        gutted.tools.sleigh.BadCorrection { name, line, reason } => {
+            std.sys.Stdio.eprintln("oracle: $name.patch:$line: $reason")
             1
         },
         usage => cli.report(usage),

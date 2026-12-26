@@ -1,0 +1,151 @@
+/// To add a format:
+///
+/// 1. Teach `Format.identify` its signature, if it does not know it yet.
+/// 2. Write `core/load/<format>/` in a namespace of its own, with a `fn(file: [u8], mut loaded: Loaded)`.
+/// 3. Add a line to `loaders`.
+///
+/// A loader cannot fail. It says what it could read, and `Loaded.problem` says what was wrong. All
+/// numbers come from the file, so it goes through `Fields`, which answers `None` instead of trapping.
+/// A program with several memories, or with overlays, declares each one with a `Memory` fact.
+namespace gutted.load
+
+pub struct Loader {
+    pub format: Format
+    /// Names the layer that the loader writes.
+    pub author: str
+    pub load: fn([u8], mut Loaded) -> ()
+}
+
+pub struct Loaded {
+    pub draft: gutted.model.Draft = gutted.model.Draft.new()
+    /// What the file says about its processor. `Session.open` finds the language for it.
+    pub machine: Option<gutted.library.Machine> = .None
+    priv mapped: gutted.model.Track<gutted.model.Address, u64> = gutted.model.Track.new()
+    priv problems: u64 = 0
+}
+
+pub fn Loaded.new() -> Loaded { Loaded {} }
+
+/// A damaged file can have something wrong in each of its entries.
+priv const MOST_PROBLEMS: u64 = 1000
+
+pub fn loaders() -> Vec<Loader> {
+    [
+        Loader { format: .Elf, author: "elf", load: gutted.load.elf.load },
+        Loader { format: .Pe, author: "pe", load: gutted.load.pe.load },
+        Loader { format: .Coff, author: "coff", load: gutted.load.pe.load_object },
+        Loader { format: .Ar, author: "ar", load: gutted.load.pe.load_library },
+        Loader { format: .MachO, author: "macho", load: gutted.load.macho.load },
+        Loader { format: .Te, author: "te", load: gutted.load.pe.load_terse },
+    ]
+}
+
+/// The formats that have a loader, as in "ELF, PE".
+pub fn loadable() -> str { std.text.join([loader.format.label() for loader in loaders()], ", ") }
+
+pub fn find_loader(format: Format) -> Option<Loader> {
+    for loader in move loaders() { if loader.format == format { return .Some(move loader) } }
+    .None
+}
+
+/// Says something about the whole file, unless the file leaves the value empty.
+pub fn Loaded.property(mut loaded: Loaded, name: str, value: str) {
+    if !value.is_empty() { loaded.draft.say(.Property(.{ name: name.clone(), value: value.clone() })) }
+}
+
+pub fn Loaded.problem(mut loaded: Loaded, cause: gutted.model.Cause, subject: str, offset: u64) {
+    say_problem(mut loaded, cause, subject, gutted.model.Space.file().at(offset))
+}
+
+priv fn say_problem(mut loaded: Loaded, cause: gutted.model.Cause, subject: str, at: gutted.model.Address) {
+    if loaded.problems > MOST_PROBLEMS { return }
+    let problem: gutted.model.Problem = if loaded.problems == MOST_PROBLEMS {
+        .{ cause: .TooMany, subject: "problems with this file" }
+    } else {
+        .{ cause, subject: subject.clone() }
+    }
+    loaded.draft.say(.Problem { at, problem: move problem })
+    loaded.problems += 1
+}
+
+/// Maps a region of memory. It gets only the bytes that no earlier one has, so map the one first that
+/// the system lets win. A hostile file can hide code behind an overlap that nobody mentions.
+pub fn Loaded.map(mut loaded: Loaded, at: gutted.model.Address, mapped: gutted.model.Region) {
+    if mapped.size == 0 { return }
+    let first = at.offset()
+    let last = first + std.num.min(mapped.size - 1, std.u64.MAX - first)
+    let (from, is_done, start, end) = (first, false, first, last)
+    let under: Vec<gutted.model.Address> = []
+    let cursor = loaded.mapped.floor(at) ?? loaded.mapped.start()
+    while loaded.mapped.key_at(cursor) is .Some(other) && other <= at.space.at(last) {
+        let other_last = loaded.mapped.value_at(cursor) ?? 0
+        if other.space == at.space && other_last >= first {
+            under.push(other)
+            start = std.num.min(start, other.offset())
+            end = std.num.max(end, other_last)
+        }
+        cursor = loaded.mapped.after(cursor)
+    }
+    if !under.is_empty() { say_problem(mut loaded, .Contradiction, "${mapped.name} is under another one", at.space.at(std.num.max(first, under[0].offset()))) }
+    for other in under {
+        if other.offset() > from { map_part(mut loaded, at, mapped, from, other.offset() - 1) }
+        let other_last = loaded.mapped.remove(other) ?? last
+        is_done = other_last >= last
+        if !is_done { from = other_last + 1 }
+    }
+    if !is_done { map_part(mut loaded, at, mapped, from, last) }
+    let _ = loaded.mapped.put(at.space.at(start), end)
+}
+
+priv fn map_part(mut loaded: Loaded, at: gutted.model.Address, mapped: gutted.model.Region, from: u64, last: u64) {
+    loaded.draft.say(.Region { at: at.space.at(from), mapped: part_of(mapped, from - at.offset(), last - from) })
+}
+
+/// Maps only the bytes `from..=last` of a region that begins at `at`.
+pub fn Loaded.map_part(mut loaded: Loaded, at: gutted.model.Address, whole: gutted.model.Region, from: u64, last: u64) {
+    loaded.map(at.space.at(from), part_of(whole, from - at.offset(), last - from))
+}
+
+/// The part of a region behind its first `skipped` bytes, which has one byte more than `more`.
+priv fn part_of(whole: gutted.model.Region, skipped: u64, more: u64) -> gutted.model.Region {
+    // The whole space has one byte more than a `u64` can count.
+    let size = more.saturating_add(1)
+    .{
+        name: whole.name.clone(), size, access: whole.access
+        file_offset: whole.file_offset.saturating_add(skipped)
+        file_size: std.num.min(whole.file_size.saturating_sub(skipped), size)
+    }
+}
+
+/// An offset past the end answers `None`.
+@derive(Copy)
+pub struct Fields { priv data: [u8], priv big_endian: bool }
+
+pub fn Fields.new(data: [u8], big_endian: bool) -> Fields { Fields { data, big_endian } }
+
+pub fn Fields.len(fields: Fields) -> u64 { fields.data.len() }
+
+/// A number of `size` bytes, at most 8.
+pub fn Fields.number(fields: Fields, at: u64, size: u64) -> Option<u64> {
+    if size > 8 || at > fields.data.len() || size > fields.data.len() - at { return .None }
+    let value: u64 = 0
+    for i in 0..size {
+        let byte = fields.data[if fields.big_endian { at + i } else { at + (size - 1 - i) }]
+        value = value << 8 | byte.to_u64()
+    }
+    .Some(value)
+}
+
+/// The `size` bytes at `at`, or none when they are not all there.
+pub fn Fields.bytes(fields: Fields, at: u64, size: u64) -> [u8] {
+    if at > fields.data.len() || size > fields.data.len() - at { return fields.data[0..0] }
+    fields.data[at..at + size]
+}
+
+/// The text from `at` up to a zero byte, at most `limit` bytes.
+pub fn Fields.text(fields: Fields, at: u64, limit: u64) -> Option<str> {
+    if at >= fields.data.len() { return .None }
+    let end = at
+    while end < fields.data.len() && end - at < limit && fields.data[end] != 0 { end += 1 }
+    .Some(std.text.from_utf8_lossy(fields.data[at..end]))
+}

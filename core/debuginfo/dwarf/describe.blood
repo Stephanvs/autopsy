@@ -1,0 +1,355 @@
+namespace gutted.debuginfo
+
+pub fn Dwarf.describe(d: Dwarf, mut session: Session, of: TypeRef, with_members: bool) -> TypeForm {
+    let entry = Entry {}
+    let at = of
+    for _ in 0..MOST_ORIGINS {
+        let .Some(index) = d.unit_with(at) else { return .Nothing }
+        let unit = d.units[index]
+        if !d.read_entry(unit, at.key & LARGEST_OFFSET, mut entry, mut session.work) { return .Nothing }
+        // A stub. The type is in the type unit with this signature.
+        if entry.find(AT_SIGNATURE) is .Some(value) {
+            if d.type_with_signature(value.number) is .Some(next) {
+                at = next
+                continue
+            }
+        }
+        return d.describe_entry(unit, mut entry, mut session, with_members)
+    }
+    .Nothing
+}
+
+pub fn Dwarf.describe_entry(d: Dwarf, unit: DwarfUnit, mut entry: Entry, mut session: Session, with_members: bool) -> TypeForm {
+    let size = small_number(entry.number(AT_BYTE_SIZE))
+    let of = d.type_in(unit, entry, AT_TYPE) ?? VOID
+    let pointer = size ?? unit.address_size.to_u32()
+    match entry.tag {
+        TAG_BASE_TYPE => {
+            let bits = small_number(entry.number(AT_BIT_SIZE)) ?? 0
+            let name = d.text_in(unit, entry, AT_NAME, mut session.work)
+            .Number { kind: number_kind(entry.number(AT_ENCODING) ?? 0, name), size: size ?? (bits.saturating_add(7)) / 8, name }
+        }
+        TAG_POINTER => .Pointer { to: of, size: pointer, kind: .Plain },
+        TAG_REFERENCE => .Pointer { to: of, size: pointer, kind: .Reference },
+        TAG_RVALUE_REFERENCE => .Pointer { to: of, size: pointer, kind: .RvalueReference },
+        TAG_POINTER_TO_MEMBER => {
+            let class = d.type_in(unit, entry, AT_CONTAINING_TYPE) ?? VOID
+            .MemberPointer { to: of, of: class, size: size ?? if d.is_function(of, mut session.work) { pointer.saturating_mul(2) } else { pointer } }
+        }
+        TAG_CONST => .Qualified { of, by: .Const },
+        TAG_VOLATILE => .Qualified { of, by: .Volatile },
+        TAG_RESTRICT => .Qualified { of, by: .Restrict },
+        TAG_ATOMIC => .Qualified { of, by: .Atomic },
+        TAG_PACKED | TAG_SUBRANGE | 0x40 | 0x4b => .Qualified { of, by: .Other },
+        TAG_ARRAY => .Array { of, counts: d.counts_of(unit, mut entry, mut session.work) },
+        TAG_SUBROUTINE_TYPE | TAG_SUBPROGRAM => d.describe_function(unit, mut entry, mut session),
+        TAG_TYPEDEF | TAG_TEMPLATE_ALIAS => {
+            let home = TypeRef { key: reference_to(unit.file, unit.in_types, entry.at) }
+            .Alias { name: d.text_in(unit, entry, AT_NAME, mut session.work), scope: d.scope_of(mut session, home, 0), of }
+        }
+        TAG_STRUCTURE | TAG_CLASS | TAG_UNION | TAG_INTERFACE => d.describe_composite(unit, mut entry, mut session, with_members),
+        TAG_ENUMERATION => d.describe_enumeration(unit, mut entry, mut session, with_members),
+        TAG_UNSPECIFIED => {
+            let name = d.text_in(unit, entry, AT_NAME, mut session.work)
+            if name.contains("nullptr") { .Pointer { to: VOID, size: pointer, kind: .Plain } } else { .Nothing }
+        }
+        TAG_STRING_TYPE | TAG_SET => .Opaque { name: "", size: size ?? 0 },
+        _ => .Nothing,
+    }
+}
+
+pub fn Dwarf.list_types(d: Dwarf, unit: DwarfUnit, mut out: Vec<TypeRef>, mut work: Work) {
+    let entry = Entry {}
+    let at = unit.first
+    let depth: u64 = 0
+    while d.skim_entry(unit, at, mut entry, mut work) {
+        at = entry.next
+        if entry.tag is TAG_STRUCTURE | TAG_CLASS | TAG_UNION | TAG_INTERFACE | TAG_ENUMERATION | TAG_TYPEDEF | TAG_TEMPLATE_ALIAS {
+            let next = entry.next
+            if d.read_entry(unit, entry.at, mut entry, mut work) && d.has_name(unit, entry, mut work) { out.push(TypeRef { key: reference_to(unit.file, unit.in_types, entry.at) }) }
+            entry.next = next
+        }
+        if entry.tag == 0 { depth = depth.saturating_sub(1) } else if entry.has_children { depth += 1 }
+        if depth == 0 { break }
+    }
+}
+
+/// Some entries leave their name to another one.
+pub fn Dwarf.has_name(d: Dwarf, unit: DwarfUnit, entry: Entry, mut work: Work) -> bool {
+    if entry.find(AT_NAME).is_some() { return true }
+    if entry.find(AT_SIGNATURE).is_none() && entry.find(AT_SPECIFICATION).is_none() { return false }
+    let copy = entry.clone()
+    !d.identify(unit, mut copy, mut work).name.is_empty()
+}
+
+pub fn Dwarf.list_shared_types(d: Dwarf, mut work: Work) -> Vec<TypeRef> {
+    let out: Vec<TypeRef> = []
+    for unit in d.units { if unit.kind is UNIT_TYPE | UNIT_SPLIT_TYPE | UNIT_PARTIAL { d.list_types(unit, mut out, mut work) } }
+    out
+}
+
+priv fn small_number(value: Option<u64>) -> Option<u32> { if value is .Some(number) && number <= 0xFFFF_FFFF { .Some(number.to_u32()) } else { .None } }
+
+priv fn number_kind(encoding: u64, name: str) -> NumberKind {
+    if name == "wchar_t" || name == "char16_t" || name == "char32_t" || name == "char8_t" { return .Character }
+    match encoding {
+        0x01 | 0x07 => .Unsigned,
+        0x02 => .Boolean,
+        0x03 | 0x09 => .Complex,
+        0x04 => .Float,
+        0x05 => .Signed,
+        0x06 => .SignedCharacter,
+        0x08 => .UnsignedCharacter,
+        0x0f => .Decimal,
+        0x10 | 0x11 | 0x12 => .Character,
+        _ => .Other,
+    }
+}
+
+pub fn Dwarf.is_function(d: Dwarf, of: TypeRef, mut work: Work) -> bool {
+    let .Some(index) = d.unit_with(of) else { return false }
+    let entry = Entry {}
+    d.read_entry(d.units[index], of.key & LARGEST_OFFSET, mut entry, mut work) && entry.tag == TAG_SUBROUTINE_TYPE
+}
+
+/// Moves `at` behind the child and everything in it. False at the end of the list.
+pub fn Dwarf.next_child(d: Dwarf, unit: DwarfUnit, mut at: u64, mut entry: Entry, mut work: Work) -> bool {
+    if !d.read_entry(unit, at, mut entry, mut work) || entry.tag == 0 { return false }
+    let end = d.end_of(unit, entry, mut work)
+    // A child that has no end is the last one.
+    at = end ?? unit.end
+    true
+}
+
+/// Where the next entry on the same level starts.
+pub fn Dwarf.end_of(d: Dwarf, unit: DwarfUnit, entry: Entry, mut work: Work) -> Option<u64> {
+    if !entry.has_children { return .Some(entry.next) }
+    if entry.reference(AT_SIBLING) is .Some(sibling) {
+        let at = sibling.key & LARGEST_OFFSET
+        if at > entry.at && at < unit.end { return .Some(at) }
+    }
+    let depth: u64 = 1
+    let at = entry.next
+    let inner = Entry {}
+    while depth > 0 {
+        if !d.skim_entry(unit, at, mut inner, mut work) { return .None }
+        at = inner.next
+        if inner.tag == 0 { depth -= 1 } else if inner.has_children { depth += 1 }
+    }
+    .Some(at)
+}
+
+pub fn Dwarf.counts_of(d: Dwarf, unit: DwarfUnit, mut entry: Entry, mut work: Work) -> Vec<u64> {
+    let counts: Vec<u64> = []
+    let at = entry.next
+    let has_children = entry.has_children
+    while has_children && d.next_child(unit, mut at, mut entry, mut work) {
+        if entry.tag != TAG_SUBRANGE { continue }
+        counts.push(count_in(unit, entry))
+    }
+    if counts.is_empty() { counts.push(0) }
+    counts
+}
+
+/// 0 when there are no elements, or when the entry does not say how many.
+priv fn count_in(unit: DwarfUnit, entry: Entry) -> u64 {
+    if entry.number(AT_COUNT) is .Some(count) { return count }
+    let .Some(highest) = entry.find(AT_UPPER_BOUND) else { return 0 }
+    if highest.held != .Unsigned && highest.held != .Signed { return 0 }
+    // An upper bound of -1 means that there are no elements.
+    let is_minus_one = highest.number == std.u64.MAX || highest.size == 4 && highest.number == 0xFFFF_FFFF
+    if is_minus_one { return 0 }
+    let lowest = entry.number(AT_LOWER_BOUND) ?? if unit.language == .Fortran { 1 } else { 0 }
+    highest.number.wrapping_sub(lowest).wrapping_add(1)
+}
+
+pub fn Dwarf.describe_function(d: Dwarf, unit: DwarfUnit, mut entry: Entry, mut session: Session) -> TypeForm {
+    let at = entry.next
+    let has_children = entry.has_children
+    let identity = d.identify(unit, mut entry, mut session.work)
+    let parameters: Vec<TypeRef> = []
+    let is_variadic = false
+    while has_children && d.next_child(unit, mut at, mut entry, mut session.work) {
+        if entry.tag == TAG_PARAMETER_PACK && entry.has_children {
+            let child = entry.next
+            while d.next_child(unit, mut child, mut entry, mut session.work) {
+                if entry.tag == TAG_FORMAL_PARAMETER {
+                    parameters.push(d.type_in(unit, entry, AT_TYPE) ?? d.identify(unit, mut entry, mut session.work).of ?? VOID)
+                }
+            }
+            continue
+        }
+        if entry.tag == TAG_UNSPECIFIED_PARAMETERS { is_variadic = true }
+        if entry.tag != TAG_FORMAL_PARAMETER { continue }
+        parameters.push(d.type_in(unit, entry, AT_TYPE) ?? d.identify(unit, mut entry, mut session.work).of ?? VOID)
+    }
+    .Function { result: identity.of ?? VOID, parameters: move parameters, is_variadic, convention: dwarf_convention(identity.convention) }
+}
+
+pub fn Dwarf.describe_composite(d: Dwarf, unit: DwarfUnit, mut entry: Entry, mut session: Session, with_members: bool) -> TypeForm {
+    let first = entry.next
+    let has_children = entry.has_children
+    let kind: CompositeKind = match entry.tag { TAG_UNION => .Union, TAG_STRUCTURE => .Struct, _ => .Class }
+    let size = entry.number(AT_BYTE_SIZE) ?? 0
+    let is_declaration = entry.flag(AT_DECLARATION)
+    let identity = d.identify(unit, mut entry, mut session.work)
+    let composite = Composite { scope: d.scope_of(mut session, identity.home, 0), name: identity.name, kind, size, is_declaration }
+    if with_members && has_children { d.read_members(unit, first, mut composite, mut session) }
+    .Composite(move composite)
+}
+
+/// The variants of an enumeration of Rust are lists inside the list.
+pub fn Dwarf.read_members(d: Dwarf, unit: DwarfUnit, at: u64, mut composite: Composite, mut session: Session) {
+    let entry = Entry {}
+    // Where each open list goes on, and the role of its members.
+    let lists: Vec<(u64, MemberRole)> = [(at, .Field)]
+    while !lists.is_empty() {
+        let last = lists.len() - 1
+        let (next, role) = lists[last]
+        if !d.next_child(unit, mut next, mut entry, mut session.work) {
+            lists.truncate(last)
+            continue
+        }
+        lists[last].0 = next
+        if !session.work.spend(STEPS_FOR_AN_OBJECT) { return }
+        match entry.tag {
+            TAG_MEMBER => composite.members.push(d.read_member(unit, entry, role, mut session.work)),
+            TAG_INHERITANCE => {
+                let member = d.read_member(unit, entry, .Base, mut session.work)
+                if entry.flag(AT_VIRTUALITY) { member.role = .VirtualBase }
+                if d.type_in(unit, entry, AT_TYPE) is .Some(base) { member.name = d.name_of_type(base, mut session.work) }
+                composite.members.push(move member)
+            }
+            // Since DWARF 5, a static member is a variable.
+            TAG_VARIABLE => {
+                let member = d.read_member(unit, entry, .Static, mut session.work)
+                composite.members.push(move member)
+            }
+            TAG_VARIANT_PART => if entry.has_children { lists.push((entry.next, .Discriminant)) },
+            TAG_VARIANT => {
+                let when: Option<u64> = if entry.find(AT_DISCRIMINANT_VALUE) is .Some(value) { d.constant_in(unit, value) } else { .None }
+                if entry.has_children { lists.push((entry.next, .Variant(when))) }
+            }
+            TAG_SUBPROGRAM => composite.methods.push(d.read_method(unit, entry, mut session.work)),
+            _ => (),
+        }
+    }
+}
+
+pub fn Dwarf.name_of_type(d: Dwarf, of: TypeRef, mut work: Work) -> str {
+    let .Some(index) = d.unit_with(of) else { return "" }
+    let entry = Entry {}
+    if !d.read_entry(d.units[index], of.key & LARGEST_OFFSET, mut entry, mut work) { return "" }
+    d.identify(d.units[index], mut entry, mut work).name
+}
+
+pub fn Dwarf.read_member(d: Dwarf, unit: DwarfUnit, entry: Entry, role: MemberRole, mut work: Work) -> Member {
+    let of = d.type_in(unit, entry, AT_TYPE) ?? VOID
+    let member = Member { name: d.text_in(unit, entry, AT_NAME, mut work), of, offset: 0, role }
+    // Before DWARF 5, a static member is a declaration of a variable.
+    if entry.flag(AT_EXTERNAL) && entry.flag(AT_DECLARATION) { member.role = .Static }
+    if entry.find(AT_MEMBER_LOCATION) is .Some(value) {
+        match value.held {
+            .Unsigned | .Signed | .SectionOffset => member.offset = value.number,
+            .Block => {
+                let c = d.unit_cursor(unit, value.at)
+                // DWARF 2 adds a number to the address of the object. Everything else needs the object.
+                match c.u8() { 0x23 | 0x10 => member.offset = c.leb(), _ => if member.role == .Base { member.role = .VirtualBase } }
+            }
+            _ => (),
+        }
+    }
+    let .Some(count) = entry.number(AT_BIT_SIZE) else { return member }
+    let is_big = d.sections.files[unit.file].is_big
+    let size = entry.number(AT_BYTE_SIZE) ?? d.size_of_number(of, mut work)
+    // The sums below would overflow with larger numbers.
+    if count == 0 || count > 1 << 16 || size > 1 << 13 || member.offset > 1 << 58 { return member }
+    let from_bit = if entry.number(AT_DATA_BIT_OFFSET) is .Some(from) { member.offset * 8 + std.num.min(from, 1 << 60) } else {
+        // Before DWARF 4, bits count from the highest one of the number that holds them.
+        let from_top = std.num.clamp((entry.number(AT_BIT_OFFSET) ?? 0).to_i64(), -65536, 65536)
+        let bit = member.offset.to_i64() * 8 + if is_big { from_top } else { size.to_i64() * 8 - from_top - count.to_i64() }
+        std.num.max(bit, 0).to_u64()
+    }
+    let (offset, bits) = bit_field(from_bit, count, size, is_big)
+    member.offset = offset
+    member.bits = .Some(bits)
+    member
+}
+
+/// In bytes, or 0 when nobody knows.
+pub fn Dwarf.size_of_number(d: Dwarf, of: TypeRef, mut work: Work) -> u64 {
+    let entry = Entry {}
+    let at = of
+    for _ in 0..MOST_DEPTH {
+        let .Some(index) = d.unit_with(at) else { return 0 }
+        if !d.read_entry(d.units[index], at.key & LARGEST_OFFSET, mut entry, mut work) { return 0 }
+        if entry.number(AT_BYTE_SIZE) is .Some(size) { return size }
+        at = d.type_in(d.units[index], entry, AT_TYPE) ?? return 0
+    }
+    0
+}
+
+pub fn Dwarf.read_method(d: Dwarf, unit: DwarfUnit, entry: Entry, mut work: Work) -> Method {
+    let slot = Option<u64>.None
+    if entry.find(AT_TABLE_ELEMENT) is .Some(value) {
+        if value.held == .Block {
+            let c = d.unit_cursor(unit, value.at)
+            // DW_OP_constu, or one of DW_OP_lit0 to DW_OP_lit31.
+            match c.u8() {
+                0x10 => slot = .Some(c.leb()),
+                op if op >= 0x30 && op <= 0x4f => slot = .Some((op - 0x30).to_u64()),
+                _ => (),
+            }
+        } else { slot = entry.number(AT_TABLE_ELEMENT) }
+    }
+    Method {
+        name: d.text_in(unit, entry, AT_NAME, mut work)
+        encoded: d.text_in(unit, entry, AT_LINKAGE_NAME, mut work)
+        of: TypeRef { key: reference_to(unit.file, unit.in_types, entry.at) }
+        is_static: entry.find(AT_OBJECT_POINTER).is_none() && !d.has_object(unit, entry, mut work)
+        is_virtual: entry.flag(AT_VIRTUALITY)
+        slot
+    }
+}
+
+/// Compilers mark the parameter for the object as their own addition.
+pub fn Dwarf.has_object(d: Dwarf, unit: DwarfUnit, entry: Entry, mut work: Work) -> bool {
+    let first = Entry {}
+    entry.has_children && d.read_entry(unit, entry.next, mut first, mut work) && first.tag == TAG_FORMAL_PARAMETER && first.flag(AT_ARTIFICIAL)
+}
+
+pub fn Dwarf.describe_enumeration(d: Dwarf, unit: DwarfUnit, mut entry: Entry, mut session: Session, with_members: bool) -> TypeForm {
+    let first = entry.next
+    let has_children = entry.has_children
+    let of = d.type_in(unit, entry, AT_TYPE)
+    let size = small_number(entry.number(AT_BYTE_SIZE)) ?? 0
+    let is_declaration = entry.flag(AT_DECLARATION)
+    let identity = d.identify(unit, mut entry, mut session.work)
+    let is_signed = false
+    if of is .Some(number) {
+        if size == 0 { size = small_number(.Some(d.size_of_number(number, mut session.work))) ?? 0 }
+        is_signed = d.is_signed_number(number, mut session.work)
+    }
+    let out = Enumeration { scope: d.scope_of(mut session, identity.home, 0), name: identity.name, size, is_signed, is_declaration }
+    let at = first
+    while with_members && has_children && d.next_child(unit, mut at, mut entry, mut session.work) {
+        if entry.tag != TAG_ENUMERATOR || !session.work.spend(STEPS_FOR_A_RANGE) { continue }
+        let .Some(value) = entry.find(AT_CONSTANT_VALUE) else { continue }
+        let number = d.constant_in(unit, value) ?? 0
+        if of.is_none() && value.held == .Signed && number.to_i64() < 0 { out.is_signed = true }
+        out.members.push(.{ name: d.text_in(unit, entry, AT_NAME, mut session.work), value: cut_to(number, size) })
+    }
+    .Enumeration(move out)
+}
+
+pub fn Dwarf.is_signed_number(d: Dwarf, of: TypeRef, mut work: Work) -> bool {
+    let entry = Entry {}
+    let at = of
+    for _ in 0..MOST_DEPTH {
+        let .Some(index) = d.unit_with(at) else { return false }
+        if !d.read_entry(d.units[index], at.key & LARGEST_OFFSET, mut entry, mut work) { return false }
+        if entry.number(AT_ENCODING) is .Some(encoding) { return encoding == 0x05 || encoding == 0x06 }
+        at = d.type_in(d.units[index], entry, AT_TYPE) ?? return false
+    }
+    false
+}

@@ -1,0 +1,817 @@
+/// `execute/<language>.tsv` in the oracle folder has a row for each instruction of `random/<language>.tsv` and
+/// each filling: the row in that file, the number of the filling, `ok` or why Ghidra stopped, the next address,
+/// the context variables that differ from the default there, and the bytes that changed. Rows with an instruction that one
+/// of our corrections names can differ. The tool counts them.
+namespace gutted.tools.emulate
+
+/// Where the oracle has the instruction.
+priv const START: u64 = 0x1000
+
+@derive(Copy, Eq, Show)
+pub struct Score {
+    pub rows: u64 = 0
+    pub matched: u64 = 0
+    /// Rows where Ghidra's emulator gives no result.
+    pub ghidra_stopped: u64 = 0
+    pub scaled: u64 = 0
+    pub explained: u64 = 0
+    /// Rows that differ because a correction changed the instruction.
+    pub corrected: u64 = 0
+}
+
+priv struct Sample { code: Vec<u8>, length: u64, text: str, pcode: str }
+
+/// The oracle has the same list.
+priv const SPECIAL: [u64; 24] = [
+    0, 1, 0xFFFF_FFFF_FFFF_FFFF, 0x8000_0000_0000_0000, 0x7FFF_FFFF_FFFF_FFFF, 0x3FF0_0000_0000_0000, 0xBFF8_0000_0000_0000
+    0x7FF0_0000_0000_0000, 0xFFF0_0000_0000_0000, 0x7FF8_0000_0000_0000, 0x7FF0_0000_0000_0001, 0x000F_FFFF_FFFF_FFFF
+    0x3F80_0000_3F80_0000, 0x7F80_0000_FF80_0000, 0x7FC0_0000_0000_0001, 0x0000_0001_0000_0020, 0x4330_0000_0000_0000
+    0x41DF_FFFF_FFC0_0000, 0x8080_8080_8080_8080, 0x3C00_7C00_FC00_7E00, 0x8000_0000_FFFF_FFFF, 0x0000_0000_0000_0040
+    0x4024_0000_0000_0000, 0xC1E0_0000_0000_0000,
+]
+
+@overflow(wrap)
+priv fn mix(value: u64) -> u64 {
+    let x = value
+    x = (x ^ x >> 30) * 0xBF58_476D_1CE4_E5B9
+    x = (x ^ x >> 27) * 0x94D0_49BB_1331_11EB
+    x ^ x >> 31
+}
+
+/// What a space starts with, as the oracle computes it too.
+@derive(Copy)
+priv struct Filling { seed: u64, mode: u64, big_endian: bool }
+
+@overflow(wrap)
+priv fn filling_of(space: str, row: u64, mode: u64, big_endian: bool) -> Filling {
+    let hash: u64 = 0xCBF2_9CE4_8422_2325
+    for at in 0..space.len() { hash = (hash ^ space.byte(at).to_u64()) * 0x100_0000_01B3 }
+    Filling { seed: mix(hash + row * 31 + mode), mode, big_endian }
+}
+
+@overflow(wrap)
+priv fn Filling.byte(f: Filling, offset: u64) -> u8 {
+    let index = offset >> 3
+    let x = mix(f.seed + index * 0x9E37_79B9_7F4A_7C15)
+    let value = match f.mode {
+        1 => x & 0x0101_0101_0101_0101,
+        2 => SPECIAL[x % SPECIAL.len()],
+        3 => x & 0x0000_001F_0000_001F,
+        4 => {
+            // Two of these are a finite number with 80 or 128 bits.
+            let is_high = (index & 1 == 1) != f.big_endian
+            if is_high { 0x4000_0000_0000_0000 | x & 0x800F_0000_0000_800F | 0x3FF0 } else { x | 0x8000_0000_0000_0000 }
+        },
+        _ => x,
+    }
+    let at = offset & 7
+    (value >> (8 * if f.big_endian { 7 - at } else { at })).to_u8()
+}
+
+/// An operand that is a place in a space with words of several bytes. Its offset counts bytes, but Ghidra's
+/// emulator multiplies it by the size of a word, once more than for the same place in a `LOAD`.
+@derive(Copy)
+priv struct Operand { space: u32, first: u64, size: u64, ghidra_first: u64 }
+
+priv fn misplaced_operands(p: gutted.processors.Processor, pcode: str) -> Vec<Operand> fails { std.Malformed } {
+    let found: Vec<Operand> = []
+    for operation in pcode.split("; ") {
+        let words = operation.split(" ")
+        let has_target = words[0] == "BRANCH" || words[0] == "CBRANCH" || words[0] == "CALL"
+        for at in 1..words.len() {
+            let parts = words[at].split(":")
+            if parts.len() != 3 || (has_target && at == 2) { continue }
+            for index in 0..p.spaces().len() {
+                let space = p.spaces()[index]
+                if space.name != parts[0] || space.word_size == 1 { continue }
+                let first = hex_number(parts[1])?
+                let size = std.num.parse_u64(parts[2]) catch { std.Overflow => fail std.Malformed { at: 0 }, _ => ? }
+                found.push(Operand { space: index.to_u32(), first, size, ghidra_first: space.wrap(first * space.word_size.to_u64()) })
+            }
+        }
+    }
+    found
+}
+
+priv fn hex_number(digits: str) -> u64 fails { std.Malformed } {
+    let bytes: Vec<u8> = []
+    let _ = bytes.push_hex_decoded("${"0".repeat(16 - std.num.min(digits.len(), 16))}$digits")?
+    std.bytes.load_u64_be(bytes, 0)
+}
+
+pub struct Bench {
+    emulator: gutted.emulate.Emulator
+    empty: gutted.emulate.Moment
+    big_endian: bool
+    fillings: Vec<Filling>
+    misplaced: Vec<Operand>
+    /// Bytes past the end of a space, where Ghidra does not start over at 0.
+    past_end: Vec<(u32, u64, u8)>
+}
+
+@derive(Copy)
+priv struct Changed { space: u64, offset: u64, value: u8 }
+
+pub fn Bench.new(p: gutted.processors.Processor, big_endian: bool, program_counter: Option<gutted.pcode.Varnode>) -> Bench fails { gutted.emulate.MemoryFull } {
+    Bench.with_options(p, big_endian, gutted.emulate.Options { program_counter, corrects: false })?
+}
+
+pub fn Bench.with_options(p: gutted.processors.Processor, big_endian: bool, options: gutted.emulate.Options) -> Bench fails { gutted.emulate.MemoryFull } {
+    let emulator = gutted.emulate.Emulator.new(p, options)
+    for name in ["ExclusiveMonitorPass", "ExclusiveMonitorsStatus"] { emulator.set_model_named(p, name, .Constant(0)) }
+    let empty = emulator.checkpoint()?
+    Bench { emulator: move emulator, empty, big_endian, fillings: [], misplaced: [], past_end: [] }
+}
+
+/// The last four columns of the oracle's row, or "stopped" with the reason.
+priv fn Bench.execute(
+    mut b: Bench, p: gutted.processors.Processor, sample: Sample, row: u64, mode: u64, move operands: Vec<Operand>,
+) -> str fails { gutted.emulate.MemoryFull } {
+    let _ = b.emulator.go_back(p, b.empty)
+    b.misplaced = move operands
+    b.past_end.clear()
+    b.fillings = [filling_of(space.name, row, mode, b.big_endian) for space in p.spaces()]
+    let start = gutted.pcode.Varnode { space: p.code_space(), size: sample.code.len().to_u32(), offset: START }
+    b.emulator.state.write(start, sample.code)?
+    for operand in b.misplaced {
+        // Otherwise an operand behind the instruction would find the code there.
+        if operand.space != start.space.index || operand.first < START + sample.length || operand.first >= START + sample.code.len() { continue }
+        b.emulator.state.unset(gutted.pcode.Varnode { space: start.space, size: operand.size.to_u32(), offset: operand.first })?
+    }
+    b.emulator.jump(p, START)
+    // Ghidra copies the number of the instruction set into this register when it starts.
+    let context = p.default_context(START)
+    for variable in p.context_variables() {
+        if variable.name != "TMode" && variable.name != "ISA_MODE" { continue }
+        for name in ["ISAModeSwitch", "TB", "ISM"] {
+            if gutted.emulate.find_register(p, name) is .Some(register) { b.emulator.state.set(register, context.get(variable).to_u64())? }
+        }
+    }
+    for _ in 0..100_000 {
+        let stop = b.emulator.run(p, 1)
+        match stop {
+            .Limit => if !b.emulator.is_inside_instruction() { return b.describe(p, sample.code) },
+            .Unset { place } => b.fill(p, place)?,
+            // Ghidra gives 0 for the unsigned quotient, and stops at the others.
+            .DivisionByZero => {
+                let _ = b.emulator.answer([])?
+            },
+            .NoModel { operation } => return "stopped at ${p.user_operation(operation.to_u64()) ?? "?"}",
+            _ => return "stopped: $stop",
+        }
+    }
+    "stopped: too many steps"
+}
+
+priv fn Bench.ghidra_offset(b: Bench, space: u32, offset: u64) -> u64 {
+    for operand in b.misplaced {
+        if operand.space == space && offset >= operand.first && offset - operand.first < operand.size {
+            return operand.ghidra_first + (offset - operand.first)
+        }
+    }
+    offset
+}
+
+priv fn Bench.fill(mut b: Bench, p: gutted.processors.Processor, place: gutted.pcode.Varnode) fails { gutted.emulate.MemoryFull } {
+    let space = place.space.index
+    for at in 0..place.size.to_u64() {
+        let offset = place.offset.wrapping_add(at)
+        let inside = p.spaces()[space].wrap(offset)
+        let byte = gutted.pcode.Varnode { space: place.space, size: 1, offset: inside }
+        if b.emulator.state.read(byte) is .Some(_) { continue }
+        let value = b.fillings[space].byte(b.ghidra_offset(space, offset))
+        if inside != offset { b.past_end.push((space, inside, value)) }
+        b.emulator.state.write(byte, [value])?
+    }
+}
+
+priv fn Bench.describe(b: Bench, p: gutted.processors.Processor, code: [u8]) -> str {
+    let changed: Vec<Changed> = []
+    for index in 1..p.spaces().len() {
+        let space = gutted.pcode.SpaceId { index: index.to_u32() }
+        for run in b.emulator.state.known_ranges(space) {
+            for at in 0..run.1 { if b.change_at(p, code, space, run.0 + at) is .Some(change) { changed.push(change) } }
+        }
+    }
+    changed.sort_by { x, y => p.spaces()[x.space].name.cmp(p.spaces()[y.space].name).then(x.offset.cmp(y.offset)) }
+    let out = std.bytes.Bytes.new()
+    out.push_str("ok\t")
+    out.push_hex(b.emulator.program_counter(), 1, .Lower)
+    out.push_str("\t${context_text(p, b.emulator)}\t")
+    for at in 0..changed.len() {
+        let now = changed[at]
+        let continues = at > 0 && changed[at - 1].space == now.space && changed[at - 1].offset.wrapping_add(1) == now.offset
+        if !continues {
+            if at > 0 { out.push_byte(' ') }
+            out.push_str("${p.spaces()[now.space].name}:")
+            out.push_hex(now.offset, 1, .Lower)
+            out.push_byte('=')
+        }
+        out.push_hex(now.value.to_u64(), 2, .Lower)
+    }
+    out.to_str() ?? ""
+}
+
+priv fn Bench.change_at(b: Bench, p: gutted.processors.Processor, code: [u8], space: gutted.pcode.SpaceId, offset: u64) -> Option<Changed> {
+    // The oracle leaves the program counter out.
+    if b.emulator.program_counter_register() is .Some(counter) && counter.space == space && offset >= counter.offset && offset - counter.offset < counter.size {
+        return .None
+    }
+    let now = b.emulator.state.read(gutted.pcode.Varnode { space, size: 1, offset }) ?? [0]
+    let theirs = b.ghidra_offset(space.index, offset)
+    let before = b.fillings[space.index].byte(theirs)
+    if theirs == offset && space == p.code_space() && offset >= START && offset - START < code.len() { before = code[offset - START] }
+    for byte in b.past_end { if byte.0 == space.index && byte.1 == offset { before = byte.2 } }
+    if now[0] == before { .None } else { .Some(Changed { space: space.index.to_u64(), offset: theirs, value: now[0] }) }
+}
+
+priv fn Bench.explanation(
+    b: Bench, p: gutted.processors.Processor, sample: Sample, expected: str, actual: str,
+) -> Option<str> fails { std.Malformed } {
+    let pcode = sample.pcode.clone()
+    if actual.starts_with("stopped at") { return .Some("no model for the operation") }
+    for operation in pcode.split("; ") {
+        let words = operation.split(" ")
+        if !["BRANCH", "CBRANCH", "CALL"].any({ name => name == words[0] }) { continue }
+        let space = words[2].split(":")[0].clone()
+        if space != "const" && space != p.spaces()[p.code_space().index].name { return .Some("a jump into another space than that of code") }
+    }
+    // The others are about results of Ghidra, so they explain no stop.
+    if actual.starts_with("stopped") { return .None }
+    for operation in pcode.split("; ") {
+        let words = operation.split(" ")
+        if words[0] == "CALLOTHER" {
+            let name = p.user_operation(hex_number(words[2].split(":")[1])?) ?? ""
+            if name == "MP_INT_ABS" { return .Some("Ghidra's MP_INT_ABS compares without a sign, and leaves negative numbers as they are") }
+            if name == "VectorUnsignedToFloat" { return .Some("Ghidra's VectorUnsignedToFloat takes its number for one with a sign") }
+        }
+        if words[0] == "LOAD" && words[2].starts_with("const:30:") && words[3].ends_with(":16") {
+            return .Some("Ghidra cuts a constant of 16 bytes to 8")
+        }
+        for word in words {
+            if word.ends_with(":10") && b.is_special_number(p, word)? {
+                return .Some("Ghidra's 80-bit numbers have no denormal ones and other codes for infinity and NaN")
+            }
+        }
+    }
+    if pcode.contains("FLOAT") && differs_by_smallest(expected, actual) {
+        return .Some("Ghidra does not round up to the smallest denormal number")
+    }
+    .None
+}
+
+/// Whether the 80-bit register held or holds an infinity, a NaN, or a number without its leading one. Since the
+/// 80387, the last is only valid as a denormal number.
+priv fn Bench.is_special_number(b: Bench, p: gutted.processors.Processor, varnode: str) -> bool fails { std.Malformed } {
+    let parts = varnode.split(":")
+    if parts[0] != "register" { return false }
+    let .Some(index) = p.spaces().find_index({ space => space.name == parts[0] }) else { return false }
+    let first = hex_number(parts[1])?
+    let place = gutted.pcode.Varnode { space: gutted.pcode.SpaceId { index: index.to_u32() }, size: 10, offset: first }
+    let before = [b.fillings[index].byte(first + at) for at in 0u64..10]
+    is_special(before) || is_special(b.emulator.state.read(place) ?? before)
+}
+
+priv fn is_special(bytes: Vec<u8>) -> bool {
+    let mantissa = std.bytes.load_u64_le(bytes, 0)
+    let exponent = std.bytes.load_u16_le(bytes, 8) & 0x7FFF
+    exponent == 0x7FFF || (mantissa >> 63 == 0 && (mantissa != 0 || exponent != 0))
+}
+
+priv fn differs_by_smallest(expected: str, actual: str) -> bool {
+    if expected.len() != actual.len() { return false }
+    let differs = false
+    for at in 0..expected.len() {
+        if expected.byte(at) == actual.byte(at) { continue }
+        if expected.byte(at) != '0' || actual.byte(at) != '1' { return false }
+        differs = true
+    }
+    differs
+}
+
+/// Names a variable by the bits that it covers, because some bits have several names.
+priv fn context_text(p: gutted.processors.Processor, e: gutted.emulate.Emulator) -> str {
+    let usual = p.default_context(e.program_counter())
+    let now = e.context()
+    let parts: Vec<str> = []
+    for variable in p.context_variables() {
+        let value = now.get(variable)
+        if value != usual.get(variable) { parts.push(variable_text(variable, value.to_u64())) }
+    }
+    join_unique(parts)
+}
+
+priv fn variable_text(variable: gutted.processors.ContextVariable, value: u64) -> str {
+    let digits = std.bytes.Bytes.new()
+    digits.push_hex(value, 1, .Lower)
+    "${variable.first_bit}-${variable.last_bit}=${digits.to_str() ?? ""}"
+}
+
+priv fn join_unique(texts: Vec<str>) -> str {
+    let parts = texts.clone()
+    parts.sort()
+    let out: Vec<str> = []
+    for part in parts { if !out.contains(part) { out.push(part.clone()) } }
+    std.text.join(out, ",")
+}
+
+priv fn expected_context(p: gutted.processors.Processor, text: str) -> str {
+    let parts: Vec<str> = []
+    for part in text.split(",") {
+        for variable in p.context_variables() {
+            let name = "${variable.name}="
+            if part.starts_with(name) { parts.push("${variable.first_bit}-${variable.last_bit}=${part[name.len()..]}") }
+        }
+    }
+    join_unique(parts)
+}
+
+/// What Ghidra did with a sample.
+priv struct Row {
+    /// The index of the sample.
+    sample: u64,
+    filling: u64,
+    finished: bool,
+    next: str,
+    context: str,
+    changes: str,
+}
+
+priv fn parse_row(line: str) -> Row fails { std.Malformed } {
+    let cells = line.split("\t")
+    if cells.len() != 6 { fail std.Malformed { at: 0 } }
+    Row {
+        sample: parse_number(cells[0])?,
+        filling: parse_number(cells[1])?,
+        finished: cells[2] == "ok",
+        next: cells[3].clone(),
+        context: cells[4].clone(),
+        changes: cells[5].clone(),
+    }
+}
+
+/// The same text as that of `Bench.execute`.
+priv fn expected_text(p: gutted.processors.Processor, row: Row) -> str {
+    "ok\t${row.next}\t${expected_context(p, row.context)}\t${row.changes}"
+}
+
+priv fn sample_correction(
+    p: gutted.processors.Processor, corrections: Vec<gutted.tools.sleigh.Correction>, sample: Sample, next: str, actual: str,
+) -> Option<str> {
+    if corrections.is_empty() { return .None }
+    if gutted.tools.oracle.correction_of(corrections, sample.text) is .Some(name) { return .Some(name.clone()) }
+    // A corrected memory operand in a delay slot can change the state, but not the jump itself.
+    if sample.length == 0 || sample.length >= sample.code.len() || !actual.starts_with("ok\t$next\t") { return .None }
+    let instruction = gutted.processors.Instruction.new()
+    if !(try p.decode(sample.code, START, p.default_context(START), mut instruction)).is_ok() { return .None }
+    if instruction.length() != sample.length { return .None }
+    let text = std.bytes.Bytes.new()
+    p.write_text(mut instruction, mut text)
+    if !text.view_of().eq(std.bytes.of_str(sample.text)) { return .None }
+    let slot = gutted.tools.sleigh.delay_slot_text(mut instruction, p, sample.code, START)
+    gutted.tools.oracle.correction_of(corrections, slot)
+}
+
+/// Appends up to `show` differences without an explanation to `report`, and counts the others in `reasons`.
+pub fn compare(
+    mut b: Bench, p: gutted.processors.Processor, corrections: Vec<gutted.tools.sleigh.Correction>, random: str, execute: str, show: u64
+    mut report: str, mut reasons: std.OrderedMap<str, u64>,
+) -> Score fails { std.Malformed, gutted.emulate.MemoryFull } {
+    let samples = read_samples(random)?
+    let score = Score {}
+    let shown: u64 = 0
+    for line in execute.lines() {
+        let row = parse_row(line)?
+        if row.sample >= samples.len() { fail std.Malformed { at: 0 } }
+        let sample = samples[row.sample]
+        score.rows += 1
+        let actual = b.execute(p, sample, row.sample, row.filling, [])?
+        if !row.finished {
+            score.ghidra_stopped += 1
+            continue
+        }
+        let expected = expected_text(p, row)
+        if actual == expected {
+            score.matched += 1
+            continue
+        }
+        let operands = misplaced_operands(p, sample.pcode)?
+        if !operands.is_empty() && b.execute(p, sample, row.sample, row.filling, move operands)? == expected {
+            score.scaled += 1
+            continue
+        }
+        if sample_correction(p, corrections, sample, row.next, actual).is_some() {
+            score.corrected += 1
+            continue
+        }
+        if b.explanation(p, sample, expected, actual)? is .Some(reason) {
+            score.explained += 1
+            reasons.insert(reason.clone(), (reasons.get_cloned(reason) ?? 0) + 1)
+            continue
+        }
+        shown += 1
+        if shown > show { continue }
+        report.push("  row ${row.sample} filling ${row.filling}  ${sample.text}\n    p-code  ${sample.pcode}\n    ghidra  $expected\n    gutted  $actual\n")
+    }
+    score
+}
+
+priv const SAMPLED: [str; 8] = [
+    "x86:LE:16:Real Mode", "x86:LE:32:default", "x86:LE:64:default", "ARM:LE:32:v8", "ARM:LE:32:v8T",
+    "AARCH64:LE:64:v8A", "MIPS:BE:32:default", "RISCV:LE:64:default",
+]
+priv const SAMPLE_BYTES: u64 = 30_000
+/// Bytes for an instruction with its delay slot.
+priv const SAMPLE_CODE: u64 = 8
+
+/// Picks rows until each filling has every operation with every size of its operands. A row has the code, its
+/// number, the filling, and what Ghidra did.
+pub fn sample_rows(
+    mut b: Bench, p: gutted.processors.Processor, corrections: Vec<gutted.tools.sleigh.Correction>, random: str, execute: str,
+) -> Vec<str> fails { std.Malformed, gutted.emulate.MemoryFull } {
+    let samples = read_samples(random)?
+    let covered: Set<str> = Set.new()
+    let picked: Vec<str> = []
+    let size: u64 = 0
+    for line in execute.lines() {
+        let row = parse_row(line)?
+        if !row.finished { continue }
+        if row.sample >= samples.len() { fail std.Malformed { at: 0 } }
+        let sample = samples[row.sample]
+        let fresh = [form.clone() for form in operation_forms(sample.pcode) if !covered.contains("$form ${row.filling}")]
+        if fresh.is_empty() { continue }
+        let kept = std.num.max(sample.length, SAMPLE_CODE)
+        let code = sample.code.slice(0, std.num.min(kept, sample.code.len()))
+        let changes = "${row.next}\t${expected_context(p, row.context)}\t${row.changes}"
+        let text = "${std.text.to_hex(code)}\t${row.sample}\t${row.filling}\t$changes"
+        if check_sample(mut b, p, text)? != "" {
+            if corrections.is_empty() { continue }
+            let short = Sample { code: move code, ..sample.clone() }
+            let actual = b.execute(p, short, row.sample, row.filling, [])?
+            if !actual.starts_with("ok\t") { continue }
+            let .Some(name) = sample_correction(p, corrections, short, row.next, actual) else { continue }
+            text = "${std.text.to_hex(short.code)}\t${row.sample}\t${row.filling}\t${actual["ok\t".len()..]}\tcorrected by $name"
+        }
+        if text.len() > 600 || size + text.len() > SAMPLE_BYTES { continue }
+        for form in fresh { let _ = covered.insert("$form ${row.filling}") }
+        size += text.len() + 1
+        picked.push(text)
+    }
+    picked
+}
+
+priv fn operation_forms(pcode: str) -> Vec<str> {
+    let forms: Vec<str> = []
+    for operation in pcode.split("; ") {
+        let words = operation.split(" ")
+        let form = words[0].clone()
+        for at in 1..words.len() {
+            let parts = words[at].split(":")
+            form.push(" ${parts[parts.len() - 1]}")
+        }
+        forms.push(form)
+    }
+    forms
+}
+
+/// The difference from Ghidra's result, or an empty text.
+pub fn check_sample(mut b: Bench, p: gutted.processors.Processor, line: str) -> str fails { std.Malformed, gutted.emulate.MemoryFull } {
+    let cells = line.split("\t")
+    if cells.len() != 6 && cells.len() != 7 { fail std.Malformed { at: 0 } }
+    let code: Vec<u8> = []
+    let _ = code.push_hex_decoded(cells[0])?
+    let sample = Sample { code: move code, length: 0, text: "", pcode: "" }
+    let actual = b.execute(p, sample, parse_number(cells[1])?, parse_number(cells[2])?, [])?
+    let expected = "ok\t${cells[3]}\t${cells[4]}\t${cells[5]}"
+    if actual == expected { "" } else { "${cells[0]} filling ${cells[2]}: $actual, not $expected" }
+}
+
+priv fn read_samples(random: str) -> Vec<Sample> fails { std.Malformed } {
+    let samples: Vec<Sample> = []
+    for line in random.lines() {
+        let cells = line.split("\t")
+        if cells.len() != 4 { fail std.Malformed { at: 0 } }
+        let code: Vec<u8> = []
+        let _ = code.push_hex_decoded(cells[0])?
+        samples.push(Sample { code: move code, length: parse_number(cells[1])?, text: cells[2].clone(), pcode: cells[3].clone() })
+    }
+    samples
+}
+
+priv fn program_counter_name(specification: str) -> str {
+    let parts = specification.split("<programcounter register=\"")
+    if parts.len() < 2 { return "" }
+    let names = parts[1].split("\"")
+    names[0].clone()
+}
+
+priv fn program_counter(
+    p: gutted.processors.Processor, language: gutted.tools.oracle.Language,
+) -> Option<gutted.pcode.Varnode> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let name = language.variant.specification_file.clone()
+    let path = std.path.join(language.folder, name)
+    // Replaced languages use the files of the folder above.
+    let found = if std.sys.Fs.exists(path)? { path } else { std.path.normalize(std.path.join(language.folder, std.path.join("..", name))) }
+    gutted.emulate.find_register(p, program_counter_name(std.sys.Fs.read_text(found)?))
+}
+
+pub struct Segment { pub address: u64, pub bytes: Vec<u8> }
+
+/// The kind of a program header whose bytes the system maps.
+priv const PT_LOAD: u64 = 1
+/// The size of a segment comes from the file, so it needs a limit.
+priv const MOST_SEGMENT: u64 = 0x400_0000
+
+/// The parts of an ELF file that a system maps, with zeros where the file has fewer bytes than the memory.
+pub fn read_segments(file: [u8]) -> Vec<Segment> fails { std.Malformed } {
+    let segments: Vec<Segment> = []
+    if file.len() < 64 || !file[0..4].eq(b"\x7FELF") { fail std.Malformed { at: 0 } }
+    let is_wide = file[4] == 2
+    let big_endian = file[5] == 2
+    let table = number_at(file, if is_wide { 32 } else { 28 }, if is_wide { 8 } else { 4 }, big_endian)?
+    let entry = number_at(file, if is_wide { 54 } else { 42 }, 2, big_endian)?
+    for index in 0..number_at(file, if is_wide { 56 } else { 44 }, 2, big_endian)? {
+        let at = table.saturating_add(index * entry)
+        if number_at(file, at, 4, big_endian)? != PT_LOAD { continue }
+        let word: u64 = if is_wide { 8 } else { 4 }
+        // The wide layout has the flags before these fields.
+        let first = at + word
+        let offset = number_at(file, first, word, big_endian)?
+        let address = number_at(file, first + word, word, big_endian)?
+        let length = number_at(file, first + 3 * word, word, big_endian)?
+        let size = number_at(file, first + 4 * word, word, big_endian)?
+        if offset > file.len() || length > file.len() - offset || size > MOST_SEGMENT { fail std.Malformed { at: at } }
+        let bytes = file[offset..offset + length].to_vec()
+        if size > length { bytes.resize_u8(size, 0) }
+        segments.push(Segment { address, bytes: move bytes })
+    }
+    segments
+}
+
+priv fn number_at(file: [u8], at: u64, size: u64, big_endian: bool) -> u64 fails { std.Malformed } {
+    if at > file.len() || size > file.len() - at { fail std.Malformed { at: at } }
+    let value: u64 = 0
+    for i in 0..size { value = value << 8 | file[at + if big_endian { i } else { size - 1 - i }].to_u64() }
+    value
+}
+
+pub const STACK: u64 = 0x7FF0_0000
+pub const RETURN_TO: u64 = 0x7FFF_0000
+priv const MOST_STACK: u64 = 0x80_0000
+/// The data of a thread. On x86-64, functions read the canary of their stack from it.
+priv const THREAD: u64 = 0x7FE0_0000
+
+pub fn load_program(p: gutted.processors.Processor, file: [u8]) -> gutted.emulate.Emulator fails { std.Malformed, gutted.emulate.MemoryFull } {
+    let e = gutted.emulate.Emulator.new(p, gutted.emulate.Options {})
+    for segment in read_segments(file)? {
+        e.state.write(gutted.pcode.Varnode { space: p.code_space(), size: 0, offset: segment.address }, segment.bytes)?
+    }
+    if gutted.emulate.find_register(p, "FS_OFFSET") is .Some(register) {
+        e.state.set(register, THREAD)?
+        let block: Vec<u8> = [0x5A for _ in 0..64]
+        e.state.write(gutted.pcode.Varnode { space: p.code_space(), size: 0, offset: THREAD }, block)?
+    }
+    e
+}
+
+/// Functions save the registers of their caller, and copy bytes of the stack that nothing has set.
+pub fn function_filling(p: gutted.processors.Processor, seed: u64) -> gutted.emulate.Filling {
+    let stack = gutted.emulate.Region { space: p.code_space(), first: STACK - MOST_STACK, last: STACK - 1 }
+    gutted.emulate.Filling { seed, registers: true, regions: [stack] }
+}
+
+/// Run machine code without the machine
+@derive(cli.Command)
+@cli.Command(name: "emulate")
+pub enum Command {
+    /// Compare the emulator with Ghidra's
+    Compare {
+        @cli.Command(help: "Only languages whose id contains this text")
+        only: Option<str>
+        @cli.Command(default: "3", help: "How many differences to show for each language")
+        show: u64
+        @cli.Command(default: "1", help: "Split the languages into this many parts")
+        parts: u64
+        @cli.Command(default: "0", help: "The number of the part to compare, from 0 on")
+        part: u64
+        @cli.Command(help: "Write a small set of rows for the tests to this folder")
+        sample: Option<str>
+        @cli.Command(positional: true, help: "Ghidra's Processors folder")
+        definitions: str
+        @cli.Command(positional: true, help: "The folder with Ghidra's results")
+        oracle: str
+    }
+    /// Run a function of an ELF file and print what it returns
+    Call {
+        @cli.Command(default: "1000000000", help: "Stop after this many instructions")
+        limit: u64
+        @cli.Command(positional: true, help: "Ghidra's Processors folder")
+        definitions: str
+        @cli.Command(positional: true, help: "The language of the file, as in x86:LE:64:default")
+        language: str
+        @cli.Command(positional: true, help: "The file")
+        file: str
+        @cli.Command(positional: true, help: "The address of the function in hexadecimal, and then its arguments")
+        numbers: Vec<str>
+    }
+    /// Run random bytes as code in every language, and count why the runs end
+    Fuzz {
+        @cli.Command(default: "100", help: "How many programs to run in each language")
+        programs: u64
+        @cli.Command(default: "2000", help: "Stop each program after this many steps")
+        steps: u64
+        @cli.Command(default: "1", help: "Where the random numbers start")
+        seed: u64
+        @cli.Command(default: "1", help: "Split the languages into this many parts")
+        parts: u64
+        @cli.Command(default: "0", help: "The number of the part to run, from 0 on")
+        part: u64
+        @cli.Command(positional: true, help: "Ghidra's Processors folder")
+        definitions: str
+    }
+}
+
+priv fn run_compare(
+    only: Option<str>, show: u64, parts: u64, part: u64, sample: Option<str>, definitions: str, oracle: str,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails {
+    std.sys.IoError, std.Malformed, gutted.processors.LoadError, gutted.emulate.MemoryFull, gutted.tools.sleigh.BadCorrection,
+} {
+    let corrections = gutted.tools.oracle.find_corrections(definitions)?
+    let total = Score {}
+    let number: u64 = 0
+    for language in gutted.tools.oracle.find_languages(definitions)? {
+        let id: view str = language.variant.id
+        if only is .Some(text) && !id.contains(text) { continue }
+        let file = gutted.tools.oracle.file_name(id)
+        let execute = std.path.join(oracle, std.path.join("execute", file))
+        if !std.sys.Fs.exists(execute)? { continue }
+        number += 1
+        if number % std.num.max(parts, 1) != part { continue }
+        let p = gutted.tools.oracle.load(language)?
+        let own = gutted.tools.oracle.corrections_of(corrections, language)
+        let b = Bench.new(p, language.variant.big_endian, program_counter(p, language)?)?
+        let report = ""
+        let reasons: std.OrderedMap<str, u64> = std.OrderedMap.new()
+        let random = std.sys.Fs.read_text(std.path.join(oracle, std.path.join("random", file)))?
+        let results = std.sys.Fs.read_text(execute)?
+        if sample is .Some(folder) && SAMPLED.any({ name => name == id }) {
+            std.sys.Fs.make_dir_all(folder)?
+            std.sys.write_text(std.path.join(folder, file), "${std.text.join(sample_rows(mut b, p, own, random, results)?, "\n")}\n")?
+        }
+        let score = compare(mut b, p, own, random, results, show, mut report, mut reasons)?
+        std.sys.Stdio.write_out("$id ${summary(score)}\n")?
+        for at in 0..reasons.len() { std.sys.Stdio.write_out("  ${reasons.value_at(at) ?? 0} times: ${reasons.key_at(at) ?? ""}\n")? }
+        std.sys.Stdio.write_out(report)?
+        total.rows += score.rows
+        total.matched += score.matched
+        total.ghidra_stopped += score.ghidra_stopped
+        total.scaled += score.scaled
+        total.explained += score.explained
+        total.corrected += score.corrected
+    }
+    std.sys.Stdio.write_out("all: ${summary(total)}\n")?
+    if unexplained(total) == 0 { 0 } else { 1 }
+}
+
+priv fn unexplained(score: Score) -> u64 { score.rows - score.ghidra_stopped - score.matched - score.scaled - score.explained - score.corrected }
+
+priv fn summary(score: Score) -> str {
+    let text = "${score.matched} of ${score.rows - score.ghidra_stopped}"
+    if score.scaled > 0 { text.push(", ${score.scaled} with the offsets that Ghidra scales twice") }
+    if score.explained > 0 { text.push(", ${score.explained} explained") }
+    if score.corrected > 0 { text.push(", ${score.corrected} corrected") }
+    if unexplained(score) > 0 { text.push(", ${unexplained(score)} WRONG") }
+    text.push(", Ghidra stopped at ${score.ghidra_stopped}")
+    text
+}
+
+priv fn run_call(
+    limit: u64, definitions: str, language: str, file: str, numbers: Vec<str>,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, gutted.processors.LoadError, gutted.emulate.MemoryFull } {
+    let languages = gutted.tools.oracle.find_languages(definitions)?
+    let .Some(at) = languages.find_index({ l => l.variant.id == language }) else {
+        std.sys.Stdio.eprintln("emulate: $language has no definition")
+        return 1
+    }
+    let p = gutted.tools.oracle.load(languages[at])?
+    let .Some(convention) = gutted.emulate.CallingConvention.of(p) else {
+        std.sys.Stdio.eprintln("emulate: how functions are called in $language is not known")
+        return 1
+    }
+    if numbers.is_empty() { fail std.Malformed { at: 0 } }
+    let arguments = [parse_number(numbers[index])? for index in 1..numbers.len()]
+    let e = load_program(p, std.sys.Fs.read(file)?)?
+    e.call(p, convention, hex_number(numbers[0])?, arguments, STACK, RETURN_TO)?
+    let begin = std.perf.now_ns()
+    e.set_filling(.Some(function_filling(p, 0)))
+    let stop = e.run(p, limit)
+    let time = std.num.max(std.perf.now_ns() - begin, 1)
+    let count = e.finished_instructions
+    let rate = count * 1000 / std.num.max(time / 1000, 1)
+    std.sys.Stdio.write_out("$stop at 0x${std.text.to_hex(address_bytes(e.program_counter()))}\n")?
+    if stop is .Finished && e.state.get(convention.result) is .Some(result) { std.sys.Stdio.write_out("result $result\n")? }
+    let filled = e.filled_reads()
+    if filled.count > 0 { std.sys.Stdio.write_out("${filled.count} reads of bytes that nothing had set, the first at 0x${std.text.to_hex(address_bytes(filled.first[0].address))}\n")? }
+    std.sys.Stdio.write_out("$count instructions in ${time / 1_000_000} ms, ${rate / 1000}.${rate % 1000 / 100} million a second\n")?
+    if stop is .Finished { 0 } else { 1 }
+}
+
+priv fn address_bytes(address: u64) -> Vec<u8> {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_u64_be(address)
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+priv fn parse_number(text: str) -> u64 fails { std.Malformed } {
+    if text.starts_with("0x") { return hex_number(text[2..])? }
+    if text.starts_with("-") { return 0u64.wrapping_sub(parse_number(text[1..])?) }
+    std.num.parse_u64(text) catch { std.Overflow => fail std.Malformed { at: 0 }, _ => ? }
+}
+
+/// Returns the reason why the program ended.
+pub fn run_random_code(
+    mut b: Bench, p: gutted.processors.Processor, seed: u64, steps: u64,
+) -> str fails { gutted.emulate.MemoryFull } {
+    let _ = b.emulator.go_back(p, b.empty)
+    b.misplaced = []
+    b.past_end.clear()
+    b.fillings = [filling_of(space.name, seed, 0, b.big_endian) for space in p.spaces()]
+    let code = [mix(seed + 0x9E37 * at).to_u8() for at in 0u64..0x400]
+    b.emulator.state.write(gutted.pcode.Varnode { space: p.code_space(), size: 0, offset: START }, code)?
+    b.emulator.jump(p, START)
+    let last = b.emulator.finished_instructions + steps
+    // Every answer lets at least one more operation run, so answers have a limit too.
+    for _ in 0..steps * 8 {
+        if b.emulator.finished_instructions >= last { return "limit" }
+        match b.emulator.run(p, last - b.emulator.finished_instructions) {
+            .Unset { place } => b.fill(p, place) catch { gutted.emulate.MemoryFull {} => return "memory full" },
+            .Limit => return "limit",
+            .NoModel { .. } => return "operation without a model",
+            .DivisionByZero => return "division by zero",
+            .NoCode { .. } => return "code outside memory",
+            .UnknownInstruction { .. } => return "unknown instruction",
+            .Undescribed => return "instruction without a description",
+            .Unsupported { .. } => return "unsupported operands",
+            .MemoryFull => return "memory full",
+            _ => return "another reason",
+        }
+    }
+    "limit"
+}
+
+priv fn run_fuzz(
+    programs: u64, steps: u64, seed: u64, parts: u64, part: u64, definitions: str,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, gutted.processors.LoadError, gutted.emulate.MemoryFull } {
+    let ends: std.OrderedMap<str, u64> = std.OrderedMap.new()
+    let number: u64 = 0
+    let ran: u64 = 0
+    let instructions: u64 = 0
+    for language in gutted.tools.oracle.find_languages(definitions)? {
+        number += 1
+        if number % std.num.max(parts, 1) != part { continue }
+        let p = gutted.tools.oracle.load(language)?
+        let options = gutted.emulate.Options { memory: 0x40_0000, program_counter: program_counter(p, language)? }
+        let b = Bench.with_options(p, language.variant.big_endian, options)?
+        for index in 0..programs {
+            let end = run_random_code(mut b, p, mix(seed * 1_000_003 + number * 1009 + index), steps)?
+            ends.insert(end.clone(), (ends.get_cloned(end) ?? 0) + 1)
+        }
+        ran += 1
+        instructions += b.emulator.finished_instructions
+    }
+    std.sys.Stdio.write_out("$ran languages, $instructions instructions\n")?
+    for at in 0..ends.len() { std.sys.Stdio.write_out("  ${ends.value_at(at) ?? 0} times: ${ends.key_at(at) ?? ""}\n")? }
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    try {
+        match cli.parse<Command>(std.os.args())? {
+            .Compare { only, show, parts, part, sample, definitions, oracle } => run_compare(only, show, parts, part, sample, definitions, oracle)?,
+            .Call { limit, definitions, language, file, numbers } => run_call(limit, definitions, language, file, numbers)?,
+            .Fuzz { programs, steps, seed, parts, part, definitions } => run_fuzz(programs, steps, seed, parts, part, definitions)?,
+        }
+    } catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("emulate: $path: $kind")
+            1
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("emulate: a file or a number has another format")
+            1
+        },
+        gutted.processors.LoadError { defect, offset } => {
+            std.sys.Stdio.eprintln("emulate: a definition does not load: $defect at $offset")
+            1
+        },
+        gutted.emulate.MemoryFull {} => {
+            std.sys.Stdio.eprintln("emulate: this needs too much memory")
+            1
+        },
+        gutted.tools.sleigh.BadCorrection { name, line, reason } => {
+            std.sys.Stdio.eprintln("emulate: $name.patch:$line: $reason")
+            1
+        },
+        usage => cli.report(usage),
+    }
+}

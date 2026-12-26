@@ -1,0 +1,197 @@
+namespace gutted.load.macho
+
+/// Symbols, and the part of the file with their names.
+@derive(Copy)
+priv struct SymbolTable { entries: gutted.load.FileRange, strings: gutted.load.FileRange }
+
+@derive(Copy)
+priv struct Symbol { name: u64, kind: u64, section: u64, description: u64, value: u64 }
+
+/// Any of these bits marks a note for debuggers.
+priv const NOTES: u64 = 0xE0
+priv const PRIVATE: u64 = 0x10
+priv const SHARED: u64 = 0x01
+priv const PLACE_BITS: u64 = 0x0E
+
+priv const UNDEFINED: u64 = 0x0
+priv const NUMBER: u64 = 0x2
+priv const OTHER_NAME: u64 = 0xA
+priv const PREBOUND: u64 = 0xC
+priv const IN_SECTION: u64 = 0xE
+
+/// Bits of the description.
+priv const THUMB: u64 = 0x8
+priv const WEAK_REFERENCE: u64 = 0x40
+priv const WEAK_DEFINITION: u64 = 0x80
+/// A second way into the code before it.
+priv const INNER_ENTRY: u64 = 0x200
+
+priv fn find_symbols(header: Header, commands: [Command], mut loaded: gutted.load.Loaded) -> Option<SymbolTable> {
+    let command = find_command(commands, SYMBOL_TABLE)?
+    let (start, count) = (number_in(header, command, 2), number_in(header, command, 3))
+    let there = std.num.min(count, header.fields.len().saturating_sub(start) / symbol_size(header))
+    if there < count { loaded.problem(.OutOfRange, "symbols, $there of $count are there", command.at) }
+    let strings = table_in(header, command, 4, "names of the symbols", mut loaded) ?? gutted.load.FileRange { start: 0, size: 0 }
+    .Some(SymbolTable { entries: gutted.load.FileRange { start, size: there * symbol_size(header) }, strings })
+}
+
+priv fn symbol_size(header: Header) -> u64 { if header.is_wide { 16 } else { 12 } }
+
+priv fn symbol_in(header: Header, table: SymbolTable, n: u64) -> Option<Symbol> {
+    if n >= table.entries.size / symbol_size(header) { return .None }
+    let at = table.entries.start + n * symbol_size(header)
+    let fields = header.fields
+    .Some(Symbol {
+        name: fields.number(at, 4)?
+        kind: fields.number(at + 4, 1)?
+        section: fields.number(at + 5, 1)?
+        description: fields.number(at + 6, 2)?
+        value: fields.number(at + 8, header.word)?
+    })
+}
+
+priv fn name_in(header: Header, strings: gutted.load.FileRange, offset: u64) -> str {
+    if offset == 0 || offset >= strings.size { return "" }
+    header.fields.text(strings.start + offset, std.num.min(LONGEST_NAME, strings.size - offset)) ?? ""
+}
+
+/// The number of the library that a symbol names.
+priv fn library_of(header: Header, symbol: Symbol) -> i64 {
+    if header.flags & TWO_LEVELS == 0 { return ANY_LIBRARY }
+    match symbol.description >> 8 & 0xFF {
+        0xFF => MAIN_PROGRAM,
+        0xFE => ANY_LIBRARY,
+        library => library.to_i64(),
+    }
+}
+
+/// Whether this image only names the symbol. An object file can also ask for room, with the size as value.
+priv fn is_missing(symbol: Symbol) -> bool {
+    let place = symbol.kind & PLACE_BITS
+    symbol.kind & NOTES == 0 && (place == UNDEFINED && symbol.value == 0 || place == PREBOUND)
+}
+
+priv fn is_defined(symbol: Symbol) -> bool { symbol.kind & NOTES == 0 && symbol.kind & PLACE_BITS == IN_SECTION }
+
+/// Notes the names that this image has itself, so that pointers to them stay inside.
+priv fn note_defined(header: Header, table: SymbolTable, mut work: Work, mut loaded: gutted.load.Loaded) {
+    let left = 4 * header.fields.len()
+    for n in 0..table.entries.size / symbol_size(header) {
+        let symbol = symbol_in(header, table, n) ?? break
+        if !is_defined(symbol) || symbol.kind & SHARED == 0 { continue }
+        let name = name_in(header, table.strings, symbol.name)
+        if name.len() > left {
+            loaded.problem(.TooMany, "defined symbol names", table.entries.start)
+            break
+        }
+        left -= name.len()
+        let _ = work.defined.put(digest(ANY_NAME, name), symbol.value)
+    }
+}
+
+/// The place of a symbol of the table, here or in another file.
+priv fn place_of(known: Known, mut work: Work, table: SymbolTable, n: u64) -> Option<gutted.model.Address> {
+    let symbol = symbol_in(known.header, table, n)?
+    if is_defined(symbol) { return .Some(gutted.model.Address.new(symbol.value)) }
+    if !is_missing(symbol) { return .None }
+    let name = name_in(known.header, table.strings, symbol.name)
+    if name.is_empty() { return .None }
+    .Some(external(known, mut work, library_of(known.header, symbol), name, symbol.description & WEAK_REFERENCE != 0))
+}
+
+/// `has_starts` says that another table has the functions, which knows them better.
+priv fn say_symbols(known: Known, table: SymbolTable, has_starts: bool, mut work: Work, mut loaded: gutted.load.Loaded) {
+    let header = known.header
+    for n in 0..table.entries.size / symbol_size(header) {
+        let from = table.entries.start + n * symbol_size(header)
+        if work.names.is_full(from, mut loaded) { return }
+        let symbol = symbol_in(header, table, n) ?? return
+        if symbol.kind & NOTES != 0 { continue }
+        if is_missing(symbol) {
+            if symbol.kind & SHARED != 0 { let _ = place_of(known, mut work, table, n) }
+            continue
+        }
+        let place = symbol.kind & PLACE_BITS
+        if place != IN_SECTION && !(place == NUMBER && is_header(known, symbol.value)) { continue }
+        let text = name_in(header, table.strings, symbol.name)
+        if text.is_empty() { continue }
+        let is_shared = symbol.kind & SHARED != 0 && symbol.kind & PRIVATE == 0
+        let is_function = place == IN_SECTION && begins_function(known, symbol, text)
+        if is_function && !has_starts { let _ = say_function(known, symbol.value, symbol.description & THUMB != 0, mut loaded) }
+        let rank: u8 = if symbol.kind & SHARED == 0 { 2 } else if symbol.description & WEAK_DEFINITION != 0 { 1 } else { 0 }
+        work.names.add(gutted.model.Address.new(symbol.value), rank, move text, if is_shared { .Export } else if is_function { .Function } else { .Label })
+    }
+}
+
+/// A number is no place, but old linkers wrote the address of the header as one.
+priv fn is_header(known: Known, value: u64) -> bool { value != 0 && value == known.base }
+
+/// The table does not say what is a function. Code that begins a part of its own does, as a linker sees it.
+priv fn begins_function(known: Known, symbol: Symbol, name: str) -> bool {
+    if symbol.section == 0 || symbol.section > known.sections.len() || symbol.description & INNER_ENTRY != 0 { return false }
+    let section = known.sections.get_view(symbol.section - 1) ?? return false
+    // A name for the header of the image belongs to the first section, but is not in it.
+    let is_inside = symbol.value >= section.at && symbol.value - section.at < section.size
+    if section.flags & INSTRUCTIONS == 0 || !is_inside || is_temporary(name) { return false }
+    // In an object file of an assembler, a name without this flag can be any place in a function.
+    symbol.kind & SHARED != 0 || known.header.kind != OBJECT_FILE || known.header.flags & PARTS_BY_SYMBOLS != 0
+}
+
+/// Assemblers for ARM64 put names such as `ltmp3` at the start of each section.
+priv fn is_temporary(name: str) -> bool {
+    if !name.starts_with("ltmp") || name.len() == 4 { return false }
+    for i in 4..name.len() { if name.byte(i) < '0' || name.byte(i) > '9' { return false } }
+    true
+}
+
+/// The indirect table has a row of symbols for each section with stubs or pointers.
+priv const LOCAL_POINTER: u64 = 0x8000_0000
+priv const NUMBER_POINTER: u64 = 0x4000_0000
+
+/// Says which symbol each stub leads to. `fills_pointers` is for an image without another table for that.
+priv fn say_indirect(known: Known, table: SymbolTable, fills_pointers: bool, mut work: Work, mut loaded: gutted.load.Loaded) {
+    let header = known.header
+    let command = find_command(known.commands, DYNAMIC_SYMBOL_TABLE) ?? return
+    let (start, count) = (number_in(header, command, 14), number_in(header, command, 15))
+    // Many sections can use the same rows.
+    let left = std.num.min(count, header.fields.len().saturating_sub(start) / 4)
+    if left < count { loaded.problem(.Truncated, "indirect symbols", command.at) }
+    for section in known.sections {
+        let kind = kind_of(section)
+        let stride = match kind {
+            STUBS => section.stub_size,
+            POINTERS | LAZY_POINTERS | LATE_POINTERS | THREAD_POINTERS => if fills_pointers { header.word } else { 0 },
+            _ => 0,
+        }
+        if stride == 0 { continue }
+        for i in 0..section.size / stride {
+            let row = section.first_symbol + i
+            if left == 0 || row >= count || i * stride > std.u64.MAX - section.at {
+                loaded.problem(.OutOfRange, "symbols for ${section.segment},${section.name}", section.from)
+                break
+            }
+            left -= 1
+            let n = header.fields.number(start.saturating_add(4 * row), 4) ?? break
+            let at = section.at + i * stride
+            if n & (LOCAL_POINTER | NUMBER_POINTER) != 0 {
+                // The pointer is right already, because the image and its place move together.
+                if kind != STUBS && n & NUMBER_POINTER == 0 && !point_inside(known, mut work, at, known.image.number_at(header.fields, at, header.word), mut loaded) { return }
+                continue
+            }
+            if work.names.is_full(section.from, mut loaded) { return }
+            let to = place_of(known, mut work, table, n) ?? continue
+            if kind == STUBS {
+                if say_function(known, at, false, mut loaded) is .Some(stub) {
+                    loaded.draft.say(.Thunk { at: stub, to })
+                    if symbol_in(header, table, n) is .Some(symbol) { work.names.add(stub, 4, name_in(header, table.strings, symbol.name), .Function) }
+                }
+                if to.space == gutted.model.Space.external() { loaded.draft.say(.Function(to)) }
+            } else if to.space == gutted.model.Space.external() {
+                if kind == LAZY_POINTERS { loaded.draft.say(.Function(to)) }
+                if !point(known, mut work, at, 0, .Some(to), mut loaded) { return }
+            } else if !point_inside(known, mut work, at, to.offset(), mut loaded) {
+                return
+            }
+        }
+    }
+}

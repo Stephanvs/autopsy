@@ -1,0 +1,140 @@
+namespace gutted.load.elf
+
+priv const THREAD_SPACE: str = "thread-local data"
+
+priv fn thread_space() -> gutted.model.Space { gutted.model.Space.of(THREAD_SPACE) }
+
+/// objcopy --only-keep-debug preserves addresses but turns program sections into SHT_NOBITS.
+/// Mapping them like ordinary zero-filled storage would manufacture instructions and data.
+priv fn debug_only(header: Header, segments: [Segment], sections: [Section]) -> bool {
+    for segment in segments {
+        if segment.kind == LOAD && segment.access.execute && segment.file_size != 0 { return false }
+    }
+    let (missing_code, has_debug) = (false, false)
+    for section in sections {
+        if section.size == 0 { continue }
+        if section.flags & IN_MEMORY != 0 {
+            if section.kind != NO_BYTES && section.kind != NOTE_SECTION { return false }
+            if section.flags & INSTRUCTIONS != 0 && section.kind == NO_BYTES { missing_code = true }
+        } else if !has_debug && section_range(header, section) is .Some(range) && range.size > 0 {
+            has_debug = has_name(header, sections, section, b".debug_info") || has_name(header, sections, section, b".zdebug_info")
+        }
+    }
+    missing_code && has_debug
+}
+
+/// The program headers decide what is in memory, as they do for the system. Section headers only name
+/// the parts, and count only where they say the same as the program headers.
+priv fn map_memory(header: Header, segments: [Segment], sections: [Section], mut loaded: gutted.load.Loaded) {
+    let named: gutted.model.Track<gutted.model.Address, u64> = gutted.model.Track.new()
+    for i in 0..sections.len() {
+        let section = sections[i]
+        let takes_no_memory = section.kind == NO_BYTES && section.flags & PER_THREAD != 0
+        if section.flags & IN_MEMORY != 0 && section.size > 0 && !takes_no_memory { let _ = named.put(gutted.model.Address.new(section.at), i) }
+    }
+    let has_segments = false
+    // Many headers can share one long name.
+    let name_bytes = header.fields.len()
+    let locked = locked_part(segments)
+    // The system maps them in the order of the file, so the last one wins.
+    for behind in 0..segments.len() {
+        let i = segments.len() - 1 - behind
+        if segments[i].kind == LOAD {
+            has_segments = true
+            map_segment(header, segments[i], i, locked, sections, mut named, mut name_bytes, mut loaded)
+        }
+    }
+    if !has_segments { map_sections(header, sections, named, mut name_bytes, mut loaded) }
+    for i in 0..segments.len() {
+        let segment = segments[i]
+        if segment.kind != THREAD_DATA || segment.size == 0 { continue }
+        loaded.draft.say(.Space(.{ name: THREAD_SPACE }))
+        loaded.map(thread_space().at(0), .{
+            name: THREAD_SPACE, size: segment.size, access: .{ read: true, write: true }
+            file_offset: segment.offset, file_size: bytes_there(header, segment, "bytes of segment $i", i, mut loaded)
+        })
+        break
+    }
+}
+
+priv fn bytes_there(header: Header, segment: Segment, subject: str, index: u64, mut loaded: gutted.load.Loaded) -> u64 {
+    let there = std.num.min(segment.file_size, header.fields.len().saturating_sub(segment.offset))
+    let at = header.segments.start + index * header.segments.stride
+    if there < segment.file_size { loaded.problem(.OutOfRange, subject, at) }
+    if segment.file_size > segment.size { loaded.problem(.Contradiction, "segment $index has more bytes in the file than in memory", at) }
+    std.num.min(there, segment.size)
+}
+
+priv fn map_segment(
+    header: Header, segment: Segment, index: u64, locked: Option<gutted.model.Extent>, sections: [Section]
+    mut named: gutted.model.Track<gutted.model.Address, u64>, mut name_bytes: u64, mut loaded: gutted.load.Loaded,
+) {
+    if segment.size == 0 { return }
+    let file_size = bytes_there(header, segment, "bytes of segment $index", index, mut loaded)
+    let last = segment.at + std.num.min(segment.size - 1, std.u64.MAX - segment.at)
+    let rest = gutted.model.Region { name: "segment $index", size: 0, access: segment.access, file_offset: segment.offset, file_size }
+    let from = segment.at
+    while true {
+        let cursor = named.seek(gutted.model.Address.new(segment.at))
+        let .Some(at) = named.key_at(cursor) else { break }
+        if at.offset() > last { break }
+        let i = named.remove_at(cursor) ?? break
+        let section = sections[i]
+        if !is_part_of(section, segment, last) {
+            loaded.problem(.Contradiction, "section $i is not where segment $index puts it", header.sections.start + i * header.sections.stride)
+            continue
+        }
+        let section_last = section.at + (section.size - 1)
+        if section_last < from { continue }
+        let start = std.num.max(section.at, from)
+        if start > from { loaded.map_part(gutted.model.Address.new(segment.at), rest, from, start - 1) }
+        let part = rest.clone()
+        if section_name(header, sections, section, mut name_bytes) is .Some(name) { part.name = move name }
+        if locked is .Some(extent) && extent.contains(gutted.model.Address.new(start)) && extent.contains(gutted.model.Address.new(section_last)) { part.access.write = false }
+        loaded.map_part(gutted.model.Address.new(segment.at), part, start, section_last)
+        if section_last == last { return }
+        from = section_last + 1
+    }
+    loaded.map_part(gutted.model.Address.new(segment.at), rest, from, last)
+}
+
+priv fn is_part_of(section: Section, segment: Segment, last: u64) -> bool {
+    if section.size - 1 > last - section.at { return false }
+    let skipped = section.at - segment.at
+    if section.kind == NO_BYTES { return skipped >= segment.file_size }
+    section.offset.wrapping_sub(segment.offset) == skipped && skipped < segment.file_size
+}
+
+/// The memory that the dynamic linker makes read-only before the program starts.
+priv fn locked_part(segments: [Segment]) -> Option<gutted.model.Extent> {
+    let found: Option<gutted.model.Extent> = .None
+    for segment in segments {
+        if segment.kind == READ_ONLY_AFTER_START { found = gutted.model.Extent.new(gutted.model.Address.new(segment.at), segment.size) }
+    }
+    found
+}
+
+priv fn map_sections(
+    header: Header, sections: [Section], named: gutted.model.Track<gutted.model.Address, u64>, mut name_bytes: u64, mut loaded: gutted.load.Loaded,
+) {
+    named.for_each_from(named.start(), { _, i =>
+        let section = sections[i]
+        loaded.map(gutted.model.Address.new(section.at), .{
+            name: section_name(header, sections, section, mut name_bytes) ?? "section $i"
+            size: section.size
+            access: .{ read: true, write: section.flags & WRITABLE != 0, execute: section.flags & INSTRUCTIONS != 0 }
+            file_offset: section.offset
+            file_size: if section_range(header, section) is .Some(range) { range.size } else { 0 }
+        })
+        true
+    })
+}
+
+priv fn image_of(sections: [Section], loaded: gutted.load.Loaded) -> gutted.load.Image {
+    let data: Vec<(u64, u64)> = []
+    for section in sections {
+        let is_data = section.flags & (IN_MEMORY | INSTRUCTIONS) == IN_MEMORY && section.size > 0
+        if is_data { data.push((section.at, section.at.saturating_add(section.size - 1))) }
+    }
+    gutted.load.Image.new(loaded, move data)
+}

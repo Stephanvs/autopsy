@@ -5,23 +5,52 @@ This is the plan for the `gut` command. The table under [What exists today](#wha
 ## What it looks like
 
 ```sh
-gut open crackme                        # make a project and analyze the file
+gut open samples/bin/linux-x86_64/control_flow-O0
+gut overview
 gut list functions
-gut decompile check_key
-gut rename function_401136 check_key
-gut show check_key                      # everything known there, and who says so
+gut list coverage
+gut list strings --matching "%s%s"
+gut find operand snprintf
+gut find mnemonic DIV --function gcd
+gut show "next-function(gcd)"
+gut disassemble gcd
+gut graph flow gcd --format svg > gcd.svg
+gut graph callers gcd --format json
+gut graph neighborhood copy_twice --depth 2 --format svg > calls.svg
+gut decompile gcd
+gut find local b --function gcd
+gut export c gcd classify > selected.c
+gut emulate gcd 48 18
+gut bookmark gcd+0x15 "Remainder" --group Arithmetic
+gut list bookmarks
+gut export listing gcd > gcd.lst
+gut export html gcd main --callees --bookmarks > control-flow.html
+gut rename-local gcd b divisor
+gut rename gcd greatest_divisor
+gut --json decompile greatest_divisor
+gut undo
 gut undo
 ```
 
-A command reads as a sentence: a verb, what it is about, and a place. A place is a name such as `main`, an address such as `0x401000`, or a generated name such as `function_401000`. The same three forms work in every command.
+A place can be a name such as `main`, an address such as `0x401000`, or a generated name such as `function_401000`. You can also use `main+4` or [navigate by file offset, RVA or nearby function](search/README.md#navigate-by-address).
 
 ## Projects
 
-`gut open FILE` makes a folder beside the file, `FILE.gut`. The folder holds a copy of the file and a journal of what people changed. Everything else in it can be worked out again.
+`gut open FILE` makes a project in the current folder. For example, opening `samples/bin/linux-x86_64/control_flow-O0` creates `control_flow-O0.gut`. The project holds a copy of the file and a journal of edits.
 
 A command uses the project in the current folder. If the folder has more than one project, the command lists them and stops, and `--project NAME` chooses. There is no hidden current project.
 
+Use `gut identify FILE` to see the choices in a universal Mach-O file or an archive. Use the printed selectors with `open`, for example `gut open lib.a:arm64:main.o`. The project stores the selected bytes. See [loading](loading/README.md#choose-an-architecture-or-archive-member) for duplicate names and thin archives.
+
+For a program with debug information, `gut disassemble push --source` adds file and line annotations. You can also use a source location as a place, for example `gut show data_types.c:49`. Use `gut show type specimen` for the member names and offsets of a type. See [symbols](symbols/README.md#use-debug-information) for companion files.
+
+To change the parameters in the example, use `gut retype gcd "unsigned gcd(unsigned left, unsigned right)"` and run `gut decompile gcd` again. Use `gut undo` to restore the previous signature. To apply many declarations together, use `gut import types FILE` with a [C header](types/README.md#import-a-c-header).
+
 Every change is on disk before the command says that it is done. `gut undo` therefore works on a change that another process made yesterday.
+
+`gut` keeps reusable analysis outside the project in your system cache. Set `GUT_CACHE` to an absolute path to choose its directory, or set it to an empty string to disable it. Use a private directory. Cache files can contain program data and edits. The project still opens if the cache is missing, damaged or from another build.
+
+`gut analyze` starts again from the program and the current journals, reads the installed library and refreshes the cache. Use `gut list problems` to inspect work that could not finish.
 
 ## Commands
 
@@ -32,13 +61,16 @@ The first group makes Gutted useful for reading a program. Each later group open
 | **Read a program** | | |
 | `identify FILE...` | Say which format each file has | [loading](loading/README.md) |
 | `open FILE` | Make a project, load the file and analyze it | [loading](loading/README.md) |
+| `overview` | Summarize the file, address range, processor and analysis results | [loading](loading/README.md#inspect-a-project) |
 | `list KIND` | List functions, strings, imports, exports, regions, symbols, types or problems | [symbols](symbols/README.md), [search](search/README.md) |
 | `show PLACE` | Say what is known at a place, and who says it | [disassembly](disassembly/README.md) |
 | `disassemble PLACE` | Print instructions and data | [processors](processors/README.md), [disassembly](disassembly/README.md) |
 | `decompile FUNCTION` | Print a function as pseudocode | [decompiler](decompiler/README.md) |
 | `references PLACE` | List what uses a place, or what a place uses | [search](search/README.md) |
-| `find bytes`, `find text`, `find instruction`, `find number` | Search the whole program | [search](search/README.md) |
+| `find KIND QUERY` | Search stored text, instructions, memory or the original file | [search](search/README.md#search-a-project) |
 | **Change what is known** | | |
+| `bookmark PLACE TEXT [ALSO...] [--group NAME]` | Mark one or more places with a description | [search](search/README.md#bookmark-a-place) |
+| `rename-local FUNCTION VARIABLE NAME` | Rename a parameter or local variable using its current spelling in the pseudocode | [decompiler](decompiler/README.md) |
 | `rename`, `retype`, `comment`, `tag` | Give a place a name, a type, a comment or a tag | [types](types/README.md), [symbols](symbols/README.md) |
 | `define KIND PLACE`, `remove KIND PLACE` | Say that a function, code or data is there, or is not | [disassembly](disassembly/README.md) |
 | `patch PLACE BYTES` | Change bytes, or assemble an instruction in place | [disassembly](disassembly/README.md) |
@@ -52,7 +84,7 @@ The first group makes Gutted useful for reading a program. Each later group open
 | **Take it further** | | |
 | `graph KIND PLACE` | Write a call graph, a flow graph or a reference graph as DOT, SVG or JSON | [graphs](graphs/README.md) |
 | `export KIND` | Write a listing, C code, a header, the patched program or the whole project | [loading](loading/README.md) |
-| `emulate FUNCTION` | Run code without the machine it was made for | [emulation](emulation/README.md) |
+| `emulate FUNCTION [ARGUMENTS...] [--steps N]` | Evaluate an integer function in isolated memory | [emulation](emulation/README.md) |
 | `debug PROGRAM` | Run a program, or attach to one, with the same names and types | [debugging](debugging/README.md) |
 | `unpack`, `triage` | Look into packed and hostile files | [malware](malware/README.md) |
 | `run SCRIPT` | Run a script against a project | [scripting](scripting/README.md) |
@@ -63,6 +95,8 @@ Recovery that depends on the source language, such as C++ classes or Go types, h
 ## Output
 
 Without options, a command prints text for a person. `--json` prints the same answer for a program. Long lists stop after 1,000 rows and say how to continue.
+
+Redirect exports to a file in a shell that preserves UTF-8. On Windows, PowerShell 7.4 and later preserve the bytes written by `gut.exe`. In Windows PowerShell 5.1 use `cmd.exe` for redirection.
 
 | Exit code | Meaning |
 |---|---|
@@ -81,11 +115,26 @@ The library has one type for everything that a front end can ask, `Request`, and
 3. It writes the new line of the journal, if there is one.
 4. It prints the `Answer`.
 
-The MCP server reads the same `Request` from a message, and a graphical interface makes one from a click. A command that exists in one of them exists in all three, with the same words in its error messages.
+The planned MCP server will read the same `Request` from a message. A graphical interface will be able to make one from a click.
 
 ## What exists today
 
 | Command | State |
 |---|---|
-| `identify` | Works |
-| Everything else | Planned |
+| `identify`, `open`, `analyze` | Identify files, make a project and repeat the full analysis |
+| `overview` | Report file and memory properties, counts and analysis problems |
+| `bookmark`, `list bookmarks`, `remove bookmark` | Save, find and remove [project bookmarks](search/README.md#bookmark-a-place) |
+| `emulate` | [Evaluate a function](emulation/README.md) on supported Linux ELF targets and report its return value or stop reason |
+| `list`, `show`, `references`, `disassemble` | Inspect project facts, references and instructions |
+| `find` | Search [names, comments and instructions](search/README.md#names-comments-and-instructions) or [bytes, encoded text and numbers](search/README.md#bytes-and-numbers). Use `--preview` to check a byte pattern. |
+| `find pseudocode`, `find local` | [Search recovered lines](decompiler/README.md#search-pseudocode) and follow a local variable through a function |
+| `list strings`, `list coverage` | Find [strings and their uses](disassembly/README.md#strings-and-typed-data-in-gutted) and check [how many executable bytes belong to functions](analysis/README.md#function-discovery-and-coverage) |
+| `import types`, `retype` | Import a [C header](types/README.md#import-a-c-header) or assign a type or prototype to a single place |
+| `import symbols`, `show type`, `disassemble --source` | Read [debug information](symbols/README.md#use-debug-information) and inspect types and source locations |
+| `decompile` | Recover [C-like pseudocode](decompiler/README.md) on x86-64 and AArch64 |
+| `export c` | Write [selected functions or a page of project pseudocode](decompiler/README.md#export-pseudocode) to standard output. Add `--callees` to follow calls from selected functions. |
+| `export listing`, `export html` | Save a [text listing](loading/README.md#export-assembly) or a [standalone code browser](interface/README.md#browse-an-offline-report) with assembly and pseudocode |
+| `graph flow`, `graph calls`, `graph callers`, `graph neighborhood` | Export [basic blocks and call sites](graphs/README.md#draw-a-graph) in nine formats. Use `--depth` to follow calls through several functions. |
+| `graph refs-from`, `graph refs-to` | Trace references from or to an exact address. Use `--depth` to follow more than one link. |
+| `rename`, `rename-local`, `comment`, `remove`, `accept`, `undo`, `redo` | Edit the project and review suggestions |
+| Other commands above | Planned |

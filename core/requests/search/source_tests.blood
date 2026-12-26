@@ -1,0 +1,149 @@
+namespace gutted
+
+priv fn searched_lines(mut session: Session, request: Request) -> Table needs { gutted.analysis.Monitor, std.tasks.Tasks } fails { Refusal, NotFound } {
+    let reply = session.ask(request, asker("search"))?
+    assert reply.additions == Saved {}
+    let .SourceMatches { table, .. } = move reply.answer else { fail NotFound {} }
+    table
+}
+
+test "pseudocode search returns an entire line with the same tokens as decompile" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = sample()?
+        let _ = session.ask(.Comment { place: "gcd", text: "Étape 🌍" }, asker("heading"))?
+        let _ = session.ask(.Comment { place: "0x1001f55", text: "reste café" }, asker("comment"))?
+        let .Pseudocode { at: entry, text, .. } = session.ask(.Decompile("gcd"), asker("read"))?.answer else { fail NotFound {} }
+        let request = Request.Find { kind: .Pseudocode, query: "N?XT*% B", function: .Some("gcd"), wildcard: true, ignore_case: true, whole_word: true }
+        let reply = session.ask(request, asker("find"))?
+        assert reply.additions == Saved {}
+        assert std.json.decode<Answer>(std.json.encode(reply.answer))? == reply.answer
+        let .SourceMatches { table, diagnostics } = reply.answer else { fail NotFound {} }
+        assert diagnostics.is_empty() && table.columns == ["address", "function", "line", "pseudocode"]
+        assert table.rows.len() == 1 && table.more.is_none()
+        let row = table.rows[0]
+        let source = text.text.split("\n")
+        let index = source.find_index({ line => line.contains("a % b;") }) ?? fail NotFound {}
+        assert row.cells[0].text == "$entry" && row.cells[1].text == "gcd" && row.cells[2].text == "${index + 1}"
+        let line = row.cells[3]
+        assert line.text == source[index] && line.text.starts_with(" ") && line.text.contains("reste café")
+        let start = text.text.find(line.text)?
+        let end = start + line.text.len()
+        let tokens: Vec<gutted.model.Span> = []
+        for span in text.spans {
+            if span.to <= start || span.from >= end { continue }
+            tokens.push(.{ from: std.num.max(start, span.from) - start, to: std.num.min(end, span.to) - start, ..span })
+        }
+        assert line.spans == tokens && tokens.any({ span => span.about is .Some(.LocalName(_)) })
+        assert tokens.any({ span => span.about is .Some(.Comment(_)) })
+        let by_address = searched_lines(mut session, .Find { kind: .Pseudocode, query: "a % b;", function: .Some("$entry") })?
+        assert by_address == table
+    } }
+}
+
+test "local search pages through the exact variable and follows a rename" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = sample()?
+        let _ = session.ask(.Comment { place: "gcd", text: "keep b in the comment" }, asker("comment"))?
+        let _ = session.ask(.RenameLocal { place: "gcd", variable: "a", name: "base" }, asker("base"))?
+        let all = searched_lines(mut session, .Find { kind: .Local, query: "b", function: .Some("gcd") })?
+        assert all.rows.len() == 5 && all.more.is_none()
+        assert all.rows.any({ row => row.cells[3].text.contains("base % b") })
+        for row in all.rows {
+            let line = row.cells[3]
+            assert !line.text.contains("keep b") && !line.text.contains("return base")
+            assert line.spans.any({ span => span.about is .Some(.LocalName(_)) && line.text[span.from..span.to] == "b" })
+        }
+        let first = searched_lines(mut session, .Find { kind: .Local, query: "b", function: .Some("gcd"), limit: 2 })?
+        assert first.rows.len() == 2 && first.more.is_some()
+        let rest = searched_lines(mut session, .Find { kind: .Local, query: "b", function: .Some("gcd"), after: first.more.clone() })?
+        first.rows.append_cloned(rest.rows)
+        assert first.rows == all.rows && rest.more.is_none()
+
+        let _ = session.ask(.RenameLocal { place: "gcd", variable: "b", name: "divisor" }, asker("rename"))?
+        for absent in ["b", "div", "gcd"] {
+            let request = Request.Find { kind: .Local, query: absent.clone(), function: .Some("gcd") }
+            assert (try session.ask(request, asker("absent"))).err() is .Some(why) && why.reason == .NotFound
+        }
+        let renamed = searched_lines(mut session, .Find { kind: .Local, query: "divisor", function: .Some("gcd") })?
+        assert renamed.rows.any({ row => row.cells[3].text.contains("base % divisor") })
+        let comment = searched_lines(mut session, .Find { kind: .Pseudocode, query: "b", whole_word: true, function: .Some("gcd") })?
+        assert comment.rows.len() == 1 && comment.rows[0].cells[3].text.contains("keep b")
+    } }
+}
+
+test "pseudocode search resumes within a function and crosses to another function" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = sample()?
+        let _ = session.ask(.Comment { place: "gcd", text: "paging marker one\nskip this line\npaging marker two" }, asker("one"))?
+        let _ = session.ask(.Comment { place: "digits", text: "paging marker three" }, asker("two"))?
+        let all = searched_lines(mut session, .Find { kind: .Pseudocode, query: "paging marker" })?
+        assert all.rows.len() == 3 && all.more.is_none()
+        assert all.rows.any({ row => row.cells[1].text == "digits" }) && all.rows.any({ row => row.cells[1].text == "gcd" })
+        let after: Option<str> = .None
+        for i in 0..all.rows.len() {
+            let page = searched_lines(mut session, .Find { kind: .Pseudocode, query: "paging marker", limit: 1, after: after.clone() })?
+            assert page.rows.len() == 1 && page.rows[0] == all.rows[i]
+            if i + 1 < all.rows.len() {
+                let cursor = page.more ?? fail NotFound {}
+                assert cursor.starts_with("0x") && cursor.contains("/")
+            }
+            after = page.more.clone()
+        }
+        assert after.is_none()
+    } }
+}
+
+test "pseudocode search reports skipped and incomplete functions separately from hits" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = sample()?
+        let refused = session.place("classify")?
+        let incomplete = session.place("digits")?
+        let draft = gutted.model.Draft.new()
+        draft.say(.Prototype { at: refused, prototype: .{ result: .Float { size: 8 }, parameters: [] } })
+        draft.say(.Prototype { at: incomplete, prototype: .{ result: .Integer { size: 4, signed: true }, parameters: [], variadic: true } })
+        tell(mut session, PERSON, move draft)
+        let answer = session.ask(.Find { kind: .Pseudocode, query: "a % b;" }, asker("all"))?.answer
+        let .SourceMatches { table, diagnostics } = answer else { fail NotFound {} }
+        assert table.rows.any({ row => row.cells[1].text == "gcd" && row.cells[3].text.contains("a % b;") })
+        assert diagnostics.any({ note => note is .Skipped { at, refusal } && at == refused && refusal.reason == .CannotDecompile })
+        assert diagnostics.any({ note => note is .Incomplete { at, warnings } && at == incomplete && warnings.any({ w => w.what.contains("variable arguments") }) })
+        assert std.json.decode<Answer>(std.json.encode(answer))? == answer
+    } }
+}
+
+test "a bounded search can continue after a page of skipped functions with no matches" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = sample()?
+        let draft = gutted.model.Draft.new()
+        for i in 1..=64 { draft.say(.Function(at(i))) }
+        tell(mut session, PERSON, move draft)
+        let request = Request.Find { kind: .Pseudocode, query: "unsigned gcd(" }
+        let answer = session.ask(request, asker("first"))?.answer
+        let .SourceMatches { table, diagnostics } = answer else { fail NotFound {} }
+        assert table.rows.is_empty() && diagnostics.len() == 64 && table.more == .Some("0x1001cd0/0")
+        assert diagnostics[63] is .Skipped { at: place, refusal } && place == at(64) && refusal.reason == .NotFound
+        let next = Request.Find { kind: .Pseudocode, query: "unsigned gcd(", after: table.more.clone() }
+        let rest = searched_lines(mut session, next)?
+        assert rest.rows.len() == 1 && rest.rows[0].cells[1].text == "gcd" && rest.more.is_none()
+    } }
+}
+
+test "pseudocode search refuses invalid options and cursors and honours cancellation" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = sample()?
+        for command in [
+            "find local b", "find local b --function gcd --wildcard", "find local b --function gcd --ignore-case"
+            "find local b --function gcd --whole-word", "find name gcd --function gcd"
+            "find pseudocode b --function gcd --after 0x1001f40/no", "find pseudocode b --function gcd --after 0x1001f40/99999"
+        ] {
+            let request = cli.parse<Request>(command.split(" "))?
+            assert (try session.ask(request, asker("invalid"))).err() is .Some(why) && why.reason == .BadInput
+        }
+        let first = searched_lines(mut session, .Find { kind: .Pseudocode, query: "unsigned gcd", function: .Some("gcd"), after: .Some("0x1001f40/0") })?
+        assert first.rows.len() == 1 && first.rows[0].cells[2].text == "1"
+        provide { Monitor.Stopping } {
+            let result = try session.ask(.Find { kind: .Pseudocode, query: "return" }, asker("cancel"))
+            assert result is .Err(why) && why.reason == .Cancelled
+        }
+    } }
+}

@@ -1,0 +1,329 @@
+/// One function as operations on values.
+///
+/// A pure value has no place. It is what an operation on other values gives, and it exists once. Only
+/// what has an effect stands in a block, in order. A later stage decides where a value is computed, so
+/// no rewrite can break the order of the code.
+///
+/// A pass appends values, redirects old ones and changes blocks. `Builder` then copies what is still in
+/// use into a new function, and normalizes every value on the way.
+namespace gutted.ir
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct ValueId { pub index: u32 }
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct BlockId { pub index: u32 }
+
+@derive(Copy, Eq, Hash, Show, std.Name, std.Variants)
+pub enum Op {
+    /// `Value.number` is unsigned. A 16-byte constant has zeroes in its upper half.
+    Constant
+    /// What the place `Function.inputs[number]` held when the function started.
+    Input
+    /// Nobody knows this value, such as a register after a call.
+    Unknown
+    /// One argument for each predecessor of its block, in the same order.
+    Phi
+
+    Add, Sub, Mul, And, Or, Xor
+    /// The count has the width of the value. Counts from the width in bits on give 0, or the sign.
+    Shl, Shr, Sar
+    /// A division belongs to the block `Value.number`, and nobody may compute it where that block has not
+    /// run. Dividing by 0 gives 0, and the rest
+    /// is then the dividend, as on ARM.
+    Div, SignedDiv, Rem, SignedRem
+    /// The upper half of the product.
+    MulHigh, SignedMulHigh
+
+    /// Comparisons give 0 or 1 in one byte.
+    Eq, Ne, Less, LessEqual, SignedLess, SignedLessEqual
+    /// Whether an addition or a subtraction leaves the range.
+    Carry, SignedCarry, SignedBorrow
+
+    ZeroExtend, SignExtend
+    /// The low bytes.
+    Truncate
+    /// The second argument if the first one is not 0, else the third.
+    Select
+    PopCount, LeadingZeros
+
+    /// Reads `width` bytes at an address.
+    Load
+    /// Writes the second argument to the address in the first.
+    Store
+    /// Calls `Function.calls[number]` with the arguments.
+    Call
+    /// An operation that p-code only names. `Function.names[number]` is the name.
+    Named
+}
+
+@derive(Copy, Eq, Show)
+pub struct Value {
+    pub op: Op
+    /// Bytes: 1, 2, 4, 8 or 16, and 0 for what has no result.
+    pub width: u8
+    pub number: u64
+    /// The instructions that it came from.
+    pub origin: OriginId
+    first: u32
+    count: u32
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct OriginId { index: u32 }
+
+/// A set of addresses, as a tree that shares its parts, so that joining two costs nothing.
+@derive(Copy)
+priv enum Origin { Nowhere, One(u64), Both(OriginId, OriginId) }
+
+pub const NOWHERE: OriginId = OriginId { index: 0 }
+
+/// How a block ends.
+@derive(Copy, Eq, Show)
+pub enum End {
+    Jump(BlockId)
+    Branch { condition: ValueId, yes: BlockId, no: BlockId }
+    /// Goes where `Function.tables[table]` says for the value of `index`, or to `other`.
+    Switch { index: ValueId, table: u32, other: BlockId }
+    Return { value: Option<ValueId> }
+    /// Control never gets here, as after a call that does not return.
+    Stop
+}
+
+@derive(Eq)
+pub struct Block {
+    pub phis: Vec<ValueId> = []
+    /// Loads, stores, calls and named operations, in order.
+    pub effects: Vec<ValueId> = []
+    pub end: End = .Stop
+    pub end_origin: OriginId = NOWHERE
+    /// The order of the arguments of its phis.
+    pub before: Vec<BlockId> = []
+}
+
+/// Where a switch goes: to `targets[i]` for `values[i]`.
+@derive(Eq)
+pub struct Table { pub values: Vec<u64>, pub targets: Vec<BlockId> }
+
+/// A place that has a value before the function runs.
+@derive(Copy, Eq, Show)
+pub enum Input {
+    /// The parameter with this number.
+    Parameter(u32)
+    StackPointer
+    /// A register that no convention gives a value. The number is its offset.
+    Register(u64)
+    /// Memory of the caller, as an offset from the stack pointer.
+    Stack(i64)
+}
+
+@derive(Copy, Eq, Show)
+pub struct CallSite {
+    /// The address of the function, or `None` when the first argument is the address.
+    pub target: Option<u64>
+    pub instruction: u64
+    /// The code jumps there and does not come back.
+    pub is_jump: bool = false
+}
+
+pub struct Function {
+    pub address: u64
+    pub values: Vec<Value> = []
+    operands: Vec<ValueId> = []
+    /// The first one is the entry, and no block jumps to it.
+    pub blocks: Vec<Block> = []
+    pub inputs: Vec<Input> = []
+    pub calls: Vec<CallSite> = []
+    pub names: Vec<str> = []
+    pub tables: Vec<Table> = []
+    origins: Vec<Origin> = [.Nowhere]
+    /// The lowest address in each set.
+    lowest: Vec<u64> = [std.u64.MAX]
+    /// Where a value was redirected to, or itself.
+    redirects: Vec<ValueId> = []
+    /// Whether a division belongs to a block.
+    has_divisions: bool = false
+}
+
+pub const ENTRY: BlockId = BlockId { index: 0 }
+
+pub fn Op.has_effect(op: Op) -> bool { op is .Load | .Store | .Call | .Named }
+
+pub fn Op.is_division(op: Op) -> bool { op is .Div | .SignedDiv | .Rem | .SignedRem }
+
+pub fn Op.commutes(op: Op) -> bool { op is .Add | .Mul | .And | .Or | .Xor | .Eq | .Ne | .MulHigh | .SignedMulHigh | .Carry | .SignedCarry }
+
+pub fn Op.compares(op: Op) -> bool {
+    op is .Eq | .Ne | .Less | .LessEqual | .SignedLess | .SignedLessEqual | .Carry | .SignedCarry | .SignedBorrow
+}
+
+pub fn Function.new(address: u64) -> Function { Function { address } }
+
+/// Constructs the full mask even when it needs more bits than `Value.number`.
+pub fn Function.all_ones(mut f: Function, width: u8, origin: OriginId) -> ValueId {
+    let low = f.push(.Constant, width, [], mask_of(width), origin)
+    if width <= 8 { return low }
+    let shift = f.push(.Constant, width, [], 64, origin)
+    let high = f.push(.Shl, width, [low, shift], 0, origin)
+    f.push(.Or, width, [high, low], 0, origin)
+}
+
+pub fn Function.push(mut f: Function, op: Op, width: u8, args: [ValueId], number: u64, origin: OriginId) -> ValueId {
+    let id = ValueId { index: f.values.len().to_u32() }
+    let first = f.operands.len().to_u32()
+    for arg in args { f.operands.push(arg) }
+    f.values.push(Value { op, width, number, origin, first, count: args.len().to_u32() })
+    f.redirects.push(id)
+    if op.is_division() && number != 0 { f.has_divisions = true }
+    id
+}
+
+pub fn Function.args(f: Function, id: ValueId) -> [ValueId] {
+    let v = f.values[id.index]
+    f.operands.view_of()[v.first.to_u64()..v.first.to_u64() + v.count.to_u64()]
+}
+
+pub fn Function.arg(f: Function, id: ValueId, at: u32) -> ValueId { f.operands[f.values[id.index].first + at] }
+
+/// Gives a phi its arguments.
+pub fn Function.set_args(mut f: Function, id: ValueId, args: [ValueId]) {
+    let first = f.operands.len().to_u32()
+    for arg in args { f.operands.push(arg) }
+    f.values[id.index].first = first
+    f.values[id.index].count = args.len().to_u32()
+}
+
+pub fn Function.op(f: Function, id: ValueId) -> Op { f.values[id.index].op }
+
+pub fn Function.width(f: Function, id: ValueId) -> u8 { f.values[id.index].width }
+
+pub fn Function.constant(f: Function, id: ValueId) -> Option<u64> {
+    let v = f.values[id.index]
+    if v.op is .Constant { .Some(v.number) } else { .None }
+}
+
+/// Makes everything that uses `old` use `new`. It takes effect in the next copy.
+pub fn Function.redirect(mut f: Function, old: ValueId, new: ValueId) {
+    let to = f.settled(new)
+    if to != old { f.redirects[old.index] = to }
+}
+
+pub fn Function.settled(f: Function, id: ValueId) -> ValueId {
+    let at = id
+    while f.redirects[at.index] != at { at = f.redirects[at.index] }
+    at
+}
+
+pub fn Function.one_origin(mut f: Function, address: u64) -> OriginId {
+    f.origins.push(.One(address))
+    f.lowest.push(address)
+    OriginId { index: (f.origins.len() - 1).to_u32() }
+}
+
+pub fn Function.join_origins(mut f: Function, a: OriginId, b: OriginId) -> OriginId {
+    if a == b || b == NOWHERE { return a }
+    if a == NOWHERE { return b }
+    if f.origins[a.index] is .Both(x, y) && (x == b || y == b) { return a }
+    f.origins.push(.Both(a, b))
+    f.lowest.push(std.num.min(f.lowest[a.index], f.lowest[b.index]))
+    OriginId { index: (f.origins.len() - 1).to_u32() }
+}
+
+/// The lowest address in a set.
+pub fn Function.first_address(f: Function, id: OriginId) -> Option<u64> { if id == NOWHERE { .None } else { .Some(f.lowest[id.index]) } }
+
+/// The addresses in a set, sorted.
+pub fn Function.addresses(f: Function, id: OriginId) -> Vec<u64> {
+    let found: Vec<u64> = []
+    let seen: Set<u32> = Set.new()
+    let open: Vec<OriginId> = [id]
+    while open.try_pop() is .Some(at) {
+        if !seen.insert(at.index) { continue }
+        match f.origins[at.index] {
+            .Nowhere => {},
+            .One(address) => found.push(address),
+            .Both(a, b) => {
+                open.push(a)
+                open.push(b)
+            },
+        }
+    }
+    found.sort()
+    found.dedup()
+    found
+}
+
+pub fn Function.input(mut f: Function, input: Input, width: u8) -> ValueId {
+    let number = f.inputs.find_index({ known => known == input }) ?? {
+        f.inputs.push(input)
+        f.inputs.len() - 1
+    }
+    for index in 0..f.values.len() {
+        let v = f.values[index]
+        if v.op is .Input && v.number == number && v.width == width { return ValueId { index: index.to_u32() } }
+    }
+    f.push(.Input, width, [], number, NOWHERE)
+}
+
+/// The blocks that can follow a block, each once.
+pub fn Function.targets(f: Function, block: BlockId) -> Vec<BlockId> {
+    match f.blocks[block.index].end {
+        .Jump(to) => [to],
+        .Branch { yes, no, .. } => if yes == no { [yes] } else { [yes, no] },
+        .Switch { table, other, .. } => {
+            let found: Vec<BlockId> = []
+            let seen: Set<BlockId> = Set.new()
+            for to in f.tables[table].targets { if seen.insert(to) { found.push(to) } }
+            if seen.insert(other) { found.push(other) }
+            found
+        },
+        .Return { .. } | .Stop => [],
+    }
+}
+
+priv fn moved(to: BlockId, old: BlockId, new: BlockId) -> BlockId { if to == old { new } else { to } }
+
+/// Makes every way from `from` to `old` lead to `new`. The caller takes care of `before` and of the phis.
+pub fn Function.retarget(mut f: Function, from: BlockId, old: BlockId, new: BlockId) {
+    f.blocks[from.index].end = match f.blocks[from.index].end {
+        .Jump(to) => .Jump(moved(to, old, new)),
+        .Branch { condition, yes, no } => .Branch { condition, yes: moved(yes, old, new), no: moved(no, old, new) },
+        .Switch { index, table, other } => {
+            for to in mut f.tables[table].targets { if to == old { to = new } }
+            .Switch { index, table, other: moved(other, old, new) }
+        },
+        end => end,
+    }
+}
+
+/// The blocks that control can reach, each before the ones that it leads to unless there is a loop.
+pub fn Function.order(f: Function) -> Vec<BlockId> {
+    let seen = Vec.filled(f.blocks.len(), false)
+    let done: Vec<BlockId> = []
+    let open: Vec<(BlockId, Vec<BlockId>)> = [(ENTRY, f.targets(ENTRY))]
+    seen[0] = true
+    while !open.is_empty() {
+        let top = open.len() - 1
+        // Visiting the last successor first puts the first one first in the result.
+        let .Some(to) = open[top].1.try_pop() else {
+            done.push(open[top].0)
+            open.truncate(top)
+            continue
+        }
+        if seen[to.index] { continue }
+        seen[to.index] = true
+        open.push((to, f.targets(to)))
+    }
+    done.reverse()
+    done
+}
+
+/// Every value that `end` reads.
+pub fn End.reads(end: End) -> Option<ValueId> {
+    match end {
+        .Branch { condition, .. } => .Some(condition),
+        .Switch { index, .. } => .Some(index),
+        .Return { value } => value,
+        _ => .None,
+    }
+}

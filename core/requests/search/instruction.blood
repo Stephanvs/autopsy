@@ -1,0 +1,123 @@
+namespace gutted
+
+priv fn instruction_matches(
+    line: gutted.model.Text, kind: FindKind, pattern: StoredPattern, mut comparisons: u64,
+) -> bool needs { gutted.analysis.Monitor } fails { Refusal } {
+    if line.spans.is_empty() || line.spans[0].ink != .Keyword { return false }
+    let mnemonic = line.spans[0]
+    let (start, end) = match kind {
+        .Instruction => (0u64, line.text.len()),
+        .Mnemonic => (mnemonic.from, mnemonic.to),
+        .Operand => (mnemonic.to, line.text.len()),
+        _ => return false,
+    }
+    let field = line.text[start..end].trim()
+    if field.is_empty() { return false }
+    stored_matches(field, pattern, mut comparisons)?
+}
+
+priv struct InstructionScope {
+    first: Option<gutted.model.Address>
+    last: Option<gutted.model.Address> = .None
+    parts: Vec<gutted.model.Extent> = []
+}
+
+priv fn instruction_scope(
+    session: Session, function: Option<str>, from: Option<str>, through: Option<str>, after: Option<str>,
+) -> InstructionScope needs { gutted.analysis.Monitor } fails { Refusal } {
+    check_stored_cancelled()?
+    check_debug_file(session)?
+    if from.is_some() || through.is_some() {
+        let range = search_range(session, false, from, through, after)?
+        if range.start.space == gutted.model.Space.file() {
+            fail Refusal.bad_input("An instruction search needs program addresses.", "Use offset:0x800 to look up a file offset in memory.")
+        }
+        return .{ first: search_start(range), last: .Some(range.start.space.at(range.end)) }
+    }
+    let first = place_after(session, after, gutted.model.Address.new(0))?
+    let .Some(name) = function else { return .{ first } }
+    let at = function_containing(session, session.place(name)?)?
+    let parts = body_of(session, at)
+    if parts.is_empty() { return .{ first: .None } }
+    let last = parts[parts.len() - 1].last()
+    .{ first, last: .Some(last), parts: move parts }
+}
+
+priv fn find_instruction(
+    session: Session, kind: FindKind, pattern: StoredPattern, scope: InstructionScope, limit: u64,
+) -> Answer needs { gutted.analysis.Monitor } fails { Refusal } {
+    let rows = Rows { table: .{ columns: ["address", "instruction"], rows: [] }, matching: "", limit, last: "" }
+    scan_instructions(session, kind, pattern, scope, mut rows)?
+    .Table(move rows.table)
+}
+
+priv fn scan_instructions(
+    session: Session, kind: FindKind, pattern: StoredPattern, scope: InstructionScope, mut rows: Rows,
+) needs { gutted.analysis.Monitor } fails { Refusal } {
+    let next = scope.first
+    let page = new_listing(false)
+    let comparisons: u64 = 67_108_864
+    let output = MAX_STORED_OUTPUT
+    let left = SEARCH_WORK
+    let scanned: Option<gutted.model.Address> = .None
+    let index: u64 = 0
+    while next is .Some(candidate) && left > 0 {
+        if scope.last is .Some(bound) && candidate > bound { break }
+        check_stored_cancelled()?
+        left = left.saturating_sub(64)
+        let place = candidate
+        let last = scope.last
+        if !scope.parts.is_empty() {
+            while index < scope.parts.len() && scope.parts[index].last() < candidate { index += 1 }
+            let .Some(part) = scope.parts.get_view(index) else { break }
+            if place < part.start { place = part.start }
+            last = .Some(part.last())
+        }
+        let .Some(found) = session.program.cover_at(place) else {
+            scanned = .Some(place)
+            next = cover_after(session, place)
+            continue
+        }
+        let end = found.extent.last()
+        // Only a visible cover bounds the bytes of an instruction. The search bounds its start.
+        let stop = if last is .Some(bound) && bound < end { bound } else { end }
+        next = gutted.model.next_address(stop)
+        let .Code { context, .. } = found.value else { scanned = .Some(stop); continue }
+        // A cover can hold several instructions. A cursor or stronger layer may cut through one.
+        let at = found.begins
+        while at <= stop && left > 0 {
+            check_stored_cancelled()?
+            left = left.saturating_sub(LONGEST_INSTRUCTION)
+            page.text.text.clear()
+            page.text.spans.clear()
+            let mode = if context.is_empty() { default_context(session, at) } else { gutted.processors.Context.from_words(context) }
+            let size = print_instruction(session, mut page, at, mode) ?? break
+            if size == 0 || size - 1 > end.offset() - at.offset() { break }
+            if page.text.text.len() > MAX_STORED_ITEM { fail stored_item_limit(at) }
+            left = left.saturating_sub(page.text.text.len())
+            if at >= place {
+                scanned = .Some(at)
+                if instruction_matches(page.text, kind, pattern, mut comparisons)? {
+                    let label = session.address_text(at)
+                    let bytes = label.len() + page.text.text.len()
+                    if bytes > output && !rows.table.rows.is_empty() {
+                        rows.table.more = .Some(rows.last.clone())
+                        return
+                    }
+                    output = output.saturating_sub(bytes)
+                    let address = gutted.model.Text {}
+                    address.write(label, .Address, .Some(at), .Some(.Cover(found.extent.start)))
+                    let line = std.mem.replace(mut page.text, gutted.model.Text {})
+                    if !add_row(mut rows, label, [move address, move line]) { return }
+                }
+            }
+            at = at.plus(size) ?? break
+        }
+        if left > 0 { scanned = .Some(stop) }
+    }
+    if left == 0 {
+        // Never repeat a cursor if a single oversized code run exhausted the budget on its prefix.
+        let .Some(cursor) = scanned else { fail Refusal.bad_input("The code range is too long to reach the search cursor.", "Start at an earlier instruction.") }
+        if scope.last.is_none() || cursor < (scope.last ?? cursor) { rows.table.more = .Some(session.address_text(cursor)) }
+    }
+}

@@ -1,0 +1,181 @@
+namespace gutted
+
+priv const CALL_MEMORY: u64 = 64 << 20
+priv const CALL_STACK: u64 = 0x7fff_0000
+priv const CALL_RETURN: u64 = 0x7fff_f000
+
+/// An argument or result that fits in one integer register.
+@derive(Copy)
+priv struct CallWord { size: u32, signed: bool = false }
+
+priv fn emulate_function(session: Session, place: str, arguments: [str], steps: u64) -> Answer needs { gutted.analysis.Monitor } fails { Refusal } {
+    if steps == 0 || steps > 1_000_000 { fail Refusal.bad_input("Invalid emulation limit.", "Choose 1 to 1000000 steps.") }
+    if arguments.len() > 64 { fail Refusal.bad_input("Too many arguments.", "Pass up to 64 integer arguments.") }
+    check_emulation()?
+    let at = function_containing(session, session.place(place)?)?
+    let hint = "Use an ELF program with a supported Linux calling convention."
+    let .Some(machine) = session.machine else { fail Refusal.bad_input("Unknown machine for emulation.", hint) }
+    if machine.container != .Elf { fail Refusal.bad_input("No emulation calling convention for ${machine.container.name()} files.", hint) }
+    let .Some(p) = session.knowledge.processor else { fail Refusal.bad_input("There is no processor definition for this program.", "See 'gut list problems'.") }
+    let .Some(abi) = gutted.emulate.CallingConvention.of(p) else { fail Refusal.bad_input("No emulation calling convention for ${p.id}.", hint) }
+    let word = abi.stack_pointer.size
+    if !(word is 4 | 8) || word * 8 != machine.bits || abi.result.size != word { fail Refusal.bad_input("Unsupported word size for ${p.id}.", hint) }
+    let values: Vec<u64> = []
+    let result = Option.Some(CallWord { size: word })
+    if session.program.prototype_at(at) is .Some(known) {
+        if known.value.variadic || !known.value.convention.is_empty() {
+            fail Refusal.bad_input("Unsupported prototype for ${session.name_of(at)}.", "Use a fixed integer signature with the default calling convention.")
+        }
+        if arguments.len() != known.value.parameters.len() {
+            fail Refusal.bad_input("${session.name_of(at)} expects ${counted(known.value.parameters.len(), "argument")}.", "Check the prototype with 'gut show $at'.")
+        }
+        result = call_result(session.program, known.value.result, word)?
+        for i in 0..arguments.len() {
+            let parameter = call_word(session.program, known.value.parameters[i].of, word)?
+            values.push(call_argument(arguments[i], i + 1, parameter)?)
+        }
+    } else {
+        for i in 0..arguments.len() { values.push(call_argument(arguments[i], i + 1, .{ size: word })?) }
+    }
+
+    let e = gutted.emulate.Emulator.new(p, .{ memory: CALL_MEMORY })
+    load_call_memory(session.program, mut e.state, p.code_space(), machine.bits)?
+    // A normal prologue may save the caller's frame pointer and other preserved registers.
+    if session.knowledge.convention is .Some(convention) {
+        for register in convention.preserved {
+            e.state.set(register, 0) catch { _ => fail call_memory_full() }
+        }
+    }
+    let stack = if abi.link.is_some() { CALL_STACK } else { CALL_STACK - word.to_u64() }
+    e.call(p, abi, at.offset(), values, stack, CALL_RETURN) catch { _ => fail call_memory_full() }
+    if session.program.cover_at(at) is .Some(found) && found.value is .Code { context, .. } && !context.is_empty() {
+        e.jump_with(p, at.offset(), gutted.processors.Context.from_words(context))
+    }
+    let stop = run_call(session, mut e, p, abi, steps)?
+    call_answer(session, at, e, p, abi.result, result, stop)
+}
+
+priv fn call_result(program: gutted.model.Program, of: gutted.model.Type, word: u32) -> Option<CallWord> fails { Refusal } {
+    if of is .Void { return .None }
+    .Some(call_word(program, of, word)?)
+}
+
+priv fn call_word(program: gutted.model.Program, of: gutted.model.Type, word: u32) -> CallWord fails { Refusal } {
+    if stored_type(program, of) is .Some(kind) {
+        match kind {
+            .Integer { size, signed } if size > 0 && size <= word => return .{ size: size.to_u32(), signed },
+            .Character(size) if size > 0 && size <= word => return .{ size: size.to_u32() },
+            .Bool => return .{ size: 1 },
+            .Pointer(_) => return .{ size: word },
+            _ => (),
+        }
+    }
+    fail Refusal.bad_input("This signature needs an unsupported argument or return type.", "Use integers or addresses that fit in a register.")
+}
+
+priv fn call_argument(text: str, index: u64, word: CallWord) -> u64 fails { Refusal } {
+    let negative = text.starts_with("-")
+    let magnitude = place_distance(if negative { text[1..] } else { text }) ?? fail Refusal.bad_input(
+        "Invalid integer argument $index.", "Use decimal or 0x-prefixed hexadecimal digits."
+    )
+    let bits = word.size.to_u64() * 8
+    let max = if negative { 1u64 << (bits - 1) } else { std.u64.MAX >> (64 - bits) }
+    if magnitude > max { fail Refusal.bad_input("Argument $index exceeds $bits bits.", "Use a smaller value.") }
+    if negative { 0u64.wrapping_sub(magnitude) } else { magnitude }
+}
+
+priv fn check_emulation() needs { gutted.analysis.Monitor } fails { Refusal } {
+    if gutted.analysis.Monitor.cancelled() { fail Refusal { reason: .Cancelled, message: "Emulation cancelled." } }
+}
+
+priv fn call_memory_full() -> Refusal {
+    Refusal.bad_input("Emulation needs more than 64 MiB of guest memory.", "Try a smaller program.")
+}
+
+priv fn load_call_memory(
+    program: gutted.model.Program, mut state: gutted.emulate.State, space: gutted.pcode.SpaceId, bits: u32,
+) needs { gutted.analysis.Monitor } fails { Refusal } {
+    let buffer: Vec<u8> = Vec.filled(65536, 0)
+    let at = gutted.model.Address.new(0)
+    let last = std.u64.MAX >> (64 - bits.to_u64())
+    while program.region_from(at) is .Some(found) && found.begins.space == at.space {
+        check_emulation()?
+        if found.extent.start > at { at = found.extent.start }
+        let count = program.read(at, mut buffer)
+        if count == 0 || at.offset() > last || count - 1 > last - at.offset() {
+            fail Refusal.bad_input("Cannot load the region at $at for emulation.", "Check the memory map.")
+        }
+        if at.offset() <= CALL_RETURN && at.offset() + (count - 1) >= CALL_STACK - (16 << 20) {
+            fail Refusal.bad_input("This program overlaps the emulated stack.", "Use a program with a different memory layout.")
+        }
+        state.write(.{ space, offset: at.offset(), size: 0 }, buffer[..count]) catch { _ => fail call_memory_full() }
+        at = at.plus(count) ?? break
+    }
+}
+
+priv fn run_call(
+    session: Session, mut e: gutted.emulate.Emulator, p: gutted.processors.Processor, abi: gutted.emulate.CallingConvention, steps: u64,
+) -> gutted.emulate.Stop needs { gutted.analysis.Monitor } fails { Refusal } {
+    for i in 0..steps {
+        if i % 256 == 0 { check_emulation()? }
+        let pc = gutted.model.Address.new(e.program_counter())
+        if call_target(session, pc).space == gutted.model.Space.external() { return .Breakpoint(pc.offset()) }
+        let .Some(found) = session.program.region_at(pc) else { return .NoCode(pc.offset()) }
+        if !found.value.access.execute { return .NoCode(pc.offset()) }
+        let stop = e.run_call_step(p, abi)
+        if stop != .Limit { return stop }
+        // The last permitted step can itself be the return instruction.
+        if e.program_counter() == CALL_RETURN && !e.is_inside_instruction() { return .Finished }
+    }
+    .Limit
+}
+
+priv fn call_answer(
+    session: Session, at: gutted.model.Address, e: gutted.emulate.Emulator, p: gutted.processors.Processor, register: gutted.pcode.Varnode,
+    result: Option<CallWord>, stop: gutted.emulate.Stop,
+) -> Answer {
+    let table = Table { columns: ["property", "value"], rows: [] }
+    call_row(mut table, "function", session.name_of(at), .Name)
+    call_row(mut table, "entry", "$at", .Address)
+    call_row(mut table, "instructions", "${e.finished_instructions}", .Number)
+    if stop != .Finished {
+        call_row(mut table, "status", call_stop(session, p, stop), .Text)
+        call_row(mut table, "stopped at", hex_text(e.program_counter()), .Address)
+    } else if result is .Some(word) {
+        let low = register
+        if p.is_big_endian() { low.offset += (register.size - word.size).to_u64() }
+        low.size = word.size
+        call_row(mut table, "register", p.register_name(low) ?? "integer result", .Name)
+        if e.state.get(low) is .Some(value) {
+            call_row(mut table, "status", "returned", .Text)
+            call_row(mut table, "return", if word.signed { "${signed_number(value, word.size.to_u64())}" } else { "$value" }, .Number)
+            call_row(mut table, "hex", hex_text(value), .Number)
+        } else {
+            call_row(mut table, "status", "return register unset", .Text)
+        }
+    } else {
+        call_row(mut table, "status", "returned void", .Text)
+    }
+    .Table(move table)
+}
+
+priv fn call_row(mut table: Table, name: str, value: str, ink: gutted.model.Ink) {
+    table.rows.push(.{ cells: [cell(name, .Text, .None), cell(value, ink, .None)] })
+}
+
+priv fn call_stop(session: Session, p: gutted.processors.Processor, stop: gutted.emulate.Stop) -> str {
+    match stop {
+        .Limit => "step limit reached",
+        .Breakpoint(address) => "external call to ${session.name_of(call_target(session, gutted.model.Address.new(address)))}",
+        .UnknownInstruction(_) => "unknown instruction",
+        .NoCode(address) => "no executable code at ${hex_text(address)}",
+        .Undescribed => "instruction has no semantics",
+        .Unset(place) => if place.space == p.code_space() { "unset memory at ${hex_text(place.offset)}" }
+            else { "unset register ${p.register_name(place) ?? hex_text(place.offset)}" },
+        .DivisionByZero => "division by zero",
+        .NoModel(operation) => "no model for ${p.user_operation(operation.to_u64()) ?? "operation $operation"}",
+        .Unsupported(opcode) => "unsupported operation $opcode",
+        .MemoryFull => "guest memory limit reached",
+        _ => "$stop",
+    }
+}

@@ -1,0 +1,207 @@
+namespace gutted.model
+
+priv const BLOCK_ROWS: u64 = 256
+priv const NEAR_ROWS: u64 = 8
+
+@derive(bind.Pack)
+priv struct Row<K, V> { key: K, value: V }
+
+/// An ordered map for millions of rows. Rows are sorted by key and live in blocks. A lookup is two
+/// binary searches, a walk reads neighbouring memory, and an edit moves at most one block.
+pub struct Track<K, V> {
+    /// No key of a block is below its bound, and none of an earlier block reaches it. A bound stays
+    /// when the first row of its block goes.
+    priv lower_bounds: Vec<K>
+    /// No block is ever empty.
+    priv blocks: Vec<Vec<Row<K, V>>>
+    priv count: u64
+}
+
+/// A position in a track. Any change to the track makes it stale.
+@derive(Copy, Eq)
+pub struct Cursor {
+    priv block: u64
+    priv row: u64
+}
+
+pub fn Track.new<K, V>() -> Track<K, V> { Track { lower_bounds: [], blocks: [], count: 0 } }
+
+pub fn Track.len<K, V>(track: Track<K, V>) -> u64 { track.count }
+
+pub fn Track.is_empty<K, V>(track: Track<K, V>) -> bool { track.count == 0 }
+
+pub fn Track.start<K, V>(track: Track<K, V>) -> Cursor { Cursor { block: 0, row: 0 } }
+
+/// The first row whose key is not below `key`.
+pub fn Track.seek<K: Copy + Ord + Storable, V>(track: Track<K, V>, key: K) -> Cursor {
+    if track.blocks.is_empty() { return Cursor { block: 0, row: 0 } }
+    let block = track.block_of(key, 0)
+    let row = track.row_of(block, key, 0, track.blocks[block].len())
+    if row == track.blocks[block].len() { Cursor { block: block + 1, row: 0 } } else { Cursor { block, row } }
+}
+
+/// As `seek`, for a key that no row before `from` reaches. Keys that come in order lie next to each
+/// other most of the time, and then this looks at a few rows only.
+pub fn Track.seek_from<K: Copy + Ord + Storable, V>(track: Track<K, V>, from: Cursor, key: K) -> Cursor {
+    if from.block >= track.blocks.len() { return from }
+    let place = track.place_from(from, key)
+    if place.row == track.blocks[place.block].len() { Cursor { block: place.block + 1, row: 0 } } else { place }
+}
+
+/// Where a key is or belongs. That can be behind the last row of a block.
+priv fn Track.place_from<K: Copy + Ord + Storable, V>(track: Track<K, V>, from: Cursor, key: K) -> Cursor {
+    let next = from.block + 1
+    if next < track.lower_bounds.len() && track.lower_bounds[next] <= key {
+        let block = track.block_of(key, next)
+        return Cursor { block, row: track.row_of(block, key, 0, track.blocks[block].len()) }
+    }
+    let end = track.blocks[from.block].len()
+    let near = from.row + NEAR_ROWS
+    let is_near = near < end && key <= track.blocks[from.block][near].key
+    Cursor { block: from.block, row: track.row_of(from.block, key, from.row, if is_near { near } else { end }) }
+}
+
+/// The block that holds `key` or would, from block `first` on.
+priv fn Track.block_of<K: Copy + Ord + Storable, V>(track: Track<K, V>, key: K, first: u64) -> u64 {
+    let low = first
+    let high = track.lower_bounds.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        if track.lower_bounds[mid] <= key { low = mid + 1 } else { high = mid }
+    }
+    if low == 0 { 0 } else { low - 1 }
+}
+
+/// The first row in `from..to` whose key is not below `key`, or `to`.
+priv fn Track.row_of<K: Copy + Ord + Storable, V>(track: Track<K, V>, block: u64, key: K, from: u64, to: u64) -> u64 {
+    let low = from
+    let high = to
+    while low < high {
+        let mid = low + (high - low) / 2
+        if track.blocks[block][mid].key < key { low = mid + 1 } else { high = mid }
+    }
+    low
+}
+
+/// The value of the row at `cursor`.
+pub fn Track.at<K, V>(track: Track<K, V>, cursor: Cursor) -> Option<view V> {
+    if cursor.block >= track.blocks.len() { return .None }
+    .Some(track.blocks[cursor.block].get_view(cursor.row)?.value)
+}
+
+pub fn Track.key_at<K: Copy + Storable, V>(track: Track<K, V>, cursor: Cursor) -> Option<K> {
+    if cursor.block >= track.blocks.len() || cursor.row >= track.blocks[cursor.block].len() { return .None }
+    .Some(track.blocks[cursor.block][cursor.row].key.clone())
+}
+
+pub fn Track.value_at<K, V: std.Clone>(track: Track<K, V>, cursor: Cursor) -> Option<V> {
+    if cursor.block >= track.blocks.len() || cursor.row >= track.blocks[cursor.block].len() { return .None }
+    .Some(track.blocks[cursor.block][cursor.row].value.clone())
+}
+
+pub fn Track.after<K, V>(track: Track<K, V>, cursor: Cursor) -> Cursor {
+    if cursor.block < track.blocks.len() && cursor.row + 1 < track.blocks[cursor.block].len() {
+        Cursor { row: cursor.row + 1, ..cursor }
+    } else {
+        Cursor { block: cursor.block + 1, row: 0 }
+    }
+}
+
+pub fn Track.before<K, V>(track: Track<K, V>, cursor: Cursor) -> Option<Cursor> {
+    if cursor.row > 0 { return .Some(Cursor { row: cursor.row - 1, ..cursor }) }
+    if cursor.block == 0 { return .None }
+    .Some(Cursor { block: cursor.block - 1, row: track.blocks[cursor.block - 1].len() - 1 })
+}
+
+/// Visits the rows from `cursor` on until `visit` answers `false`.
+pub fn Track.for_each_from<K, V>(track: Track<K, V>, cursor: Cursor, visit: (K, V) -> bool) {
+    let row = cursor.row
+    for block in cursor.block..track.blocks.len() {
+        while row < track.blocks[block].len() {
+            if !visit(track.blocks[block][row].key, track.blocks[block][row].value) { return }
+            row += 1
+        }
+        row = 0
+    }
+}
+
+pub fn Track.find<K: Copy + Ord + Eq + Storable, V>(track: Track<K, V>, key: K) -> Option<view V> {
+    let cursor = track.seek(key)
+    if cursor.block >= track.blocks.len() { return .None }
+    let row = track.blocks[cursor.block].get_view(cursor.row)?
+    if row.key == key { .Some(row.value) } else { .None }
+}
+
+/// The last row whose key is not above `key`.
+pub fn Track.floor<K: Copy + Ord + Eq + Storable, V>(track: Track<K, V>, key: K) -> Option<Cursor> {
+    let cursor = track.seek(key)
+    if track.key_at(cursor) == .Some(key) { return .Some(cursor) }
+    track.before(cursor)
+}
+
+/// Adds a row, or replaces the value of the row with this key and answers the old one.
+pub fn Track.put<K: Copy + Ord + Eq + Storable, V: Storable>(mut track: Track<K, V>, key: K, move value: V) -> Option<V> {
+    let (_, old) = track.put_from(track.start(), key, move value)
+    old
+}
+
+/// As `put`, for a key that no row before `from` reaches. It also answers where the row is now.
+pub fn Track.put_from<K: Copy + Ord + Eq + Storable, V: Storable>(mut track: Track<K, V>, from: Cursor, key: K, move value: V) -> (Cursor, Option<V>) {
+    if track.blocks.is_empty() {
+        track.lower_bounds.push(key.clone())
+        track.blocks.push([Row { key, value: move value }])
+        track.count = 1
+        return (Cursor { block: 0, row: 0 }, .None)
+    }
+    // The last block, when all rows lie before `from`.
+    let start = if from.block < track.blocks.len() { from } else { Cursor { block: track.blocks.len() - 1, row: 0 } }
+    let Cursor { block, row } = track.place_from(start, key)
+    if row < track.blocks[block].len() && track.blocks[block][row].key == key {
+        return (Cursor { block, row }, .Some(std.mem.replace(mut track.blocks[block][row].value, move value)))
+    }
+    if track.blocks[block].len() == BLOCK_ROWS {
+        let kept = track.split(block)
+        if row > kept {
+            block += 1
+            row -= kept
+        }
+    }
+    if key < track.lower_bounds[block] { track.lower_bounds[block] = key }
+    let _ = try track.blocks[block].insert(row, Row { key, value: move value })
+    track.count += 1
+    (Cursor { block, row }, .None)
+}
+
+priv fn Track.split<K: Copy + Ord + Storable, V>(mut track: Track<K, V>, block: u64) -> u64 {
+    let total = track.blocks[block].len()
+    // Rows that arrive in order then fill their blocks.
+    let keep = if block + 1 == track.blocks.len() { total - 1 } else { total / 2 }
+    let upper: Vec<Row<K, V>> = []
+    while track.blocks[block].len() > keep {
+        if track.blocks[block].try_pop() is .Some(row) { upper.push(move row) }
+    }
+    upper.reverse()
+    let start = upper[0].key
+    let _ = try track.lower_bounds.insert(block + 1, start)
+    let _ = try track.blocks.insert(block + 1, move upper)
+    keep
+}
+
+pub fn Track.remove<K: Copy + Ord + Eq + Storable, V>(mut track: Track<K, V>, key: K) -> Option<V> {
+    let cursor = track.seek(key)
+    if track.key_at(cursor)? != key { return .None }
+    track.remove_at(cursor)
+}
+
+/// Removes a row. No row before `cursor` reaches a higher key then.
+pub fn Track.remove_at<K, V>(mut track: Track<K, V>, cursor: Cursor) -> Option<V> {
+    if cursor.block >= track.blocks.len() { return .None }
+    let gone = track.blocks[cursor.block].try_remove(cursor.row)?
+    track.count -= 1
+    if track.blocks[cursor.block].is_empty() {
+        let _ = track.blocks.try_remove(cursor.block)
+        let _ = track.lower_bounds.try_remove(cursor.block)
+    }
+    let Row { value, .. } = move gone
+    .Some(move value)
+}

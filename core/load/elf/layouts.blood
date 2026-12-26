@@ -1,0 +1,98 @@
+/// The structures of the file that are in memory, as types.
+namespace gutted.load.elf
+
+/// The name of a field and its size, where 0 stands for the size of an address.
+priv const ADDRESS: u64 = 0
+
+priv const FILE_HEADER: [(str, u64); 14] = [
+    ("e_ident", 16), ("e_type", 2), ("e_machine", 2), ("e_version", 4), ("e_entry", ADDRESS), ("e_phoff", ADDRESS), ("e_shoff", ADDRESS), ("e_flags", 4), ("e_ehsize", 2)
+    ("e_phentsize", 2), ("e_phnum", 2), ("e_shentsize", 2), ("e_shnum", 2), ("e_shstrndx", 2),
+]
+priv const WIDE_SEGMENT: [(str, u64); 8] = [
+    ("p_type", 4), ("p_flags", 4), ("p_offset", 8), ("p_vaddr", 8), ("p_paddr", 8), ("p_filesz", 8), ("p_memsz", 8), ("p_align", 8),
+]
+priv const NARROW_SEGMENT: [(str, u64); 8] = [
+    ("p_type", 4), ("p_offset", 4), ("p_vaddr", 4), ("p_paddr", 4), ("p_filesz", 4), ("p_memsz", 4), ("p_flags", 4), ("p_align", 4),
+]
+priv const WIDE_SYMBOL: [(str, u64); 6] = [("st_name", 4), ("st_info", 1), ("st_other", 1), ("st_shndx", 2), ("st_value", 8), ("st_size", 8)]
+priv const NARROW_SYMBOL: [(str, u64); 6] = [("st_name", 4), ("st_value", 4), ("st_size", 4), ("st_info", 1), ("st_other", 1), ("st_shndx", 2)]
+priv const DYNAMIC_ENTRY: [(str, u64); 2] = [("d_tag", ADDRESS), ("d_val", ADDRESS)]
+priv const RELOCATION: [(str, u64); 2] = [("r_offset", ADDRESS), ("r_info", ADDRESS)]
+priv const RELOCATION_WITH_ADDEND: [(str, u64); 3] = [("r_offset", ADDRESS), ("r_info", ADDRESS), ("r_addend", ADDRESS)]
+
+priv fn integer(size: u64) -> gutted.model.Type { .Integer { size: size.to_u8(), signed: false } }
+
+/// Declares a structure and answers its size.
+priv fn declare(header: Header, name: str, rows: [(str, u64)], mut loaded: gutted.load.Loaded) -> u64 {
+    let fields: Vec<gutted.model.Field> = []
+    let offset: u64 = 0
+    for (field, given) in rows {
+        let size = if given == ADDRESS { header.word } else { given }
+        let of: gutted.model.Type = if size > 8 { .Array { of: integer(1), count: size } } else { integer(size) }
+        fields.push(.{ name: field.clone(), offset, of: move of })
+        offset += size
+    }
+    loaded.draft.say(.Type(.{ name: name.clone(), shape: .Struct { size: offset, fields: move fields } }))
+    offset
+}
+
+/// Says that `count` elements of a type begin at an address, as far as memory has them.
+priv fn cover(image: gutted.load.Image, at: u64, size: u64, count: u64, move of: gutted.model.Type, mut loaded: gutted.load.Loaded) {
+    let there = if image.range_at(at) is .Some(range) { std.num.min(count, range.size / size) } else { 0 }
+    if there == 0 { return }
+    let whole: gutted.model.Type = if there == 1 { move of } else { .Array { of: move of, count: there } }
+    loaded.draft.say(.Cover { at: gutted.model.Address.new(at), cover: .Data { size: there * size, of: move whole } })
+}
+
+priv fn named(name: str) -> gutted.model.Type { .Named(gutted.model.TypeId.of(name)) }
+
+priv fn say_layouts(header: Header, segments: [Segment], image: gutted.load.Image, mut loaded: gutted.load.Loaded) {
+    let start = if header.is_wide { "Elf64_" } else { "Elf32_" }
+    if image.address_of(0) is .Some(at) {
+        let size = declare(header, "${start}Ehdr", FILE_HEADER, mut loaded)
+        cover(image, at, size, 1, named("${start}Ehdr"), mut loaded)
+    }
+    if header.segments.count > 0 && image.address_of(header.segments.start) is .Some(at) {
+        let size = declare(header, "${start}Phdr", if header.is_wide { WIDE_SEGMENT } else { NARROW_SEGMENT }, mut loaded)
+        cover(image, at, size, header.segments.count, named("${start}Phdr"), mut loaded)
+    }
+    for segment in segments {
+        if segment.kind != INTERPRETER { continue }
+        cover(image, segment.at, 1, segment.file_size, .Character { size: 1 }, mut loaded)
+        break
+    }
+}
+
+/// The tables that the dynamic linker reads.
+priv fn say_dynamic_layouts(header: Header, segments: [Segment], dynamic: Dynamic, image: gutted.load.Image, symbol_count: u64, mut loaded: gutted.load.Loaded) {
+    let (start, word) = (if header.is_wide { "Elf64_" } else { "Elf32_" }, header.word)
+    for segment in segments {
+        if segment.kind != DYNAMIC || segment.size == 0 { continue }
+        let size = declare(header, "${start}Dyn", DYNAMIC_ENTRY, mut loaded)
+        cover(image, segment.at, size, dynamic.entries.len() + 1, named("${start}Dyn"), mut loaded)
+        break
+    }
+    if entry_of(dynamic, SYMBOL_TABLE) is .Some(at) {
+        let size = declare(header, "${start}Sym", if header.is_wide { WIDE_SYMBOL } else { NARROW_SYMBOL }, mut loaded)
+        cover(image, at, size, symbol_count, named("${start}Sym"), mut loaded)
+    }
+    if entry_of(dynamic, SYMBOL_VERSIONS) is .Some(at) { cover(image, at, 2, symbol_count, integer(2), mut loaded) }
+    if entry_of(dynamic, HASH) is .Some(at) && image.range_at(at) is .Some(range) {
+        let (buckets, chains) = (header.fields.number(range.start, 4) ?? 0, header.fields.number(range.start + 4, 4) ?? 0)
+        cover(image, at, 4, buckets + chains + 2, integer(4), mut loaded)
+    }
+    let has_addends = entry_of(dynamic, LINKAGE_RELOCATIONS_KIND) == .Some(RELA)
+    let tables = [(RELA, RELA_SIZE, true), (REL, REL_SIZE, false), (LINKAGE_RELOCATIONS, LINKAGE_RELOCATIONS_SIZE, has_addends)]
+    for (at_tag, size_tag, is_long) in tables {
+        let at = entry_of(dynamic, at_tag) ?? continue
+        let name = if is_long { "${start}Rela" } else { "${start}Rel" }
+        let size = if is_long { declare(header, name, RELOCATION_WITH_ADDEND, mut loaded) } else { declare(header, name, RELOCATION, mut loaded) }
+        cover(image, at, size, (entry_of(dynamic, size_tag) ?? 0) / size, named(name), mut loaded)
+    }
+    if entry_of(dynamic, RELR) is .Some(at) { cover(image, at, word, (entry_of(dynamic, RELR_SIZE) ?? 0) / word, integer(word), mut loaded) }
+    for (at_tag, size_tag) in [(EARLY_INITIALIZERS, EARLY_INITIALIZERS_SIZE), (INITIALIZERS, INITIALIZERS_SIZE), (FINALIZERS, FINALIZERS_SIZE)] {
+        let at = entry_of(dynamic, at_tag) ?? continue
+        let function = gutted.model.Type.Function(.{ result: .Void, parameters: [] })
+        cover(image, at, word, (entry_of(dynamic, size_tag) ?? 0) / word, .Pointer(function), mut loaded)
+    }
+}

@@ -1,6 +1,6 @@
 # How Gutted is built
 
-This page explains the design of the core library and why it looks this way. The design is a plan with a tested prototype behind it. The code moves into `core/` piece by piece.
+The [core library](../core) turns program bytes and a journal of edits into answers for the command line. The planned graphical interface and MCP server will use the same requests.
 
 ## A program is bytes and a stack of layers
 
@@ -12,6 +12,7 @@ Gutted gives each author a layer of its own. A layer holds everything that one a
 |---|---|
 | Stated | A person |
 | Suggested | An AI assistant |
+| Debug | Matching debug information |
 | Derived | An analysis |
 | Loaded | The file itself |
 | Guess | A scan that speculates |
@@ -47,15 +48,17 @@ An engine runs the analyses in rounds. The units of a round run in parallel and 
 
 When a unit runs again, its new words replace its old ones. What it no longer says is gone.
 
+The host can [cache a session](../host/cache.blood) outside the project. The key includes the build of `gut`, the program bytes and the digests of the companion symbol files in import order. Before reusing a session, the core checks the library files it read, including files that were absent. It also checks the journal history when the order of earlier changes mattered. If a check fails it rebuilds the analysis. Pseudocode and graphs are generated on demand from the current facts.
+
 ## From bytes to pseudocode
 
 ```text
 bytes -> instructions -> p-code -> values -> types -> pseudocode
 ```
 
-One engine decodes every processor. It reads the processor definitions that Ghidra publishes under the Apache 2.0 license and turns machine code into p-code, a small language with the same few operations for every processor. Everything after that step works for all of them.
+The decoder reads the processor definitions that Ghidra publishes under the Apache 2.0 license and turns machine code into p-code, a small language with the same operations for many processors. The decompiler also needs a model of how functions pass arguments, use registers and return values. Its first models cover x86-64 and little-endian AArch64.
 
-Each step keeps the address that a piece came from. A click on a variable in the pseudocode therefore leads back to the instructions behind it, and to the fact that a new name changes.
+The output links tokens to instructions and facts. `Text.span_at(offset)` takes a UTF-8 byte offset and returns the token that covers it. `Text.spans_for(address)` returns the tokens attributed to one instruction, in reading order. An editable name links to the slot that stores it.
 
 ## The library has no access to anything
 
@@ -65,7 +68,7 @@ A damaged file never stops the library. A loader has no way to fail. It says wha
 
 ## Front ends share one language
 
-`Request` is one type with a case for each thing that a front end can ask. The [command line](cli.md) reads it from words, and the MCP server reads it from JSON. An answer is a table, a page of text or a short message. A front end draws those three and needs to know nothing about the request.
+`Request` has a case for each thing a front end can ask. Blood derives the [command line](cli.md) parser and the JSON representation from it. An answer is a table, a page of text, pseudocode with warnings and links, or a short message.
 
 AI assistants get a journal and a layer of their own. A person sees their suggestions, and accepting one copies it into the person's journal.
 
@@ -78,10 +81,11 @@ AI assistants get a journal and a layer of their own. A person sees their sugges
 | `gutted.pcode` | Address spaces, values and the operations of p-code |
 | `gutted.processors` | Processor definitions, decoding, and what each instruction does |
 | `gutted.demangle` | Names that compilers encode, as text and as parts |
-| `gutted.graph` | Graphs of any kind: algorithms, layouts, groups, and files that other tools read |
 | `gutted.load` | File formats |
+| `gutted.debuginfo` | DWARF and PDB symbols, types and source locations |
 | `gutted.analysis` | The engine and the analyses |
 | `gutted.decompile` | The way from p-code to pseudocode |
+| `gutted.graph` | Graphs, layouts and file formats |
 | `gutted` | What front ends use: sessions, requests, answers |
 | `gutted.host` | What all front ends need from the system: project folders, the library folder, threads |
 | `gutted.cli` | The command |

@@ -1,0 +1,246 @@
+/// Object files have the records of a PDB in sections of their own. This puts them into a small PDB,
+/// so that everything else has one format to read.
+namespace gutted.debuginfo
+
+/// The CodeView sections of an object file, with their relocations applied.
+@derive(Copy)
+pub struct CodeViewObject {
+    pub machine: Machine
+    /// The contents of all sections `.debug$S`, in their order.
+    pub symbols: [[u8]]
+    /// The contents of `.debug$T`, or empty.
+    pub types: [u8]
+    /// The PDB with the types, when `types` only names it.
+    pub type_file: Option<[u8]> = .None
+    /// The contents of `.debug$P` of the object with a precompiled header, when `types` goes on from it.
+    pub precompiled: Option<[u8]> = .None
+    /// Where the loader puts each section of the file, and its size. Symbols count sections from 1.
+    pub sections: [(u64, u64)]
+}
+
+priv const PAGE: u64 = 4096
+priv const TYPE_HEADER: u64 = 56
+/// `LF_TYPESERVER2` and `LF_PRECOMP`. At the start of `.debug$T`, they name the file with the
+/// types, or with the first of them.
+priv const LF_TYPE_FILE: u16 = 0x1515
+priv const LF_PRECOMPILED: u16 = 0x1509
+priv const LF_PRECOMPILED_END: u16 = 0x0014
+priv const C13: u32 = 4
+priv const PART_SYMBOLS: u32 = 0xF1
+priv const PART_NAMES: u32 = 0xF3
+
+/// Makes a PDB for `open_pdb`. The addresses count from an image base of 0.
+pub fn pack_object(object: CodeViewObject) -> Vec<u8> {
+    let symbols = std.bytes.Bytes.new()
+    let others = std.bytes.Bytes.new()
+    let names = std.bytes.Bytes.new()
+    symbols.push_u32_le(C13)
+    for section in object.symbols {
+        let c = Cursor { data: section, at: 0 }
+        if c.u32() != C13 { continue }
+        while c.has(8) {
+            let kind = c.u32()
+            let size = std.num.min(c.u32().to_u64(), c.data.len() - c.at)
+            let from = c.at
+            c.at = std.num.min((from + size + 3) / 4 * 4, c.data.len())
+            let part = part_of(section, from, from + size)
+            match kind {
+                // Microsoft does not align these records in object files.
+                PART_SYMBOLS => symbols.push_bytes(part),
+                PART_NAMES => if names.is_empty() { names.push_bytes(part) },
+                _ => {
+                    others.push_u32_le(kind)
+                    others.push_u32_le(size.to_u32())
+                    others.push_bytes(part)
+                    pad(mut others, 4)
+                }
+            }
+        }
+    }
+    let module = std.bytes.Bytes.new()
+    module.push_bytes(symbols)
+    module.push_bytes(others)
+    let types = type_stream(object)
+    let ids: Vec<u8> = []
+    if object.type_file is .Some(file) && open_container(file) is .Some(container) {
+        types = borrowed_stream(container, TYPE_STREAM)
+        ids = borrowed_stream(container, ID_STREAM)
+    }
+    write_pages([
+        [], identity_stream(), move types, module_list(object, symbols.len(), others.len()), move ids, module.into_vec(), section_stream(object.sections), name_stream(names),
+    ])
+}
+
+priv const MODULE_STREAM: u16 = 5
+priv const SECTION_STREAM: u16 = 6
+priv const NAME_STREAM: u32 = 7
+
+priv fn pad(mut out: std.bytes.Bytes, unit: u64) { while out.len() % unit != 0 { out.push_byte(0) } }
+
+priv fn zeros(mut out: std.bytes.Bytes, count: u64) { for _ in 0..count { out.push_byte(0) } }
+
+priv fn identity_stream() -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(20_000_404)
+    zeros(mut out, 24)
+    // One named stream, in a table with one slot.
+    out.push_u32_le(7)
+    out.push_bytes(b"/names\0")
+    for number in [1u32, 1, 1, 1, 0, 0, NAME_STREAM] { out.push_u32_le(number) }
+    out.into_vec()
+}
+
+pub fn Pdb.missing_types(p: Pdb) -> Option<Companion> {
+    let chunk = p.types.record(p.container, p.types.lowest)
+    let c = Cursor { data: chunk.bytes(), at: 0 }
+    let found: Companion = match c.u16() {
+        LF_TYPE_FILE => {
+            let guid = c.take(16).to_vec()
+            let age = c.u32()
+            .Pdb { path: std.text.from_utf8_lossy(c.text()), identity: PdbIdentity { guid: move guid, age } }
+        }
+        LF_PRECOMPILED => {
+            c.skip(8)
+            let id = c.u32()
+            .Precompiled { path: std.text.from_utf8_lossy(c.text()), id }
+        }
+        _ => return .None,
+    }
+    if c.broken { .None } else { .Some(move found) }
+}
+
+/// Types of another PDB keep their numbers. Its hashes stay behind.
+priv fn borrowed_stream(container: PageFile, number: u64) -> Vec<u8> {
+    let out = container.stream(number).bytes().to_vec()
+    if out.len() < TYPE_HEADER { return [] }
+    for i in 20..24u64 { out[i] = 0xFF }
+    out
+}
+
+priv fn type_stream(object: CodeViewObject) -> Vec<u8> {
+    let records = part_of(object.types, 4, object.types.len())
+    let c = Cursor { data: records, at: 0 }
+    let head_size = c.u16().to_u64() + 2
+    let first = LOWEST_TYPE
+    let shared = if object.precompiled is .Some(section) { part_of(section, 4, section.len()) } else { object.types[..0] }
+    if c.u16() == LF_PRECOMPILED {
+        // The numbers go on after the types of the header, whose list ends with a record of its own.
+        let start = c.u32()
+        let wanted = c.u32()
+        let (count, end) = count_records(shared, wanted)
+        if count == wanted {
+            shared = shared[..end]
+            records = part_of(records, head_size, records.len())
+        } else {
+            shared = shared[..0]
+            // The record with the name of the header takes the number before the first own type.
+            first = start.saturating_add(wanted).saturating_sub(1)
+        }
+    } else { shared = shared[..0] }
+    let (count, _) = count_records(records, std.u32.MAX)
+    let (shared_count, _) = count_records(shared, std.u32.MAX)
+    let out = std.bytes.Bytes.new()
+    for number in [20_040_203u32, TYPE_HEADER.to_u32(), first, first.saturating_add(count).saturating_add(shared_count), (shared.len() + records.len()).to_u32()] { out.push_u32_le(number) }
+    // Without a stream for hashes, the reader makes its own.
+    out.push_u16_le(NO_STREAM_NUMBER.to_u16())
+    out.push_u16_le(NO_STREAM_NUMBER.to_u16())
+    zeros(mut out, 32)
+    out.push_bytes(shared)
+    out.push_bytes(records)
+    out.into_vec()
+}
+
+/// How many whole records there are, up to `most`, and where the last of them ends.
+priv fn count_records(records: [u8], most: u32) -> (u32, u64) {
+    let count: u32 = 0
+    let end: u64 = 0
+    let c = Cursor { data: records, at: 0 }
+    while c.has(2) && count < most {
+        let size = c.u16().to_u64()
+        c.skip(size)
+        if c.broken { break }
+        count += 1
+        end = c.at
+    }
+    (count, end)
+}
+
+priv fn module_list(object: CodeViewObject, symbols_size: u64, lines_size: u64) -> Vec<u8> {
+    let modules = std.bytes.Bytes.new()
+    zeros(mut modules, 34)
+    modules.push_u16_le(MODULE_STREAM)
+    modules.push_u32_le(symbols_size.to_u32())
+    modules.push_u32_le(0)
+    modules.push_u32_le(lines_size.to_u32())
+    zeros(mut modules, 18)
+    pad(mut modules, 4)
+    let parts = std.bytes.Bytes.new()
+    parts.push_u32_le(0xF12E_BA2D)
+    for i in 0..object.sections.len() {
+        parts.push_u32_le(i.to_u32() + 1)
+        parts.push_u32_le(0)
+        parts.push_u32_le(object.sections[i].1.to_u32())
+        parts.push_u32_le(0x20)
+        zeros(mut parts, 12)
+    }
+    let out = std.bytes.Bytes.new()
+    for number in [0xFFFF_FFFFu32, 19_990_903, 0] { out.push_u32_le(number) }
+    for number in [0xFFFFu16, 0, 0xFFFF, 0, 0xFFFF, 0] { out.push_u16_le(number) }
+    out.push_u32_le(modules.len().to_u32())
+    out.push_u32_le(parts.len().to_u32())
+    zeros(mut out, 16)
+    // The numbers of 11 special streams, of which only the one with the sections is there.
+    out.push_u32_le(22)
+    zeros(mut out, 6)
+    out.push_u16_le(match object.machine { .X86 => 0x14c, .X86_64 => 0x8664, .Arm => 0x1c4, .Aarch64 => 0xaa64, _ => 0 })
+    zeros(mut out, 4)
+    out.push_bytes(modules)
+    out.push_bytes(parts)
+    for i in 0..11u64 { out.push_u16_le(if i == 5 { SECTION_STREAM } else { 0xFFFF }) }
+    out.into_vec()
+}
+
+priv fn section_stream(sections: [(u64, u64)]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for (at, size) in sections {
+        zeros(mut out, 8)
+        out.push_u32_le(size.to_u32())
+        out.push_u32_le(at.to_u32())
+        out.push_u32_le(size.to_u32())
+        zeros(mut out, 20)
+    }
+    out.into_vec()
+}
+
+priv fn name_stream(names: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for number in [0xEFFE_EFFEu32, 1, names.len().to_u32()] { out.push_u32_le(number) }
+    out.push_bytes(names)
+    out.into_vec()
+}
+
+priv fn write_pages(streams: [Vec<u8>]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let list = std.bytes.Bytes.new()
+    zeros(mut out, PAGE)
+    list.push_u32_le(streams.len().to_u32())
+    for stream in streams { list.push_u32_le(stream.len().to_u32()) }
+    for stream in streams {
+        for page in 0..(stream.len() + PAGE - 1) / PAGE { list.push_u32_le((out.len() / PAGE + page).to_u32()) }
+        out.push_bytes(stream)
+        pad(mut out, PAGE)
+    }
+    let list_page = out.len() / PAGE
+    let list_pages = (list.len() + PAGE - 1) / PAGE
+    out.push_bytes(list)
+    pad(mut out, PAGE)
+    let map_page = out.len() / PAGE
+    for page in 0..list_pages { out.push_u32_le((list_page + page).to_u32()) }
+    pad(mut out, PAGE)
+    let head = std.bytes.Bytes.new()
+    head.push_bytes(MAGIC_7)
+    for number in [PAGE, 1, out.len() / PAGE, list.len(), 0, map_page] { head.push_u32_le(number.to_u32()) }
+    let bytes = out.into_vec()
+    for i in 0..head.len() { bytes[i] = head.byte(i) }
+    bytes
+}

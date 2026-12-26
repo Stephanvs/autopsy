@@ -1,0 +1,307 @@
+namespace gutted.model
+
+/// How work reads a program. It writes down every question.
+///
+/// An analysis does not see what the same unit said the last time. Otherwise the result would depend
+/// on how often it ran. For what covers bytes, it does not see the words of its own layer at all,
+/// because units of one analysis would then stand in each other's way.
+pub struct Lens {
+    priv program: view Program
+    priv unseen: Unseen
+    priv notes: Notes
+}
+
+priv struct Notes {
+    /// The latest questions, one area for each topic. Questions about neighbours grow it.
+    open: Vec<Area> = []
+    closed: Vec<Area> = []
+    /// How many closed areas there have to be before joining them is worth the time.
+    crowded: u64 = 1024
+    steps: Steps = Steps {}
+    functions: Option<Gap> = .None
+    given_functions: Option<Gap> = .None
+    modes: Option<Gap> = .None
+}
+
+/// A stretch where nobody says anything of one kind. Work asks the same few questions for each instruction,
+/// and this answers most of them without a search.
+@derive(Copy)
+priv struct Gap { from: Address, last: Address }
+
+/// A read-only stage sees every layer. With a step limit, check `is_exhausted` before using the result.
+pub fn Lens.new(program: Program, limit: u64 = std.u64.MAX) -> Lens {
+    Lens { program, unseen: ALL_SEEN, notes: Notes { steps: Steps { limit } } }
+}
+
+/// A lens for one unit of an analysis that writes `layer`. The unit may take `limit` steps.
+pub fn Lens.for_unit(program: Program, layer: LayerId, unit: Unit, limit: u64) -> Lens {
+    Lens { program, unseen: Unseen { own: .OneUnit { layer, unit } }, notes: Notes { steps: Steps { limit } } }
+}
+
+/// As `Lens.for_unit`, for a unit that looks again whether it would still say its words of these ages. It
+/// sees only what is older than them. What it says then does not come from those words, so the unit and
+/// what it read do not keep each other alive.
+pub fn Lens.for_look(program: Program, layer: LayerId, unit: Unit, limit: u64, ages: Ages) -> Lens {
+    Lens { program, unseen: Unseen { own: .OneUnit { layer, unit }, newest: ages.first.saturating_sub(1) }, notes: Notes { steps: Steps { limit } } }
+}
+
+/// Whether there is still a reason for the unit to exist: its function, or a slot in `callers`.
+pub fn Lens.is_called(mut lens: Lens, callers: Callers) -> bool {
+    let .OneUnit { unit, .. } = lens.unseen.own else { return true }
+    if unit is .Function(at) { return lens.function_at(at) }
+    let next = next_caller(callers, unit, .None)
+    while next is .Some(slot) {
+        // Old calling slots are scheduler state and must not shorten the unit's run.
+        remember_area(mut lens.notes, slot.area())
+        if has_answer(lens.program, slot, lens.unseen) { return true }
+        next = next_caller(callers, unit, .Some(slot))
+    }
+    false
+}
+
+/// Counts a step. It answers `false` when the work has to stop with what it has, so every loop over
+/// a program starts with `while lens.step()`. Questions count as steps too.
+pub fn Lens.step(mut lens: Lens) -> bool { spend(mut lens.notes.steps) }
+
+pub fn Lens.spent(lens: Lens) -> u64 { lens.notes.steps.spent }
+
+pub fn Lens.is_exhausted(lens: Lens) -> bool { lens.notes.steps.spent >= lens.notes.steps.limit }
+
+@derive(Copy)
+priv struct Steps {
+    spent: u64 = 0
+    limit: u64 = std.u64.MAX
+    held: u64 = 0
+    limited: bool = false
+}
+
+/// An optional walk can run out of steps and still publish the original body. The engine
+/// must know that a larger budget could have changed the result.
+pub fn Lens.was_limited(lens: Lens) -> bool { lens.notes.steps.limited || lens.is_exhausted() }
+
+priv fn Lens.remaining(lens: Lens) -> u64 { lens.notes.steps.limit - lens.notes.steps.spent }
+
+/// Keep steps for publishing a result while trying optional work. A successful reservation must
+/// be released before using those steps. The reads and cost of the attempt still count.
+pub fn Lens.reserve(mut lens: Lens, steps: u64) -> bool {
+    if lens.notes.steps.held != 0 || steps == 0 || steps >= lens.remaining() {
+        lens.notes.steps.limited = true
+        return false
+    }
+    lens.notes.steps.held = steps
+    lens.notes.steps.limit -= steps
+    true
+}
+
+/// Return the reservation and check whether the optional result fits in the restored budget.
+pub fn Lens.release(mut lens: Lens, required: u64) -> bool {
+    let stopped = lens.is_exhausted()
+    lens.notes.steps.limit += lens.notes.steps.held
+    lens.notes.steps.held = 0
+    if stopped || required >= lens.remaining() {
+        lens.notes.steps.limited = true
+        return false
+    }
+    true
+}
+
+priv fn spend(mut steps: Steps) -> bool {
+    if steps.spent >= steps.limit { return false }
+    steps.spent += 1
+    true
+}
+
+pub fn Lens.asked(lens: Lens) -> Vec<Area> {
+    let areas = lens.notes.closed.clone()
+    areas.append_copy(lens.notes.open)
+    melted(move areas)
+}
+
+priv fn note(mut notes: Notes, area: Area) {
+    let _ = spend(mut notes.steps)
+    remember_area(mut notes, area)
+}
+
+priv fn remember_area(mut notes: Notes, area: Area) {
+    for i in 0..notes.open.len() {
+        let open = notes.open[i]
+        if open.topic != area.topic { continue }
+        if touches(open, area, JOIN_WITHIN) {
+            notes.open[i] = join(open, area)
+            return
+        }
+        notes.open[i] = area
+        notes.closed.push(open)
+        if notes.closed.len() >= notes.crowded {
+            notes.closed = melted(std.mem.replace(mut notes.closed, []))
+            notes.crowded = std.num.max(1024, 2 * notes.closed.len())
+        }
+        return
+    }
+    notes.open.push(area)
+}
+
+priv fn ask<Q: Kind<K, V>, K: Copy + Ord + Eq + Storable, V: Eq + Storable>(mut lens: Lens, key: K) -> Option<Known<V>> {
+    note(mut lens.notes, Kind.slot<Q>(key).area())
+    word<Q, K, V>(lens.program, key, lens.unseen)
+}
+
+priv fn see<Q: Kind<Address, V>, V: Sized + Eq + Storable>(mut lens: Lens, at: Address) -> Option<Located> {
+    let unseen = without_own_layer(lens.unseen)
+    let found = locate<Q, V>(lens.program, at, unseen)
+    note(mut lens.notes, area_of(found, Kind.slot<Q>(at).area().topic, at))
+    found
+}
+
+pub struct Seen<V> {
+    pub extent: Extent
+    pub value: V
+    pub strength: Strength
+}
+
+/// What others say that covers `at`.
+pub fn Lens.cover_at(mut lens: Lens, at: Address) -> Option<Seen<Cover>> {
+    let there = see<Covers, Cover>(mut lens, at)?
+    let layer = lens.program.layers[there.by.index]
+    .Some(Seen { extent: there.extent, value: layer.facts.cover.at(there.at)?.to_owned(), strength: layer.strength })
+}
+
+pub fn Lens.region_at(mut lens: Lens, at: Address) -> Option<Seen<Region>> {
+    let there = see<Regions, Region>(mut lens, at)?
+    let layer = lens.program.layers[there.by.index]
+    .Some(Seen { extent: there.extent, value: layer.facts.regions.at(there.at)?.to_owned(), strength: layer.strength })
+}
+
+priv fn spaces_from(mut lens: Lens, space: Space) -> Vec<Space> {
+    let out: Vec<Space> = [space]
+    while out.len() < MOST_OVERLAYS {
+        let memory = lens.memory(out[out.len() - 1]) ?? break
+        out.push(memory.covers ?? break)
+    }
+    out
+}
+
+/// Where a pointer with this value leads. See `Program.resolve`.
+pub fn Lens.resolve(mut lens: Lens, at: Address) -> Address {
+    let spaces = spaces_from(mut lens, at.space)
+    if spaces.len() == 1 { return at }
+    for space in spaces { if see<Regions, Region>(mut lens, space.at(at.offset())).is_some() { return space.at(at.offset()) } }
+    spaces[spaces.len() - 1].at(at.offset())
+}
+
+/// Copies the bytes from `at` on into `out`. See `Program.read`.
+pub fn Lens.read(mut lens: Lens, at: Address, mut out: [u8]) -> u64 {
+    if out.is_empty() { return 0 }
+    let spaces = spaces_from(mut lens, at.space)
+    let first = at.offset()
+    let last = if out.len() - 1 > std.u64.MAX - first { std.u64.MAX } else { first + (out.len() - 1) }
+    for space in spaces {
+        note(mut lens.notes, Area { topic: .Byte, start: space.at(first), last })
+        note(mut lens.notes, Area { topic: .Region, start: space.at(first), last })
+    }
+    read_bytes(lens.program, lens.unseen, spaces, first, mut out)
+}
+
+/// Where the byte at `at` is in the file. See `Program.file_address`.
+pub fn Lens.file_address(mut lens: Lens, at: Address) -> Option<Address> {
+    let spaces = spaces_from(mut lens, at.space)
+    for space in spaces { if see<Regions, Region>(mut lens, space.at(at.offset())).is_some() { break } }
+    file_address(lens.program, lens.unseen, spaces, at)
+}
+
+/// The fixups with a byte in `extent`, in order.
+pub fn Lens.fixups_in(mut lens: Lens, extent: Extent) -> Vec<(Address, Fixup)> {
+    note(mut lens.notes, Area { topic: .Byte, start: extent.start, last: extent.end })
+    scan_fixups(lens.program, lens.unseen, extent, mut lens.notes.steps)
+}
+
+/// What the variables of the processor become at `at`.
+pub fn Lens.modes_at(mut lens: Lens, at: Address) -> Vec<Mode> {
+    note(mut lens.notes, Area.one(.Mode, at))
+    let out: Vec<Mode> = []
+    if is_in_gap(lens.notes.modes, at) { return out }
+    let next: Option<Address> = .None
+    for layer in lens.program.layers { if layer.facts.modes.from(Item { at, id: 0 }) is .Some(item) { next = nearer(next, item.at) } }
+    lens.notes.modes = gap_before(at, next)
+    if lens.notes.modes.is_some() { return out }
+    for item in mode_items(lens.program, lens.unseen, at) { if ask<Modes, Item, Mode>(mut lens, item) is .Some(known) { out.push(known.value.to_owned()) } }
+    out
+}
+
+/// Whether the file, an assistant or a person says that a function starts here. An analysis that stops
+/// at a function can only stop at these. Any other can depend on what lies behind it, and then the
+/// two would take turns forever.
+///
+/// This hears nothing of what analyses say, and neither does `given_cover_at`.
+pub fn Lens.given_function_at(mut lens: Lens, at: Address) -> bool {
+    note(mut lens.notes, Area.one(.GivenFunction, at))
+    if is_in_gap(lens.notes.given_functions, at) { return false }
+    lens.notes.given_functions = gap_from<Functions, Mark>(lens.program, GIVEN_ONLY, at)
+    lens.notes.given_functions.is_none() && is_given_function(lens.program, at, GIVEN_ONLY)
+}
+
+priv fn is_in_gap(gap: Option<Gap>, at: Address) -> bool { if gap is .Some(quiet) { at >= quiet.from && at <= quiet.last } else { false } }
+
+/// The stretch from `at` on without a word of this kind in any layer that the reader sees, or `None` when
+/// there can be one at `at`.
+priv fn gap_from<Q: Kind<Address, V>, V>(program: Program, unseen: Unseen, at: Address) -> Option<Gap> {
+    let next: Option<Address> = .None
+    for i in 0..program.layers.len() {
+        if hides_layer(program, unseen, i) { continue }
+        if Kind.table<Q>(program.layers[i].facts).from(at) is .Some(start) { next = nearer(next, start) }
+    }
+    gap_before(at, next)
+}
+
+/// The stretch from `at` to the address before `next`, in the same space.
+priv fn gap_before(at: Address, next: Option<Address>) -> Option<Gap> {
+    let end = at.space.at(std.u64.MAX)
+    let .Some(start) = next else { return .Some(Gap { from: at, last: end }) }
+    if start == at { return .None }
+    .Some(Gap { from: at, last: if start.space == at.space { at.space.at(start.offset() - 1) } else { end } })
+}
+
+/// What the file, an assistant or a person says that covers `at`.
+pub fn Lens.given_cover_at(mut lens: Lens, at: Address) -> Option<Seen<Cover>> {
+    let found = locate<Covers, Cover>(lens.program, at, GIVEN_ONLY)
+    note(mut lens.notes, area_of(found, .GivenCover, at))
+    let there = found?
+    let layer = lens.program.layers[there.by.index]
+    .Some(Seen { extent: there.extent, value: layer.facts.cover.at(there.at)?.to_owned(), strength: layer.strength })
+}
+
+/// The area that an answer about an extent depends on.
+priv fn area_of(found: Option<Located>, topic: Topic, at: Address) -> Area {
+    if found is .Some(there) { Area { topic, start: at.space.at(there.depends_from), last: there.depends_to } } else { Area.one(topic, at) }
+}
+
+/// The first function at or after `at` in the same space.
+pub fn Lens.function_from(mut lens: Lens, at: Address) -> Option<Address> {
+    let start = scan_from<Functions, Mark>(lens.program, lens.unseen, at, mut lens.notes.steps) ?? LAST
+    let is_here = start.space == at.space
+    note(mut lens.notes, Area { topic: .Function, start: at, last: if is_here { start.offset() } else { std.u64.MAX } })
+    if !is_here { return .None }
+    .Some(start)
+}
+
+/// The functions with a part of their body in `extent`, in order.
+pub fn Lens.functions_in(mut lens: Lens, extent: Extent) -> Vec<Address> {
+    note(mut lens.notes, Area { topic: .Body, start: extent.start, last: extent.end })
+    functions_in(lens.program, lens.unseen, extent, mut lens.notes.steps)
+}
+
+pub fn Lens.links_to(mut lens: Lens, to: Address) -> Vec<(Link, LinkKind)> {
+    note(mut lens.notes, Area.one(.LinkTo, to))
+    links_to(lens.program, lens.unseen, to, mut lens.notes.steps, false)
+}
+
+/// Stops at the first visible call. All incoming links remain dependencies.
+pub fn Lens.has_call_to(mut lens: Lens, to: Address) -> bool {
+    note(mut lens.notes, Area.one(.LinkTo, to))
+    !links_to(lens.program, lens.unseen, to, mut lens.notes.steps, true).is_empty()
+}
+
+pub fn Lens.links_from(mut lens: Lens, from: Address) -> Vec<(Link, LinkKind)> {
+    note(mut lens.notes, Area.one(.LinkFrom, from))
+    links_from(lens.program, lens.unseen, from, mut lens.notes.steps)
+}

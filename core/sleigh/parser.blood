@@ -1,0 +1,199 @@
+namespace gutted.sleigh
+
+/// Stops the reading of one definition or constructor. The report says why.
+@derive(Copy)
+priv struct Broken {}
+
+/// Moves to the next token, which the current mode reads.
+priv fn advance(mut c: Compiler) {
+    let line = c.token.line
+    for at in c.token.from..c.token.to { if c.source.text.byte(at) == '\n' { line += 1 } }
+    c.token = scan(c.source.text, c.token.to, line, c.mode)
+}
+
+/// Moves to the next token and lets `mode` read it and all that follow.
+priv fn advance_in(mut c: Compiler, mode: Mode) {
+    c.mode = mode
+    advance(mut c)
+}
+
+priv fn text_of(c: Compiler, token: Token) -> str { c.source.text[token.from..token.to].clone() }
+
+/// What a string in double quotes says.
+priv fn quoted_text(c: Compiler, token: Token) -> str {
+    let text = c.source.text[token.from + 1..token.to - 1].clone()
+    if text.contains(SEAM) { text.replace(SEAM, "").clone() } else { text }
+}
+
+/// Whether the current token is this word.
+priv fn sees(c: Compiler, word: str) -> bool {
+    c.token.kind is .Word && c.token.to - c.token.from == word.len() && matches_at(c.source.text, c.token.from, word)
+}
+
+/// Moves past the word if it comes next.
+priv fn takes_word(mut c: Compiler, word: str) -> bool {
+    if !sees(c, word) { return false }
+    advance(mut c)
+    true
+}
+
+/// Moves past a token of this kind if it comes next.
+priv fn takes_kind(mut c: Compiler, kind: Kind) -> bool {
+    if c.token.kind != kind { return false }
+    advance(mut c)
+    true
+}
+
+/// The current token in the words of a message.
+priv fn describe_token(c: Compiler, token: Token) -> str {
+    if token.kind is .End { return "the end of the definition" }
+    if token.kind is .Blank { return "a blank" }
+    let to = std.num.min(token.to, token.from + 40)
+    while !c.source.text.is_char_boundary(to) { to -= 1 }
+    let text: view str = c.source.text[token.from..to]
+    if token.kind is .Quoted { "the string $text" } else { "\"$text\"" }
+}
+
+priv fn unexpected(mut c: Compiler, wanted: str) -> Broken {
+    let place = place_of(c, c.token)
+    let found = describe_token(c, c.token)
+    error_at(mut c, place, "expected $wanted but found $found")
+    Broken {}
+}
+
+priv fn expect(mut c: Compiler, kind: Kind, wanted: str) fails { Broken } {
+    if c.token.kind != kind { fail unexpected(mut c, wanted) }
+    advance(mut c)
+}
+
+priv fn expect_word(mut c: Compiler, word: str) fails { Broken } {
+    if !takes_word(mut c, word) { fail unexpected(mut c, "\"$word\"") }
+}
+
+/// A name with the place where it is written.
+priv struct Name { text: str, place: Place }
+
+priv fn read_name(mut c: Compiler, wanted: str) -> Name fails { Broken } {
+    if !(c.token.kind is .Word) { fail unexpected(mut c, wanted) }
+    let place = place_of(c, c.token)
+    if c.token.to - c.token.from > LONGEST_NAME {
+        error_at(mut c, place, "a name can have at most $LONGEST_NAME bytes")
+        fail Broken {}
+    }
+    let name = Name { text: text_of(c, c.token), place }
+    advance(mut c)
+    name
+}
+
+priv fn is_number(kind: Kind) -> bool { kind is .Hexadecimal | .Binary | .ExplicitDecimal | .Decimal }
+
+priv fn read_number(mut c: Compiler, wanted: str) -> u64 fails { Broken } {
+    if !is_number(c.token.kind) { fail unexpected(mut c, wanted) }
+    let value = number_in(c.source.text, c.token)
+    if value is .None {
+        let place = place_of(c, c.token)
+        error_at(mut c, place, "${describe_token(c, c.token)} does not fit in 64 bits")
+    }
+    advance(mut c)
+    value ?? 0
+}
+
+/// A number that has to fit in 32 bits.
+priv fn read_small(mut c: Compiler, wanted: str) -> u32 fails { Broken } {
+    let token = c.token
+    let value = read_number(mut c, wanted)?
+    if value > std.u32.MAX.to_u64() {
+        let place = place_of(c, token)
+        error_at(mut c, place, "$value is too large here")
+        return 0
+    }
+    value.to_u32()
+}
+
+/// Skips to the end of a definition that could not be read.
+priv fn skip_definition(mut c: Compiler) {
+    while !(c.token.kind is .Semicolon | .RightBrace | .End) && !sees(c, "define") { advance(mut c) }
+    let _ = takes_kind(mut c, .Semicolon)
+}
+
+/// Skips to the end of a constructor or macro that could not be read. `in_body` tells whether its
+/// opening brace has been read.
+priv fn skip_body(mut c: Compiler, in_body: bool) {
+    let is_inside = in_body
+    if !is_inside && c.mode is .Display { advance_in(mut c, .Plain) }
+    while !(c.token.kind is .End) {
+        if c.token.kind is .RightBrace {
+            advance_in(mut c, .Plain)
+            return
+        }
+        if c.token.kind is .LeftBrace && !is_inside {
+            is_inside = true
+            advance_in(mut c, .Effect)
+        } else if !is_inside && sees(c, "unimpl") {
+            advance(mut c)
+            return
+        } else {
+            advance(mut c)
+        }
+    }
+    c.mode = .Plain
+}
+
+/// Guards everything that nests without end. `leave` undoes it.
+priv fn enter(mut c: Compiler) fails { Broken } {
+    if c.nesting == DEEPEST {
+        let place = place_of(c, c.token)
+        error_at(mut c, place, "this nests more than $DEEPEST levels deep")
+        fail Broken {}
+    }
+    c.nesting += 1
+}
+
+priv fn leave(mut c: Compiler) { c.nesting -= 1 }
+
+/// Reads the whole definition.
+priv fn read_specification(mut c: Compiler) fails { Stopped } {
+    advance(mut c)
+    read_endian(mut c) catch {
+        Broken { .. } => {
+            let place = place_of(c, c.token)
+            error_at(mut c, place, "a definition starts with \"define endian=big;\" or \"define endian=little;\"")
+            fail Stopped {}
+        },
+    }
+    add_predefined(mut c)
+    while !(c.token.kind is .End) {
+        read_item(mut c)?
+        check_memory(mut c)?
+    }
+}
+
+/// Stops at a definition with far more parts than any real one, before it takes too much memory.
+priv fn check_memory(mut c: Compiler) fails { Stopped } {
+    let entries = c.changes + c.symbols.len() + c.formulas.len() + c.equations.len() + c.numbers.len() + c.labels.len() + c.choices.len()
+    if c.constructors.len() > MOST_CONSTRUCTORS || entries > MOST_ENTRIES || c.steps > MOST_ALL_STEPS {
+        error_at(mut c, c.work_place, "the definition is larger than the compiler can handle")
+        fail Stopped {}
+    }
+}
+
+/// Reads one definition, constructor, macro or `with` block.
+priv fn read_item(mut c: Compiler) fails { Stopped } {
+    let before = c.token.from
+    c.work_place = place_of(c, c.token)
+    spend(mut c, 16)?
+    if sees(c, "define") || sees(c, "attach") {
+        read_definition(mut c) catch { Broken { .. } => skip_definition(mut c) }
+    } else if sees(c, "macro") {
+        read_macro(mut c)?
+    } else if sees(c, "with") {
+        read_with_block(mut c)?
+    } else if c.token.kind is .Word | .Colon {
+        read_constructor(mut c)?
+    } else {
+        let _ = unexpected(mut c, "a definition, a constructor, a macro or a \"with\" block")
+        skip_definition(mut c)
+        if c.token.kind is .RightBrace { advance(mut c) }
+    }
+    if c.token.from == before && !(c.token.kind is .End) { advance(mut c) }
+}

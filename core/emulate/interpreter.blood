@@ -1,0 +1,422 @@
+namespace gutted.emulate
+
+@derive(Copy)
+priv enum Outcome {
+    /// After one step, `Emulator.next_step` has the one that follows. In a block, it can be a jump that left early.
+    Ended
+    /// To `Emulator.target`, from `Emulator.next_step`.
+    Jumped
+    /// At `Emulator.step`, for the reason in `Emulator.stop`.
+    Stopped
+}
+
+/// Every register must have a value and be saved for the last checkpoint.
+@inline(never)
+priv fn run_unchecked(mut e: Emulator, p: gutted.processors.Processor, first: u32, end: u32) -> Outcome { run_steps(mut e, p, first, end, false, false) }
+
+@inline(never)
+priv fn run_checked(mut e: Emulator, p: gutted.processors.Processor, first: u32, end: u32, only_one: bool) -> Outcome {
+    run_steps(mut e, p, first, end, true, only_one)
+}
+
+@inline(always)
+priv fn first_input(e: Emulator, step: Step) -> u64 { load_number(e.state.file, step.a.to_u64(), step.a_size.to_u32()) }
+
+@inline(always)
+priv fn second_input(e: Emulator, step: Step) -> u64 { load_number(e.state.file, step.b.to_u64(), step.b_size.to_u32()) }
+
+@inline(always)
+priv fn put(mut e: Emulator, step: Step, value: u64) { store_number(mut e.state.file, step.out.to_u64(), step.out_size.to_u32(), value) }
+
+@inline(always)
+priv fn compute_one(mut e: Emulator, step: Step, kind: Kind) { put(mut e, step, compute(kind, first_input(e, step), 0, step.a_size.to_u32(), 0)) }
+
+@inline(always)
+priv fn compute_two(mut e: Emulator, step: Step, kind: Kind) {
+    put(mut e, step, compute(kind, first_input(e, step), second_input(e, step), step.a_size.to_u32(), step.b_size.to_u32()))
+}
+
+@inline(always)
+priv fn try_division(mut e: Emulator, step: Step, kind: Kind) -> bool {
+    let b = second_input(e, step)
+    if b == 0 { return false }
+    put(mut e, step, compute(kind, first_input(e, step), b, step.a_size.to_u32(), step.b_size.to_u32()))
+    true
+}
+
+priv fn has_output(kind: Kind) -> bool {
+    !(kind is .Store | .StoreRegister | .Skip | .SkipIf | .Jump | .JumpIf | .JumpUnless | .JumpIndirect | .Call | .CallIndirect | .Clear | .Replaced | .Refuse)
+}
+
+priv fn register_at(s: State, position: u32, size: u32) -> gutted.pcode.Varnode {
+    for space in 0..s.map.blocks.len() {
+        let (start, length) = s.map.blocks[space]
+        if start == NO_INDEX || position < start || position >= start + length { continue }
+        let offset = if s.map.big_endian { length - (position - start) - size } else { position - start }
+        return gutted.pcode.Varnode { space: gutted.pcode.SpaceId { index: space.to_u32() }, size, offset: offset.to_u64() }
+    }
+    gutted.pcode.Varnode { space: gutted.pcode.CONSTANT, size, offset: 0 }
+}
+
+priv fn missing_input(e: Emulator, step: Step) -> Option<gutted.pcode.Varnode> {
+    if step.kind is .UserOperation | .Vector | .Fused {
+        for at in step.a..step.a + step.b {
+            let place = e.cache.t.arguments[at]
+            if !is_known(e.state, place.position, place.size) { return .Some(register_at(e.state, place.position, place.size)) }
+        }
+        return .None
+    }
+    if step.a_size > 0 && !is_known(e.state, step.a, step.a_size.to_u32()) { return .Some(register_at(e.state, step.a, step.a_size.to_u32())) }
+    if step.b_size > 0 && !is_known(e.state, step.b, step.b_size.to_u32()) { return .Some(register_at(e.state, step.b, step.b_size.to_u32())) }
+    if step.kind is .Store | .StoreRegister && !is_known(e.state, step.out, step.out_size.to_u32()) {
+        return .Some(register_at(e.state, step.out, step.out_size.to_u32()))
+    }
+    .None
+}
+
+@cold
+priv fn stop_at(mut e: Emulator, at: u32, stop: Stop) -> Outcome {
+    e.step = at
+    e.stop = stop
+    e.waits_for_answer = stop is .DivisionByZero | .NoModel(_)
+    .Stopped
+}
+
+@inline(always)
+priv fn run_steps(mut e: Emulator, p: gutted.processors.Processor, first: u32, end: u32, checked: bool, only_one: bool) -> Outcome {
+    let at = first
+    while at < end {
+        let step = e.cache.t.steps[at]
+        if checked {
+            if missing_input(e, step) is .Some(place) { return stop_at(mut e, at, .Unset(place)) }
+            if has_output(step.kind) {
+                save_registers(mut e.state, step.out, step.out_size.to_u32()) catch { MemoryFull {} => return stop_at(mut e, at, .MemoryFull) }
+            }
+        }
+        match step.kind {
+            // A constant kind in each arm makes `compute` a single operation.
+            .Copy => compute_one(mut e, step, .Copy),
+            .SignExtend => compute_one(mut e, step, .SignExtend),
+            .Add => compute_two(mut e, step, .Add),
+            .Subtract => compute_two(mut e, step, .Subtract),
+            .Carry => compute_two(mut e, step, .Carry),
+            .SignedCarry => compute_two(mut e, step, .SignedCarry),
+            .SignedBorrow => compute_two(mut e, step, .SignedBorrow),
+            .Negate => compute_one(mut e, step, .Negate),
+            .Not => compute_one(mut e, step, .Not),
+            .Xor => compute_two(mut e, step, .Xor),
+            .And => compute_two(mut e, step, .And),
+            .Or => compute_two(mut e, step, .Or),
+            .Left => compute_two(mut e, step, .Left),
+            .Right => compute_two(mut e, step, .Right),
+            .SignedRight => compute_two(mut e, step, .SignedRight),
+            .Multiply => compute_two(mut e, step, .Multiply),
+            .Divide => if !try_division(mut e, step, .Divide) { return stop_at(mut e, at, .DivisionByZero) },
+            .SignedDivide => if !try_division(mut e, step, .SignedDivide) { return stop_at(mut e, at, .DivisionByZero) },
+            .Remainder => if !try_division(mut e, step, .Remainder) { return stop_at(mut e, at, .DivisionByZero) },
+            .SignedRemainder => if !try_division(mut e, step, .SignedRemainder) { return stop_at(mut e, at, .DivisionByZero) },
+            .Equal => compute_two(mut e, step, .Equal),
+            .NotEqual => compute_two(mut e, step, .NotEqual),
+            .Less => compute_two(mut e, step, .Less),
+            .LessEqual => compute_two(mut e, step, .LessEqual),
+            .SignedLess => compute_two(mut e, step, .SignedLess),
+            .SignedLessEqual => compute_two(mut e, step, .SignedLessEqual),
+            .BoolNot => compute_one(mut e, step, .BoolNot),
+            .PopCount => compute_one(mut e, step, .PopCount),
+            .LeadingZeros => compute_one(mut e, step, .LeadingZeros),
+            .Piece => compute_two(mut e, step, .Piece),
+            .SubPiece => compute_two(mut e, step, .SubPiece),
+            .CopyWide => store_u128(mut e.state.file, step.out, 16, load_u128(e.state.file, step.a, 16)),
+            .XorWide | .AndWide | .OrWide => {
+                let a = load_u128(e.state.file, step.a, 16)
+                let b = load_u128(e.state.file, step.b, 16)
+                store_u128(mut e.state.file, step.out, 16, match step.kind {
+                    .XorWide => U128 { high: a.high ^ b.high, low: a.low ^ b.low },
+                    .AndWide => U128 { high: a.high & b.high, low: a.low & b.low },
+                    _ => U128 { high: a.high | b.high, low: a.low | b.low },
+                })
+            },
+            .Load => {
+                let address = wrap_offset(e.state.memory, step.c, first_input(e, step).wrapping_mul(step.b.to_u64()))
+                if !e.watches.is_empty() && stops_at_watch(mut e, at, accessed(step, address), .Read) {
+                    return stop_at(mut e, at, .Watch { access: .Read, place: accessed(step, address) })
+                }
+                if step.out_size <= 8 {
+                    let value = load_memory(mut e.state.memory, step.c, address, step.out_size.to_u32()) catch {
+                        fault => return stop_at(mut e, at, stop_for(fault, step, address)),
+                    }
+                    put(mut e, step, value)
+                } else if step.out_size == 16 && !e.state.map.big_endian {
+                    let low = load_memory(mut e.state.memory, step.c, address, 8) catch { fault => return stop_at(mut e, at, stop_for(fault, step, address)) }
+                    let next = wrap_offset(e.state.memory, step.c, address.wrapping_add(8))
+                    let high = load_memory(mut e.state.memory, step.c, next, 8) catch { fault => return stop_at(mut e, at, stop_for(fault, step, address)) }
+                    store_u128(mut e.state.file, step.out, 16, U128 { high, low })
+                } else {
+                    load_long(mut e.state, step, address) catch { fault => return stop_at(mut e, at, stop_for(fault, step, address)) }
+                }
+            },
+            .Store => {
+                let address = wrap_offset(e.state.memory, step.c, first_input(e, step).wrapping_mul(step.b.to_u64()))
+                if !e.watches.is_empty() && stops_at_watch(mut e, at, accessed(step, address), .Write) {
+                    return stop_at(mut e, at, .Watch { access: .Write, place: accessed(step, address) })
+                }
+                if step.out_size <= 8 {
+                    let value = load_number(e.state.file, step.out.to_u64(), step.out_size.to_u32())
+                    store_memory(mut e.state.memory, step.c, address, step.out_size.to_u32(), value) catch {
+                        fault => return stop_at(mut e, at, stop_for(fault, step, address)),
+                    }
+                } else if !(step.out_size == 16 && store_both(mut e.state.memory, step.c, address, load_u128(e.state.file, step.out, 16))) {
+                    store_long(mut e.state, step, address) catch { fault => return stop_at(mut e, at, stop_for(fault, step, address)) }
+                }
+            },
+            .Skip | .SkipIf => if step.kind is .Skip || second_input(e, step) != 0 {
+                if step.out <= at {
+                    if e.budget == 0 { return stop_at(mut e, at, .Limit) }
+                    e.budget -= 1
+                }
+                at = step.out
+                if checked && only_one {
+                    e.next_step = at
+                    return .Ended
+                }
+                continue
+            },
+            .Jump => {
+                e.target = first_input(e, step)
+                e.next_step = at
+                return .Jumped
+            },
+            .JumpIf => if second_input(e, step) != 0 {
+                e.target = first_input(e, step)
+                e.next_step = at
+                return .Jumped
+            },
+            .JumpUnless => if second_input(e, step) == 0 {
+                e.next_step = at
+                return .Ended
+            },
+            .JumpIndirect => {
+                e.target = code_address(e, first_input(e, step))
+                e.next_step = at
+                return .Jumped
+            },
+            .Call | .CallIndirect => {
+                let target = if step.kind is .Call { first_input(e, step) } else { code_address(e, first_input(e, step)) }
+                if !e.replaced_calls.is_empty() && e.replaced_calls.contains(target) {
+                    return stop_at(mut e, at, .ReplacedCall { address: target, return_to: e.cache.plans[e.plan].next })
+                }
+                e.target = target
+                e.next_step = at
+                return .Jumped
+            },
+            .Clear => for i in step.out..step.out + step.b { e.state.file[i] = 0 },
+            .Wide | .Float | .Fused | .LoadRegister | .StoreRegister | .UserOperation | .Vector | .Replaced | .Refuse => {
+                if run_rare(mut e, p, at, step) is .Some(stop) { return stop_at(mut e, at, stop) }
+            },
+        }
+        at += 1
+        if checked {
+            if has_output(step.kind) { note_registers(mut e.state, step.out, step.out_size.to_u32()) }
+            e.reported = NOTHING_REPORTED
+            if only_one {
+                e.next_step = at
+                return .Ended
+            }
+        }
+    }
+    .Ended
+}
+
+@inline
+priv fn code_address(e: Emulator, word: u64) -> u64 { wrap_offset(e.state.memory, e.code_space, word.wrapping_mul(e.code_word_size)) }
+
+priv fn accessed(step: Step, address: u64) -> gutted.pcode.Varnode {
+    gutted.pcode.Varnode { space: gutted.pcode.SpaceId { index: step.c }, size: step.out_size.to_u32(), offset: address }
+}
+
+priv fn stop_for(fault: Fault, step: Step, address: u64) -> Stop {
+    match fault {
+        .Unset => .Unset(accessed(step, address)),
+        .Full => .MemoryFull,
+        // `run_block` goes on without the block.
+        .Code => .Limit,
+    }
+}
+
+/// Whether step `at` has to stop before it uses `place`. It stops once for reading and once for writing.
+@cold
+priv fn stops_at_watch(mut e: Emulator, at: u32, place: gutted.pcode.Varnode, access: Access) -> bool {
+    if e.reported.step != at { e.reported = Reported { step: at, read: false, write: false } }
+    if (if access is .Read { e.reported.read } else { e.reported.write }) { return false }
+    let extent = e.state.memory.extents[place.space.index]
+    if !e.watches.any({ watch => watch.space == place.space && watch.access == access && touches(watch, place, extent) }) { return false }
+    if access is .Read { e.reported.read = true } else { e.reported.write = true }
+    true
+}
+
+/// `extent` is that of the space, where a place can go on at 0 after the end.
+priv fn touches(watch: Watch, place: gutted.pcode.Varnode, extent: u64) -> bool {
+    let end = if extent == 0 { std.u64.MAX } else { extent - 1 }
+    let more = place.size.to_u64() - 1
+    let before_end = end - place.offset
+    if more <= before_end { return watch.first <= place.offset + more && watch.last >= place.offset }
+    watch.last >= place.offset || watch.first <= more - before_end - 1
+}
+
+/// `done` counts from the lowest byte.
+priv fn part_offset(s: State, size: u32, done: u32, count: u32) -> u64 { (if s.map.big_endian { size - done - count } else { done }).to_u64() }
+
+/// The output does not change when a byte in memory has no value.
+priv fn load_long(mut s: State, step: Step, address: u64) fails { Fault } {
+    let size = step.out_size.to_u32()
+    let parts: [u64; 32] = [0; 32]
+    for at in 0..limbs_for(size) {
+        let done = (8 * at).to_u32()
+        let count = std.num.min(size - done, 8)
+        let from = wrap_offset(s.memory, step.c, address.wrapping_add(part_offset(s, size, done, count)))
+        parts[at] = load_memory(mut s.memory, step.c, from, count)?
+    }
+    for at in 0..limbs_for(size) {
+        store_number(mut s.file, step.out.to_u64() + 8 * at, std.num.min(size - (8 * at).to_u32(), 8), parts[at])
+    }
+}
+
+priv fn store_long(mut s: State, step: Step, address: u64) fails { Fault } {
+    let size = step.out_size.to_u32()
+    let bytes = s.file.slice(step.out.to_u64(), (step.out + size).to_u64())
+    if s.map.big_endian { bytes.reverse() }
+    write_memory(mut s.memory, step.c, address, bytes)?
+}
+
+@inline(never)
+priv fn run_rare(mut e: Emulator, p: gutted.processors.Processor, at_step: u32, step: Step) -> Option<Stop> {
+    match step.kind {
+        .Wide | .Float | .Fused => {
+            if is_slow(step) {
+                if e.budget == 0 { return .Some(.Limit) }
+                e.budget -= 1
+            }
+            let arguments = e.cache.t.arguments.view_of()
+            let verdict = match step.kind {
+                .Wide => run_wide(mut e.wide, mut e.state.file, step),
+                _ => {
+                    let is_extended = step.a_size == 10 || step.out_size == 10
+                    let .Some(manner) = current_manner(mut e.state, e.cache.t.roundings, is_extended) else { return .Some(.Unsupported(step.opcode)) }
+                    if step.kind is .Fused {
+                        run_fused(mut e.state.file, step, arguments[step.a.to_u64()..(step.a + step.b).to_u64()], e.rules.nans, manner.direction)
+                    } else {
+                        run_float(mut e.state.file, step, if e.corrects { .Some(e.rules) } else { .None }, manner)
+                    }
+                },
+            }
+            match verdict {
+                .Done => .None,
+                .ZeroDivisor => .Some(.DivisionByZero),
+                .Unsupported => .Some(.Unsupported(step.opcode)),
+            }
+        },
+        .LoadRegister | .StoreRegister => access_register(mut e.state, step, first_input(e, step)),
+        .UserOperation => run_user_operation(mut e, p, at_step, step),
+        .Vector => {
+            let vector = e.cache.t.vector_operations[step.c]
+            if !(e.models[vector.number] is .Default) { return run_user_operation(mut e, p, at_step, Step { c: vector.number, ..step }) }
+            let operands = e.cache.t.arguments.view_of()[vector.first_operand.to_u64()..(vector.first_operand + vector.operands).to_u64()]
+            let .Some(manner) = current_manner(mut e.state, e.cache.t.roundings, false) else { return .Some(.NoModel(vector.number)) }
+            let out = Place { position: step.out, size: step.out_size.to_u32() }
+            let is_done = run_vector(mut e.state.file, vector.operation, operands, out, manner.direction)
+            if is_done { .None } else { .Some(.NoModel(vector.number)) }
+        },
+        .Replaced => .Some(.ReplacedInstruction),
+        _ => .Some(if step.opcode is .Unimplemented { .Undescribed } else { .Unsupported(step.opcode) }),
+    }
+}
+
+/// The time for these grows with the square of the size.
+priv fn is_slow(step: Step) -> bool {
+    step.a_size > 32 && step.opcode is .IntMult | .IntDiv | .IntSignedDiv | .IntRem | .IntSignedRem
+}
+
+/// Reads or writes the register at the address in `pointer`.
+priv fn access_register(mut s: State, step: Step, pointer: u64) -> Option<Stop> {
+    let size = step.out_size.to_u32()
+    let place = accessed(step, wrap_offset(s.memory, step.c, pointer.wrapping_mul(step.b.to_u64())))
+    let is_load = step.kind is .LoadRegister
+    let .Some(position) = position_of(s.map, place) else {
+        if starts_in_registers(s.map, place) { return .Some(.Unsupported(if is_load { .Load } else { .Store })) }
+        if is_load {
+            load_long(mut s, step, place.offset) catch { fault => return .Some(stop_for(fault, step, place.offset)) }
+        } else {
+            store_long(mut s, step, place.offset) catch { fault => return .Some(stop_for(fault, step, place.offset)) }
+        }
+        return .None
+    }
+    let (from, to) = if is_load { (position, step.out) } else { (step.out, position) }
+    if is_load && !is_known(s, position, size) { return .Some(.Unset(place)) }
+    save_registers(mut s, to, size) catch { MemoryFull {} => return .Some(.MemoryFull) }
+    // The two places can overlap.
+    let bytes = s.file.slice(from.to_u64(), (from + size).to_u64())
+    for at in 0..size { s.file[to + at] = bytes[at] }
+    note_registers(mut s, to, size)
+    .None
+}
+
+priv fn run_user_operation(mut e: Emulator, p: gutted.processors.Processor, at_step: u32, step: Step) -> Option<Stop> {
+    let model: Model = if step.c < e.models.len() { e.models[step.c] } else { .Missing }
+    let inputs = e.cache.t.arguments.view_of()[step.a.to_u64()..(step.a + step.b).to_u64()]
+    if model is .SwitchMode && step.b == 1 {
+        let value = load_number(e.state.file, inputs[0].position.to_u64(), std.num.min(inputs[0].size, 8))
+        e.next_context = switch_mode(mut e.contexts, p, e.next_context, bit(value != 0))
+        return .None
+    }
+    if model is .SaveContext | .RestoreContext { return move_tricore_context(mut e, at_step, model is .SaveContext) }
+    let out = Place { position: step.out, size: step.out_size.to_u32() }
+    if model is .X87(function) {
+        let manner = current_manner(mut e.state, e.cache.t.roundings, true) ?? USUAL
+        return if run_x87(mut e.state.file, function, inputs, out, manner.direction) { .None } else { .Some(.NoModel(step.c)) }
+    }
+    if model is .Default | .Missing | .SwitchMode || !run_model(mut e.wide, mut e.state.file, model, inputs, out) { return .Some(.NoModel(step.c)) }
+    .None
+}
+
+priv fn tricore_register(e: Emulator, name: str) -> Option<gutted.pcode.Varnode> {
+    for entry in e.tricore_registers { if entry.0 == name { return .Some(entry.1) } }
+    .None
+}
+
+/// Saves or restores the upper context of a TriCore processor. See "Context Save Areas" in its architecture
+/// manual.
+priv fn move_tricore_context(mut e: Emulator, at_step: u32, saves: bool) -> Option<Stop> {
+    let link_register = if saves { "FCX" } else { "PCXI" }
+    let .Some(link) = tricore_register(e, link_register) else { return .Some(.Unsupported(.CallOther)) }
+    let .Some(free) = tricore_register(e, "FCX") else { return .Some(.Unsupported(.CallOther)) }
+    let registers: Vec<gutted.pcode.Varnode> = []
+    for name in TRICORE_CONTEXT_AREA {
+        let .Some(register) = tricore_register(e, name) else { return .Some(.Unsupported(.CallOther)) }
+        registers.push(register)
+    }
+    let .Some(area) = e.state.get(link) else { return .Some(.Unset(link)) }
+    let .Some(first_free) = e.state.get(free) else { return .Some(.Unset(free)) }
+    let address = (area & 0xFFFF_0000) << 12 & 0xFFFF_FFFF | (area & 0xFFFF) << 6
+    let whole = gutted.pcode.Varnode { space: gutted.pcode.SpaceId { index: e.code_space }, size: 4 * registers.len().to_u32(), offset: address }
+    let words = [gutted.pcode.Varnode { size: 4, offset: address + 4 * at, ..whole } for at in 0..registers.len()]
+    let read = if saves { words[0] } else { whole }
+    if !e.watches.is_empty() && stops_at_watch(mut e, at_step, read, .Read) { return .Some(.Watch { access: .Read, place: read }) }
+    let sources = if saves { registers.view_of() } else { words.view_of() }
+    let values: Vec<u64> = []
+    for source in sources {
+        let .Some(value) = e.state.get(source) else { return .Some(.Unset(source)) }
+        values.push(value)
+    }
+    if !saves {
+        for at in 0..registers.len() { e.state.set(registers[at], values[at]) catch { MemoryFull {} => return .Some(.MemoryFull) } }
+        e.state.set(free, first_free & 0xFFF0_0000 | area & 0xF_FFFF) catch { MemoryFull {} => return .Some(.MemoryFull) }
+        return .None
+    }
+    let .Some(next) = e.state.get(words[0]) else { return .Some(.Unset(words[0])) }
+    if !e.watches.is_empty() && stops_at_watch(mut e, at_step, whole, .Write) { return .Some(.Watch { access: .Write, place: whole }) }
+    for at in 0..words.len() { e.state.set(words[at], values[at]) catch { MemoryFull {} => return .Some(.MemoryFull) } }
+    let after = if next == 0 { first_free + 1 } else { next }
+    e.state.set(registers[0], values[0] & 0xFFF0_0000 | first_free & 0xF_FFFF) catch { MemoryFull {} => return .Some(.MemoryFull) }
+    e.state.set(free, first_free & 0xFFF0_0000 | after & 0xF_FFFF) catch { MemoryFull {} => return .Some(.MemoryFull) }
+    .None
+}

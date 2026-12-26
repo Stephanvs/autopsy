@@ -1,0 +1,387 @@
+namespace gutted.emulate
+
+priv fn constant(size: u32, offset: u64) -> gutted.pcode.Varnode { gutted.pcode.Varnode { space: gutted.pcode.CONSTANT, size, offset } }
+
+priv fn at_code(p: gutted.processors.Processor) -> gutted.pcode.Address { gutted.pcode.Address { space: p.code_space(), offset: CODE } }
+
+test "the program counter register does not show how often a run was interrupted" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        let rip = named(p, "RIP")?
+        // nop; nop; mov eax, [rdi]
+        let e = start(p, "90908b07", "", Options { program_counter: .Some(rip) })?
+        e.state.set(named(p, "RDI")?, 0x5000)?
+        let other = e.clone()
+        let place = memory_at(p, 0x5000, 4)
+        assert e.run(p, 10) == .Unset(place)
+        for _ in 0..2 { assert other.run(p, 1) == .Limit }
+        assert other.run(p, 1) == .Unset(place)
+        assert e.state.get(rip) == .Some(CODE + 2)
+        assert e.state.differences(other.state, 10) == []
+    }
+}
+
+test "a stop keeps what an instruction has written to the program counter register" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        let rip = named(p, "RIP")?
+        let e = start(p, "90", "", Options { program_counter: .Some(rip) })?
+        let code = gutted.pcode.Code.new()
+        code.push(.Copy, at_code(p), 0, .Some(rip), [constant(8, 7)])
+        code.push(.Copy, at_code(p), 1, .Some(named(p, "EAX")?), [named(p, "EBX")?])
+        assert e.run_code(p, code, 0) == .Some(.Unset(named(p, "EBX")?))
+        assert e.state.get(rip) == .Some(7)
+    }
+}
+
+test "another state does not change which register is the program counter" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        let rip = named(p, "RIP")?
+        let e = start(p, "90", "", Options { program_counter: .Some(rip) })?
+        e.state = State.new(p, 0x10_0000)
+        e.state.write(memory_at(p, CODE, 0), [0x90])?
+        e.jump(p, CODE)
+        assert e.run(p, 1) == .Limit
+        assert e.program_counter_register() == .Some(rip)
+        assert e.state.get(rip) == .Some(CODE + 1)
+    }
+}
+
+test "a watched access that misses a value stops once for each reason" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        // loop: mov eax, [rdi]; jmp loop
+        let e = start(p, "8b07ebfc", "", Options {})?
+        e.state.set(named(p, "RDI")?, 0x5000)?
+        e.set_watches([Watch { space: p.code_space(), first: 0x5000, last: 0x5003, access: .Read }])
+        assert e.run(p, 1) is .Watch { .. }
+        assert e.run(p, 1) == .Unset(memory_at(p, 0x5000, 4))
+        e.state.set(memory_at(p, 0x5000, 4), 7)?
+        assert e.run(p, 2) == .Limit
+        assert e.program_counter() == CODE
+        assert e.run(p, 1) is .Watch { .. }
+    }
+}
+
+test "a watch covers its last byte and no more" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        // mov [rdi], al
+        let e = start(p, "8807", "RAX", Options {})?
+        e.set_watches([Watch { space: p.code_space(), first: 0x5001, last: 0x5002, access: .Write }])
+        for sample in [(0x5000u64, false), (0x5001, true), (0x5002, true), (0x5003, false)] {
+            e.state.set(named(p, "RDI")?, sample.0)?
+            e.jump(p, CODE)
+            assert e.run(p, 1) is .Watch { .. } == sample.1
+        }
+    }
+}
+
+test "a watch sees both parts of an access across the end of a space" {
+    provide { std.sys.Host } {
+        let p = load_processor("ARM", "ARM.ldefs", "ARM:LE:32:v8")?
+        // str r0, [r1]
+        let e = start(p, "000081e5", "r0", Options {})?
+        e.state.set(named(p, "r1")?, 0xFFFF_FFFE)?
+        for sample in [(0u64, 0u64, true), (1, 5, true), (2, 5, false), (0xFFFF_FFFF, 0xFFFF_FFFF, true), (0xFFFF_FFF0, 0xFFFF_FFFD, false)] {
+            e.set_watches([Watch { space: p.code_space(), first: sample.0, last: sample.1, access: .Write }])
+            e.jump(p, CODE)
+            assert e.run(p, 1) is .Watch { .. } == sample.2
+        }
+    }
+}
+
+test "a watch works again for a state that takes the place of another" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        // mov [rdi], eax
+        let e = start(p, "8907", "RAX", Options {})?
+        e.state.set(named(p, "RDI")?, 0x5000)?
+        let before = e.state.clone()
+        e.set_watches([Watch { space: p.code_space(), first: 0x5000, last: 0x5003, access: .Write }])
+        assert e.run(p, 1) is .Watch { .. }
+        e.state = move before
+        assert e.run(p, 1) is .Watch { .. }
+        assert e.run(p, 1) == .Limit
+    }
+}
+
+/// An emulator whose first user operation has a TriCore model, with registers of x86 in the place of its own.
+priv fn tricore(p: gutted.processors.Processor, model: Model) -> (Emulator, gutted.pcode.Code) fails { NotFound, MemoryFull, std.Malformed } {
+    let e = start(p, "90", "", Options {})?
+    let first = named(p, "RAX")?
+    let registers = [gutted.pcode.Varnode { size: 4, offset: first.offset + 4 * at, ..first } for at in 0u64..16]
+    e.tricore_registers = [("FCX", named(p, "XMM0_Da")?)]
+    for at in 0..TRICORE_CONTEXT_AREA.len() { e.tricore_registers.push((TRICORE_CONTEXT_AREA[at].clone(), registers[at])) }
+    e.set_model(0, model)
+    let code = gutted.pcode.Code.new()
+    code.push(.CallOther, at_code(p), 0, .None, [constant(4, 0)])
+    (move e, move code)
+}
+
+// The example of the manual's figures: segment 1 and index 2 are the address 0x1000_0080.
+priv const SAVED_AREA: u64 = 0x1000_0080
+priv const LINK: u64 = 0x0001_0002
+
+test "a TriCore call saves sixteen registers and takes the area from the list" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        let (e, code) = tricore(p, .SaveContext)?
+        assert e.run_code(p, code, 0) == .Some(.Unset(e.tricore_registers[0].1))
+        e.state.set(e.tricore_registers[0].1, LINK)?
+        assert e.run(p, 1) == .Unset(e.tricore_registers[1].1)
+        for at in 1u64..17 { e.state.set(e.tricore_registers[at].1, 0xABC0_0000 + at)? }
+        assert e.run(p, 1) == .Unset(memory_at(p, SAVED_AREA, 4))
+        e.state.set(memory_at(p, SAVED_AREA, 4), 0x0001_0005)?
+        assert e.run(p, 1) == .Limit
+        for at in 0u64..16 { assert e.state.get(memory_at(p, SAVED_AREA + 4 * at, 4)) == .Some(0xABC0_0001 + at) }
+        // The link to the saved area, below the upper bits of the old one.
+        assert e.state.get(e.tricore_registers[1].1) == .Some(0xABC1_0002)
+        assert e.state.get(e.tricore_registers[2].1) == .Some(0xABC0_0002)
+        assert e.state.get(e.tricore_registers[0].1) == .Some(0x0001_0005)
+    }
+}
+
+test "a TriCore return restores sixteen registers and gives the area back" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        let (e, code) = tricore(p, .RestoreContext)?
+        e.state.set(e.tricore_registers[0].1, 0x0001_0005)?
+        e.state.set(e.tricore_registers[1].1, LINK)?
+        assert e.run_code(p, code, 0) == .Some(.Unset(memory_at(p, SAVED_AREA, 4)))
+        for at in 0u64..16 { e.state.set(memory_at(p, SAVED_AREA + 4 * at, 4), 100 + at)? }
+        assert e.run(p, 1) == .Limit
+        for at in 0u64..16 { assert e.state.get(e.tricore_registers[at + 1].1) == .Some(100 + at) }
+        assert e.state.get(e.tricore_registers[0].1) == .Some(LINK)
+    }
+}
+
+test "a watch sees both accesses of a TriCore call" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        let (e, code) = tricore(p, .SaveContext)?
+        for entry in e.tricore_registers.clone() { e.state.set(entry.1, LINK)? }
+        e.state.set(memory_at(p, SAVED_AREA, 4), 0)?
+        e.set_watches([Watch { space: p.code_space(), first: 0, last: std.u64.MAX, access } for access in [Access.Read, Access.Write]])
+        assert e.run_code(p, code, 0) == .Some(.Watch { access: .Read, place: memory_at(p, SAVED_AREA, 4) })
+        assert e.run(p, 1) == .Watch { access: .Write, place: memory_at(p, SAVED_AREA, 64) }
+        assert e.state.get(memory_at(p, SAVED_AREA, 4)) == .Some(0)
+        assert e.run(p, 1) == .Limit
+        assert e.state.get(memory_at(p, SAVED_AREA, 4)) == .Some(LINK)
+        // The list of free areas has ended.
+        assert e.state.get(e.tricore_registers[0].1) == .Some(LINK + 1)
+    }
+}
+
+test "a replaced call in Thumb code returns to Thumb code" {
+    provide { std.sys.Host } {
+        let p = load_processor("ARM", "ARM.ldefs", "ARM:LE:32:v8")?
+        // bl 0x1100, or blx r3 to ARM code; movs r0, #7
+        for sample in [("00f07ef80720", 0x1100u64, 4u64), ("98470720", 0x2000, 2)] {
+            let e = start(p, sample.0, "", Options {})?
+            e.state.set(named(p, "r3")?, 0x2000)?
+            e.jump_with(p, CODE, thumb(p, CODE)?)
+            e.replace_calls([sample.1])
+            assert e.run(p, 5) == .ReplacedCall { address: sample.1, return_to: CODE + sample.2 }
+            assert e.context() == thumb(p, CODE)?
+            assert e.finish_instruction(p)?
+            assert e.finished_instructions == 1
+            assert e.program_counter() == CODE + sample.2
+            assert e.run(p, 1) == .Limit
+            assert number(e, p, "r0") == .Some(7)
+        }
+    }
+}
+
+test "finishing an instruction leaves out the rest of it, and needs one" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        // mov eax, [rdi]; inc eax
+        let e = start(p, "8b07ffc0", "RAX", Options { program_counter: find_register(p, "RIP") })?
+        assert e.run(p, 1) is .Unset(_)
+        assert e.finish_instruction(p)?
+        assert !e.is_inside_instruction()
+        assert number(e, p, "RIP") == .Some(CODE + 2)
+        assert e.finish_instruction(p)?
+        assert number(e, p, "EAX") == .Some(0)
+        assert !e.finish_instruction(p)?
+        assert e.program_counter() == CODE + 4
+        assert e.finished_instructions == 2
+    }
+}
+
+test "an answer is for the operation that stopped the run" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        let e = start(p, "90", "RAX RBX RCX", Options {})?
+        let code = gutted.pcode.Code.new()
+        code.push(.IntDiv, at_code(p), 0, .Some(named(p, "AL")?), [constant(1, 5), constant(1, 0)])
+        code.push(.IntDiv, at_code(p), 1, .Some(named(p, "EBX")?), [constant(4, 40), constant(4, 4)])
+        assert e.run_code(p, code, 0) == .Some(.DivisionByZero)
+        assert e.answer([1])?
+        assert !e.answer([2])?
+        assert e.run(p, 1) == .Limit
+        assert number(e, p, "AL") == .Some(1)
+        assert number(e, p, "EBX") == .Some(10)
+        assert !e.is_inside_instruction()
+    }
+}
+
+test "addresses for the end of a run, breakpoints and calls wrap like those of code" {
+    provide { std.sys.Host } {
+        let p = load_processor("x86", "x86.ldefs", "x86:LE:32:default")?
+        // nop; nop; call 0x2000
+        let e = start(p, "9090e8f90f0000", "", Options {})?
+        e.state.set(named(p, "ESP")?, STACK)?
+        let above: u64 = 0xFFFF_FFFF_0000_0000
+        e.finish_at(above + CODE + 1)
+        assert e.run(p, 9) == .Finished
+        e.finish_at(0)
+        e.set_breakpoints([above + CODE + 2])
+        assert e.run(p, 9) == .Breakpoint(CODE + 2)
+        e.replace_calls([above + 0x2000])
+        assert e.run(p, 9) == .ReplacedCall { address: 0x2000, return_to: CODE + 7 }
+    }
+}
+
+test "a breakpoint in a delay slot stops before the jump" {
+    provide { std.sys.Host } {
+        let p = load_processor("MIPS", "mips.ldefs", "MIPS:BE:32:default")?
+        // jal 0x1010; addiu a0, zero, 5
+        let e = start(p, "0c00040424040005", "", Options {})?
+        e.state.set(named(p, "zero")?, 0)?
+        e.set_breakpoints([CODE + 4])
+        for _ in 0..2 {
+            assert e.run(p, 9) == .Breakpoint(CODE + 4)
+            assert e.program_counter() == CODE
+            assert number(e, p, "a0") == .None
+            e.jump(p, CODE)
+        }
+        assert e.run(p, 1) is .Breakpoint(_)
+        assert e.run(p, 1) == .Limit
+        assert e.program_counter() == 0x1010
+        assert number(e, p, "a0") == .Some(5)
+    }
+}
+
+test "an operation that does nothing cannot give a result" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        let e = start(p, "90", "", Options {})?
+        e.set_model(0, .Nothing)
+        let code = gutted.pcode.Code.new()
+        code.push(.CallOther, at_code(p), 0, .Some(named(p, "EAX")?), [constant(4, 0)])
+        assert e.run_code(p, code, 0) == .Some(.NoModel(0))
+        assert number(e, p, "EAX") == .None
+        code.clear()
+        code.push(.CallOther, at_code(p), 0, .None, [constant(4, 0)])
+        assert e.run_code(p, code, 0) == .None
+    }
+}
+
+test "exclusive accesses of Arm end their loop" {
+    provide { std.sys.Host } {
+        let p = load_processor("AARCH64", "AARCH64.ldefs", "AARCH64:LE:64:v8A")?
+        // loop: ldxr w1, [x0]; add w1, w1, #1; stxr w2, w1, [x0]; cbnz w2, loop
+        let e = start(p, "017c5f8821040011017c0288a2ffff35", "", Options {})?
+        e.state.set(named(p, "x0")?, 0x5000)?
+        e.state.set(memory_at(p, 0x5000, 4), 41)?
+        e.finish_at(CODE + 16)
+        assert e.run(p, 100) == .Finished
+        assert number(e, p, "w2") == .Some(0)
+        assert e.state.get(memory_at(p, 0x5000, 4)) == .Some(42)
+    }
+}
+
+test "large products and quotients count for the limit" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        let e = start(p, "90", "", Options {})?
+        let code = gutted.pcode.Code.new()
+        for _ in 0..10 { code.push(.IntDiv, at_code(p), 0, .Some(temporary(p, 0x100, 64)?), [constant(64, std.u64.MAX), constant(64, 7)]) }
+        assert e.run_code(p, code, 4) == .Some(.Limit)
+        for _ in 0..5 { assert e.run(p, 1) == .Limit && e.is_inside_instruction() }
+        assert e.run(p, 2) == .Limit
+        assert !e.is_inside_instruction()
+    }
+}
+
+test "the caller can do an instruction itself" {
+    provide { std.sys.Host } {
+        let p = load_processor("ARM", "ARM.ldefs", "ARM:LE:32:v8")?
+        // movs r0, #3; adds r0, r0, #4; movs r1, r0 in Thumb code
+        let e = start(p, "0320001d0100", "", Options {})?
+        e.jump_with(p, CODE, thumb(p, CODE)?)
+        e.replace_instructions(["add*"])
+        let instruction = gutted.processors.Instruction.new()
+        for _ in 0..2 {
+            assert e.run(p, 9) == .ReplacedInstruction
+            assert e.is_inside_instruction()
+            assert e.read_instruction(p, mut instruction)
+            assert instruction.address() == CODE + 2 && instruction.length() == 2
+            let operands = p.operands(mut instruction)
+            assert operands[0].value == .Some(named(p, "r0")?)
+            assert operands[2].value is .Some(four) && four.offset == 4
+        }
+        e.state.set(named(p, "r0")?, 100)?
+        assert e.finish_instruction(p)?
+        assert e.context() == thumb(p, CODE + 4)?
+        assert e.finished_instructions == 2
+        assert e.run(p, 1) == .Limit
+        assert number(e, p, "r1") == .Some(100)
+        assert !e.read_instruction(p, mut instruction)
+    }
+}
+
+test "a moment inside an instruction is lost when the caller takes that instruction over" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        // push rax
+        let e = start(p, "50", "RAX", Options {})?
+        e.state.set(named(p, "RSP")?, STACK)?
+        while number(e, p, "RSP") == .Some(STACK) { assert e.run_operation(p) == .None }
+        let middle = e.checkpoint()?
+        e.replace_instructions(["PUSH"])
+        assert !e.go_back(p, middle)
+        assert e.run(p, 1) == .ReplacedInstruction
+        e.replace_instructions(["PUS", "PUSHF*"])
+        assert e.run(p, 1) == .Limit
+        assert number(e, p, "RSP") == .Some(STACK - 16)
+    }
+}
+
+test "the caller can correct what a definition does" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        // loop: inc eax; inc eax; jmp loop
+        let e = start(p, "ffc0ffc0ebfa", "RAX", Options {})?
+        e.replace_instructions(["INC"])
+        for count in 1u64..5 {
+            assert e.run(p, 2) == .ReplacedInstruction
+            assert e.run_definition(p) == .Limit
+            assert !e.is_inside_instruction()
+            assert number(e, p, "EAX") == .Some(10 * count - 9)
+            e.state.set(named(p, "EAX")?, 10 * count)?
+        }
+        assert e.finished_instructions == 5
+    }
+}
+
+test "a definition that stops goes on with the next run, and a moment inside it is lost" {
+    provide { std.sys.Host } {
+        let p = load_x86()?
+        // push rax
+        let e = start(p, "50", "", Options {})?
+        e.state.set(named(p, "RSP")?, STACK)?
+        e.replace_instructions(["PUSH"])
+        assert e.run_definition(p) == .Unset(named(p, "RAX")?)
+        let moment = e.checkpoint()?
+        e.state.set(named(p, "RAX")?, 5)?
+        assert e.run(p, 1) == .Limit
+        assert e.state.get(memory_at(p, STACK - 8, 8)) == .Some(5)
+        assert !e.go_back(p, moment)
+        e.jump(p, CODE + 1)
+        assert e.run_definition(p) == .NoCode(CODE + 1)
+    }
+}

@@ -1,0 +1,108 @@
+/// The exported names are a tree. Each branch adds a few letters, so names that begin alike share them.
+namespace gutted.load.macho
+
+/// Flags of an exported name. The lowest two bits say what it is.
+priv const IS_NUMBER: u64 = 2
+priv const IS_WEAK: u64 = 4
+priv const PASSED_ON: u64 = 8
+
+/// A part of the tree that still waits, and the letters that lead to it.
+@derive(Copy)
+priv struct Branch { node: u64, shared: u64, letters_at: u64, letters: u64 }
+
+/// Says the exported names. `has_starts` says that another table has the functions.
+priv fn say_exports(known: Known, range: gutted.load.FileRange, has_starts: bool, mut work: Work, mut loaded: gutted.load.Loaded) {
+    let fields = known.header.fields
+    let is_seen: Vec<bool> = Vec.filled(range.size, false)
+    let waiting: Vec<Branch> = [Branch { node: 0, shared: 0, letters_at: range.start, letters: 0 }]
+    let name: Vec<u8> = []
+    // Parts of the tree can overlap in a damaged file, and share their letters.
+    let left = 4 * range.size
+    let edges = range.size / 2
+    let mapped = known.image.address_of(range.start)
+    while !waiting.is_empty() {
+        let branch = waiting.pop() ?? return
+        if branch.node >= range.size || is_seen[branch.node] {
+            loaded.problem(.Contradiction, "tree of the exported names", range.start + std.num.min(branch.node, range.size))
+            continue
+        }
+        is_seen[branch.node] = true
+        if branch.shared + branch.letters > LONGEST_NAME {
+            loaded.problem(.TooMany, "bytes in an exported name", branch.letters_at)
+            continue
+        }
+        name.truncate(branch.shared)
+        for letter in fields.bytes(branch.letters_at, branch.letters) { name.push(letter) }
+        let cursor = gutted.load.Cursor.over(fields, gutted.load.FileRange { start: range.start + branch.node, size: range.size - branch.node })
+        let end = cursor.end
+        cursor.end = std.num.min(end, cursor.at + std.num.min(10u64, left))
+        let .Some(size) = cursor.leb(false) else {
+            loaded.problem(.Truncated, "export node", cursor.at)
+            continue
+        }
+        let children = cursor.at.saturating_add(size)
+        if children > end {
+            loaded.problem(.OutOfRange, "export node", cursor.at)
+            continue
+        }
+        if size > 0 {
+            if work.names.is_full(cursor.at, mut loaded) { return }
+            cursor.end = std.num.min(children, cursor.at + LONGEST_NAME)
+            let address: Option<u64> = if mapped is .Some(base) { .Some(base.saturating_add(cursor.at - range.start)) } else { .None }
+            say_export(known, mut cursor, std.text.from_utf8_lossy(name), address, has_starts, mut work, mut loaded)
+        }
+        cursor.at = children
+        cursor.end = end
+        for _ in 0..cursor.take(1) ?? 0 {
+            if edges == 0 || left == 0 {
+                loaded.problem(.TooMany, "export branches", cursor.at)
+                return
+            }
+            edges -= 1
+            let letters_at = cursor.at
+            cursor.end = std.num.min(end, cursor.at + left)
+            while (cursor.take(1) ?? 0) != 0 {}
+            let letters = (cursor.at - letters_at).saturating_sub(1)
+            let child = cursor.leb(false)
+            left -= cursor.at - letters_at
+            let .Some(node) = child else {
+                loaded.problem(.Truncated, "export branch", letters_at)
+                break
+            }
+            waiting.push(Branch { node, shared: name.len(), letters_at, letters })
+        }
+    }
+}
+
+/// `cursor` is where the tree says what the name is.
+priv fn say_export(known: Known, mut cursor: gutted.load.Cursor, move name: str, address: Option<u64>, has_starts: bool, mut work: Work, mut loaded: gutted.load.Loaded) {
+    let from = cursor.at
+    let flags = cursor.leb(false) ?? return
+    if flags & PASSED_ON != 0 {
+        let library = (cursor.leb(false) ?? return).to_i64()
+        let other = known.header.fields.text(cursor.at, cursor.end - cursor.at) ?? ""
+        let to = external(known, mut work, library, if other.is_empty() { name } else { other }, false)
+        // The tree is in memory, so the name has a place there, from which it leads to the other library.
+        let at = gutted.model.Address.new(address ?? return)
+        loaded.draft.say(.Link { link: .{ from: at, to }, kind: .Pointer })
+        work.names.add(at, 0, move name, .Export)
+        return
+    }
+    let value = cursor.leb(false) ?? return
+    if flags & 3 == IS_NUMBER {
+        if is_header(known, value) { work.names.add(gutted.model.Address.new(value), 1, move name, .Export) }
+        return
+    }
+    let at = in_space(known.header, known.base.wrapping_add(value))
+    let _ = work.defined.put(digest(ANY_NAME, name), at)
+    if known.image.stretch_at(at).is_none() {
+        loaded.problem(.OutOfRange, "address of the export $name", from)
+        return
+    }
+    let place = gutted.model.Address.new(at)
+    if known.image.is_code(at) {
+        place = gutted.model.Address.new(if known.header.processor == ARM { at & ~1u64 } else { at })
+        if !has_starts { let _ = say_function(known, at, false, mut loaded) }
+    }
+    work.names.add(place, if flags & IS_WEAK != 0 { 1 } else { 0 }, move name, .Export)
+}

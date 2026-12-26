@@ -1,0 +1,375 @@
+namespace gutted.debuginfo
+
+/// The model finds a type by its name. When different types have the same name, the second one that
+/// somebody asks for gets a number, as in `node (2)`.
+pub struct Types {
+    priv known: std.SecureMap<u64, KnownType>
+    priv looks: Map<gutted.model.TypeId, Vec<Layout>>
+    priv waiting: Vec<str>
+    priv pending: Map<gutted.model.TypeId, TypeRef>
+    priv fingerprints: std.SecureMap<u64, u64>
+    priv declared: Vec<gutted.model.Declaration>
+    priv session: Session
+}
+
+priv struct KnownType { value: gutted.model.Type, parts: u32 = 1 }
+
+@derive(Copy, Eq)
+priv enum DeclarationKind { Struct, Union, Class, Enum, Alias, Opaque }
+
+@derive(Copy)
+priv struct Layout { kind: DeclarationKind, definition: Option<u64> }
+
+/// A type inside a type can be this deep, and one type can have this many parts without a name.
+priv const MOST_DEPTH: u32 = 24
+priv const MOST_PARTS: u32 = 200
+
+pub fn Info.new_types(info: Info) -> Types {
+    let session = info.new_session()
+    // Types are read again for their name, their look and their members.
+    session.work.allow(info.input)
+    Types {
+        known: std.SecureMap.with_key(info.key)
+        fingerprints: std.SecureMap.with_key(info.key)
+        pending: Map.new()
+        looks: Map.new()
+        waiting: []
+        declared: []
+        session: move session
+    }
+}
+
+/// The types that it names are in `Info.finish_types`.
+pub fn Info.type_of(info: Info, mut types: Types, of: TypeRef) -> gutted.model.Type {
+    types.session.work.allow(0)
+    lower_one(info, mut types, of)
+}
+
+priv fn lower_one(info: Info, mut types: Types, of: TypeRef) -> gutted.model.Type {
+    let parts: u32 = 0
+    lower(info, mut types, of, 0, mut parts, "")
+}
+
+pub fn Info.prototype(info: Info, mut types: Types, f: Function) -> gutted.model.Prototype {
+    types.session.work.allow(0)
+    let parameters: Vec<gutted.model.Parameter> = []
+    for v in f.variables {
+        if v.role == .Parameter && v.block == 0 { parameters.push(.{ name: v.name.clone(), of: lower_one(info, mut types, v.of) }) }
+    }
+    .{ result: lower_one(info, mut types, f.result), parameters: move parameters, variadic: f.is_variadic, convention: f.convention.clone() }
+}
+
+/// Takes the declarations of all types that were asked for since the last call, and of the types
+/// that they use. Their problems are in `Types.take_problems`.
+pub fn Info.finish_types(info: Info, mut types: Types) -> Vec<gutted.model.Declaration> {
+    while (try types.waiting.pop()).ok() is .Some(next) {
+        let id = gutted.model.TypeId.of(next)
+        let .Some(of) = types.pending.remove(id) else { continue }
+        if !types.session.work.spend(next.len()) { break }
+        declare(info, mut types, of, next)
+    }
+    std.mem.take(mut types.declared)
+}
+
+pub fn Types.take_problems(mut types: Types) -> Vec<gutted.model.Problem> { types.session.take_problems() }
+
+/// In bytes, or `None` when nobody knows.
+pub fn Info.size_of(info: Info, mut session: Session, of: TypeRef) -> Option<u64> {
+    session.work.allow(0)
+    info.size_in(mut session, of)
+}
+
+pub fn Info.size_in(info: Info, mut session: Session, of: TypeRef) -> Option<u64> {
+    let at = of
+    let count: u64 = 1
+    for _ in 0..MOST_DEPTH {
+        match describe_in(info, mut session, at, false) {
+            .Number { size, .. } | .Pointer { size, .. } | .MemberPointer { size, .. } | .Opaque { size, .. } => return checked_product(count, size.to_u64()),
+            .Composite(composite) => return if composite.is_declaration { .None } else { checked_product(count, composite.size) },
+            .Enumeration(enumeration) => return checked_product(count, enumeration.size.to_u64()),
+            .Qualified { of: next, .. } | .Alias { of: next, .. } => at = next,
+            .Array { of: next, counts } => {
+                for n in counts { count = checked_product(count, n)? }
+                at = next
+            }
+            .Nothing | .Function { .. } => return .None,
+        }
+    }
+    .None
+}
+
+priv fn checked_product(a: u64, b: u64) -> Option<u64> { if a != 0 && b > std.u64.MAX / a { .None } else { .Some(a * b) } }
+
+priv fn small(size: u32) -> u8 { if size > 255 { 0 } else { size.to_u8() } }
+
+priv fn number_type(kind: NumberKind, size: u32) -> gutted.model.Type {
+    if size == 0 || size > 255 { return .Unknown(size) }
+    match kind {
+        .Boolean => if size == 1 { .Bool } else { .Integer { size: small(size), signed: false } },
+        .Signed => .Integer { size: small(size), signed: true },
+        .Unsigned => .Integer { size: small(size), signed: false },
+        .SignedCharacter | .UnsignedCharacter | .Character => .Character(small(size)),
+        .Float => .Float(small(size)),
+        .Complex | .Decimal | .Other => .Unknown(size),
+    }
+}
+
+priv fn lower(info: Info, mut types: Types, of: TypeRef, depth: u32, mut parts: u32, nickname: str) -> gutted.model.Type {
+    if types.known.get_view(of.key) is .Some(known) {
+        if depth == 0 || depth + known.parts <= MOST_DEPTH {
+            parts += known.parts
+            if parts > MOST_PARTS {
+                types.session.work.problem(.TooMany, "steps in a type")
+                return .Unknown(0)
+            }
+            if !types.session.work.spend(known.parts.to_u64() * 48) { return .Unknown(0) }
+            return known.value.clone()
+        }
+    }
+    parts += 1
+    if !types.session.work.spend(24) { return .Unknown(0) }
+    if depth > MOST_DEPTH || parts > MOST_PARTS {
+        parts = MOST_PARTS + 1
+        types.session.work.problem(.TooMany, "steps in a type")
+        return .Unknown(0)
+    }
+    if of == VOID { return .Void }
+    let form = describe_in(info, mut types.session, of, false)
+    let lowered: gutted.model.Type = match form {
+        .Nothing => .Void,
+        .Number { kind, size, .. } => number_type(kind, size),
+        .Pointer { to, .. } => .Pointer(lower(info, mut types, to, depth + 1, mut parts, "")),
+        // A number for data and a pair of numbers for functions. Neither is an address.
+        .MemberPointer { size, .. } => .Unknown(size),
+        .Qualified { of: inner, by } => {
+            let out = lower(info, mut types, inner, depth + 1, mut parts, nickname)
+            match by { .Const => .Const(move out), .Volatile => .Volatile(move out), .ConstVolatile => .Const(.Volatile(move out)), _ => return out }
+        }
+        .Array { of: inner, counts } => {
+            let out = lower(info, mut types, inner, depth + 1, mut parts, nickname)
+            if counts.len() > MOST_DEPTH - depth || parts > MOST_PARTS || counts.len() > MOST_PARTS - parts {
+                parts = MOST_PARTS + 1
+                types.session.work.problem(.TooMany, "array dimensions")
+                return .Unknown(0)
+            }
+            parts += counts.len().to_u32()
+            for i in 0..counts.len() { out = .Array { of: move out, count: counts[counts.len() - 1 - i] } }
+            move out
+        }
+        .Function { result, parameters, is_variadic, convention } => {
+            let list: Vec<gutted.model.Parameter> = []
+            for parameter in parameters {
+                if parts > MOST_PARTS { break }
+                list.push(.{ name: "", of: lower(info, mut types, parameter, depth + 1, mut parts, "") })
+            }
+            let prototype: gutted.model.Prototype = .{
+                result: lower(info, mut types, result, depth + 1, mut parts, ""), parameters: move list, variadic: is_variadic, convention: convention.clone()
+            }
+            .Function(move prototype)
+        }
+        .Alias { name, scope, of: inner } => return lower_alias(info, mut types, of, qualified(scope, name), inner),
+        .Composite(_) | .Enumeration(_) => return named(info, mut types, of, nickname),
+        .Opaque { name, size } => if name.is_empty() || size > 0 { .Unknown(size) } else { return named(info, mut types, of, nickname) },
+    }
+    // A type that was cut is different at another depth.
+    if depth == 0 && parts <= MOST_PARTS && types.session.work.spend(parts.to_u64() * 48) {
+        types.known.insert(of.key, KnownType { value: lowered.clone(), parts })
+    }
+    lowered
+}
+
+/// `typedef struct { .. } point` gives the structure its name. `typedef struct point { .. } point`
+/// has nothing to add.
+priv fn lower_alias(info: Info, mut types: Types, of: TypeRef, name: str, inner: TypeRef) -> gutted.model.Type {
+    let target = describe_in(info, mut types.session, inner, false)
+    let has_same_name = match target {
+        .Composite(composite) => qualified(composite.scope, composite.name) == name,
+        .Enumeration(enumeration) => qualified(enumeration.scope, enumeration.name) == name,
+        _ => false,
+    }
+    if has_same_name || is_unnamed(target) {
+        let id = named(info, mut types, inner, name)
+        types.known.insert(of.key, KnownType { value: id.clone() })
+        return id
+    }
+    named(info, mut types, of, "")
+}
+
+priv fn is_unnamed(form: TypeForm) -> bool {
+    match form {
+        .Composite(composite) => is_no_name(composite.name),
+        .Enumeration(enumeration) => is_no_name(enumeration.name),
+        _ => false,
+    }
+}
+
+/// Microsoft writes `<unnamed-tag>` or `<unnamed-type-u>` for a type without a name.
+priv fn is_no_name(name: str) -> bool { name.is_empty() || name.starts_with("<unnamed-") }
+
+priv fn word_of(form: TypeForm) -> str {
+    match form {
+        .Composite(composite) => match composite.kind { .Union => "union", .Class => "class", .Struct => "struct" },
+        .Enumeration(_) => "enum",
+        _ => "type",
+    }
+}
+
+priv fn named(info: Info, mut types: Types, of: TypeRef, nickname: str) -> gutted.model.Type {
+    if types.known.get_view(of.key) is .Some(known) { return known.value.clone() }
+    let form = describe_in(info, mut types.session, of, true)
+    let own = match form {
+        .Composite(composite) => if is_no_name(composite.name) { "" } else { qualified(composite.scope, composite.name) },
+        .Enumeration(enumeration) => if is_no_name(enumeration.name) { "" } else { qualified(enumeration.scope, enumeration.name) },
+        .Alias { name, scope, .. } => qualified(scope, name),
+        .Opaque { name, .. } => name.clone(),
+        _ => "",
+    }
+    let base = if !own.is_empty() { own } else if !nickname.is_empty() { nickname.clone() } else { "(unnamed ${word_of(form)})" }
+    let is_known_by_name_only = match form {
+        .Composite(composite) => composite.is_declaration,
+        .Enumeration(enumeration) => enumeration.is_declaration,
+        .Opaque { .. } => true,
+        _ => false,
+    }
+    let kind: DeclarationKind = match form {
+        .Composite(c) => match c.kind { .Struct => DeclarationKind.Struct, .Union => .Union, .Class => .Class },
+        .Enumeration(_) => DeclarationKind.Enum,
+        .Alias { .. } => DeclarationKind.Alias,
+        _ => DeclarationKind.Opaque,
+    }
+    let definition: Option<u64> = if is_known_by_name_only { Option<u64>.None } else { .Some(layout_of(info, mut types, form, 0)) }
+    if !types.session.work.spend(64 + base.len()) { return .Unknown(0) }
+    if base.len() > LONGEST_NAME {
+        types.session.work.problem(.TooMany, "letters in a qualified type name")
+        base = base[..base.floor_char_boundary(LONGEST_NAME - 24)].clone()
+    }
+    let base_id = gutted.model.TypeId.of(base)
+    let layouts = types.looks.remove(base_id) ?? []
+    let number = layouts.len()
+    let is_new = true
+    for i in 0..layouts.len() {
+        if !types.session.work.spend(1) { return .Unknown(0) }
+        let prior = layouts[i]
+        if prior.kind != kind { continue }
+        if definition.is_none() || prior.definition == definition || prior.definition.is_none() {
+            number = i
+            is_new = prior.definition.is_none() && definition.is_some()
+            break
+        }
+    }
+    let name = if number == 0 { move base } else { "$base (${number + 1})" }
+    let key = gutted.model.TypeId.of(name)
+    let id: gutted.model.Type = .Named(key)
+    types.known.insert(of.key, KnownType { value: id.clone() })
+    if is_new {
+        let layout = Layout { kind, definition }
+        if number < layouts.len() { layouts[number] = layout } else { layouts.push(layout) }
+        if !types.pending.contains(key) { types.waiting.push(move name) }
+        types.pending.insert(key, of)
+    }
+    types.looks.insert(base_id, move layouts)
+    id
+}
+
+priv fn mix(a: u64, b: u64) -> u64 { std.hash.mix64(a.rotate_left(23) ^ b) }
+
+priv fn scoped(scope: str, name: str) -> u64 { mix(std.hash.fnv1a(scope), std.hash.fnv1a(name)) }
+
+/// A named member can refer back to its enclosing structure. Follow anonymous members, aliases
+/// and function signatures, and use the qualified name and size at a named structure.
+priv fn member_layout(info: Info, mut types: Types, of: TypeRef, depth: u32) -> u64 {
+    if of == VOID { return 0 }
+    if !types.session.work.spend(1) { return of.key }
+    if types.fingerprints.get_view(of.key) is .Some(hash) { return hash.to_owned() }
+    if depth >= MOST_DEPTH {
+        types.session.work.problem(.TooMany, "levels in a type signature")
+        return of.key
+    }
+    let form = describe_in(info, mut types.session, of, false)
+    let hash = if is_unnamed(form) {
+        let full = describe_in(info, mut types.session, of, true)
+        layout_of(info, mut types, full, depth)
+    } else { layout_of(info, mut types, form, depth) }
+    if !types.session.work.has_given_up { types.fingerprints.insert(of.key, hash) }
+    hash
+}
+
+priv fn layout_of(info: Info, mut types: Types, form: TypeForm, depth: u32) -> u64 {
+    let next = depth + 1
+    match form {
+        .Composite(c) => {
+            let hash = mix(mix(scoped(c.scope, c.name), c.size), match c.kind { .Struct => 1, .Union => 2, .Class => 3 })
+            for member in c.members {
+                if member.role == .Static { continue }
+                let bits = if member.bits is .Some(bits) { bits.first.to_u64() << 32 | bits.count.to_u64() } else { 0 }
+                hash = mix(mix(mix(hash, std.hash.fnv1a(member.name)), member.offset), bits)
+                hash = mix(hash, member_layout(info, mut types, member.of, next))
+            }
+            hash
+        }
+        .Enumeration(e) => {
+            let hash = mix(scoped(e.scope, e.name), mix(e.size.to_u64(), if e.is_signed { 4 } else { 5 }))
+            for member in e.members { hash = mix(mix(hash, std.hash.fnv1a(member.name)), member.value) }
+            hash
+        }
+        .Alias { name, scope, of } => mix(scoped(scope, name), member_layout(info, mut types, of, next)),
+        .Function { result, parameters, is_variadic, convention } => {
+            let hash = mix(std.hash.fnv1a(convention), mix(parameters.len(), if is_variadic { 6 } else { 7 }))
+            hash = mix(hash, member_layout(info, mut types, result, next))
+            for of in parameters { hash = mix(hash, member_layout(info, mut types, of, next)) }
+            hash
+        }
+        .Number { kind, size, .. } => mix(size.to_u64(), number_look(kind)),
+        .Pointer { to, size, kind } => mix(mix(size.to_u64(), match kind { .Plain => 8, .Reference => 9, .RvalueReference => 10 }), member_layout(info, mut types, to, next)),
+        .MemberPointer { to, of, size } => mix(mix(size.to_u64(), member_layout(info, mut types, of, next)), member_layout(info, mut types, to, next)),
+        .Qualified { of, by } => mix(std.hash.fnv1a("$by"), member_layout(info, mut types, of, next)),
+        .Array { of, counts } => {
+            let hash = mix(11, member_layout(info, mut types, of, next))
+            for count in counts { hash = mix(hash, count) }
+            hash
+        }
+        .Opaque { name, size } => mix(std.hash.fnv1a(name), size.to_u64()),
+        .Nothing => 0,
+    }
+}
+
+priv fn number_look(kind: NumberKind) -> u64 {
+    match kind { .Boolean => 1, .Signed => 2, .Unsigned => 3, .Float => 4, .SignedCharacter | .UnsignedCharacter | .Character => 5, _ => 6 }
+}
+
+/// The model counts bits with one byte, and a field of a wide `_BitInt` can have more.
+priv fn model_bits(bits: Option<BitRange>) -> Option<gutted.model.Bits> {
+    let range = bits?
+    if range.first > 255 || range.count > 255 { .None } else { .Some(.{ first: range.first.to_u8(), count: range.count.to_u8() }) }
+}
+
+priv fn declare(info: Info, mut types: Types, of: TypeRef, name: str) {
+    let form = describe_in(info, mut types.session, of, true)
+    let parts: u32 = 0
+    let shape: gutted.model.Shape = match form {
+        .Composite(composite) => {
+            let fields: Vec<gutted.model.Field> = []
+            let has_variants = false
+            for member in composite.members {
+                match member.role {
+                    // The model has no place for these.
+                    .Static | .VirtualBase => continue,
+                    .Variant(_) => has_variants = true,
+                    _ => (),
+                }
+                let field_name = member.name.clone()
+                parts = 0
+                if !types.session.work.spend(name.len() + field_name.len() + 24) { break }
+                let nickname = if field_name.is_empty() { "$name::(at ${member.offset})" } else { "$name::$field_name" }
+                let of_field = lower(info, mut types, member.of, 1, mut parts, nickname)
+                fields.push(.{ name: move field_name, offset: member.offset, of: move of_field, bits: model_bits(member.bits) })
+            }
+            // The variants of an enumeration of Rust lie over each other.
+            if composite.kind == .Union || has_variants { .Union { size: composite.size, fields: move fields } } else { .Struct { size: composite.size, fields: move fields } }
+        }
+        .Enumeration(enumeration) => .Enum { size: small(enumeration.size), signed: enumeration.is_signed, members: enumeration.members.clone() },
+        .Alias { of: inner, .. } => .Alias(lower(info, mut types, inner, 1, mut parts, name)),
+        _ => .Struct { size: 0, fields: [] },
+    }
+    if !types.session.work.has_given_up { types.declared.push(.{ name: name.clone(), shape: move shape }) }
+}

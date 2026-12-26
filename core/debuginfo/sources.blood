@@ -1,0 +1,184 @@
+namespace gutted.debuginfo
+
+/// Leads from addresses to source lines and back, for a whole program. It keeps the tables that it
+/// has read, because questions mostly come close together.
+pub struct Sources {
+    priv session: Session
+    priv tables: std.SecureMap<u32, Lines>
+    priv rows: u64
+    /// Sorted by the hash of the last part of the path. Empty until somebody asks for a file.
+    priv files: Vec<NamedFile>
+    priv has_files: bool
+    priv problems: Vec<gutted.model.Problem> = []
+}
+
+@derive(Copy)
+priv struct NamedFile { hash: u64, unit: u32, file: u32 }
+
+/// The tables take 16 bytes for each row. With more rows than this, they start again from nothing.
+priv const MOST_ROWS: u64 = 1 << 23
+
+@derive(Eq, Show)
+pub struct SourceLine {
+    pub path: str
+    /// Counted from 1. It is 0 when the compiler says that the code comes from no line.
+    pub line: u32
+    /// Counted from 1, or 0 when it is not known.
+    pub column: u32
+    /// The code around the address that came from the same place, from `start` up to `end`.
+    pub start: u64
+    pub end: u64
+}
+
+pub fn Info.new_sources(info: Info) -> Sources {
+    Sources { session: whole_pass(info), problems: info.problems().to_vec(), tables: std.SecureMap.with_key(info.key), rows: 0, files: [], has_files: false }
+}
+
+/// Includes problems encountered when opening the file and loading tables since the last call.
+pub fn Sources.take_problems(mut s: Sources) -> Vec<gutted.model.Problem> {
+    s.problems.append_move(s.session.take_problems())
+    std.mem.take(mut s.problems)
+}
+
+priv fn prepare_table(info: Info, mut s: Sources, unit: u32) {
+    if s.tables.contains(unit) { return }
+    let table = info.lines(mut s.session, UnitId { index: unit })
+    s.problems.append_move(std.mem.take(mut table.problems))
+    if s.rows + table.rows.len() > MOST_ROWS {
+        s.tables.clear()
+        s.rows = 0
+    }
+    s.rows += table.rows.len()
+    s.tables.insert(unit, move table)
+}
+
+pub fn Info.source_of(info: Info, mut s: Sources, at: gutted.model.Address) -> Option<SourceLine> {
+    let unit = info.unit_at(at)?
+    prepare_table(info, mut s, unit.index)
+    let table = s.tables.get_view(unit.index)?
+    source_row(table, at)
+}
+
+priv fn source_row(table: Lines, at: gutted.model.Address) -> Option<SourceLine> {
+    let row = table.at(at)?
+    let path = if row.position.file.index < table.files.len() { table.files[row.position.file.index].path.clone() } else { "" }
+    .Some(SourceLine { path: move path, line: row.position.line, column: row.position.column, start: row.start, end: row.end })
+}
+
+/// `path` can be the end of a path, such as `src/list.c` or `list.c`. Its case and the direction of
+/// its slashes mean nothing.
+pub fn Info.code_of(info: Info, mut s: Sources, path: str, line: u32) -> Vec<gutted.model.Extent> {
+    if !s.has_files { list_files(info, mut s) }
+    let hash = hash_of_name(path)
+    let found: Vec<Span> = []
+    let first = std.slice.partition_point(s.files) { file => file.hash < hash }
+    let i = first
+    while i < s.files.len() && s.files[i].hash == hash {
+        let unit = s.files[i].unit
+        let start = i
+        while i < s.files.len() && s.files[i].hash == hash && s.files[i].unit == unit { i += 1 }
+        prepare_table(info, mut s, unit)
+        let .Some(table) = s.tables.get_view(unit) else { continue }
+        let matches = Vec.filled(table.files.len(), false)
+        for k in start..i {
+            let index = s.files[k].file
+            if index < table.files.len() { matches[index] = ends_with_path(table.files[index].path, path) }
+        }
+        table.each { row =>
+            let file = row.position.file.index
+            if row.position.line == line && file < matches.len() && matches[file] && row.start < row.end {
+                found.push(Span { start: row.start, end: row.end, value: 0 })
+            }
+        }
+    }
+    joined_extents(move found)
+}
+
+/// Each path once, sorted.
+pub fn Info.source_files(info: Info, mut s: Sources) -> Vec<str> {
+    let out: Vec<str> = []
+    for index in 0..info.unit_count() {
+        for file in info.files(mut s.session, UnitId { index }) { if !file.path.is_empty() { out.push(file.path.clone()) } }
+    }
+    out.sort()
+    out.dedup()
+    out
+}
+
+priv fn list_files(info: Info, mut s: Sources) {
+    s.has_files = true
+    for unit in 0..info.unit_count() {
+        let files = info.files(mut s.session, UnitId { index: unit })
+        for i in 0..files.len() { if !files[i].path.is_empty() { s.files.push(NamedFile { hash: hash_of_name(files[i].path), unit, file: i.to_u32() }) } }
+    }
+    s.files.sort_by { a, b => a.hash.cmp(b.hash).then(a.unit.cmp(b.unit)).then(a.file.cmp(b.file)) }
+}
+
+priv fn plain_letter(c: u8) -> u8 { if c == '\\' { '/' } else if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+priv fn hash_of_name(path: str) -> u64 {
+    let hash: u64 = 0
+    for i in 0..path.len() {
+        let c = plain_letter(path.byte(i))
+        hash = if c == '/' { 0 } else { std.hash.mix64(hash ^ c.to_u64() + 1) }
+    }
+    hash
+}
+
+priv fn ends_with_path(path: str, end: str) -> bool {
+    if end.len() > path.len() || end.is_empty() { return false }
+    let start = path.len() - end.len()
+    for i in 0..end.len() { if plain_letter(path.byte(start + i)) != plain_letter(end.byte(i)) { return false } }
+    start == 0 || plain_letter(path.byte(start - 1)) == '/' || plain_letter(end.byte(0)) == '/'
+}
+
+/// The line tables and their address index without a borrow of the input files.
+@derive(bind.Pack)
+pub struct SourceIndex {
+    priv spans: Vec<Span> = []
+    priv tables: Vec<Lines> = []
+}
+
+pub fn SourceIndex.new() -> SourceIndex { SourceIndex {} }
+
+priv fn source_index(info: Info, mut draft: gutted.model.Draft) -> SourceIndex {
+    let index = SourceIndex {}
+    index.spans = match info.source { .Dwarf(d) => d.spans.clone(), .Pdb(p) => p.spans.clone() }
+    let session = whole_pass(info)
+    let rows: u64 = 0
+    for unit in 0..info.unit_count() {
+        let table = info.lines(mut session, UnitId { index: unit })
+        say_problems(table.problems, mut draft)
+        table.problems.clear()
+        rows += table.rows.len()
+        if rows > MOST_ROWS {
+            say_problems([.{ cause: .TooMany, subject: "source lines" }], mut draft)
+            break
+        }
+        index.tables.push(move table)
+        if session.work.has_given_up { break }
+    }
+    index
+}
+
+pub fn SourceIndex.at(index: SourceIndex, at: gutted.model.Address) -> Option<SourceLine> {
+    if at.space != gutted.model.Space.main() { return .None }
+    let unit = span_at(index.spans, at.offset())?
+    if unit >= index.tables.len() { return .None }
+    source_row(index.tables[unit], at)
+}
+
+pub fn SourceIndex.code(index: SourceIndex, path: str, line: u32) -> Vec<gutted.model.Extent> {
+    let found: Vec<Span> = []
+    for table in index.tables {
+        let matches = [ends_with_path(file.path, path) for file in table.files]
+        if !matches.contains(true) { continue }
+        table.each { row =>
+            let file = row.position.file.index
+            if row.position.line == line && file < matches.len() && matches[file] && row.start < row.end {
+                found.push(Span { start: row.start, end: row.end, value: 0 })
+            }
+        }
+    }
+    joined_extents(move found)
+}

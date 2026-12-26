@@ -1,0 +1,98 @@
+namespace gutted.debuginfo
+
+/// `.eh_frame`, and `.debug_frame` with offsets of 4 or 8 bytes.
+@derive(Copy, Eq)
+priv enum FrameStyle { Unwind, Debug, WideDebug }
+
+priv fn put_frame(mut w: Writer, style: FrameStyle, body: [u8]) {
+    if style == .WideDebug { put(mut w, 4, 0xFFFF_FFFF) }
+    put(mut w, if style == .WideDebug { 8 } else { 4 }, body.len())
+    put_all(mut w, body)
+}
+
+/// The rule for the stack of a function of 0x100 bytes at `start`. At its start, the frame is 8 bytes
+/// above RSP, and `steps` change that. `base` is the expression for its frame base.
+priv fn rule_from(style: FrameStyle, start: u64, base: [u8], steps: [u8]) -> str fails { NotFound } {
+    let shapes = Writer {}
+    put_shape(mut shapes, 1, TAG_COMPILE_UNIT, true, [])
+    put_shape(mut shapes, 2, TAG_SUBPROGRAM, false, [(AT_NAME, 0x08), (AT_LOW_PC, 0x01), (AT_HIGH_PC, 0x06), (AT_FRAME_BASE, 0x18)])
+    put(mut shapes, 1, 0)
+    let entries = Writer {}
+    put_all(mut entries, b"\x01\x02f\0")
+    put(mut entries, 8, start)
+    put(mut entries, 4, 0x100)
+    put(mut entries, 1, base.len())
+    put_all(mut entries, base)
+    put(mut entries, 1, 0)
+    let info = Writer {}
+    put_unit(mut info, 0, entries.out)
+
+    let offset: u64 = if style == .WideDebug { 8 } else { 4 }
+    let section = start.wrapping_add(0x10_0000)
+    let shared = Writer {}
+    if style == .Unwind {
+        put(mut shared, 4, 0)
+        put_all(mut shared, b"\x01zR\0\x01\x78\x10\x01\x1b")
+    } else {
+        put(mut shared, offset, std.u64.MAX)
+        put_all(mut shared, b"\x04\0\x08\0\x01\x78\x10")
+    }
+    put_all(mut shared, b"\x0c\x07\x08")
+    let frames = Writer {}
+    put_frame(mut frames, style, shared.out)
+    let own = Writer {}
+    if style == .Unwind {
+        // Both numbers count from their own place.
+        let here = frames.out.len() + 4
+        put(mut own, 4, here)
+        put(mut own, 4, start.wrapping_sub(section.wrapping_add(here + 4)))
+        put(mut own, 4, 0x100)
+        put(mut own, 1, 0)
+    } else {
+        put(mut own, offset, 0)
+        put(mut own, 8, start)
+        put(mut own, 8, 0x100)
+    }
+    put_all(mut own, steps)
+    put_frame(mut frames, style, own.out)
+
+    let opened = open_dwarf([Image { machine: .X86_64, sections: [
+        Section { name: b".debug_abbrev", data: shapes.out }, Section { name: b".debug_info", data: info.out }
+        Section { name: if style == .Unwind { b".eh_frame" } else { b".debug_frame" }, data: frames.out, address: section },
+    ] }])
+    match find_function(opened, "f")?.stack { .Some(rule) => "${rule.register} ${rule.distance}", .None => "none" }
+}
+
+priv const BASE_RBP: [u8; 1] = [0x56]
+priv const BASE_RSP: [u8; 1] = [0x57]
+
+test "the frame says where the stack was, in every style and at every address" {
+    for style in [FrameStyle.Unwind, .Debug, .WideDebug] {
+        for start in [0x1000u64, 0x7FFF_FF00_0000, 0xFFFF_FFFF_8100_0000] {
+            // push rbp; mov rbp, rsp
+            assert rule_from(style, start, BASE_RBP, b"\x41\x0e\x10\x43\x0d\x06")? == "RBP 8"
+            assert rule_from(style, start, BASE_RSP, b"\x41\x0e\x10\x43\x0d\x06")? == "RSP 8"
+            assert rule_from(style, start, BASE_RSP, b"")? == "RSP 0"
+            assert rule_from(style, start, BASE_RBP, b"")? == "none"
+        }
+    }
+}
+
+test "the distance that most of the code has counts" {
+    // 0x10 bytes at 32, 0x20 bytes at 64, and after the return to the first rule 0xB0 bytes at 32.
+    assert rule_from(.Debug, 0x1000, BASE_RSP, b"\x0e\x20\x02\x10\x0a\x0e\xC0\0\x03\x20\0\x0b\x04\xB0\0\0\0\x0e\x08")? == "RSP 24"
+    // 0x80 bytes at 32 in two parts, and 0x70 bytes at 64.
+    assert rule_from(.Debug, 0x1000, BASE_RSP, b"\x0e\x20\x02\x30\x0e\x40\x02\x70\x0e\x20\x02\x50\x0e\x08")? == "RSP 24"
+    // Rules about saved registers change nothing: offset, offset_extended, register, expression,
+    // args_size, undefined, same_value, restore.
+    assert rule_from(.Debug, 0x1000, BASE_RSP, b"\x80\x02\x0e\x20\x86\x02\x05\x03\x04\x09\x03\x06\x10\x06\x02\x91\x08\x2e\x10\x07\x03\x08\x03\xC3")? == "RSP 24"
+    // Offsets in steps of -8 bytes: 0x20 in RSP, and then 0x30.
+    assert rule_from(.Debug, 0x1000, BASE_RSP, b"\x12\x07\x7c")? == "RSP 24" && rule_from(.Debug, 0x1000, BASE_RSP, b"\x13\x7a")? == "RSP 40"
+    // An address instead of a step.
+    assert rule_from(.Debug, 0x1000, BASE_RSP, b"\x01\xF0\x10\0\0\0\0\0\0\x0e\x20")? == "RSP 0"
+}
+
+test "a frame that an expression computes has no rule" {
+    assert rule_from(.Debug, 0x1000, BASE_RSP, b"\x0f\x02\x77\x08")? == "none"
+    assert rule_from(.Debug, 0x1000, BASE_RSP, b"\x02\x08\x0f\x02\x77\x08")? == "RSP 0"
+}
