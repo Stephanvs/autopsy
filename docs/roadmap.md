@@ -9,10 +9,12 @@ Run these commands from the repository root with `gut` on your path.
 ```sh
 gut open samples/bin/linux-x86_64/control_flow-O0
 gut overview
+gut symbols --kind function --sort references --descending --limit 5
 gut dump gcd --count 16 --marks
 gut list strings --function main --callees --matching "%s%s"
 gut list imports --function main --callees --matching snprintf
 gut find mnemonic DIV --function gcd
+gut decompile gcd --literal 1=hex
 gut bookmark gcd+0x15 "Remainder" --group Arithmetic
 gut export html gcd main --callees --bookmarks --coverage > control-flow.html
 gut emulate gcd 48 18
@@ -21,6 +23,8 @@ gut emulate gcd 48 18
 The overview should count 21 functions. In the [report](interface/README.md#browse-an-offline-report), select `Remainder` and check that `%` and `DIV` share address `0x1001f55`. The [emulated call](emulation/README.md) should return `6`. The [source](../samples/src/control_flow.c) gives an independent check. Run `gut list bookmarks` in a new terminal in the same folder to pick up where you left off.
 
 Run `gut prototype first_pair_with_sum` to [review the inferred signature](decompiler/README.md#review-a-recovered-prototype). After saving it, compare `gut decompile main --argument-names` with the original caller. Try the [void correction](decompiler/README.md#correct-a-false-return-value) on `countdown` and check that every call to `puts` survives.
+
+In `gcd`, open [Calls](graphs/README.md#explore-calls-in-an-offline-report) and choose **Callers**. Select `main` and press Shift+Enter to visit the call site. Press G and enter `file:0xf55` to return to the division using the original file offset.
 
 In the report, open **Strings** and filter for `%s%s`. The result leads to `copy_twice` at the instruction listed by the command. The [stripped sample](interface/README.md#follow-a-string-to-its-users) shows how the same process works when local function names are gone.
 

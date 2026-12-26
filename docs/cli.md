@@ -7,6 +7,7 @@ This is the plan for the `gut` command. The table under [What exists today](#wha
 ```sh
 gut open samples/bin/linux-x86_64/control_flow-O0
 gut overview
+gut symbols --kind function --sort references --descending --limit 5
 gut list functions
 gut list coverage
 gut list strings --matching "%s%s"
@@ -21,6 +22,7 @@ gut graph flow gcd --format svg > gcd.svg
 gut graph callers gcd --format json
 gut graph neighborhood copy_twice --depth 2 --format svg > calls.svg
 gut decompile gcd
+gut decompile gcd --literal 1=hex
 gut tree gcd
 gut calls snprintf
 gut diagnose gcd
@@ -73,6 +75,9 @@ The first group makes Gutted useful for reading a program. Each later group open
 | `open FILE` | Make a project, load the file and analyze it | [loading](loading/README.md) |
 | `overview` | Summarize the file, address range, processor and analysis results | [loading](loading/README.md#inspect-a-project) |
 | `list KIND` | List functions, strings, imports, exports, regions, symbols, types or problems | [symbols](symbols/README.md), [search](search/README.md) |
+| `symbols` | Filter and sort primary names and aliases by origin, kind and reference count | [symbol table](symbols/README.md#browse-the-symbol-table) |
+| `find-types` | Search stored declarations by name, kind, member, size, offset or enum value | [type search](types/README.md#find-a-type) |
+| `diff-notes SOURCE` | Compare comments, bookmarks and personal labels at the same addresses | [annotation differences](comparison/README.md#compare-annotations-by-address) |
 | `show PLACE` | Say what is known at a place, and who says it | [disassembly](disassembly/README.md) |
 | `dump PLACE` | Show bytes as numbers and text | [program and file bytes](#inspect-program-and-file-bytes) |
 | `disassemble PLACE` | Print instructions and data with optional [address and byte formats](disassembly/README.md#format-a-listing) | [disassembly](disassembly/README.md) |
@@ -192,6 +197,8 @@ The planned MCP server will read the same `Request` from a message. A graphical 
 | `decompile`, `tree` | Recover [C-like pseudocode](decompiler/README.md) or inspect its typed syntax tree on x86-64 and AArch64 |
 | `calls`, `diagnose`, `metrics` | Read [call expressions and recovery diagnostics](decompiler/README.md#inspect-calls-and-recovery-quality) or [measure control flow](graphs/README.md#measure-functions) |
 | `name-history`, `search-old-names` | [Follow a renamed symbol](symbols/README.md#follow-a-rename) through edits, undo and redo |
+| `symbols`, `find-types` | [Find names and aliases](symbols/README.md#browse-the-symbol-table) and [search type declarations](types/README.md#find-a-type) |
+| `diff-notes` | [Compare stored annotations](comparison/README.md#compare-annotations-by-address) without editing either project |
 | `comment`, `remove comment`, `list comments`, `comment-history` | [Edit positioned comments and review their history](disassembly/README.md#annotate-a-program) |
 | `export c` | Write [selected functions or a page of project pseudocode](decompiler/README.md#export-pseudocode) to standard output. Add `--callees` to follow calls from selected functions. Both C and HTML accept [`--argument-names`](decompiler/README.md#label-call-arguments). |
 | `export listing`, `export html` | Save a [text listing](loading/README.md#export-assembly) or a [standalone code browser](interface/README.md#browse-an-offline-report) with assembly and pseudocode |

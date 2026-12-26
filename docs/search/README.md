@@ -11,6 +11,8 @@ Open an [HTML export](../interface/README.md#find-text-and-run-commands). Press 
 Press **G** in an [offline report](../interface/README.md#browse-an-offline-report), or click the address beside the function name. Type `gcd+0x15` and check the preview for `DIV`. Enter goes there. Press **G** again and type `-2` to go back two bytes to `XOR`. Relative jumps start at the selected instruction or the function entry. An address must be an instruction start or a function entry in this export.
 
 - Use decimal by default, or select hexadecimal, octal or binary. Explicit `0x`, `0o` and `0b` prefixes override the picker.
+- Paste an [original file offset](../interface/README.md#copy-code) such as `file:0xf55` to reach the same `DIV` in the Linux x86-64 control flow sample built at `-O0`. If the file bytes appear at several addresses, choose a listed instruction. Bytes inside an instruction and locations outside this export have no jump target.
+- Use a function name to qualify an assembly label. For example, `gcd::place_1001f4a+0xb` also leads to that `DIV`.
 - Type `gcd::next` for the local variable or `unsigned` for the first use of that type in each function. Type `%s%s` for an instruction using that string. Function names, labels, imports, comments and included bookmarks are searchable too. With `--coverage`, a region such as `.text` leads to its first exported function.
 - Exact matches precede prefixes and other substrings. The picker shows up to 100 matches. Use ↑ and ↓ to preview them without leaving the current location. Escape cancels the jump.
 - Reopen the picker to see up to 20 recent queries and their destinations. Choosing an earlier relative jump takes you back to the original address. **Clear recent** forgets these entries.

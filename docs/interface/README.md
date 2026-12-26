@@ -20,12 +20,13 @@ Open the file in a browser with JavaScript enabled. The report contains the sele
 - Click a brace, bracket or parenthesis in the pseudocode. **Match** (Alt+M) goes to its partner. **Outer** (Alt+U) goes to the opening symbol of the enclosing pair. Symbols in comments and quoted text are ignored. Matching stops with a warning above 8,192 delimiters on one page or 131,072 in one function.
 - Use **Code**, **Split** or **Assembly** to choose the layout. Clear **Sync lines** to read the panes independently. Turn on **Bytes** to see instruction encodings.
 - Follow underlined names, branch targets and caller addresses inside the export. Press G to [jump to code](../search/README.md#jump-to-code) or Alt+V to revisit earlier jumps and selections. Browser Back and Forward still work for links.
+- Choose **Calls** or press Alt+L to [explore callers and callees](../graphs/README.md#explore-calls-in-an-offline-report). Select a row and press Shift+Enter to jump to the instruction that made the call.
 - An amber dot marks a function with a warning, a missing decompilation or a truncated listing. Read the message in the affected pane.
 - Add `--bookmarks` to include [bookmarks](../search/README.md#bookmark-a-place) at displayed addresses. Use the bookmark menu to jump to a marked line. Project comments, source locations and names can appear even when bookmarks are omitted. Review the file before sharing it.
 
 For a whole project use `gut export html --limit 25`. The page shows the command to continue when more functions remain. The [assembly](../loading/README.md#export-assembly) and [pseudocode](../decompiler/README.md#export-pseudocode) budgets apply independently. Both panes stop at the same function. The viewer shows up to 400 lines per pane at once. The arrow buttons in a longer pane move between pages.
 
-`gut --json export html` returns the report data. Each function pairs its listing with recovered text and warnings or a reason pseudocode was unavailable. Token offsets count UTF-8 bytes.
+`gut --json export html` returns the report data. Each function pairs its listing with recovered text and warnings or a reason pseudocode was unavailable. Token offsets count UTF-8 bytes. Each entry in `calls` gives the calling function, instruction site and destination. The `file_offsets` ranges map exported instruction starts back to the original file. For a listed address between `start` and `last` inclusive, add its distance from `start` to `file`. Gaps between instructions need not be mapped.
 
 To inspect the memory behind a line, run [`gut dump gcd --count 16 --marks`](../cli.md#inspect-program-and-file-bytes) in the original project. Use `gut dump "file-offset(gcd)" --count 16` to compare it with the original file.
 
@@ -34,6 +35,8 @@ To inspect the memory behind a line, run [`gut dump gcd --count 16 --marks`](../
 In `main`, hover over the call to `gcd` or press Tab until the link has focus. The preview shows the destination, the recovered signature and the first lines of the function. In the assembly for `gcd`, preview the **used by** address `0x1002267` to see the `CALL gcd` instruction in `main`. Branch previews start at the target instruction. If pseudocode is unavailable, the viewer uses assembly from the export.
 
 Try the argument `84` in `main`. Its preview shows `0x54`, `0o124`, `0b1010100` and the ASCII character `T`. Integer previews preserve all 64 bits and skip the instruction byte column. Press Escape to dismiss a preview.
+
+The table below the number shows how the same bits read as 1, 2, 4 and 8 bytes. Compare signed and unsigned decimal, padded hexadecimal and ASCII in both byte orders. A star marks a width that loses information in both decimal interpretations. In the ASCII columns, `␣` represents a space and `·` a nonprintable byte.
 
 By default, hovering takes 350 ms and keyboard focus opens the preview immediately. Code previews start with five lines. Turn the wheel over the preview to change the size by one line, or hold Shift to change it by four. Excerpts use up to 16 lines from a 16 KiB window. In **Settings**, search for `hover` to adjust the defaults, choose **Keyboard focus** or turn previews off.
 
@@ -46,6 +49,8 @@ Press Alt+2 to focus pseudocode or Alt+3 for assembly. The footer shows the curs
 | Character or line | ← and → move by character. ↑ and ↓ skip folded lines and cross page boundaries. |
 | Screen | Page Up and Page Down move by a screen. Ctrl+↑ and Ctrl+↓ jump to the top and bottom visible lines. |
 | Line or listing | Home and End go to the ends of a line. Ctrl+Home and Ctrl+End go to the ends of the current function's listing. |
+
+Use Alt+↑ or Alt+↓ to scroll a line without moving the cursor. Alt+Page Up and Alt+Page Down move the view by a screen within the current page. Alt+5 centers the selected line. To keep some context around the cursor, choose **Settings** → **Scrolling** and set a margin of 0 to 12 lines. The viewer reduces the margin when the pane is too short.
 
 In `gcd`, click the arrow beside the `while` loop on line 2. The next visible line is now 7. Search for `a % b;` with Alt+F to reopen the loop at the match. Following the corresponding `DIV` instruction with **Sync lines** enabled also reveals the expression.
 
@@ -62,6 +67,8 @@ Use Alt with the wheel over a code pane to scroll sideways. Pseudocode line numb
 ### Follow exact matches and pin highlights
 
 Click `RBP` in the assembly for `gcd`. The footer counts occurrences in the current function. Alt+N moves to the next occurrence and Alt+B goes back. Both wrap, cross pages and open folded matches in the visible panes. Names and numbers match whole tokens with the same spelling and case. Underlined links still follow their targets.
+
+Click the first assignment sign in `gcd`. Press Alt+N to step through the three assignments. The `!=` comparison stays separate, as do operators inside strings and comments.
 
 Click the parameter `a` in `gcd` and press Alt+H. Choose a color and select **Pin**. Repeat for `b`. Close the picker and press Escape to clear temporary highlights. Both pins stay visible. The viewer distinguishes locals by function, storage and defining instruction, so pinning `a` in `gcd` leaves `a` in `main` unchanged.
 
@@ -82,7 +89,17 @@ MOV RBP,RSP
 
 Bare instructions keep symbolic operands but omit labels, addresses, bytes and comments. Choose **Instructions with addresses** to include the address of each instruction. **Instruction byte column (hex)** gives up to 16 bytes per instruction, one instruction per line. Clear **Only selected assembly lines** to include every instruction in the exported listing. Check the preview for a truncation warning.
 
+Choose **Colored listing (HTML)** to keep syntax colors, labels, comments and the current byte column setting. The clipboard holds both formatted and plain text. The 8 MiB limit includes the generated markup.
+
+Click `%` in `gcd`, then open **Copy**. **Instruction address** gives `0x1001f55`, **Function-relative address** gives `gcd+0x15` and **Original file offset** gives `file:0xf55`. A text selection uses its first linked instruction. The file option requires an original file byte at that address.
+
 Choose **Copy** in the dialog to write the preview to the clipboard. If the browser denies access, press Ctrl+C or ⌘C to copy the selected preview. Copies are limited to 8 MiB. After a successful copy, Alt+R repeats the format on the current selection or function. A selection-only copy still requires a selection.
+
+### Print a listing
+
+Focus a code pane and press Ctrl+P, or choose **Print listing** in **Commands**. Preview the whole function, the current page, visible rows or selected rows. A whole function includes folded lines. Choose pseudocode or assembly, paper size, margins, a function heading and color or black text. Assembly also offers instruction bytes and labels.
+
+Choose **Print…** to open the browser's print dialog. Browser and printer settings can override the paper and margins. If the preview exceeds 20,000 rows, 100,000 text fragments or 8,388,608 UTF-16 code units, choose a smaller range.
 
 ### Trace an expression through the syntax tree
 
@@ -135,6 +152,8 @@ Press **Alt+F** in `gcd` and type `a % b;`. The match spans several syntax token
 | Follow a bracket | Alt+M goes to the matching bracket and Alt+U to the enclosing pair |
 | Follow or pin highlights | Alt+N advances and Alt+B goes back. Alt+H opens the picker for the selected name or focused link. |
 | Copy code | Alt+C previews the copy. Alt+R repeats the last format. |
+| Print a listing | Ctrl+P with focus in a code pane |
+| Browse a call tree | Alt+L opens **Calls**. Enter opens a function and Shift+Enter opens the call site. |
 | Open the syntax tree | Alt+T in a report exported with `--syntax` |
 | Toggle full screen | Alt+G or the **Full screen** button in the header, when supported by the browser |
 | Change the focused view's text size | Alt+= increases, Alt+− decreases and Alt+0 resets |
@@ -156,11 +175,17 @@ Use **Export theme** to save colors and text settings. Preview and line number o
 }
 ```
 
-Only `version` is required. Omitted values come from the built-in defaults. Colors can use `#RRGGBB` or refer to another color in the same palette with `$`. Valid names are `Keyword`, `Type`, `Text`, `Number`, `Comment`, `Address`, `Variable`, `Parameter` and `Global`. The **Local** color in **Settings** uses the key `Variable`. A linked color follows its target until you edit it directly. Circular and unknown references reject the whole file. Views are `source`, `assembly` and `functions`. Each accepts a font from the menu, a size from 10 to 28 and spacing of 4, 10 or 16. The file contains appearance settings only.
+Only `version` is required. Omitted values come from the built-in defaults. Select **Import over the current theme** to keep existing choices for omitted values. Circular and unknown references reject the whole file.
+
+Colors can use `#RRGGBB` or refer to another color in the same palette with `$`. Valid names are `Keyword`, `Type`, `Text`, `Number`, `Comment`, `Address`, `Variable`, `Parameter`, `Global`, `CursorFocused` and `CursorUnfocused`. The **Local** color uses the key `Variable`. Cursor colors require browser support for CSS highlights.
+
+Each view accepts a font from the menu, a size from 10 to 28 and spacing of 4, 10 or 16. Use `source` for pseudocode, `assembly` for the listing and `functions` for results. The `strings` and `imports` lists inherit result settings until you override them. To follow the pseudocode font in assembly, set `"assembly": { "font": "$source.font" }` inside `views`. A linked setting follows its target until you edit it directly.
 
 ### Follow a string to its users
 
 Open [the optimized control flow sample](../../samples/bin/linux-x86_64/control_flow-O2) in a fresh project folder and run `gut export html > optimized.html`. The compiler stripped the local function names. In **Strings**, search for `%s%s` and select the result. The viewer highlights the instruction at `0x1001c73` in `function_1001c20`. Follow the **used by** link at the top of the assembly to see the jump from `main` at `0x1001f89`. Browser Back returns to the string use.
+
+In the pseudocode for `main`, click `label_10` in a `goto` statement to reach its definition. Press G and enter `main::label_36` to preview another label. These links use the byte offsets of `Label` and `LabelRef` tokens in the current function. They work even when no instruction address is available for the label.
 
 Each result shows the literal beside the start of its storage, then the function beside the instruction that uses it. You can filter by text, function name or address. A compiler can reuse the end of one string for another. Here `%s` and `%s%s` share storage at `0x100054f`. Search for the operand address `0x1000551` to find the shorter string.
 
