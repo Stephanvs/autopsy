@@ -135,7 +135,7 @@ blood run gutted.tools.index.main
 blood run gutted.tools.samples.main -- --check
 ```
 
-Run `python -B tools/check_cli.py PATH_TO_GUT` after building the CLI. The checks use separate temporary projects and caches. Add `--browser PATH_TO_CHROMIUM` to exercise offline reports too. Use `--only compare transfer` for a focused run or `--jobs 1` to run serially. CI runs native tests and CLI workflows on separate runners for each operating system.
+Run `python -B tools/check_cli.py PATH_TO_GUT` after building the CLI. The checks use separate temporary projects and caches. Add `--browser PATH_TO_CHROMIUM` to exercise offline reports too. The runner starts up to six workflows at once, capped by the available CPU count. Use `--only compare transfer` for a focused run or `--jobs 1` to run serially. CI runs native tests and CLI workflows on separate runners for each operating system.
 
 For a report change, run `python -B tools/check_report.py --list` to see the available checks. For example, `python -B tools/check_report.py PATH_TO_GUT PATH_TO_CHROMIUM --only commands commands-narrow` checks keyboard control at two widths with one export. Independent browser workers each use a private profile. Pass `--jobs 1` to run one browser at a time.
 
