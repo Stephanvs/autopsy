@@ -28,13 +28,16 @@ Use `gut export c` to write the project's functions in address order. To choose 
 
 ```sh
 gut export c gcd classify > selected.c
+gut export c main --callees > from-main.c
 gut export c > program.c
 gut --json export c --limit 50 > page.json
 ```
 
+Add `--callees` to follow known calls from one or more selected functions. Gutted visits call sites in order and writes each local function once, before the caller that first reached it. Recursive calls can refer to a function later in the listing. Imported functions and their stubs stay as calls. Unresolved indirect calls can leave functions out. The control flow sample exports eleven functions from `main`, including just one copy of `fibonacci`.
+
 This is a listing for review. Functions can have missing declarations or duplicate structure definitions. Check each `// Incomplete` or `// Skipped` comment before reusing the text. An unknown name in an explicit selection stops the request. A function that the decompiler cannot recover gets a reason of its own, so the rest of the selection remains available.
 
-Each project page holds at most 1,000 functions, 8 MiB of source and diagnostics, and 500,000 linked spans. Use `--limit N` to request a smaller page. When more functions remain, the last comment gives the `--after ADDRESS` argument for the next page. For an explicit list, split large selections yourself. Paging options apply only to the whole project.
+Each project page holds at most 1,000 functions, 8 MiB of source and diagnostics, and 500,000 linked spans. Use `--limit N` to request a smaller page. When more functions remain, the last comment gives the `--after ADDRESS` argument for the next page. Paging options apply only to the whole project. An explicit selection must fit in one page, including any callees. Following calls also uses the [call graph lookup limits](../graphs/README.md#draw-a-graph).
 
 The JSON response has a `Source.functions` array and a `Source.more` cursor. Each function has a start address and a `Recovered` or `Refused` body. A recovered body uses the same text, byte offsets and warnings as `gut --json decompile`. An absent cursor means the export is complete.
 

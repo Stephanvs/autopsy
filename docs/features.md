@@ -11,26 +11,26 @@ Each area links to an explanation. Each total links to the table of features.
 
 | Area | Features | In both | Ghidra only | IDA Pro only | Done | Partial |
 |---|---:|---:|---:|---:|---:|---:|
-| [Analysis](analysis/README.md) | [116](analysis/features.tsv) | 99 | 10 | 7 | 7 | 24 |
+| [Analysis](analysis/README.md) | [116](analysis/features.tsv) | 99 | 10 | 7 | 7 | 41 |
 | [Assistants](assistants/README.md) | [144](assistants/features.tsv) | 0 | 9 | 135 | 0 | 0 |
 | [Collaboration](collaboration/README.md) | [239](collaboration/features.tsv) | 121 | 44 | 74 | 0 | 0 |
 | [Comparison](comparison/README.md) | [127](comparison/features.tsv) | 25 | 80 | 22 | 0 | 0 |
 | [Debugging](debugging/README.md) | [293](debugging/features.tsv) | 148 | 70 | 75 | 0 | 0 |
-| [Decompiler](decompiler/README.md) | [317](decompiler/features.tsv) | 207 | 31 | 79 | 36 | 55 |
-| [Disassembly](disassembly/README.md) | [202](disassembly/features.tsv) | 132 | 45 | 25 | 0 | 0 |
+| [Decompiler](decompiler/README.md) | [317](decompiler/features.tsv) | 207 | 31 | 79 | 37 | 55 |
+| [Disassembly](disassembly/README.md) | [202](disassembly/features.tsv) | 132 | 45 | 25 | 0 | 12 |
 | [Emulation](emulation/README.md) | [149](emulation/features.tsv) | 57 | 53 | 39 | 0 | 0 |
 | [Graphs](graphs/README.md) | [202](graphs/features.tsv) | 99 | 64 | 39 | 26 | 7 |
 | [Interface](interface/README.md) | [162](interface/features.tsv) | 98 | 43 | 21 | 0 | 0 |
 | [Languages and runtimes](languages/README.md) | [175](languages/features.tsv) | 94 | 23 | 58 | 0 | 0 |
-| [Loading](loading/README.md) | [376](loading/features.tsv) | 167 | 102 | 107 | 9 | 13 |
+| [Loading](loading/README.md) | [376](loading/features.tsv) | 167 | 102 | 107 | 28 | 20 |
 | [Malware](malware/README.md) | [90](malware/features.tsv) | 6 | 2 | 82 | 0 | 0 |
 | [Processors](processors/README.md) | [314](processors/features.tsv) | 142 | 74 | 98 | 22 | 135 |
 | [Scripting and extensions](scripting/README.md) | [256](scripting/features.tsv) | 169 | 47 | 40 | 0 | 0 |
 | [Search and navigation](search/README.md) | [159](search/features.tsv) | 83 | 67 | 9 | 0 | 0 |
 | [Signatures](signatures/README.md) | [184](signatures/features.tsv) | 77 | 52 | 55 | 0 | 0 |
 | [Symbols](symbols/README.md) | [193](symbols/features.tsv) | 96 | 64 | 33 | 10 | 12 |
-| [Types](types/README.md) | [252](types/features.tsv) | 147 | 51 | 54 | 0 | 0 |
-| **Total** | 3950 | 1967 | 931 | 1052 | 110 | 246 |
+| [Types](types/README.md) | [252](types/features.tsv) | 147 | 51 | 54 | 23 | 35 |
+| **Total** | 3950 | 1967 | 931 | 1052 | 153 | 317 |
 
 ## By layer
 
@@ -38,7 +38,7 @@ The layer is the lowest part of Gutted that has to implement the feature.
 
 | Layer | Features | In both | Ghidra only | IDA Pro only | Done | Partial |
 |---|---:|---:|---:|---:|---:|---:|
-| Core library | 3262 | 1679 | 779 | 804 | 108 | 242 |
-| Command line | 78 | 34 | 17 | 27 | 1 | 3 |
+| Core library | 3262 | 1679 | 779 | 804 | 151 | 312 |
+| Command line | 78 | 34 | 17 | 27 | 1 | 4 |
 | Graphical interface | 414 | 219 | 113 | 82 | 1 | 1 |
 | Server or network service | 196 | 35 | 22 | 139 | 0 | 0 |

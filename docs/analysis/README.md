@@ -72,6 +72,28 @@ The [flow pass](../../core/analysis/flow.blood) follows branches and calls from 
 
 The [analysis engine](../../core/analysis/engine.blood) tracks which answers each unit used. After an edit it revisits the affected units. The library can report progress and check for cancellation between batches. The CLI runs synchronously. See [the project guide](../cli.md#projects) for cache settings and full reanalysis.
 
+### Function discovery and coverage
+
+Run `gut list coverage` to see how much of each executable region belongs to functions. In the control flow sample, the first row describes the `.text` region.
+
+```text
+.text  1750 bytes  1650 in functions (94.2%)  100 padding  0 data  0 unknown
+```
+
+Gutted divides the bytes in function bodies by all bytes in the region and truncates the percentage to one decimal place. A byte shared by several functions counts once. Data and padding take precedence over a function body. The `unknown` column includes any remaining bytes, even decoded instructions outside a function.
+
+Use `gut list coverage --limit 1` for the first row and `gut list coverage --after 1 --limit 1` for the next. The last row totals all executable regions. Find it with `gut list coverage --matching total`.
+
+Run `gut show countdown` to inspect the ranges that make up one function. The sample has one range for `countdown`, from `0x1001e10` through `0x1001e99` inclusive.
+
+The [pointer pass](../../core/analysis/pointers.blood) looks for addresses in readable data backed by the file. Evidence includes a relocation, a known function entry or a second pointer in the next slot. The [code search](../../core/analysis/leftovers.blood) also checks gaps in executable code, including bytes after returns and padding. It uses alignment, function prologues and a trial decode to judge possible entries. A trial that reaches an invalid instruction or data defined by the user fails.
+
+The [prologue matcher](../../core/analysis/prologues.blood) can use library patterns for 32- and 64-bit x86, little-endian AArch64, ARM and MIPS. Analysis still runs when the library lacks patterns for the processor.
+
+These guesses can miss a function that shares its last instructions with another. A case after an unresolved jump can look like a separate function. Check `gut list problems` for unresolved jumps when reviewing a surprising result. Coverage measures how Gutted classified the file. It cannot tell you which functions ran or how many entries are correct.
+
+For the data that instructions use, see [strings and typed data](../disassembly/README.md#strings-and-typed-data-in-gutted).
+
 ## Terms
 
 - **Basic block.** A run of instructions with one entry at the top and one exit at the bottom.

@@ -7,6 +7,8 @@ This is the plan for the `gut` command. The table under [What exists today](#wha
 ```sh
 gut open samples/bin/linux-x86_64/control_flow-O0
 gut list functions
+gut list coverage
+gut list strings --matching "%s%s"
 gut disassemble gcd
 gut graph flow gcd --format svg > gcd.svg
 gut graph callers gcd --format json
@@ -31,6 +33,8 @@ A command uses the project in the current folder. If the folder has more than on
 Use `gut identify FILE` to see the choices in a universal Mach-O file or an archive. Use the printed selectors with `open`, for example `gut open lib.a:arm64:main.o`. The project stores the selected bytes. See [loading](loading/README.md#choose-an-architecture-or-archive-member) for duplicate names and thin archives.
 
 For a program with debug information, `gut disassemble push --source` adds file and line annotations. You can also use a source location as a place, for example `gut show data_types.c:49`. Use `gut show type specimen` for the member names and offsets of a type. See [symbols](symbols/README.md#use-debug-information) for companion files.
+
+To change the parameters in the example, use `gut retype gcd "unsigned gcd(unsigned left, unsigned right)"` and run `gut decompile gcd` again. Use `gut undo` to restore the previous signature. To apply many declarations together, use `gut import types FILE` with a [C header](types/README.md#import-a-c-header).
 
 Every change is on disk before the command says that it is done. `gut undo` therefore works on a change that another process made yesterday.
 
@@ -105,9 +109,11 @@ The planned MCP server will read the same `Request` from a message. A graphical 
 |---|---|
 | `identify`, `open`, `analyze` | Identify files, make a project and repeat the full analysis |
 | `list`, `show`, `references`, `disassemble` | Inspect project facts, references and instructions |
+| `list strings`, `list coverage` | Find [strings and their uses](disassembly/README.md#strings-and-typed-data-in-gutted) and check [how many executable bytes belong to functions](analysis/README.md#function-discovery-and-coverage) |
+| `import types`, `retype` | Import a [C header](types/README.md#import-a-c-header) or assign a type or prototype to a single place |
 | `import symbols`, `show type`, `disassemble --source` | Read [debug information](symbols/README.md#use-debug-information) and inspect types and source locations |
 | `decompile` | Recover [C-like pseudocode](decompiler/README.md) on x86-64 and AArch64 |
-| `export c` | Write [selected functions or a page of project pseudocode](decompiler/README.md#export-pseudocode) to standard output |
+| `export c` | Write [selected functions or a page of project pseudocode](decompiler/README.md#export-pseudocode) to standard output. Add `--callees` to follow calls from selected functions. |
 | `graph flow`, `graph calls`, `graph callers`, `graph neighborhood` | Export [basic blocks and call sites](graphs/README.md#draw-a-graph) in nine formats. Use `--depth` to follow calls through several functions. |
 | `graph refs-from`, `graph refs-to` | Trace references from or to an exact address. Use `--depth` to follow more than one link. |
 | `rename`, `rename-local`, `comment`, `remove`, `accept`, `undo`, `redo` | Edit the project and review suggestions |

@@ -67,15 +67,35 @@ Some parts are hard:
 - **Strings.** Terminator, length prefix, unit size, and character set are independent choices. They belong in a description of the string and not in a fixed list of string types.
 - **Speed.** A listing can have millions of lines. The core has to produce any part of it without computing the lines before that part.
 
-A sensible order to build in:
+## Strings and typed data in Gutted
 
-1. Items: code, data, undefined bytes, and the commands that convert between them.
-2. Plain listing output with addresses, bytes, instructions, and data values.
-3. Functions and comments.
-4. Operand formats, constants, and offsets.
-5. String layouts, character sets, and the string list.
-6. Patching with original bytes.
-7. Display options, folding, colors, and program trees.
+Open the control flow sample and find the instruction that uses a format string.
+
+```sh
+gut open samples/bin/linux-x86_64/control_flow-O0
+gut list strings --matching "%s%s"
+gut references 0x1000988
+gut disassemble 0x1002165 --count 1
+gut disassemble 0x1000988 --count 1 --bytes
+```
+
+The string list shows one matching row.
+
+```text
+0x1000988  char [5]  "%s%s"  0x1002165  referenced
+```
+
+The five bytes (`2573257300`) include the trailing zero. The instruction at `0x1002165` in `copy_twice` loads the address of the string. Its listing ends with `; "%s%s"`. If an instruction points into a string at a code unit boundary, the preview starts there. The listing can follow one pointer and show up to four distinct strings or import names beside an instruction.
+
+`gut list strings` lists defined character arrays in address order. It shows up to four references to the start of each string and counts any others. The last column reads `referenced` when at least one such reference exists and `text` otherwise. A preview uses up to 256 bytes and ends in `...` when clipped. The type gives the full length in code units.
+
+`--matching` looks for a case-sensitive substring in any displayed column. Each page holds up to 1,000 rows by default. Use `gut list strings --after 0x1000988 --limit 10` to see the next ten strings after that address. The [coverage list](../analysis/README.md#function-discovery-and-coverage) uses a row number for `--after`.
+
+The [string scan](../../core/analysis/strings.blood) runs during analysis. It looks for zero-terminated UTF-8 and aligned UTF-16 and UTF-32 in readable program data backed by the file. Wide strings use the program's byte order. Without a pointer to the start, a candidate needs at least four characters and must pass additional checks on its contents. A pointer can help identify shorter text. The scan can miss wide strings with few ASCII characters. If a candidate runs for 16,384 bytes without a terminator, check `gut list problems`.
+
+The [data analysis](../../core/analysis/data.blood) uses the width of a load or store to infer integers up to eight bytes wide and four- or eight-byte floating-point values. A matching index stride identifies the first array element. The instruction alone gives no upper bound for the array.
+
+When you [import a C header](../types/README.md#import-a-c-header), the listing keeps typedef names and uses the underlying type to read scalar values and array elements. For an enum it shows the first matching constant among the first 4,096 members. If there is no match it prints the value. Cyclic aliases or declarations whose sizes disagree with the data can leave the bytes undecoded.
 
 ## Terms
 

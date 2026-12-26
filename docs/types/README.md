@@ -1,10 +1,76 @@
 # Types
 
-A compiled program has lost most of its declarations. What remains is a load of four bytes from an address plus 24, and nothing says that offset 24 is the `next` pointer of a `client` structure. This area holds the descriptions that give such numbers a meaning: structures, enums, pointers, function prototypes, and the libraries that supply them. It answers one question for a person who is studying a binary: what is this value, and what are the parts of it called?
+An instruction can read a pointer at offset 24 without saying what it points to. A C declaration can tell you that the pointer is the `next` field of a `struct client`. Gutted stores declarations with the program and uses its target ABI to lay out the fields.
 
 The full list of capabilities is in [features.tsv](features.tsv). The evidence for each row is in [sources.tsv](sources.tsv).
 
-## What it covers
+## Import a C header
+
+Save these declarations as `sample.h` in the repository root. The prototype matches [the sample's definition of `gcd`](../../samples/src/control_flow.c).
+
+```c
+#define READY 4
+typedef struct Packet {
+	unsigned count;
+	const char *data;
+} Packet;
+
+unsigned gcd(unsigned a, unsigned b);
+```
+
+Run these commands from the same directory.
+
+```sh
+gut open samples/bin/linux-x86_64/control_flow-O0
+gut import types sample.h
+gut show gcd
+gut list types
+gut show type "struct Packet"
+```
+
+`show gcd` includes the prototype. The type list includes the alias `Packet`, the record `struct Packet`, and an enum named `constants from sample.h` with `READY = 4`. On this target the record occupies 16 bytes. Its fields start at offsets 0 and 8.
+
+Gutted applies a declaration when its linker name matches exactly one place in the program. It keeps unmatched or ambiguous function prototypes as named types and counts the objects it skips. A later header can use types already in the project.
+
+Use UTF-8 headers. Keep literal includes under the directory of the file you import. For `#include "file.h"`, Gutted looks beside the including file first, then in the root header's directory. For `#include <file.h>`, it looks only in that root directory. The CLI considers up to 512 paths and reads up to 8 MiB in total, including the root header.
+
+Check the import summary before you continue. Gutted keeps usable declarations even when others fail. It reports up to ten problems with file names and line numbers, then counts the rest. If there are no usable declarations, the project stays unchanged.
+
+## Change a prototype or a data type
+
+`gut retype PLACE TEXT` takes one C type or prototype. Quote the text as one argument. The final semicolon is optional.
+
+```sh
+gut retype main "int main(int argc, char **argv)"
+gut show main
+gut retype 0x2000 "Packet[2]"
+gut show 0x2000
+gut undo
+gut redo
+```
+
+The example uses `0x2000` to illustrate the size of an array. The two packets cover `0x2000` through `0x201f` on this target. For your own data, substitute the address or name of the first element. The type must have a known, nonzero size. A prototype changes the signature at the chosen place and leaves its name alone.
+
+Each import or retype is one journal entry. Here `undo` removes the array and leaves the prototype and the imported types in place. `redo` restores the array. You can reopen the project and replay the edits without the original header.
+
+## Type libraries and layout rules
+
+When a project opens, Gutted looks up imported functions by library and symbol name. It reads the C table and either the Windows or the POSIX table. Gutted copies only the shared types that the matched prototypes need. A prototype from the loader takes precedence over the library. Your edits take precedence over both.
+
+The [signature tables](../../library/types/SOURCES.md) cover selected APIs. Some handles, callbacks, and record pointers use opaque pointers. To check the tables for 32-bit and 64-bit targets or inspect the example header's layout, run the [type tool](../../tools/types.blood) from the repository root.
+
+```sh
+blood run gutted.tools.types.main -- check
+blood run gutted.tools.types.main -- header sample.h --width 8 --layouts
+```
+
+`--width` gives the pointer size in bytes. Add `--windows` for Microsoft layout rules. The default is System V. Each layout row gives the record name, size and alignment in bytes, then the field offsets in bits.
+
+To build a signature table, put one complete declaration per line in `api.h`. Run `blood run gutted.tools.types.main -- make example api.h > example.tsv` to index the functions under the module name `example`. The tool writes a separate table. The `gut import types` command expects C declarations.
+
+The reader accepts a subset of C23 and compiler extensions. It skips function bodies and does not parse C++ headers. Complex macros and compiler builtins may need preprocessing with the target compiler. Packed bitfields that cross a storage unit on a big-endian target are unsupported. The project keeps field offsets and record sizes, but later imports infer alignment because the journal omits explicit packing and alignment settings.
+
+## What the feature index covers
 
 - **Basic types.** Integers, floating-point values, characters, strings, and values of which only the size is known.
 - **Pointers.** Plain pointers, and pointers that are relative to something: an image base, their own address, a file offset, or the middle of a structure.
@@ -49,30 +115,9 @@ The two tools differ most in three places:
 
 ## What this means for Gutted
 
-The core has to hold these facts for every type: its kind, its name and folder, a stable ID, its size and alignment, its members, the comments on both, and the library it came from. For each function it has to hold the prototype, the convention, the storage of each value, and how certain all of that is. A guess must never replace something that a person entered.
+The [loader](../loading/README.md) identifies the platform. The [C reader](../../core/types/reader.blood) works out sizes and offsets for that target, even when the computer running Gutted uses another ABI. [Debug information](../symbols/README.md) can supply names and offsets directly. Both sources use the same [type model](../../core/model/types.blood).
 
-Two decisions affect everything else. The first is to keep layout rules apart from types, so that one definition gives correct offsets for a 32-bit Windows program and a 64-bit Linux program. The second is to support both computed offsets and fixed offsets from the start. A person who is reverse engineering a structure knows offset 24 long before the members in front of it, while a header gives the members and no offsets.
-
-The text form of IDA and the library links of Ghidra are the better models to follow. Text is easy to compare, to paste into a report, and to pass through a command line tool or an MCP server. Links make a shared library useful after the first week, when somebody corrects a mistake in it.
-
-The hard parts are these:
-
-- **Bitfields.** Their placement depends on the compiler, and their order can differ from the byte order of the program.
-- **Structures passed by value.** An ABI can split one structure over integer registers, float registers, and the stack.
-- **Real headers.** Platform headers depend on compiler extensions, include order, and predefined macros. C++ headers need a full compiler front end.
-- **Cycles.** Types refer to each other through pointers, so copying, comparing, and deleting must all handle loops.
-
-A sensible order to build in:
-
-1. Basic types, pointers, arrays, structures, unions, enums, and typedefs, with layout rules per compiler.
-2. Reading and writing a C text form, including fixed offsets and argument locations.
-3. Applying types to addresses and searching for their uses.
-4. Prototypes and the common calling conventions for x86, x86-64, and ARM64.
-5. Type libraries, a C header parser, and a command that builds a library from headers.
-6. Library links, conflict handling, and merging.
-7. The type editor for the graphical interface, with name completion and live checks of the text.
-
-This area depends on [loading](../loading/README.md) for the platform and the compiler, and on [processors](../processors/README.md) for register names. Debug information arrives through [symbols](../symbols/README.md). The [decompiler](../decompiler/README.md) is the main consumer: field names, enum constants, and argument lists in its output all come from here. It also builds new structures from the way that code uses a pointer, and stores them here. Classes and virtual function tables belong to [languages](../languages/README.md).
+Some work still requires more information than the project stores. A type's identity depends on its name, so tracking a rename across shared libraries needs a separate identifier. To reproduce an arbitrary fixed layout in C, the writer also needs to account for padding and overlapping bitfields. The [decompiler](../decompiler/README.md) has its own limits on which declarations it can use in pseudocode.
 
 ## Terms
 
