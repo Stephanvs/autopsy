@@ -13,6 +13,7 @@ gut dump gcd --count 16
 gut interpret gcd guid
 gut interpret gcd uuid
 gut --json interpret gcd sleb128
+gut interpret gcd bgra32
 ```
 
 The first four bytes of `gcd` are `55 48 89 e5`. The Windows GUID begins with `e5894855` and the network-order UUID begins with `554889e5`. These bytes belong to instructions. The example demonstrates byte order and makes no claim that an identifier is stored there.
@@ -24,6 +25,11 @@ The first four bytes of `gcd` are `55 48 89 e5`. The Windows GUID begins with `e
 | `filetime` | Read eight little-endian bytes as a count of 100-nanosecond intervals since January 1, 1601. |
 | `mactime` | Read four big-endian bytes as unsigned seconds since January 1, 1904, as in HFS+ UTC timestamps. No local time zone adjustment is applied. |
 | `unix32`, `unix64` | Read four or eight bytes in target byte order as signed seconds since January 1, 1970. |
+| `rgb565` | Read a 16-bit word in target byte order. Red occupies bits 15–11, green 10–5 and blue 4–0. Repeat each channel's high bits to fill eight bits. |
+| `rgb24` | Read red, green and blue as three bytes in increasing address order. |
+| `rgba32`, `bgra32` | Read four bytes in increasing address order. RGBA stores red, green, blue, alpha. BGRA stores blue, green, red, alpha. |
+
+Colors use `#RRGGBB` or `#RRGGBBAA`, with alpha last. For example, `gut interpret gcd bgra32` shows the raw bytes `554889e5` and the color `#894855E5`. The same bytes read as `rgba32` give `#554889E5`. A partial color returns `NotFound`.
 
 Dates use UTC and support years 0001 through 9999. In JSON, `Interpret.result` includes the resolved address, kind, size, original byte order in hex and the value as text. Use `size` to advance past a variable-length integer. A program address includes visible fixups and edits. Use a file offset such as `file:0x0` for the original file bytes.
 
