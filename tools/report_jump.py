@@ -35,6 +35,23 @@ check(chosen().textContent.includes('Bookmark in gcd') && el('jump-preview').tex
       'bookmark and assembly preview');
 type('place_1001f4a');
 check(chosen().textContent.includes('Label in gcd') && el('jump-preview').textContent.includes('CMP'), 'label');
+const generated = el('jump-generated');
+check(generated.checked && !generated.disabled && report.generated_names.includes('0x1001f4a'),
+      'address-derived names are searchable by default');
+generated.click();
+check(!rows().length && document.activeElement === field, 'hide the generated label and keep typing');
+for (const name of ['gcd::place_1001f4a','gcd::place_1001f4a+0xb','place_1001f4a+0xb']) {
+    type(name);
+    check(!rows().length, 'hide generated name in ' + name);
+}
+type('0x1001f4a');
+check(chosen()?.textContent.includes('Address') && el('jump-preview').textContent.includes('CMP'),
+      'direct addresses remain available without generated names');
+type('gcd::next');
+check(chosen()?.textContent.includes('Variable in gcd'), 'keep explicit scopes');
+type('gcd+0x15');
+check(chosen()?.textContent.includes('0x1001f55'), 'keep offsets from named functions');
+generated.click();
 for (const text of ['0x1001f55','16785237','0o100017525','0b1000000000001111101010101','gcd+21','+0x15','$+21',
                     'gcd::place_1001f4a+0xb','file:0xf55','FILE: 3925']) {
     type(text);
@@ -148,4 +165,46 @@ await navigate(() => result.click());
 check(one('#assembly .active')?.textContent.includes('PUSH'), 'header comment opens the first instruction');
 """
 
-EXTRA_PROBES = {"jump-region": ("coverage-selected", REGION, "390,844"), "jump-comment": ("unicode", COMMENT)}
+GENERATED = r"""
+const target = functions.find(f => f.at === '0x1001c20'), entry = functions.find(f => f.name === 'main');
+check(report.generated_names.includes(target.at) && !report.generated_names.includes(entry.at),
+      'stripped function and known entry point have different provenance');
+// Simulate an explicit symbol with an address-like spelling before indexing the picker.
+entry.name = 'function_12345678';
+const field = el('jump-field'), include = el('jump-generated');
+const chosen = () => one('#jump-list [aria-selected=true]');
+function lookup(text) {
+    field.value = text;
+    field.dispatchEvent(new Event('input'));
+    return chosen();
+}
+press('g');
+check(lookup(target.name)?.textContent.includes('Function'), 'find a generated function');
+const bodyText = entries[target.i].source.Recovered.text;
+const type = bodyText.spans.find(s => s.ink === 'Type');
+const name = decoder.decode(encoder.encode(bodyText.text).subarray(type.from,type.to));
+const scoped = target.name + '::' + name;
+check(lookup(scoped)?.textContent.includes('Type in ' + target.name), 'scope a type by generated name');
+lookup(target.name + '+0');
+await navigate(() => chosen().click());
+press('g');
+check(chosen().querySelector('strong')?.textContent === target.name + '+0', 'remember generated offset queries');
+include.click();
+check(!one('#jump-list strong') && !lookup(target.name) && !lookup(target.name + '+0') && !lookup(scoped),
+      'hide generated recent jumps, names, expressions and qualifiers');
+lookup(name);
+check(all('#jump-list button').some(row => row.textContent.includes('Type in ' + target.name)),
+      'an unqualified type remains searchable in an unnamed function');
+check(lookup(entry.name)?.textContent.includes('Function') &&
+      lookup(entry.name + '+0')?.textContent.includes(entry.at), 'keep explicit generated-looking function names');
+check(lookup(target.at)?.textContent.includes('Address'), 'direct access to a generated function');
+lookup('');
+include.click();
+check(chosen().querySelector('strong')?.textContent === target.name + '+0', 'restore hidden recent jumps');
+"""
+
+EXTRA_PROBES = {
+    "jump-region": ("coverage-selected", REGION, "390,844"),
+    "jump-comment": ("unicode", COMMENT),
+    "jump-generated": ("stripped", GENERATED, "390,844"),
+}
