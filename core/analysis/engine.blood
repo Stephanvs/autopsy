@@ -144,6 +144,36 @@ pub fn Engine.notice<R: Roster>(mut engine: Engine<R>, changes: Vec<gutted.model
     for change in changes { engine.news.push(change) }
 }
 
+/// Only the program knows how many of the mapped bytes are in the file. The first unit already
+/// waits because of `each_region`. A file can map the same bytes more than once.
+priv fn queue_pieces<R: Roster>(mut engine: Engine<R>, program: gutted.model.Program, news: [(u32, gutted.model.Change)]) -> bool {
+    if !engine.passes.any({ pass => pass.scans_regions }) { return true }
+    let regions: std.BTreeSet<gutted.model.Address> = std.BTreeSet.new()
+    for (_, change) in news { if change.slot is .Region(at) { let _ = regions.insert(at) } }
+    let left = 1024 + 8 * (program.file.len() / PIECE)
+    while regions.first_cloned() is .Some(at) {
+        let _ = regions.remove(at)
+        let .Some(mapped) = program.region_at(at) else { continue }
+        if mapped.begins != at { continue }
+        let size = std.num.min(mapped.value.file_size, program.file.len().saturating_sub(mapped.value.file_offset))
+        let skipped = PIECE - at.offset() % PIECE
+        while skipped < size && at.plus(skipped) is .Some(start) && mapped.extent.contains(start) {
+            if left == 0 { return false }
+            left -= 1
+            for i in 0..engine.passes.len() {
+                if !engine.passes[i].scans_regions { continue }
+                let unit = gutted.model.Unit.Place(start)
+                let job = Job { phase: engine.passes[i].phase, pass: i.to_u32(), unit }
+                if engine.revisiting { revisit(mut engine, program, job) }
+                engine.callers[i].add(unit, .Region(at))
+                let _ = engine.waiting.insert(job)
+            }
+            skipped += PIECE
+        }
+    }
+    true
+}
+
 /// Where changes come from.
 @derive(Copy)
 priv enum Origin {
@@ -197,6 +227,12 @@ priv fn echo_of(
                     _ => if change.effect is .Added { echo.works.push(job) } else { echo.doubts.push(job) }
                 }
             }
+            if passes[index].wakes_from is .Some(author) {
+                match origin {
+                    .Growth(job) | .Doubt(job) => if passes[job.pass].name != author { continue },
+                    _ => (),
+                }
+            }
             for unit in called_units(passes[index], change.slot) {
                 if !(unit is .Function(_)) { echo.calls.push((pass, unit, change.slot)) }
                 if own_unit != .Some(unit) { echo.works.push(Job { phase, pass, unit }) }
@@ -215,14 +251,16 @@ priv fn once_each(mut jobs: Vec<Job>) {
     jobs.dedup()
 }
 
+priv fn revisit<R: Roster>(mut engine: Engine<R>, program: gutted.model.Program, job: Job) {
+    if !engine.renewed.insert(job) { return }
+    let layer = program.layer_of(engine.passes[job.pass].name) ?? return
+    if program.has_words(layer, job.unit) { let _ = engine.stale.insert(job) }
+}
+
 priv fn hear<R: Roster>(mut engine: Engine<R>, program: gutted.model.Program, echo: Echo) {
     if engine.revisiting {
         for jobs in [echo.doubts.view_of(), echo.doubts_for_later.view_of(), echo.works.view_of()] {
-            for job in jobs {
-                if !engine.renewed.insert(job) { continue }
-                let layer = program.layer_of(engine.passes[job.pass].name) ?? continue
-                if program.has_words(layer, job.unit) { let _ = engine.stale.insert(job) }
-            }
+            for job in jobs { revisit(mut engine, program, job) }
         }
     }
     for job in echo.doubts { let _ = engine.in_doubt.insert(job) }
@@ -318,6 +356,10 @@ priv fn run_to_stop<R: Roster>(
     if engine.stopped { return .GaveUp }
     let news = [(0u32, change) for change in std.mem.replace(mut engine.news, [])]
     spread(mut engine, program, news, [.News])
+    if !queue_pieces(mut engine, program, news) {
+        engine.stopped = true
+        return .GaveUp
+    }
     while !settled(engine) {
         if Monitor.cancelled() { return .Cancelled }
         let available = (FREE_COST + program.file.len() * COST_PER_BYTE).saturating_sub(engine.cost_since_news)
@@ -456,6 +498,7 @@ priv fn run_round<R: Roster>(
     resume_from: u64,
 ) -> Batch needs { Monitor, std.tasks.Tasks } {
     let batch = Batch { results: move pending }
+    let stride = if Roster.passes<R>()[round.jobs[0].pass].scans_regions { 1u64 } else { JOBS_PER_SHARE }
     let left = available
     for result in batch.results { left -= result.cost }
     while batch.results.len() < round.jobs.len() && left >= MIN_JOB_COST && available - left < PUBLISH_AFTER {
@@ -468,12 +511,12 @@ priv fn run_round<R: Roster>(
         let count = std.num.min(round.jobs.len() - first, width)
         let allowance = std.num.min(left / count, COST_OF_RUN + MOST_STEPS_PER_UNIT + DRAFT_BUDGET / count)
         let end = first + count
-        let shares: Vec<Vec<Result>> = if count <= JOBS_PER_SHARE {
+        let shares: Vec<Vec<Result>> = if count <= stride {
             [run_share<R>(program, knowledge, layers, reads, callers, round, first, end, allowance)]
         } else {
-            let starts = [first + i * JOBS_PER_SHARE for i in 0..(count + JOBS_PER_SHARE - 1) / JOBS_PER_SHARE]
+            let starts = [first + i * stride for i in 0..(count + stride - 1) / stride]
             std.tasks.par_map_dynamic(starts, 1, { start =>
-                run_share<R>(program, knowledge, layers, reads, callers, round, start, end, allowance)
+                run_share<R>(program, knowledge, layers, reads, callers, round, start, std.num.min(start + stride, end), allowance)
             })
         }
         let cost: u64 = 0
@@ -506,12 +549,12 @@ priv fn run_share<R: Roster>(
     allowance: u64,
 ) -> Vec<Result> {
     let passes = Roster.passes<R>()
-    let results: Vec<Result> = Vec.with_capacity(JOBS_PER_SHARE)
+    let results: Vec<Result> = Vec.with_capacity(end - start)
     let scratch = new_scratch()
     let budget = allowance - COST_OF_RUN
     let steps = std.num.min(MOST_STEPS_PER_UNIT, std.num.min(budget / 2, budget - COST_OF_FACT))
     let facts = (budget - steps) / COST_OF_FACT
-    for i in start..std.num.min(start + JOBS_PER_SHARE, end) {
+    for i in start..end {
         let job = round.jobs[i]
         if round.erase {
             let report = program.prepare(gutted.model.Report { layer: layers[job.pass], unit: job.unit, words: .Anew(gutted.model.Draft.new()) })

@@ -1,0 +1,92 @@
+namespace gutted.analysis
+
+pub fn data_pass() -> Pass {
+    Pass { name: "data uses", about: "Infer data types from memory operands", strength: .Guess, phase: .Shape, wakes: used_places, wakes_from: .Some(constants_pass().name), run: data_run }
+}
+
+priv fn used_places(slot: gutted.model.Slot, mut units: Vec<gutted.model.Unit>) {
+    if slot is .Link(link) && link.to.space != gutted.model.Space.external() { units.push(.Place(link.to)) }
+}
+
+@derive(Copy)
+priv struct Access {
+    size: u32
+    floating: bool
+    signed: bool
+    indexed: bool
+}
+
+priv fn data_run(mut work: Work) {
+    let .Place(at) = work.unit else { return }
+    infer_data(at, work.knowledge, mut work.lens, mut work.scratch, mut work.draft)
+}
+
+priv fn infer_data(at: gutted.model.Address, knowledge: Knowledge, mut lens: gutted.model.Lens, mut scratch: Scratch, mut draft: gutted.model.Draft) {
+    let .Some(processor) = knowledge.processor else { return }
+    let access: Option<Access> = .None
+    let links = lens.links_to(at)
+    for (link, kind) in links {
+        if !lens.step() { break }
+        if !(kind is .Read | .Write | .Pointer) { continue }
+        let .Some(source) = lens.cover_at(link.from) else { continue }
+        let .Code { context, .. } = source.value else { continue }
+        let state = if context.is_empty() { processor.default_context(link.from.offset()) } else { gutted.processors.Context.from_words(context) }
+        if !load_instruction(processor, mut lens, mut scratch, link.from, state) { continue }
+        scratch.code.clear()
+        processor.write_pcode(mut scratch.instruction, mut scratch.code)
+        let use = memory_operand(processor, scratch.code, kind, at) ?? continue
+        if !use.floating && (use.size == 4 || use.size == 8) && processor.id.starts_with("x86:") {
+            let text = std.bytes.Bytes.new()
+            processor.write_text(mut scratch.instruction, mut text)
+            let line = text.to_str() ?? ""
+            use.floating = line.starts_with("MOVSS ") || line.starts_with("MOVSD ") || line.starts_with("VMOVSS ") || line.starts_with("VMOVSD ")
+        }
+        if access is .Some(old) && (old.size > use.size || old.size == use.size && (old.indexed || old.floating)) { continue }
+        access = .Some(use)
+    }
+    let best = access ?? return
+    let size = best.size.to_u64()
+    let mapped = lens.region_at(at) ?? return
+    if size == 0 || size > 64 || size - 1 > (mapped.extent.last().since(at) ?? return) { return }
+    if lens.given_cover_at(at).is_some() { return }
+    if lens.cover_at(at) is .Some(found) && !(found.value is .Nothing(_)) { return }
+    let of: gutted.model.Type = if best.floating && (size == 4 || size == 8) {
+        .Float(best.size.to_u8())
+    } else if size <= 8 {
+        .Integer { size: best.size.to_u8(), signed: best.signed }
+    } else {
+        .Unknown(best.size)
+    }
+    // An index establishes a base and a stride, but gives no upper bound.
+    if best.indexed { of = .Array { of: move of, count: 1 } }
+    draft.say(.Cover { at, cover: .Data { size, of: move of } })
+}
+
+/// Absolute addresses can be direct memory operands. Computed addresses use LOAD and STORE.
+priv fn memory_operand(
+    processor: gutted.processors.Processor, code: gutted.pcode.Code, kind: gutted.model.LinkKind, at: gutted.model.Address,
+) -> Option<Access> {
+    let size: u32 = 0
+    let floating = false
+    let signed = false
+    let stride: u64 = 0
+    for op in code.ops {
+        let inputs = code.inputs(op)
+        if op.opcode is .IntMult && inputs.len() == 2 && inputs[1].space == gutted.pcode.CONSTANT { stride = inputs[1].offset }
+        if op.opcode is .IntLeft && inputs.len() == 2 && inputs[1].space == gutted.pcode.CONSTANT && inputs[1].offset < 6 { stride = 1u64 << inputs[1].offset }
+        if op.opcode is .IntSignExtend { signed = true }
+        if op.opcode is .FloatAdd | .FloatDiv | .FloatMult | .FloatSub | .FloatNegate | .FloatAbs | .FloatSqrt | .FloatFromFloat
+            | .FloatTruncate | .FloatLess | .FloatLessEqual | .FloatEqual | .FloatNotEqual | .FloatIsNan | .FloatCeil | .FloatFloor | .FloatRound { floating = true }
+        if kind is .Write {
+            if op.opcode is .Store && inputs.len() >= 3 { size = inputs[2].size }
+            if op.output is .Some(out) && processor.spaces()[out.space.index].kind is .Memory && out.offset == at.offset() { size = out.size }
+        } else {
+            if op.opcode is .Load && op.output is .Some(out) { size = out.size }
+            for input in inputs {
+                if processor.spaces()[input.space.index].kind is .Memory && input.offset == at.offset() { size = input.size }
+            }
+        }
+    }
+    if size == 0 || kind is .Pointer && stride != size.to_u64() { return .None }
+    .Some(Access { size, floating, signed, indexed: stride == size.to_u64() })
+}

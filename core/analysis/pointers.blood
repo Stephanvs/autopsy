@@ -1,0 +1,128 @@
+namespace gutted.analysis
+
+pub fn pointers_pass() -> Pass {
+    Pass { name: "pointers", about: "Follow pointers in data to function entries", strength: .Guess, phase: .Shape, wakes: each_region, scans_regions: true, run: pointers_run }
+}
+
+/// ELF can map tables, literals and instructions together in one executable segment.
+priv fn file_table(name: str) -> bool {
+    for prefix in [".rel", ".eh_frame", ".dyn", ".gnu.", ".note", ".debug", ".ARM.", ".MIPS.", ".gcc_except", ".hash", ".interp"] {
+        if name.starts_with(prefix) { return true }
+    }
+    name == ".pdata" || name == ".xdata" || name == ".rsrc" || name == "headers"
+}
+
+priv fn program_code(mapped: gutted.model.Region) -> bool {
+    if !mapped.access.execute || file_table(mapped.name) { return false }
+    for prefix in [".rodata", ".data", ".rdata", ".sdata", ".got", ".bss", ".init_array", ".fini_array", ".preinit_array"] {
+        if mapped.name.starts_with(prefix) { return false }
+    }
+    true
+}
+
+priv fn is_program_data(mapped: gutted.model.Region) -> bool {
+    mapped.access.read && !file_table(mapped.name) && !program_code(mapped)
+}
+
+priv fn word_at(bytes: [u8], big: bool) -> u64 {
+    let value: u64 = 0
+    for i in 0..bytes.len() { value = value << 8 | bytes[if big { i } else { bytes.len() - 1 - i }].to_u64() }
+    value
+}
+
+/// Evidence for each target is checked once per block. A table can contain thousands of copies of one address.
+priv struct Destination {
+    at: gutted.model.Address
+    mode: Option<gutted.model.Mode>
+    code: bool
+    known: bool
+}
+
+priv fn pointers_run(mut work: Work) {
+    let .Place(first) = work.unit else { return }
+    let (width, big) = if work.knowledge.processor is .Some(processor) { (pointer_size(processor).to_u64(), processor.is_big_endian()) } else { return }
+    let mapped = work.lens.region_at(first) ?? return
+    if !is_program_data(mapped.value) { return }
+    if width == 0 || width > 8 { return }
+    let size_here = piece_size(first, mapped)
+    let here = gutted.model.Extent.new(first, size_here) ?? return
+    // A table can straddle two units. Read the neighbouring slots but only claim our own.
+    let skipped = first.since(mapped.extent.start) ?? return
+    let before = std.num.min(skipped, width)
+    let start = first.space.at(first.offset() - before)
+    let available = std.num.min(mapped.value.size, mapped.value.file_size).saturating_sub(skipped)
+    let size = before + std.num.min(available, size_here + width)
+    let extent = gutted.model.Extent.new(start, size) ?? return
+    let bytes: Vec<u8> = Vec.filled(size, 0)
+    if work.lens.read(start, mut bytes) < size { return }
+    let fixups = work.lens.fixups_in(extent)
+    let index: u64 = 0
+    let offset = (width - start.offset() % width) % width
+    let targets: std.BTreeMap<gutted.model.Address, Option<Destination>> = std.BTreeMap.new()
+    let last: Option<(gutted.model.Address, Destination, bool)> = .None
+    let claimed: std.BTreeSet<gutted.model.Address> = std.BTreeSet.new()
+    while work.lens.step() {
+        let aligned = start.plus(offset)
+        let at = aligned
+        let fixup: Option<gutted.model.Fixup> = .None
+        if index < fixups.len() && (aligned.is_none() || fixups[index].0 <= (aligned ?? first)) {
+            at = .Some(fixups[index].0)
+            fixup = .Some(fixups[index].1)
+            index += 1
+        }
+        let from = at ?? break
+        if aligned == at { offset += width }
+        let i = from.since(start) ?? continue
+        if i >= size || width > size - i { break }
+        let value = word_at(bytes.view_of()[i..i + width], big)
+        let raw = first.space.at(value)
+        let fixed = false
+        if fixup is .Some(relocation) {
+            if relocation.size() != width || word_at(relocation.bytes(), big) != value { continue }
+            raw = relocation.to() ?? continue
+            fixed = true
+        } else if value < LOWEST_ADDRESS { continue }
+        if !fixed && width == 8 && value >> 48 != 0 && value >> 48 != 0xffff { continue }
+        if !targets.contains(raw) { targets.insert(raw, destination(mut work, raw)) }
+        let .Some(target) = targets.get_cloned(raw) ?? .None else { continue }
+        let paired = if last is .Some(previous) { from.since(previous.0) == .Some(width) } else { false }
+        let used = fixed || target.known || paired || target.code && !work.lens.links_to(from).is_empty()
+        if used {
+            if paired && last is .Some(previous) && !previous.2 && here.contains(previous.0) {
+                point_to(mut work, mut claimed, previous.0, previous.1, width)
+            }
+            if here.contains(from) { point_to(mut work, mut claimed, from, target, width) }
+        }
+        last = .Some((from, target.clone(), used))
+    }
+}
+
+priv fn destination(mut work: Work, raw: gutted.model.Address) -> Option<Destination> {
+    if raw.space == gutted.model.Space.external() { return .Some(Destination { at: raw, mode: .None, code: false, known: true }) }
+    let mapped = work.lens.region_at(raw)?
+    if !program_code(mapped.value) { return .Some(Destination { at: raw, mode: .None, code: false, known: false }) }
+    let (at, mode) = code_of_pointer(work.knowledge, raw)
+    if raw != at && mode.is_none() || !mapped.extent.contains(at) { return .None }
+    let known = work.lens.given_function_at(at)
+    if !known {
+        if work.lens.given_cover_at(at).is_some() || work.lens.file_address(at).is_none() { return .None }
+        let owners = work.lens.functions_in(gutted.model.Extent.new(at, 1)?)
+        for owner in owners { if owner != at && work.lens.given_function_at(owner) { return .None } }
+        let context = work.knowledge.default_context(at)
+        if mode is .Some(selected) { let _ = set_modes(work.knowledge, mut context, [selected.clone()]) }
+        if size_of_filler(mut work, at, context).is_some() { return .None }
+        let candidate = judge(mut work, at, context, no_neighbour(false), false)
+        if candidate.verdict != .Sound { return .None }
+        if !candidate.has_prologue && !candidate.knows_others && at.offset() % USUAL_ALIGNMENT != 0 && at != mapped.extent.start { return .None }
+    }
+    .Some(Destination { at, mode: move mode, code: true, known })
+}
+
+priv fn point_to(mut work: Work, mut claimed: std.BTreeSet<gutted.model.Address>, from: gutted.model.Address, target: Destination, size: u64) {
+    if work.lens.given_cover_at(from) is .Some(found) && !(found.value is .Data { of: .Pointer(_), .. }) { return }
+    work.draft.say(.Link { link: .{ from, to: target.at }, kind: .Pointer })
+    work.draft.say(.Cover { at: from, cover: .Data { size, of: .Pointer(.Void) } })
+    if !target.code || target.known || !claimed.insert(target.at) { return }
+    work.draft.say(.Function(target.at))
+    if target.mode is .Some(mode) { work.draft.say(.Mode { at: target.at, mode: mode.clone() }) }
+}

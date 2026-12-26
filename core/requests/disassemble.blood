@@ -127,6 +127,22 @@ pub fn body_of(session: Session, function: gutted.model.Address) -> Vec<gutted.m
     out
 }
 
+/// Where the program has text, in order.
+pub fn strings_of(session: Session) -> Vec<gutted.model.Extent> {
+    let out: Vec<gutted.model.Extent> = []
+    for layer in session.layers {
+        session.program.layer(layer).facts.cover.for_each { at, _, cover =>
+            if cover is .Data { of, .. } && is_text(of) && session.program.cover_at(at) is .Some(found)
+                && found.by == layer && found.begins == at && found.value is .Data { of: visible, .. } && is_text(visible) { out.push(found.extent) }
+        }
+    }
+    out.sort_by { a, b => a.start.cmp(b.start) }
+    out.dedup_by({ a, b => a.start == b.start })
+    out
+}
+
+priv fn is_text(of: gutted.model.Type) -> bool { if of is .Array { of: letter, .. } { letter is .Character(_) } else { false } }
+
 /// Prints lines from `at` on, up to `last` or to the end of the bytes. It answers what comes next.
 priv fn print_from(session: Session, mut page: Listing, at: gutted.model.Address, last: Option<gutted.model.Address>) -> Option<gutted.model.Address> {
     let next: Option<gutted.model.Address> = .Some(at)
@@ -225,6 +241,7 @@ priv fn print_item(session: Session, mut page: Listing, at: gutted.model.Address
     page.text.plain("  ")
     let size = print_known(session, mut page, at)
     print_hidden_target(session, mut page, at, start)
+    if session.program.cover_at(at) is .Some(found) && found.value is .Code { .. } { print_referenced_data(session, mut page, at, start) }
     let remark = gutted.model.Remark { at, place: .Beside }
     if session.program.comment_at(remark) is .Some(known) {
         pad(mut page, start)
@@ -375,10 +392,20 @@ priv fn print_value(session: Session, mut page: Listing, at: gutted.model.Addres
             page.text.write(session.name_of(to), .Name, .Some(at), .Some(.Name(to)))
             return true
         }
-        .Array { of: .Character { size: 1 }, .. } => quoted(bytes[0..count]),
-        .Integer { signed: true, .. } => "${signed_number(number ?? return false, size)}",
-        .Bool | .Character { .. } | .Integer { .. } | .Unknown { .. } | .Float { .. } => hex_text(number ?? return false),
-        _ => return false,
+        .Array { of: .Character(width), .. } => quoted(bytes[0..count], width.to_u64(), big_endian, count < size),
+        .Array { of: element, count: length } => {
+            if length == 0 || size == 0 || size % length != 0 { return false }
+            let width = size / length
+            let shown = std.num.min(length, 16)
+            if width > count / shown { return false }
+            let elements: Vec<str> = []
+            for i in 0..shown {
+                elements.push(scalar_text(bytes[i * width..(i + 1) * width], big_endian, element) ?? return false)
+            }
+            if shown < length { elements.push("...") }
+            "{${std.text.join(elements, ", ")}}"
+        }
+        _ => if count == size { scalar_text(bytes, big_endian, of) ?? return false } else { return false },
     }
     print_bytes(mut page, bytes[0..count])
     page.text.write(kind, .Type, .Some(at), .Some(.Cover(at)))
@@ -387,7 +414,25 @@ priv fn print_value(session: Session, mut page: Listing, at: gutted.model.Addres
     true
 }
 
-priv fn place_of_pointer(session: Session, at: gutted.model.Address, value: u64) -> gutted.model.Address { session.program.resolve(at.space.at(value)) }
+priv fn scalar_text(bytes: [u8], big: bool, of: gutted.model.Type) -> Option<str> {
+    let size = bytes.len()
+    if size == 0 { return .None }
+    let number = if size <= 8 { number_of(bytes, big) } else { 0u64 }
+    match of {
+        .Float(4) if size == 4 => .Some("${std.f32.from_bits(number.to_u32())}"),
+        .Float(8) if size == 8 => .Some("${std.f64.from_bits(number)}"),
+        .Unknown(_) | .Integer { .. } if size > 8 => .Some("0x${std.enc.hex_str(bytes)}"),
+        .Integer { signed: true, .. } => .Some("${signed_number(number, size)}"),
+        .Bool | .Character { .. } | .Integer { .. } | .Unknown { .. } | .Float { .. } if size <= 8 => .Some(hex_text(number)),
+        _ => .None,
+    }
+}
+
+priv fn place_of_pointer(session: Session, at: gutted.model.Address, value: u64) -> gutted.model.Address {
+    for (link, kind) in session.program.links_from(at) { if kind is .Pointer { return link.to } }
+    if session.program.fixup_at(at) is .Some(fixup) && fixup.value.to() is .Some(to) { return to }
+    session.program.resolve(at.space.at(value))
+}
 
 priv fn number_of(bytes: [u8], big_endian: bool) -> u64 {
     let value: u64 = 0
@@ -402,16 +447,64 @@ priv fn signed_number(value: u64, size: u64) -> i64 {
 
 priv fn hex_text(value: u64) -> str { gutted.model.Address.new(value).offset_text() }
 
-/// A text up to its first zero, with everything that a terminal could obey written out.
-priv fn quoted(bytes: [u8]) -> str {
+priv fn quoted(bytes: [u8], width: u64, big: bool, clipped: bool) -> str {
     let out = "\""
-    for byte in bytes {
-        if byte == 0 { break }
-        if byte == '"' || byte == '\\' { out.push("\\") }
-        if byte >= 0x20 && byte < 0x7F { out.push(letter(byte)) } else { out.push("\\x${std.enc.hex_str([byte])}") }
+    let i: u64 = 0
+    while i < bytes.len() {
+        let .Some(decoded) = gutted.analysis.character(bytes[i..], width, big) else {
+            if clipped && bytes.len() - i < 4 { break }
+            out.push("\\x${std.enc.hex_str([bytes[i]])}")
+            i += 1
+            continue
+        }
+        let (value, size) = decoded
+        if value == 0 { break }
+        i += size
+        if value == '"' || value == '\\' { out.push("\\") }
+        if value < 32 || value >= 127 && value < 160 { out.push("\\x${std.enc.hex_str([value.to_u8()])}") } else { out.push_char(std.text.Char(value)) }
     }
-    out.push("\"")
+    out.push(if clipped { "\"..." } else { "\"" })
     out
+}
+
+/// The string at or containing a reference. Compilers can share the ends of literals.
+priv fn string_value(session: Session, at: gutted.model.Address, limit: u64 = LONGEST_TEXT) -> Option<str> {
+    let found = session.program.cover_at(at)?
+    let .Data { of: .Array { of: .Character(width), .. }, .. } = found.value else { return .None }
+    if width == 0 || (at.since(found.begins) ?? return .None) % width.to_u64() != 0 { return .None }
+    let size = (found.extent.last().since(at) ?? return .None).saturating_add(1)
+    let bytes: Vec<u8> = Vec.filled(std.num.min(size, limit), 0)
+    let count = session.program.read(at, mut bytes)
+    let big = if session.knowledge.processor is .Some(processor) { processor.is_big_endian() } else { false }
+    .Some(quoted(bytes[0..count], width.to_u64(), big, count < size))
+}
+
+priv fn print_referenced_data(session: Session, mut page: Listing, at: gutted.model.Address, start: u64) {
+    let shown: Vec<gutted.model.Address> = []
+    for (link, kind) in session.program.links_from(at) {
+        if !(kind is .Pointer | .Read) { continue }
+        let to = link.to
+        if session.program.cover_at(to) is .Some(field) && field.value is .Data { of: .Pointer(_), .. } && field.begins == to {
+            for (pointer, how) in session.program.links_from(to) {
+                if how is .Pointer {
+                    to = pointer.to
+                    break
+                }
+            }
+        }
+        if shown.contains(to) { continue }
+        let imported = session.program.import_at(to).is_some()
+        if imported && shows_name(page, to, start) { continue }
+        let value = if imported { session.name_of(to) } else { string_value(session, to) ?? continue }
+        if shown.is_empty() {
+            pad(mut page, start)
+            page.text.write("; ", .Comment, .Some(at), .None)
+        } else { page.text.plain(", ") }
+        let about: gutted.model.Slot = if imported { .Name(to) } else { .Cover(cover_start(session, to)) }
+        page.text.write(value, if imported { .Name } else { .Text }, .Some(at), .Some(about))
+        shown.push(to)
+        if shown.len() == MOST_USERS { break }
+    }
 }
 
 /// A byte of plain ASCII as text.
