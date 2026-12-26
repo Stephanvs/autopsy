@@ -1,0 +1,119 @@
+namespace gutted
+
+priv fn check_diagnosis() needs { gutted.analysis.Monitor } fails { Refusal } {
+    if gutted.analysis.Monitor.cancelled() { fail Refusal { reason: .Cancelled, message: "Diagnosis cancelled." } }
+}
+
+/// Count decoded instructions, not body ranges, listing lines or bytes. A prefix is not a count.
+priv fn diagnosis_count(
+    session: Session, index: ReferenceIndex, at: gutted.model.Address, mut work: ComparisonWork,
+) -> Option<u64> needs { gutted.analysis.Monitor } fails { Refusal } {
+    let parts: Vec<gutted.model.Extent> = []
+    let first = index.bodies.view_of().partition_point { pair => pair.0 < at }
+    for (owner, part) in index.bodies[first..] {
+        if owner != at { break }
+        append_body_part(mut parts, part)
+    }
+    if !parts.any({ part => part.contains(at) }) { return .None }
+    // When the entry is inside a range, also verify that it is an instruction boundary.
+    let aligned = parts.any({ part => part.start == at })
+    let decoder = BodyDecoder { keep: if aligned { .Mnemonics } else { .Instructions } }
+    if read_comparison_body(session, parts, mut decoder, mut work)?.is_none() { return .None }
+    if aligned { return .Some(decoder.count) }
+    if decoder.lines.any({ line => line.at == at }) { .Some(decoder.lines.len()) } else { .None }
+}
+
+priv fn diagnosis_metric(value: Option<u64>, at: gutted.model.Address) -> gutted.model.Text {
+    if value is .Some(n) { cell("$n", .Number, .Some(.Function(at))) } else { cell("-", .Text, .None) }
+}
+
+priv fn diagnosis_row(
+    session: Session, at: gutted.model.Address, name: str, count: Option<u64>, body: SourceBody,
+) -> Row needs { gutted.analysis.Monitor } fails { Refusal } {
+    let address = gutted.model.Text {}
+    address.write(session.address_text(at), .Address, .Some(at), .Some(.Function(at)))
+    let details = gutted.model.Text {}
+    let lines: Option<u64> = .None
+    let bytes: Option<u64> = .None
+    let status = "ok"
+    match body {
+        .Recovered { text, warnings } => {
+            let start = 0u64
+            let number = 0u64
+            while start < text.text.len() {
+                if number % 256 == 0 { check_diagnosis()? }
+                let _ = std.bytes.next_line(text.text, mut start)
+                number += 1
+            }
+            lines = .Some(number)
+            bytes = .Some(text.text.len())
+            if !warnings.is_empty() { status = counted(warnings.len(), "warning") }
+            for warning in warnings {
+                if !details.text.is_empty() { details.plain(" | ") }
+                let site = gutted.model.Address.new(warning.at)
+                details.write(session.address_text(site), .Address, .Some(site), .Some(.Cover(cover_start(session, site))))
+                details.plain(" ")
+                details.write(warning.what, .Warning, .Some(site), .Some(.Function(at)))
+            }
+        }
+        .Refused(why) => {
+            status = "refused"
+            details.write(why.reason.name(), .Warning, .Some(at), .Some(.Function(at)))
+            details.plain(" ")
+            details.write(why.message, .Warning, .Some(at), .Some(.Function(at)))
+            if !why.hint.is_empty() { details.plain(" ${why.hint}") }
+        }
+    }
+    Row { cells: [
+        move address, cell(name, .Name, .Some(.Name(at))), diagnosis_metric(count, at),
+        diagnosis_metric(lines, at), diagnosis_metric(bytes, at),
+        cell(status, if status == "ok" { .Keyword } else { .Warning }, .Some(.Function(at))), move details
+    ] }
+}
+
+/// The limit counts functions inspected. A filtered page can be empty and still have a continuation.
+priv fn diagnose(
+    session: Session, place: Option<str>, problems: bool, limit: u64, after: Option<str>,
+) -> Answer needs { gutted.analysis.Monitor } fails { Refusal } {
+    check_diagnosis()?
+    if limit == 0 || limit > MOST_EXPORTED_FUNCTIONS {
+        fail Refusal.bad_input("--limit must be between 1 and $MOST_EXPORTED_FUNCTIONS.", "")
+    }
+    let starts = if place is .Some(one) { export_starts(session, [one.clone()], .None, after)? }
+        else { export_starts(session, [], .Some(limit), after)? }
+    let table = Table { columns: ["address", "function", "instructions", "lines", "bytes", "status", "diagnostics"], rows: [] }
+    if starts.is_empty() { return .Table(move table) }
+    check_debug_file(session)?
+    let .Some(processor) = session.knowledge.processor else { fail no_processor() }
+    let engine = decompiler_for(processor, session.knowledge.convention, starts[0])?
+    let index = reference_index(session, false, .None, MOST_CALL_INDEX_ROWS)?
+    let incomplete = incomplete_bodies(session, MOST_CALL_INDEX_ROWS)?
+    let work = ComparisonWork { bytes: 16 << 20, steps: 1_048_576 }
+    let (bytes, spans) = (MOST_SOURCE_BYTES, MOST_SOURCE_SPANS)
+    let visited = 0u64
+    for at in starts[..std.num.min(limit, starts.len())] {
+        check_diagnosis()?
+        let body = source_body(session, engine, at)
+        let (size, tokens) = source_size(body)
+        let name = session.name_of(at)
+        if size + name.len() > bytes || tokens > spans {
+            if visited == 0 { fail Refusal.bad_input("The source for $at exceeds the diagnosis limit.", "Use 'gut decompile $at' to inspect it.") }
+            break
+        }
+        bytes -= size + name.len()
+        spans -= tokens
+        if !problems || !(body is .Recovered { warnings, .. } && warnings.is_empty()) {
+            let count: Option<u64> = .None
+            if !incomplete.contains(at) {
+                count = diagnosis_count(session, index, at, mut work) catch {
+                    Refusal { reason: .BadInput, .. } => if visited > 0 { break } else { .None },
+                    _ => ?,
+                }
+            }
+            table.rows.push(diagnosis_row(session, at, name, count, body)?)
+        }
+        visited += 1
+    }
+    if visited < starts.len() { table.more = .Some(starts[visited - 1].offset_text()) }
+    .Table(move table)
+}

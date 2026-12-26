@@ -32,6 +32,17 @@ def verify(folder, executable):
     check.assertEqual([(n["at"], n["type_name"]) for n in nodes
                        if n["kind"] == "Binary" and n["detail"] == "%"], [(DIVIDE, "unsigned")])
 
+    calls = json.loads(gut("--json", "calls", "snprintf", "--limit", "1"))["SourceMatches"]
+    first_call = calls["table"]["rows"][0]["cells"]
+    check.assertEqual([c["text"] for c in first_call[:3]], ["0x100214f", "copy_twice", "snprintf"])
+    check.assertIn('"%s"', first_call[3]["text"])
+    cursor = calls["table"]["more"]
+    rest = json.loads(gut("--json", "calls", "snprintf", "--after", cursor))["SourceMatches"]
+    check.assertIsNone(rest["table"]["more"])
+    second_call = rest["table"]["rows"][0]["cells"][3]
+    check.assertIn('"%s%s"', second_call["text"])
+    check.assertEqual(second_call["spans"][0]["at"], "0x100216e")
+
     gut("comment", "gcd+0x15", "Reste π", "--position", "before")
     gut("comment", "gcd+0x15", "a modulo b", "--position", "before", "--append")
     first, extra = "Euclide 東京", "Deux entrées"
@@ -42,6 +53,11 @@ def verify(folder, executable):
     check.assertIn(f"/* {first} */\nunsigned gcd(", earlier)
     check.assertNotIn(extra, earlier)
     gut("redo")
+    current = gut("decompile", "gcd").rstrip("\r\n")
+    report_row = json.loads(gut("--json", "diagnose", "gcd"))["Table"]["table"]["rows"][0]
+    check.assertEqual([c["text"] for c in report_row["cells"]], [
+        ENTRY, "gcd", "18", str(len(current.splitlines())), str(len(current.encode("utf-8"))), "ok", "",
+    ])
     history = json.loads(gut("--json", "comment-history", "gcd", "--position", "header"))["Table"]["table"]
     rows = [[cell["text"] for cell in row["cells"]] for row in history["rows"]]
     check.assertEqual([row[:2] for row in rows], [[ENTRY, "header"]] * 4)

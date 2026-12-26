@@ -1,0 +1,109 @@
+namespace gutted
+
+test "diagnose counts instructions and measures exactly the returned pseudocode in lines and UTF-8 bytes" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = sample()?
+        let _ = session.ask(.Comment { place: "gcd", text: "étape π\nsecond line", position: .Some(.Header) }, asker("note"))?
+        let .Pseudocode { text, warnings, .. } = session.ask(.Decompile { place: "gcd" }, asker("read"))?.answer else { fail NotFound {} }
+        assert warnings.is_empty() && text.text.contains("étape π")
+        let command = cli.parse<Request>(["diagnose", "gcd+0x15"])?
+        let reply = session.ask(std.json.decode<Request>(std.json.encode(command))?, asker("check"))?
+        assert reply.additions == Saved {} && std.json.decode<Answer>(std.json.encode(reply.answer))? == reply.answer
+        let .Table(page) = reply.answer else { fail NotFound {} }
+        assert page.columns == ["address", "function", "instructions", "lines", "bytes", "status", "diagnostics"]
+        assert page.rows.len() == 1 && page.more.is_none()
+        let cells = page.rows[0].cells
+        assert [c.text.clone() for c in cells] == ["0x1001f40", "gcd", "18", "${text.text.lines().len()}", "${text.text.len()}", "ok", ""]
+        assert cells[0].spans[0].at == .Some(at(0x1001f40)) && cells[0].spans[0].about == .Some(.Function(at(0x1001f40)))
+        assert cells[1].spans[0].about == .Some(.Name(at(0x1001f40)))
+        assert hits(mut session, .Diagnose { place: .Some("gcd"), problems: true })?.rows.is_empty()
+    } }
+}
+
+test "diagnose retains warning sites, refusal reasons and instructions for failed functions" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = sample()?
+        let refused = session.place("classify")?
+        let incomplete = session.place("digits")?
+        let draft = gutted.model.Draft.new()
+        draft.say(.Prototype { at: refused, prototype: .{ result: .Float { size: 8 }, parameters: [] } })
+        draft.say(.Prototype { at: incomplete, prototype: .{ result: .Integer { size: 4, signed: true }, parameters: [], variadic: true } })
+        tell(mut session, PERSON, move draft)
+        let why = (try pseudocode(session, "classify")).err() ?? fail NotFound {}
+        let .Pseudocode { warnings, .. } = pseudocode(session, "digits")? else { fail NotFound {} }
+        assert !warnings.is_empty()
+        let page = hits(mut session, cli.parse<Request>(["diagnose", "--problems"])?)?
+        assert page.more.is_none() && !page.rows.any({ row => row.cells[1].text == "gcd" })
+        let rejected = page.rows[page.rows.find_index({ row => row.cells[1].text == "classify" }) ?? fail NotFound {}].cells
+        assert rejected[2].text != "-" && rejected[3].text == "-" && rejected[4].text == "-" && rejected[5].text == "refused"
+        assert rejected[6].text.contains(why.reason.name()) && rejected[6].text.contains(why.message) && rejected[6].text.contains(why.hint)
+        assert rejected[6].spans[0].at == .Some(refused)
+        let partial = page.rows[page.rows.find_index({ row => row.cells[1].text == "digits" }) ?? fail NotFound {}].cells
+        assert partial[3].text != "-" && partial[4].text != "-" && partial[5].text == counted(warnings.len(), "warning")
+        for warning in warnings {
+            let site = at(warning.at)
+            assert partial[6].text.contains(site.offset_text()) && partial[6].text.contains(warning.what)
+            assert partial[6].spans.any({ span => span.at == .Some(site) && span.ink == .Warning })
+        }
+        assert hits(mut session, .Diagnose { place: .Some("classify") })?.rows[0].cells == rejected
+    } }
+}
+
+test "diagnose advances even through a page filtered to no rows" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = sample()?
+        let first = hits(mut session, cli.parse<Request>(["diagnose", "--problems", "--limit", "1", "--after", "0x1001f3f"])?)?
+        assert first.rows.is_empty() && first.more == .Some("0x1001f40")
+        let next = hits(mut session, .Diagnose { limit: 1, after: first.more.clone() })?
+        assert locations(next) == ["0x1001f70"] && next.more == .Some("0x1001f70")
+        let all = hits(mut session, .Diagnose {})?
+        let addresses: Vec<str> = []
+        let cursor: Option<str> = .None
+        loop {
+            let page = hits(mut session, .Diagnose { limit: 4, after: cursor.clone() })?
+            assert !page.rows.is_empty() && page.rows.len() <= 4
+            addresses.append_move(locations(page))
+            if page.more.is_none() { break }
+            assert page.more != cursor
+            cursor = page.more.clone()
+        }
+        assert addresses == locations(all) && all.more.is_none()
+    } }
+}
+
+test "diagnose counts overlapping body parts once and never reports a decoded prefix as a complete count" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = comparison_sample([0x90, 0x90, 0xc3, 0x90, 0x48], [(0, 0, 2), (0, 1, 2), (3, 3, 2)])?
+        let page = hits(mut session, .Diagnose {})?
+        assert locations(page) == ["0x1000", "0x1003"]
+        assert page.rows[0].cells[2].text == "3" && page.rows[1].cells[2].text == "-"
+        let trouble = gutted.model.Draft.new()
+        trouble.say(.Problem { at: at(0x1100), problem: .{ cause: .BadInstruction, subject: "missing successor" } })
+        let flow = session.program.layer_of("flow") ?? fail NotFound {}
+        let _ = session.program.absorb(flow, .Function(at(0x1000)), move trouble)
+        assert hits(mut session, .Diagnose { place: .Some("entry") })?.rows[0].cells[2].text == "-"
+    } }
+}
+
+test "diagnose keeps an unmapped function in its page and respects option errors and cancellation" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = sample()?
+        let draft = gutted.model.Draft.new()
+        draft.say(.Function(at(1)))
+        tell(mut session, PERSON, move draft)
+        let first = hits(mut session, .Diagnose { problems: true, limit: 1 })?
+        assert locations(first) == ["0x1"] && first.more == .Some("0x1")
+        let cells = first.rows[0].cells
+        assert cells[2].text == "-" && cells[5].text == "refused" && cells[6].text.contains(Reason.NotFound.name())
+        assert cells[6].text.contains("There is no function body at 0x1.")
+        for invalid in [
+            Request.Diagnose { limit: 0 }, .Diagnose { limit: 1001 },
+            .Diagnose { place: .Some("gcd"), after: .Some("digits") }, .Diagnose { after: .Some("external:0x1") }
+        ] {
+            assert (try session.ask(invalid, asker("invalid"))).err() is .Some(why) && why.reason == .BadInput
+        }
+        provide { Monitor.Stopping } {
+            assert (try session.ask(.Diagnose {}, asker("stop"))).err() is .Some(why) && why.reason == .Cancelled
+        }
+    } }
+}

@@ -1,0 +1,158 @@
+namespace gutted
+
+priv struct CallSites {
+    /// Ordered by caller, then instruction. Shared code can have several callers.
+    sites: Vec<(gutted.model.Address, gutted.model.Address)> = []
+    links: Map<(gutted.model.Address, gutted.model.Address), gutted.model.Link> = Map.new()
+}
+
+priv fn direct_sites(session: Session, target: gutted.model.Address) -> CallSites needs { gutted.analysis.Monitor } fails { Refusal } {
+    let result = CallSites {}
+    let index = reference_index(session, true, .Some(target), MOST_CALL_INDEX_ROWS)?
+    let lens = gutted.model.Lens.new(session.program, MOST_REFERENCE_STEPS)
+    let links = links_in(index, mut lens, target)?
+    let previous: Option<gutted.model.Address> = .None
+    for i in 0..links.len() {
+        if i % 256 == 0 { check_stored_cancelled()? }
+        let (link, kind) = links[i]
+        if kind != .Call || link.from.space != gutted.model.Space.main() { continue }
+        let key = (link.from, link.to)
+        if !result.links.contains(key) { result.links.insert(key, link) }
+        // Several operands may link the same instruction to the same target.
+        if previous == .Some(link.from) { continue }
+        previous = .Some(link.from)
+        for owner in call_neighbors(session, mut lens, link, true)? {
+            if result.sites.len() >= MOST_REFERENCE_STEPS { fail call_work_limit() }
+            result.sites.push((owner, link.from))
+        }
+    }
+    result.sites.sort()
+    result.sites.dedup()
+    result
+}
+
+@derive(Copy)
+priv struct CallSlice { link: gutted.model.Link, start: u64, end: u64 }
+
+/// Only a name linked to both the call instruction and its actual target qualifies.
+/// Parentheses inside literals, comments and other complete tokens are data.
+priv fn printed_calls(
+    text: gutted.model.Text, caller: gutted.model.Address, sites: CallSites,
+) -> Map<gutted.model.Address, CallSlice> needs { gutted.analysis.Monitor } fails { Refusal } {
+    let found: Map<gutted.model.Address, CallSlice> = Map.new()
+    let open: Vec<(u64, gutted.model.Link, u64)> = []
+    let (pos, token, depth, check) = (0u64, 0u64, 0u64, 0u64)
+    let heading = true
+    while pos < text.text.len() {
+        if pos >= check { check_stored_cancelled()?; check = pos + 4096 }
+        if token < text.spans.len() && text.spans[token].from == pos {
+            let span = text.spans[token]
+            token += 1
+            pos = span.to
+            if span.ink != .Name { continue }
+            let .Some(.Name(to)) = span.about else { continue }
+            let .Some(at) = span.at else { continue }
+            if heading && at == caller && to == caller { heading = false; continue }
+            if pos == text.text.len() || text.text.byte(pos) != '(' { continue }
+            if sites.links.lookup((at, to)) is .Some(link) { open.push((depth, link, span.from)) }
+            continue
+        }
+        let c = text.text.byte(pos)
+        pos += 1
+        if c == '(' { depth += 1 }
+        if c == ')' && depth > 0 {
+            depth -= 1
+            if !open.is_empty() && open[open.len() - 1].0 == depth {
+                let .Some((_, link, start)) = open.try_pop() else { continue }
+                found.insert(link.from, .{ link, start, end: pos })
+            }
+        }
+    }
+    found
+}
+
+priv fn call_site_row(
+    session: Session, caller: gutted.model.Address, target: gutted.model.Address, text: gutted.model.Text,
+    snippet: CallSlice, mut page: SourcePage,
+) -> bool fails { Refusal } {
+    let site = snippet.link.from
+    let name = session.name_of(caller)
+    let called = session.name_of(target)
+    let cost = snippet.end - snippet.start + name.len() + called.len() + 40
+    if cost > MAX_STORED_OUTPUT {
+        fail Refusal.bad_input("The call at $site exceeds the output limit.", "Use 'gut decompile $caller' to inspect it.")
+    }
+    if page.output < cost { return false }
+    page.output -= cost
+    let address = gutted.model.Text {}
+    address.write(session.address_text(site), .Address, .Some(site), .Some(.Link(snippet.link)))
+    let owner = gutted.model.Text {}
+    owner.write(name, .Name, .Some(caller), .Some(.Name(caller)))
+    let destination = gutted.model.Text {}
+    destination.write(called, .Name, .Some(target), .Some(.Name(target)))
+    let call = text.slice(snippet.start, snippet.end) ?? fail Refusal.not_found("$site")
+    page.table.rows.push(.{ cells: [move address, move owner, move destination, move call] })
+    true
+}
+
+/// The cursor counts candidate sites, including skipped callers. Recover each caller
+/// once per page, even if several of its calls occur on the same source line.
+priv fn call_sites(
+    session: Session, place: str, argument_names: bool, limit: u64, after: Option<str>,
+) -> Answer needs { gutted.analysis.Monitor } fails { Refusal } {
+    check_stored_cancelled()?
+    if limit == 0 || limit > 1000 { fail Refusal.bad_input("--limit must be between 1 and 1000.", "") }
+    let cursor = row_after(after)?
+    let at = session.place(place)?
+    let target = if session.program.import_at(at).is_some() { at } else { function_containing(session, at)? }
+    let calls = direct_sites(session, target)?
+    if cursor > calls.sites.len() || after is .Some(value) && value.starts_with("+") {
+        fail Refusal.bad_input("Invalid call site cursor.", "Use --after from the previous page.")
+    }
+    let page = SourcePage { limit, table: .{ columns: ["address", "caller", "target", "call"], rows: [] } }
+    if cursor == calls.sites.len() { return .SourceMatches { table: move page.table, diagnostics: [] } }
+    let .Some(processor) = session.knowledge.processor else { fail no_processor() }
+    let decompiler = decompiler_for(processor, session.knowledge.convention, calls.sites[cursor].0, argument_names)?
+    let (bytes, spans, visited) = (MOST_SOURCE_BYTES, MOST_SOURCE_SPANS, 0u64)
+    while cursor < calls.sites.len() && visited < 64 && page.table.rows.len() < limit {
+        check_stored_cancelled()?
+        let caller = calls.sites[cursor].0
+        let first = cursor == 0 || calls.sites[cursor - 1].0 != caller
+        let end = cursor + 1
+        while end < calls.sites.len() && calls.sites[end].0 == caller { end += 1 }
+        let body = source_body(session, decompiler, caller)
+        let (size, count) = source_size(body)
+        if size > bytes || count > spans {
+            if visited == 0 { fail Refusal.bad_input("The source for $caller exceeds the search limit.", "Use 'gut decompile $caller' to inspect it.") }
+            break
+        }
+        bytes -= size
+        spans -= count
+        visited += 1
+        match move body {
+            .Refused(why) => {
+                page.diagnostics.push(.Skipped { at: caller, refusal: move why })
+                cursor = end
+            },
+            .Recovered { text, warnings } => {
+                let found = printed_calls(text, caller, calls)?
+                let begin = cursor
+                if !first { warnings.clear() }
+                while cursor < end && page.table.rows.len() < limit {
+                    if cursor % 256 == 0 { check_stored_cancelled()? }
+                    let site = calls.sites[cursor].1
+                    if found.lookup(site) is .Some(snippet) {
+                        if !call_site_row(session, caller, target, text, snippet, mut page)? { break }
+                    } else {
+                        warnings.push(.{ at: site.offset(), what: "no direct call expression at this instruction" })
+                    }
+                    cursor += 1
+                }
+                if cursor > begin && !warnings.is_empty() { page.diagnostics.push(.Incomplete { at: caller, warnings: move warnings }) }
+                if cursor < end { break }
+            },
+        }
+    }
+    if cursor < calls.sites.len() { page.table.more = .Some("$cursor") }
+    .SourceMatches { table: move page.table, diagnostics: move page.diagnostics }
+}
