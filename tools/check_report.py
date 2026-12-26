@@ -20,6 +20,7 @@ import report_preview
 import report_settings
 import report_share
 import report_sort
+import report_syntax
 
 ROOT = Path(__file__).resolve().parents[1]
 SAMPLE = ROOT / "samples/bin/linux-x86_64/control_flow-O0"
@@ -591,6 +592,8 @@ def with_coverage_pages(page):
 # even when --only lists them in reverse, so the retype and second project come last.
 PROBES = {
     "functions": ("functions", BROWSE),
+    "syntax": ("syntax", report_syntax.CHECKS),
+    "syntax-narrow": ("syntax", report_syntax.CHECKS, "390,844"),
     "lines": ("functions", report_lines.CHECKS),
     "lines-narrow": ("functions", report_lines.CHECKS, "390,844"),
     "preview": ("functions", report_preview.CHECKS),
@@ -692,6 +695,8 @@ def verify(folder, executable, browser, jobs=DEFAULT_JOBS, only=None):
         open_sample(SAMPLE)
         if fixture == "functions":
             return export(fixture, "gcd", "main", "--callees", "--bookmarks")
+        if fixture == "syntax":
+            return export(fixture, "gcd", "main", "--callees", "--syntax", "--bookmarks")
         if fixture == "paged":
             return with_uses(page("functions"))
         if fixture == "find-long":

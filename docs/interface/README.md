@@ -6,11 +6,14 @@ The full list is in [features.tsv](features.tsv).
 
 ## Browse an offline report
 
+These examples use the [unoptimized Linux x86-64 control flow sample](../../samples/bin/linux-x86_64/control_flow-O0). From the repository root, open the sample once and export two functions with their callees.
+
 ```sh
-gut export html gcd main --callees > control-flow.html
+gut open samples/bin/linux-x86_64/control_flow-O0
+gut --project control_flow-O0 export html gcd main --callees --syntax > control-flow.html
 ```
 
-Open the file in a browser with JavaScript enabled. The report contains the selected code and needs no server or network connection. It is a read-only snapshot. Export again after changing the project.
+Open the file in a browser with JavaScript enabled. The report contains the selected code and needs no server or network connection. It is a read-only snapshot. Export again after changing the project. Omit `--syntax` for a smaller report without the tree.
 
 - Choose **Functions**, **Strings** or **Imports**. Press `/` to filter the list. The arrow keys follow matches as you type. The arrows above a long list page through 100 results at a time.
 - Click a line or an operator such as `%` in `gcd` to highlight the corresponding instructions. Click an instruction to follow the link back. A local variable highlights its other occurrences on the displayed page. Some expressions have only one recorded origin, and some instructions have no matching statement.
@@ -24,6 +27,32 @@ For a whole project use `gut export html --limit 25`. The page shows the command
 `gut --json export html` returns the report data. Each function pairs its listing with recovered text and warnings or a reason pseudocode was unavailable. Token offsets count UTF-8 bytes.
 
 To inspect the memory behind a line, run [`gut dump gcd --count 16 --marks`](../cli.md#inspect-program-and-file-bytes) in the original project. Use `gut dump "file-offset(gcd)" --count 16` to compare it with the original file.
+
+### Preview a call or a number
+
+In `main`, hover over the call to `gcd` or press Tab until the link has focus. The preview shows the destination, the recovered signature and the first lines of the function. In the assembly for `gcd`, preview the **used by** address `0x1002267` to see the `CALL gcd` instruction in `main`. Branch previews start at the target instruction. If pseudocode is unavailable, the viewer uses assembly from the export.
+
+Try the argument `84` in `main`. Its preview shows `0x54`, `0o124`, `0b1010100` and the ASCII character `T`. Integer previews preserve all 64 bits and skip the instruction byte column. Press Escape to dismiss a preview.
+
+By default, hovering takes 350 ms and keyboard focus opens the preview immediately. Code previews start with five lines. Turn the wheel over the preview to change the size by one line, or hold Shift to change it by four. Excerpts use up to 16 lines from a 16 KiB window. In **Settings**, search for `hover` to adjust the defaults, choose **Keyboard focus** or turn previews off.
+
+### Select lines and count addresses
+
+Drag to select part of a line. Hold Alt and drag in either pane to select whole lines on the current page. For example, select the first two instructions of `gcd`, `PUSH RBP` and `MOV RBP,RSP`. The footer shows **2 addresses**. It counts distinct instruction addresses on every line the selection touches. One pseudocode line can refer to several instructions.
+
+Use Alt with the wheel over a code pane to scroll sideways. Pseudocode line numbers start at 1 for each function and continue across pages. To hide them, clear **Pseudocode line numbers** under **Settings** → **Reading code**, then choose **Apply**.
+
+### Trace an expression through the syntax tree
+
+In a report exported with `--syntax`, click `%` in `gcd` and choose **Tree** or press Alt+T. Find `Binary % [unsigned] @ 0x1001f55` in the selected node. Its children show the operands. Each variable keeps the same number throughout the tree. Choose **Assembly** to see `DIV` at that address. Open **Tree** again and choose **Pseudocode** to return to the expression.
+
+The viewer disables a jump when the node has no matching instruction or source line. Enter prefers pseudocode and falls back to assembly. **Sync lines** also highlights the matching lines in the other pane.
+
+- Use ↑ and ↓ to select a node. Use ← and → to fold or open it. Hold Shift to fold or open the entire branch. **Collapse all** and **Expand all** act on the whole tree.
+- Press `/` in the tree and type `binary %`. The filter keeps each match's ancestors visible. Enable **Match path** and search for `while binary %` to find the remainder inside the loop. Each term can match a different node along the path.
+- **Copy branch** copies the selected node and its descendants with indentation, including folded and filtered-out rows. If the browser blocks clipboard access, copy the selected text manually. For branches over 8 MiB, select a smaller branch.
+
+The tree shows 200 nodes per page. A `Truncated` row marks omitted content, including branches that reach depth 64 or a tree that reaches 16,384 nodes. Nodes count toward the report's pseudocode limits. To inspect one function without exporting HTML, run `gut tree gcd`.
 
 ### Filter, sort and share results
 
@@ -55,14 +84,15 @@ Press **Alt+F** in `gcd` and type `a % b;`. The match spans several syntax token
 | Find in code | Alt+F, then Enter or Shift+Enter to cycle through matches |
 | Switch panels | F6 and Shift+F6 cycle through visible panels. Alt+1, Alt+2 and Alt+3 focus results, pseudocode and assembly. Alt+4 returns to the previous panel. |
 | Follow a bracket | Alt+M goes to the matching bracket and Alt+U to the enclosing pair |
+| Open the syntax tree | Alt+T in a report exported with `--syntax` |
 | Change the focused view's text size | Alt+= increases, Alt+− decreases and Alt+0 resets |
-| Dismiss a dialog or Find | Escape. Outside those controls it clears the quick search and selection. Column rules stay in effect. |
+| Dismiss a preview, dialog or Find | Escape. Outside those controls it clears the quick search and selection. Column rules stay in effect. |
 
 ### Customize the report
 
 Open **Settings** and type `assembly font` to narrow the controls. Try a larger font or more space between lines. You can change results, pseudocode and assembly independently. Choose **Light**, **Dark** or **Use system setting** and adjust syntax colors in the active palette. Preview changes immediately, reset one color or a whole group, then **Apply** to keep the preview in this tab or **Cancel** to restore the previous settings.
 
-Use **Export theme** to keep the settings after closing the page. **Import theme** previews a UTF-8 JSON file up to 16 KiB. For example, save this as `gutted-theme.json` and import it in another report.
+Use **Export theme** to save colors and text settings. Preview and line number options last until you reload or close the tab. **Import theme** previews a UTF-8 JSON file up to 16 KiB. For example, save this as `gutted-theme.json` and import it in another report.
 
 ```json
 {
