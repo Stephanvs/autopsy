@@ -48,6 +48,8 @@ unsigned gcd(unsigned a, unsigned b) {
 
 The project is saved in `control_flow-O0.gut` in the current folder. Open `gcd.svg` to see the four blocks of the loop. Run `./gut --json decompile gcd` to get the text, the addresses behind it and any warnings separately.
 
+Use `./gut export c gcd classify > selected.c` to save two functions together. The [export guide](docs/decompiler/README.md#export-pseudocode) covers whole projects, paging and incomplete results.
+
 The [sample programs](samples/README.md) include source code so you can check what the decompiler recovered.
 
 ## The plan

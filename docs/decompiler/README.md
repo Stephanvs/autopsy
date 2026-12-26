@@ -22,6 +22,22 @@ For known `printf` family prototypes, a literal format can tell Gutted how many 
 
 The decompiler refuses known signatures with unsupported values, including floating-point parameters and structures passed by value. Pointers to unsupported types can appear as `void *`. Missing declarations, unusual stack layouts and many vector operations can give incomplete results. A function without warnings can still contain mistakes. Use `gut disassemble NAME` to check a result.
 
+## Export pseudocode
+
+Use `gut export c` to write the project's functions in address order. To choose the order yourself, give a list of function names or addresses. If two choices refer to the same body, only the first counts.
+
+```sh
+gut export c gcd classify > selected.c
+gut export c > program.c
+gut --json export c --limit 50 > page.json
+```
+
+This is a listing for review. Functions can have missing declarations or duplicate structure definitions. Check each `// Incomplete` or `// Skipped` comment before reusing the text. An unknown name in an explicit selection stops the request. A function that the decompiler cannot recover gets a reason of its own, so the rest of the selection remains available.
+
+Each project page holds at most 1,000 functions, 8 MiB of source and diagnostics, and 500,000 linked spans. Use `--limit N` to request a smaller page. When more functions remain, the last comment gives the `--after ADDRESS` argument for the next page. For an explicit list, split large selections yourself. Paging options apply only to the whole project.
+
+The JSON response has a `Source.functions` array and a `Source.more` cursor. Each function has a start address and a `Recovered` or `Refused` body. A recovered body uses the same text, byte offsets and warnings as `gut --json decompile`. An absent cursor means the export is complete.
+
 ## What it covers
 
 **Representation and lifting.** The engine first rewrites every instruction as a few simple operations that mean the same thing on every processor. All later work happens on those operations.
