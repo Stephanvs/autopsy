@@ -1,0 +1,83 @@
+namespace gutted
+
+@derive(Eq, std.Json)
+pub struct PrototypePreview {
+    pub at: gutted.model.Address
+    pub declaration: str
+    pub prototype: gutted.model.Prototype
+    pub suggestion: bool
+    pub token: str = ""
+}
+
+priv fn check_prototype_cancelled() needs { gutted.analysis.Monitor } fails { Refusal } {
+    if gutted.analysis.Monitor.cancelled() { fail Refusal { reason: .Cancelled, message: "Prototype recovery cancelled." } }
+}
+
+priv fn infer_prototype(session: Session, at: gutted.model.Address) -> gutted.model.Prototype fails { Refusal } {
+    let program = session.program
+    if program.prototype_at(at).is_some() {
+        fail Refusal.bad_input("$at already has a prototype.", "Inspect it with 'gut show $at' or replace it with 'gut retype'.")
+    }
+    if program.thunk_at(at).is_some() {
+        fail Refusal.bad_input("$at is a stub.", "Inspect the target with 'gut show $at'.")
+    }
+    if program.layer_of(PROJECT) is .Some(layer) && program.has_words(layer, UNFINISHED) {
+        fail Refusal.bad_input("Analysis stopped before it finished.", "Finish analyzing the program before saving a prototype.")
+    }
+    if !body_of(session, at).any({ part => part.contains(at) }) ||
+        (program.layer_of(gutted.analysis.flow_pass().name) is .Some(flow) && !program.layer(flow).facts.problems.rows_of(.Function(at)).is_empty()) {
+        fail Refusal.bad_input("The recovered body at $at is incomplete.", "Use 'gut list problems' to review the analysis.")
+    }
+    let .Some(processor) = session.knowledge.processor else { fail no_processor() }
+    let decompiler = decompiler_for(processor, session.knowledge.convention, at)?
+    let result = recover_function(session, decompiler, at)?
+    if result.troubles.get_view(0) is .Some(problem) {
+        fail Refusal {
+            reason: .CannotDecompile, message: "Incomplete decompilation at ${gutted.model.Address.new(problem.at)}: ${problem.what}."
+            hint: "Review 'gut decompile $at' before declaring the prototype with 'gut retype'."
+        }
+    }
+    let prototype = match move result.tree.recovered_prototype() {
+        .Ok(value) => move value,
+        .Err(reason) => fail Refusal { reason: .CannotDecompile, message: move reason, hint: "Use 'gut retype' to supply a declaration." },
+    }
+    // The declaration must fit the same printer that shows the saved fact.
+    if result.tree.result.stars.to_u64() >= MOST_NESTING ||
+        result.tree.parameters.any({ id => result.tree.variables[id.index].of.stars.to_u64() >= MOST_NESTING }) {
+        fail Refusal.bad_input("The recovered prototype is too deeply nested to preview.", "Supply a declaration with 'gut retype'.")
+    }
+    prototype
+}
+
+priv fn save_prototype(
+    mut session: Session, author: Asker, place: str, apply: Option<str>,
+) -> Reply needs { gutted.analysis.Monitor, std.tasks.Tasks } fails { Refusal } {
+    check_prototype_cancelled()?
+    let at = function_containing(session, session.place(place)?)?
+    let prototype = infer_prototype(session, at)?
+    let name = session.name_of(at)
+    if name.len() > LONGEST_NAME { fail Refusal.bad_input("The name at $at exceeds $LONGEST_NAME bytes.", "Use a shorter function name.") }
+    let declaration = type_text(session.program, .Function(prototype.clone()), name)
+    let preview = PrototypePreview { at, declaration: move declaration, prototype: move prototype, suggestion: author.role == .Assistant }
+    let key = std.hash.Blake3.new()
+    key.update(std.hash.blake3(session.program.file))
+    key.update(std.hash.blake3(session.saved.journal))
+    key.update(std.hash.blake3(session.saved.suggestions))
+    key.update(std.hash.blake3(session.symbol_key))
+    key.update(std.json.encode(preview))
+    preview.token = std.enc.hex_str(key.finish()[..16])
+    check_prototype_cancelled()?
+    let .Some(reviewed) = apply else { return Reply { answer: .Prototype(move preview) } }
+    if reviewed != preview.token {
+        fail Refusal.bad_input("The review token does not match this prototype.", "Run the command without --apply to review the current declaration.")
+    }
+    change(mut session, author, "Saved prototype ${preview.declaration}.", [.Say(.Prototype { at, prototype: move preview.prototype })])
+}
+
+priv fn prototype_text(preview: PrototypePreview) -> str {
+    let action = if preview.suggestion { "suggestion" } else { "edit" }
+    let out = "Recovered at ${preview.at}\n${escape_control_characters(preview.declaration)};\n"
+    out.push("Check the types and argument count against the callers. Inference can miss unused arguments.\n")
+    out.push("To record this $action, repeat the command with --apply ${escape_control_characters(preview.token)}\n")
+    out
+}
