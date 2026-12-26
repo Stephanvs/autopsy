@@ -10,6 +10,7 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 
 ROOT = Path(__file__).resolve().parents[1]
+ARCHES = ("linux-x86_64", "macos-aarch64")
 SIDES = ("Source", "Destination")
 check = TestCase()
 
@@ -152,10 +153,11 @@ def run(folder, executable, arch):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("gut", type=Path, help="path to the built gut executable")
+    parser.add_argument("--arch", choices=ARCHES, help="check only this pair of samples")
     args = parser.parse_args()
     if not args.gut.is_file():
         parser.error(f"Cannot find {args.gut}")
-    for arch in ("linux-x86_64", "macos-aarch64"):
+    for arch in (args.arch,) if args.arch else ARCHES:
         with TemporaryDirectory(prefix="gutted-compare-") as temp:
             run(Path(temp).resolve(), args.gut.resolve(), arch)
 
