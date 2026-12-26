@@ -333,3 +333,29 @@ EXAMPLE int32_t stack_escape_bits(int32_t n)
     alter_bits((uint64_t)&local);
     return local;
 }
+
+EXAMPLE int leading32(uint32_t x)
+{
+    return x ? __builtin_clz(x) : 32;
+}
+
+EXAMPLE int leading64(uint64_t x)
+{
+    return x ? __builtin_clzll(x) : 64;
+}
+
+#if defined(__x86_64__) && !__STDC_HOSTED__
+__attribute__((target("popcnt")))
+#endif
+EXAMPLE int population32(uint32_t x)
+{
+    return __builtin_popcount(x);
+}
+
+#if defined(__x86_64__) && !__STDC_HOSTED__
+__attribute__((target("popcnt")))
+#endif
+EXAMPLE int population64(uint64_t x)
+{
+    return __builtin_popcountll(x);
+}

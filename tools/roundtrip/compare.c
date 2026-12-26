@@ -162,7 +162,8 @@ int main(void)
         static const uint64_t edges[][2] = {
             {UINT64_MAX, UINT64_MAX}, {UINT64_MAX, 1}, {UINT64_MAX, 0},
             {INT32_MAX, 1}, {INT32_MIN, 1}, {INT32_MIN, -1}, {INT32_MAX, -1},
-            {INT64_MIN, INT64_MIN}, {INT64_MIN, -1}, {INT64_MAX, INT64_MAX}
+            {INT64_MIN, INT64_MIN}, {INT64_MIN, -1}, {INT64_MAX, INT64_MAX},
+            {0, 0}, {1, 0}, {1ull << 31, 0}, {1ull << 32, 0}, {0xaaaaaaaaaaaaaaaaull, 0}
         };
         uint64_t left = bias;
         uint64_t right = ((uint64_t)original.values[0] << 32) | original.values[1];
@@ -176,6 +177,10 @@ int main(void)
         SCALAR(carry_sum64, left, right);
         SCALAR(signed_add_overflow, (int32_t)left, (int32_t)right);
         SCALAR(signed_sub_overflow, (int32_t)left, (int32_t)right);
+        SCALAR(leading32, (uint32_t)left);
+        SCALAR(leading64, left);
+        SCALAR(population32, (uint32_t)left);
+        SCALAR(population64, left);
 
         ARRAY(mix_store, values, i % 65, digits);
 
