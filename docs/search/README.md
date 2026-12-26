@@ -129,6 +129,7 @@ These expressions work wherever a command takes a place. Quote parentheses in a 
 | `gcd+4`, `0x1001f50-0x10` | One decimal or hexadecimal displacement from an address, name or source location |
 | `next-function(gcd)`, `previous-function(digits)` | The closest visible function start strictly after or before the place |
 | `next-label(gcd)`, `previous-label(digits)` | The closest address with a primary name in the same address space |
+| `next-unlabeled(gcd)`, `previous-unlabeled(gcd+1)` | The nearest later or earlier mapped byte without a visible primary name |
 | `next-code(gcd)`, `previous-data(gcd)` | The closest byte of the requested kind after leaving the current run |
 | `next-padding(gcd)`, `previous-undefined(gcd)` | The nearest padding or unclassified byte in mapped memory |
 | `next-different-byte(file:0x7)` | The first different value after the current run of equal bytes |
@@ -144,7 +145,9 @@ Use either `next-` or `previous-` with `code`, `data`, `padding`, `undefined`, `
 
 Item queries skip holes between mapped regions. Byte values can also be compared in the original file with `file:` addresses. Byte queries stop at an unreadable gap. In the sample ELF header, the zero run at `file:0x7` ends at `file:0xf`. The next different byte is at `file:0x10` and the next zero after that is at `file:0x11`.
 
-Item navigation stops after 65,536 steps across regions and classifications. A byte query can inspect up to 64 KiB plus eight times the file size, capped at 16 MiB and 65,536 reads. A work limit produces an error. Start closer to the target or use a paged byte search.
+On the same sample, `gut show "next-unlabeled(gcd)"` returns `0x1001f41`. In reverse, `previous-unlabeled(gcd+1)` skips the name at the function entry and returns `0x1001f3f`. An alias or a generated display name alone leaves a byte unlabeled.
+
+Item and unlabeled navigation stop after 65,536 steps. A byte query can inspect up to 64 KiB plus eight times the file size, capped at 16 MiB and 65,536 reads. A work limit produces an error. Start closer to the target or use a paged byte search.
 
 ## What it covers
 
