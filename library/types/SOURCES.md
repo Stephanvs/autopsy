@@ -29,11 +29,14 @@ added during normalization. The `_Noreturn` annotations come from declarations.
 * `windows.tsv` uses mingw-w64's `any-windows-any` headers. The following
   explicitly place their contents in the public domain. They are `consoleapi.h`,
   `corecrt_startup.h`, `evntprov.h`, `excpt.h`, `locale.h`, `math.h`, `new.h`,
-  `process.h`, `stdio.h`, `stdlib.h`, `winreg.h` and `winsock2.h`.
+  `corecrt.h`, `process.h`, `stdio.h`, `stdlib.h`, `string.h`, `winreg.h` and
+  `winsock2.h`. The declarations from `mingw/crt/crtexe.c` and
+  `mingw/misc/{ucrt__getmainargs,ucrt__wgetmainargs,ucrt_amsg_exit}.c`
+  have the same public-domain notice.
 * The remaining mingw-w64 headers used in `windows.tsv` use the project's
   [Zope Public License 2.1](LICENSE.mingw). They are `combaseapi.h`,
   `debugapi.h`, `errhandlingapi.h`, `fileapi.h`, `handleapi.h`, `heapapi.h`,
   `interlockedapi.h`, `libloaderapi.h`, `memoryapi.h`, `processenv.h`,
   `processthreadsapi.h`, `profileapi.h`, `stringapiset.h`, `synchapi.h`,
-  `sysinfoapi.h`, `threadpoolapiset.h`, `timezoneapi.h`, `winbase.h`, `winnt.h`
-  and `winuser.h`.
+  `sysinfoapi.h`, `threadpoolapiset.h`, `timezoneapi.h`, `winbase.h`, `winnt.h`,
+  `securitybaseapi.h` and `winuser.h`.
