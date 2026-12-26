@@ -32,6 +32,31 @@ gut find operand snprintf
 
 The first search returns `0x1000988  string  %s%s`. The second finds the same four bytes, `25732573`, even if nobody has identified them as a string. The other two commands show where the program uses the address and where it names the function.
 
+### List strings used by a function
+
+In the same project, compare the strings used by `main` with those used by the functions it calls.
+
+```sh
+gut list strings --function main --matching "%s%s"
+gut list strings --function main --callees --matching "%s%s"
+gut list strings --function copy_twice
+```
+
+The first list is empty. The second includes `0x1000988`, used at `0x1002165` in `copy_twice`. The **used by** column only includes instructions in the selected functions. Select a function by name, entry address or an address unique to its body. `--callees` follows recorded calls to local functions recursively, visiting each function once. A jump to another function does not count as a call.
+
+The optimized [sample](../../samples/bin/linux-x86_64/control_flow-O2) shares space between two strings. Open it in a fresh project folder and page through the results.
+
+```sh
+gut list strings --function 0x1001c20 --limit 1
+gut list strings --function 0x1001c20 --limit 1 --after 0x100054f
+```
+
+The first row shows `%s%s` at `0x100054f`. The next shows `%s` at `0x1000551`, two bytes into the same storage. Open the [offline report](../interface/README.md#follow-a-string-to-its-users) to follow either use into the assembly.
+
+Each row groups reads and pointers to one string address, including uses through one pointer slot. It shows the first four instruction addresses and counts any others. `--matching` looks for an exact substring in the displayed cells. A scoped page holds 1 to 1,000 matching rows. Use the last returned address with `--after` to continue. If a call tree exceeds 1,000 functions or traversal reaches its work limit, Gutted refuses the request. Select a smaller function or omit `--callees`.
+
+Omit both scope flags for the project-wide list, which also includes strings with no known users. For text beyond the 256-byte preview, use `gut find string`.
+
 ### Names, comments and instructions
 
 | Command | What it searches |

@@ -1,0 +1,106 @@
+namespace gutted
+
+test "a stripped function uses a literal and its suffix at two different addresses" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = Session.open(std.sys.Fs.read("samples/bin/linux-x86_64/control_flow-O2")?, Saved {})?
+        assert session.analyze() == .Finished
+        let request = cli.parse<Request>(["list", "strings", "--function", "0x1001c20", "--limit", "1"])?
+        let reply = session.ask(std.json.decode<Request>(std.json.encode(request))?, asker("page"))?
+        assert reply.additions == Saved {} && std.json.decode<Answer>(std.json.encode(reply.answer))? == reply.answer
+        let .Table(page) = reply.answer else { fail NotFound {} }
+        assert page.columns == ["address", "type", "text", "used by", "evidence"]
+        assert page.rows.len() == 1 && page.more == .Some("0x100054f")
+        assert [c.text.clone() for c in page.rows[0].cells] == ["0x100054f", "char [5]", "\"%s%s\"", "0x1001c73", "referenced"]
+        let rest = hits(mut session, .List { kind: .Strings, function: .Some("0x1001c5a"), after: page.more.clone(), limit: 1 })?
+        assert rest.rows.len() == 1 && rest.more.is_none()
+        let cells = rest.rows[0].cells
+        assert [c.text.clone() for c in cells] == ["0x1000551", "char [3]", "\"%s\"", "0x1001c5a", "referenced"]
+        assert cells[0].spans[0].at == .Some(at(0x1000551)) && cells[0].spans[0].about == .Some(.Cover(at(0x100054f)))
+        assert cells[3].spans[0].at == .Some(at(0x1001c5a))
+        assert cells[3].spans[0].about is .Some(.Link(link)) && link.from == at(0x1001c5a) && link.to == at(0x1000551)
+        let moved = hits(mut session, .List { kind: .Strings, function: .Some("main"), matching: "Moved Permanently", after: .None })?
+        assert moved.rows.len() == 1 && moved.rows[0].cells[3].text == "0x1001e44"
+        let other = hits(mut session, .List { kind: .Strings, function: .Some("main"), matching: "0x1001a9d", after: .None })?
+        assert other.rows.is_empty()
+        let all = hits(mut session, .List { kind: .Strings, matching: "Moved Permanently", after: .None })?
+        assert all.rows.len() == 1 && all.rows[0].cells[3].text == "0x1001a9d, 0x1001e44"
+    } }
+}
+
+test "callees add uses without letting unrelated functions or nonmatching rows into a page" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = sample()?
+        let direct = cli.parse<Request>(["list", "strings", "--function", "main", "--matching", "%s%s"])?
+        assert told(mut session, direct).is_empty()
+        let callees = cli.parse<Request>(["list", "strings", "--function", "main", "--callees", "--matching", "%s%s", "--limit", "1"])?
+        assert told(mut session, callees) == "0x1000988  char [5]  \"%s%s\"  0x1002165  referenced\n"
+        let one = hits(mut session, .List { kind: .Strings, function: .Some("copy_twice"), after: .None, limit: 1 })?
+        assert locations(one) == ["0x1000988"] && one.more == .Some("0x1000988")
+        let next = hits(mut session, .List { kind: .Strings, function: .Some("copy_twice"), after: one.more.clone(), limit: 1 })?
+        assert locations(next) == ["0x10009cb"] && next.more.is_none()
+        assert told(mut session, .List { kind: .Strings, function: .Some("gcd"), callees: true, after: .None }).is_empty()
+        provide { Monitor.Stopping } {
+            assert (try session.ask(callees, asker("cancel"))).err() is .Some(why) && why.reason == .Cancelled
+        }
+    } }
+}
+
+test "invalid string scopes never turn into project lists" {
+    provide { gutted.model.Library.Empty, Desk } {
+        let session = Session.open(tiny(), Saved {})?
+        for words in [
+            "functions --function entry", "imports --callees", "names --function entry --callees", "strings --callees"
+            "strings --function entry --limit 0", "strings --function entry --limit 1001"
+        ] {
+            let request = cli.parse<Request>("list $words".split(" "))?
+            assert (try session.ask(request, asker("invalid"))).err() is .Some(why) && why.reason == .BadInput
+        }
+        let absent = Request.List { kind: .Strings, function: .Some("missing"), after: .None }
+        assert (try session.ask(absent, asker("missing"))).err() is .Some(why) && why.reason == .NotFound
+        let old = std.json.decode<Request>(r#"{"List":{"kind":"Functions","matching":"","limit":1001,"after":null}}"#)?
+        assert told(mut session, old) == "0x1000  entry\n"
+    }
+}
+
+test "a recursive call tree counts each instruction once and follows one pointer to wide text" {
+    provide { gutted.model.Library.Empty, Desk } {
+        let file = tiny()
+        file.append_copy(Vec.filled(24, 0))
+        file.append_copy(['a', 0, 'b', 0, 0, 0])
+        let session = Session.open(move file, Saved {})?
+        let draft = gutted.model.Draft.new()
+        let entry = at(0x1000)
+        let other = at(0x1006)
+        let slot = at(0x1010)
+        let text = at(0x1018)
+        draft.say(.Region { at: entry, mapped: .{ name: ".text", access: .{ execute: true }, size: 30, file_offset: 64, file_size: 30 } })
+        draft.say(.Cover { at: entry, cover: .Code { size: 16 } })
+        draft.say(.Cover { at: slot, cover: .Data { size: 8, of: .Pointer(.Void) } })
+        draft.say(.Cover { at: text, cover: .Data { size: 6, of: .Array { of: .Character(2), count: 3 } } })
+        draft.say(.Function(entry))
+        draft.say(.Function(other))
+        draft.body(entry, gutted.model.Extent.new(entry, 6) ?? fail NotFound {})
+        draft.body(other, gutted.model.Extent.new(at(0x1005), 2) ?? fail NotFound {})
+        draft.say(.Link { link: .{ from: entry, to: other }, kind: .Call })
+        draft.say(.Link { link: .{ from: other, to: entry }, kind: .Call })
+        draft.say(.Link { link: .{ from: entry, to: slot }, kind: .Read })
+        draft.say(.Link { link: .{ from: slot, to: text }, kind: .Pointer })
+        for i in 1..6 { draft.say(.Link { link: .{ from: at(0x1000 + i), to: text }, kind: .Pointer }) }
+        draft.say(.Link { link: .{ from: at(0x1001), operand: 1, to: text }, kind: .Read })
+        draft.say(.Link { link: .{ from: at(0x1002), to: at(0x1019) }, kind: .Read })
+        draft.say(.Link { link: .{ from: at(0x1003), to: at(0x101a) }, kind: .Write })
+        draft.say(.Link { link: .{ from: other, to: at(0x101a) }, kind: .Pointer })
+        draft.say(.Link { link: .{ from: at(0x1007), to: at(0x101a) }, kind: .Pointer })
+        tell(mut session, PERSON, move draft)
+        let direct = hits(mut session, .List { kind: .Strings, function: .Some("entry"), after: .None })?
+        assert locations(direct) == ["0x1018"] && direct.rows[0].cells[2].text == "\"ab\""
+        let used = direct.rows[0].cells[3]
+        assert used.text == "0x1000, 0x1001, 0x1002, 0x1003 and 2 more"
+        assert used.spans[0].about == .Some(.Link(.{ from: entry, to: slot }))
+        let tree = hits(mut session, .List { kind: .Strings, function: .Some("entry"), callees: true, after: .None })?
+        assert locations(tree) == ["0x1018", "0x101a"] && tree.rows[0] == direct.rows[0]
+        assert [c.text.clone() for c in tree.rows[1].cells] == ["0x101a", "char16_t [2]", "\"b\"", "0x1006", "referenced"]
+        let shared = Request.List { kind: .Strings, function: .Some("0x1005"), after: .None }
+        assert (try session.ask(shared, asker("shared"))).err() is .Some(why) && why.reason == .Ambiguous
+    }
+}

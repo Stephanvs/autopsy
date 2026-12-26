@@ -61,7 +61,7 @@ The [emulator](docs/emulation/README.md) returns `6` for these arguments. Open `
 
 Use `./gut export c gcd classify > selected.c` to save two functions together. The [export guide](docs/decompiler/README.md#export-pseudocode) covers whole projects, paging and incomplete results.
 
-Try `./gut find string "%s%s"` to find a format string, then `./gut find operand snprintf` to see the calls that use this library function. Run `./gut decompile copy_twice` to read the surrounding code. The [search guide](docs/search/README.md#search-a-project) also covers byte patterns, numbers and addresses. You can [supply your own declarations](docs/types/README.md#import-a-c-header) with `./gut import types FILE`.
+To find a format string used by `main` or a function it calls, run `./gut list strings --function main --callees --matching "%s%s"`. In the report, choose **Strings** and search for `%s%s`. Select the result to see the instruction at `0x1002165` in `copy_twice`. The [search guide](docs/search/README.md#search-a-project) also covers byte patterns, numbers and addresses. You can [supply your own declarations](docs/types/README.md#import-a-c-header) with `./gut import types FILE`.
 
 The [sample programs](samples/README.md) include source code so you can check what the decompiler recovered.
 
