@@ -1,0 +1,95 @@
+namespace gutted.ir
+
+priv fn float_returns(op: Op, size: u8, width: u8, inputs: [u64], expected: u64) -> bool {
+    let f = Function.new(0)
+    let args: Vec<ValueId> = []
+    for i in 0..inputs.len() { args.push(f.input(.Parameter(i.to_u32()), size)) }
+    let result = f.push(op, width, args, 0, NOWHERE)
+    f.blocks.push(Block { effects: [result], end: .Return { value: .Some(result) } })
+    let world = World.new()
+    f.faults().is_empty() && f.run(inputs, mut world, 1) == .Returned(.Some(expected)) && world.calls.is_empty()
+}
+
+test "scalar IR computes single and double arithmetic without calling the world" {
+    assert float_returns(.FloatAdd, 4, 4, [0x3FC0_0000, 0x4010_0000], 0x4070_0000)
+    assert float_returns(.FloatSub, 8, 8, [0x4000_0000_0000_0000, 0x4008_0000_0000_0000], 0xBFF0_0000_0000_0000)
+    assert float_returns(.FloatMult, 4, 4, [0xBFC0_0000, 0x4000_0000], 0xC040_0000)
+    assert float_returns(.FloatDiv, 8, 8, [0x4008_0000_0000_0000, 0x4000_0000_0000_0000], 0x3FF8_0000_0000_0000)
+    assert float_returns(.FloatSqrt, 8, 8, [0x4022_0000_0000_0000], 0x4008_0000_0000_0000)
+    assert float_returns(.FloatDiv, 4, 4, [0x3F80_0000, 0x8000_0000], 0xFF80_0000)
+    assert float_returns(.FloatNegate, 4, 4, [0], 0x8000_0000)
+    assert float_returns(.FloatAbs, 8, 8, [0x8000_0000_0000_0000], 0)
+    assert float_returns(.FloatSqrt, 8, 8, [0x8000_0000_0000_0000], 0x8000_0000_0000_0000)
+}
+
+test "scalar IR treats NaNs as unordered and both zeroes as equal" {
+    let nan: u64 = 0x7FF8_0000_0000_0042
+    assert float_returns(.FloatEqual, 4, 1, [0x8000_0000, 0], 1)
+    assert float_returns(.FloatLess, 4, 1, [0xBF80_0000, 0], 1)
+    assert float_returns(.FloatLessEqual, 8, 1, [0, 0], 1)
+    assert float_returns(.FloatIsNan, 8, 1, [nan], 1)
+    assert float_returns(.FloatIsNan, 4, 1, [0x7F80_0000], 0)
+    assert float_returns(.FloatEqual, 8, 1, [nan, nan], 0)
+    assert float_returns(.FloatNotEqual, 8, 1, [nan, nan], 1)
+    assert float_returns(.FloatLess, 8, 1, [0, nan], 0)
+    assert float_returns(.FloatLessEqual, 8, 1, [nan, 0], 0)
+    assert float_returns(.FloatDiv, 4, 4, [0, 0], 0xFFC0_0000)
+    assert float_returns(.FloatAdd, 8, 8, [nan, 0], 0x7FF8_0000_0000_0000)
+}
+
+test "scalar IR rounds ties toward positive infinity and converts signed raw values" {
+    assert float_returns(.FloatCeil, 4, 4, [0xBFC0_0000], 0xBF80_0000)
+    assert float_returns(.FloatFloor, 8, 8, [0xBFF8_0000_0000_0000], 0xC000_0000_0000_0000)
+    assert float_returns(.FloatRound, 4, 4, [0x4020_0000], 0x4040_0000)
+    assert float_returns(.FloatRound, 8, 8, [0xBFF8_0000_0000_0000], 0xBFF0_0000_0000_0000)
+    assert float_returns(.FloatFromFloat, 8, 4, [0x3FF8_0000_0000_0000], 0x3FC0_0000)
+    assert float_returns(.FloatFromFloat, 4, 8, [0x8000_0000], 0x8000_0000_0000_0000)
+    for width in [1u8, 2, 4, 8] {
+        let minus_two = mask_of(width) - 1
+        assert float_returns(.FloatFromInt, width, 4, [minus_two], 0xC000_0000)
+        assert float_returns(.FloatTruncate, 8, width, [0xC004_0000_0000_0000], minus_two)
+    }
+}
+
+test "scalar IR truncates to a saturated signed 64 bit value before narrowing" {
+    assert float_returns(.FloatTruncate, 4, 4, [0x7FC0_0001], 0)
+    assert float_returns(.FloatTruncate, 8, 8, [0x7FF0_0000_0000_0000], 0x7FFF_FFFF_FFFF_FFFF)
+    assert float_returns(.FloatTruncate, 4, 8, [0xFF80_0000], 0x8000_0000_0000_0000)
+    assert float_returns(.FloatTruncate, 8, 4, [0x43E0_0000_0000_0000], 0xFFFF_FFFF)
+    assert float_returns(.FloatTruncate, 4, 1, [0x4300_0000], 0x80)
+}
+
+test "scalar IR keeps floating effects in order across memory and simplification" {
+    let f = Function.new(0)
+    let at = f.input(.Parameter(0), 8)
+    let x = f.push(.Load, 4, [at], 0, NOWHERE)
+    let y = f.push(.FloatMult, 4, [x, x], 0, NOWHERE)
+    let z = f.push(.FloatFromFloat, 8, [y], 0, NOWHERE)
+    let store = f.push(.Store, 0, [at, z], 0, NOWHERE)
+    let integer = f.push(.FloatTruncate, 4, [z], 0, NOWHERE)
+    let result = f.push(.ZeroExtend, 8, [integer], 0, NOWHERE)
+    f.blocks.push(Block { effects: [x, y, z, store, integer], end: .Return { value: .Some(result) } })
+    for optimized in [false, true] {
+        if optimized { f = f.simplify(Rules.new(true)?) }
+        assert f.faults() == []
+        let world = World.new()
+        world.store(16, 4, 0xBFC0_0000)
+        assert f.run([16], mut world, 1) == .Returned(.Some(2))
+        assert world.load(16, 8) == 0x4002_0000_0000_0000
+        assert world.calls.is_empty()
+    }
+}
+
+test "scalar IR refuses malformed operations instead of inventing a call" {
+    assert gutted.emulate.scalar_float(.IntAdd, 4, [4, 4], [1, 2]) == .None
+    assert gutted.emulate.scalar_float(.FloatAdd, 4, [4, 4], [0]) == .None
+    assert gutted.emulate.scalar_float(.FloatNegate, 4, [], []) == .None
+    let f = Function.new(0)
+    let x = f.input(.Parameter(0), 4)
+    let y = f.input(.Parameter(1), 8)
+    let bad = f.push(.FloatAdd, 4, [x, y], 0, NOWHERE)
+    f.blocks.push(Block { effects: [bad], end: .Return { value: .Some(bad) } })
+    let world = World.new()
+    assert f.run([0, 0], mut world, 1) == .Unsupported(.FloatAdd)
+    assert world.calls.is_empty()
+}

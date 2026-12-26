@@ -98,15 +98,21 @@ def verify_stages(gut):
 
 
 def verify_diagnostics(gut):
-    name = "average_temperature"
+    # This x87 FABS operates on an extended register outside scalar float support.
+    name = "0x140006900"
     function, = gut("export", "ir", name)["IrExport"]["page"]["functions"]
     warnings = function["warnings"]
-    check.assertTrue(warnings)
+    check.assertIn(0x140006936, [w["at"] for w in warnings if "FLOAT_ABS" in w["what"]])
     check.assertEqual(gut("ir", name)["Ir"]["warnings"], warnings)
-    value = function["operations"][0]["value"]["id"]
+    value, = [op["value"] for op in function["operations"] if op["value"]["at"] == "0x140006936"
+              and op["value"]["name"] == "FLOAT_ABS"]
+    check.assertEqual((value["op"], value["width"]), ("named", 16))
     check.assertEqual(gut("ir", name, "--stage", "optimized")["Ir"]["warnings"], warnings)
-    check.assertEqual(gut("ir-uses", name, f"v{value}", "--stage", "optimized")["IrUses"]["warnings"], warnings)
-    check.assertEqual(gut("ir-block", name, "b0", "--stage", "optimized")["IrBlock"]["page"]["warnings"], warnings)
+    uses = gut("ir-uses", name, str(value["id"]), "--stage", "optimized")["IrUses"]
+    check.assertEqual(uses["warnings"], warnings)
+    check.assertEqual([arg["value"]["width"] for arg in uses["inputs"]], [16])
+    block = gut("ir-block", name, str(value["block"]), "--stage", "optimized")["IrBlock"]["page"]
+    check.assertEqual(block["warnings"], warnings)
 
 
 def verify(folder, executable):
@@ -123,10 +129,11 @@ def verify(folder, executable):
     def files():
         return {p: p.read_bytes() for p in project.glob("*.gut/**/*") if p.is_file()}
 
-    for sample, inspect in (("control_flow-O0", verify_stages), ("data_types-O0", verify_diagnostics)):
+    for arch, sample, inspect in (("linux-x86_64", "control_flow-O0", verify_stages),
+                                  ("windows-x86_64", "data_types-O0.exe", verify_diagnostics)):
         project = folder / sample
         project.mkdir()
-        gut("open", ROOT / "samples/bin/linux-x86_64" / sample)
+        gut("open", ROOT / "samples/bin" / arch / sample)
         before = files()
         check.assertIn(project / f"{sample}.gut/file", before)
         inspect(gut)

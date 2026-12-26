@@ -1,0 +1,124 @@
+namespace gutted.decompile
+
+/// Keep the ABI, bitwise users and ambiguous storage in their original representation.
+/// Constants can participate in unrelated expressions, so type them at the use site.
+priv fn infer_floats(mut t: Typing, f: gutted.ir.Function, values: [gutted.ir.ValueId], order: [gutted.ir.BlockId]) {
+    if !values.any({ id => f.op(id).is_float() }) { return }
+    let candidates: Set<u32> = Set.new()
+    let raw: Set<u32> = Set.new()
+    for block in order {
+        let end = f.blocks[block.index].end
+        if f.float_result.is_some() && end is .Return { .. } { continue }
+        if end.reads() is .Some(id) { let _ = raw.insert(t.find(id)) }
+    }
+    for id in values {
+        let op = f.op(id)
+        if produces_float(op) {
+            let _ = candidates.insert(t.find(id))
+        } else if !(op is .Load | .Phi) {
+            let _ = raw.insert(t.find(id))
+        }
+        let args = f.args(id)
+        for i in 0..args.len() {
+            if f.op(args[i]) is .Constant || op is .Store && i == 1 { continue }
+            let class = t.find(args[i])
+            if op.is_float() && op != .FloatFromInt {
+                let _ = candidates.insert(class)
+            } else {
+                let _ = raw.insert(class)
+            }
+        }
+    }
+    for class in 0u32..f.values.len().to_u32() {
+        if !candidates.contains(class) { continue }
+        if raw.contains(class) || t.facts[class].declared.is_some() || t.facts[class].is_pointer { continue }
+        t.facts[class].declared = .Some(CType.floating(f.width(gutted.ir.ValueId { index: class })))
+    }
+}
+
+/// Read a constant pool only when the entire scalar lies in readable, immutable memory.
+/// The load stays in SSA with its instruction and address, even when C shows the value.
+priv fn read_float_constants(mut lens: gutted.model.Lens, plan: Plan, t: Typing, big: bool, mut readable: Readable) {
+    let f = plan.f
+    for block in plan.order {
+        for id in f.blocks[block.index].effects {
+            if !(f.op(id) is .Load) || !(f.width(id) is 4 | 8) { continue }
+            let .Some(address) = f.constant(f.arg(id, 0)) else { continue }
+            if t.facts[t.find(id)].declared != .Some(CType.floating(f.width(id))) { continue }
+            let width = f.width(id).to_u64()
+            let at = gutted.model.Address.new(address)
+            let .Some(area) = gutted.model.Extent.new(at, width) else { continue }
+            let bytes: [u8; 8] = [0; 8]
+            let fits = for i in 0..width {
+                let .Some(there) = lens.region_at(at.space.at(address + i)) else { break false }
+                if !there.value.access.read || there.value.access.write || !there.extent.contains(area.last()) { break false }
+            } else { true }
+            if !fits || lens.read(at, mut bytes[..width]) != width { continue }
+            let bits: u64 = 0
+            for i in 0..width { bits = bits << 8 | bytes[if big { i } else { width - 1 - i }].to_u64() }
+            readable.float_loads.insert(id, bits)
+        }
+    }
+}
+
+priv fn float_name(width: u8) -> str { if width == 4 { "float" } else { "double" } }
+
+/// Reinterpret storage at a type boundary. Arithmetic conversions use a real C cast instead.
+pub fn Expresser.reinterpret(mut e: Expresser, id: ExpressionId, to: CType) -> ExpressionId {
+    let from = e.tree.type_of(id)
+    let origin = e.tree.expressions[id.index].origin
+    if from.is_float() {
+        let name = "${float_name(from.size())}_bits"
+        let bits = e.tree.express(.Call { name, at: .None, arguments: [id] }, CType.integer(from.size(), false), origin)
+        return e.convert(bits, to)
+    }
+    let bits = e.convert(id, CType.integer(to.size(), false))
+    if e.tree.expressions[bits.index].form is .Number(value) { return e.tree.express(.Number(value), to, origin) }
+    e.tree.express(.Call { name: "${float_name(to.size())}_from_bits", at: .None, arguments: [bits] }, to, origin)
+}
+
+priv fn Expresser.float_operand(mut e: Expresser, arg: gutted.ir.ValueId) -> ExpressionId {
+    let of = CType.floating(e.plan.f.width(arg))
+    if e.plan.f.constant(arg) is .Some(bits) { return e.tree.express(.Number(bits), of, e.plan.f.values[arg.index].origin) }
+    e.convert(e.read(arg), of)
+}
+
+pub fn Expresser.float_expression(mut e: Expresser, id: gutted.ir.ValueId) -> ExpressionId {
+    let v = e.plan.f.values[id.index]
+    let arg = e.plan.f.arg(id, 0)
+    let width = e.plan.f.width(arg)
+    let of = if v.op.float_predicate() { BOOL } else if v.op is .FloatTruncate { CType.integer(v.width, true) } else { CType.floating(v.width) }
+    if v.op is .FloatFromInt {
+        let source = e.convert(e.read(arg), CType.integer(width, true))
+        return e.tree.express(.Cast(source), of, v.origin)
+    }
+    let left = e.float_operand(arg)
+    let operator: Operator = match v.op {
+        .FloatAdd => .Add,
+        .FloatSub => .Subtract,
+        .FloatMult => .Multiply,
+        .FloatDiv => .Divide,
+        .FloatEqual => .Equal,
+        .FloatNotEqual => .NotEqual,
+        .FloatLess => .Less,
+        .FloatLessEqual => .LessEqual,
+        .FloatNegate => return e.tree.express(.Negate(left), of, v.origin),
+        .FloatFromFloat => return e.tree.express(.Cast(left), of, v.origin),
+        _ => {
+            let suffix = if width == 4 { "f" } else { "" }
+            let name = match v.op {
+                .FloatIsNan => "isnan",
+                .FloatAbs => "fabs$suffix",
+                .FloatSqrt => "sqrt$suffix",
+                .FloatCeil => "ceil$suffix",
+                .FloatFloor => "floor$suffix",
+                // P-code breaks ties towards positive infinity. C round breaks them away from zero.
+                .FloatRound => "pcode_round$suffix",
+                _ => "pcode_trunc_i${v.width.to_u32() * 8}",
+            }
+            return e.tree.express(.Call { name, at: .None, arguments: [left] }, of, v.origin)
+        },
+    }
+    let right = e.float_operand(e.plan.f.arg(id, 1))
+    e.tree.express(.Binary { operator, left, right }, of, v.origin)
+}

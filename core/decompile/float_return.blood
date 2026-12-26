@@ -1,0 +1,87 @@
+namespace gutted.decompile
+
+priv fn produces_float(op: gutted.ir.Op) -> bool {
+    op.is_float() && !op.float_predicate() && op != .FloatTruncate
+}
+
+/// A leaf may finish with unrelated scratch values in either return register.
+/// Try the scalar lane only when its width is unambiguous and the ABI leaves the result open.
+priv fn possible_float_width(mut lens: gutted.model.Lens, f: gutted.ir.Function) -> Option<u8> {
+    if !f.calls.is_empty() { return .None }
+    let width: u8 = 0
+    for v in f.values {
+        if !produces_float(v.op) { continue }
+        if width != 0 && width != v.width { return .None }
+        width = v.width
+    }
+    if width == 0 { return .None }
+    let known = prototype_at(mut lens, gutted.model.Address.new(f.address))
+    if declared_result(mut lens, f.address, known).is_some() { return .None }
+    .Some(width)
+}
+
+/// The original register state is still available here. Reading the other result
+/// can open more phis, so finish them in the alternative before discarding the places.
+priv fn float_return_candidate(
+    mut l: Lifter, mut lens: gutted.model.Lens, p: gutted.processors.Processor, order: [gutted.ir.BlockId],
+) -> Option<gutted.ir.Function> {
+    if !(l.listing.mode is .Decompile) || !l.listing.troubles.is_empty() { return .None }
+    let width = possible_float_width(mut lens, l.f)?
+    let name = if p.id.starts_with("x86:LE:64:") { "XMM0_Qa" }
+        else if p.id.starts_with("AARCH64:LE:64:") { "d0" } else { return .None }
+    let lane = p.register_named(name)?
+    if lane.space != l.convention.registers || lane.size < width.to_u32() { return .None }
+    let offset = lane.offset.to_i64()
+    // read_place assumes a covered range. A leaf may only have touched other vector registers.
+    if !l.places.ranges.any({ r => r.space == lane.space.index && r.offset == offset && r.size >= width.to_u32() }) { return .None }
+    let candidate = l.f.clone()
+    candidate.float_result = .Some(width)
+    for block in order {
+        if !(candidate.blocks[block.index].end is .Return { .. }) { continue }
+        let value = read_place(mut l.places, mut candidate, block, lane.space.index, offset, width.to_u32(), gutted.ir.NOWHERE)
+        candidate.blocks[block.index].end = .Return { value: .Some(value) }
+    }
+    close_places(mut l.places, mut candidate)
+    .Some(move candidate)
+}
+
+/// A single plausible integer or pointer exit takes priority over a floating-point temporary.
+priv fn has_integer_return(mut lens: gutted.model.Lens, f: gutted.ir.Function, convention: Convention) -> bool {
+    for block in f.order() {
+        let .Return { value: .Some(id) } = f.blocks[block.index].end else { continue }
+        let width = result_width(mut lens, f, id, convention, 0)
+        if width != 0 && width != UNTOUCHED { return true }
+    }
+    false
+}
+
+/// After promotion a reload of a spilled result becomes the original producer
+/// or a join of the possible results. Zero can accompany a producer on another path.
+priv fn supported_float_return(f: gutted.ir.Function) -> bool {
+    let .Some(width) = f.float_result else { return false }
+    let open: Vec<gutted.ir.ValueId> = []
+    for block in f.order() {
+        let body = f.blocks[block.index]
+        // A stored value may have been intended solely for an output parameter.
+        if body.effects.any({ id => f.op(id) is .Store }) { return false }
+        match body.end {
+            .Return { value: .Some(id) } => open.push(id),
+            .Return { value: .None } | .Stop => return false,
+            _ => {},
+        }
+    }
+    let seen: Set<gutted.ir.ValueId> = Set.new()
+    let produced = false
+    while open.try_pop() is .Some(id) {
+        if !seen.insert(id) { continue }
+        if f.width(id) != width { return false }
+        match f.op(id) {
+            .Phi => for arg in f.args(id) { open.push(arg) },
+            .Select => for arg in f.args(id)[1..] { open.push(arg) },
+            .Constant if f.constant(id) == .Some(0) => {},
+            op if produces_float(op) => produced = true,
+            _ => return false,
+        }
+    }
+    produced
+}
