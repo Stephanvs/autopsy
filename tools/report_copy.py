@@ -1,13 +1,29 @@
 """Exercise code copy and full screen with a private clipboard and a mock display."""
 
 CHECKS = r"""
-const written = [];
+const written = [], formatted = [];
 let denied = false;
-Object.defineProperty(navigator,'clipboard',{value:{writeText: async text => {
-    if (denied) throw Error('Clipboard unavailable');
-    written.push(text);
-}}});
+// Keep the real ClipboardItem and Blob constructors, but capture their input.
+// Sequential Blob.text() reads can outlive Chromium's virtual time budget.
+const contents = new WeakMap();
+window.Blob = class extends Blob {
+    constructor(parts,options) {
+        super(parts,options);
+        contents.set(this,parts.join(''));
+    }
+};
+Object.defineProperty(navigator,'clipboard',{value:{
+    writeText: async text => {
+        if (denied) throw Error('Clipboard unavailable');
+        written.push(text);
+    },
+    write: async items => {
+        if (denied) throw Error('Clipboard unavailable');
+        formatted.push(items);
+    }
+}});
 const dialog = el('copy-dialog'), mode = el('copy-format'), output = el('copy-output');
+const colored = el('copy-colored');
 const selected = el('copy-selected'), write = el('copy-write'), repeat = el('copy-again');
 const status = el('copy-status'), selection = window.getSelection();
 function format(name) {
@@ -18,8 +34,23 @@ function selectRows(first,last=first) {
     selection.setBaseAndExtent(first,0,last,last.childNodes.length);
 }
 function fits() {
-    return dialog.scrollWidth <= dialog.clientWidth && output.getBoundingClientRect().right <= innerWidth &&
+    return dialog.scrollWidth <= dialog.clientWidth && (output.hidden ? colored : output).getBoundingClientRect().right <= innerWidth &&
         one('.tools').scrollWidth <= one('.tools').clientWidth;
+}
+async function clipboardListing(expected) {
+    const items = formatted.at(-1), item = items[0];
+    check(items.length === 1 && item.types.length === 2 && item.types.includes('text/html') &&
+        item.types.includes('text/plain'), 'write both formats together in one clipboard item');
+    const markup = await item.getType('text/html'), text = await item.getType('text/plain');
+    const html = contents.get(markup), plain = contents.get(text);
+    check(markup.size === encoder.encode(html).length && text.size === encoder.encode(plain).length,
+        'preserve both UTF-8 payload sizes');
+    const doc = new DOMParser().parseFromString(html,'text/html');
+    check(plain === expected && doc.body.textContent === expected && doc.body.children.length === 1 &&
+        doc.body.firstChild.matches('pre'), 'plain and rich text carry the same listing, including whitespace');
+    check(Array.from(doc.body.querySelectorAll('*')).every(node => node.matches('span,pre') &&
+        Array.from(node.attributes).every(attr => attr.name === 'style')), 'export only inert text and inline styles');
+    return html;
 }
 const original = entries[0].source.Recovered.text.text;
 check(!dialog.open && repeat.disabled && !written.length, 'copy requires an explicit request');
@@ -92,12 +123,70 @@ check(dialog.open && document.activeElement === output && output.value === 'PUSH
 click('#copy-close');
 selection.removeAllRanges();
 denied = false;
+
+click('#settings');
+const keywordColor = el('settings-color-Keyword');
+keywordColor.value = '#123456';
+keywordColor.dispatchEvent(new Event('input'));
+click('#settings-apply');
+selectRows(rows[1],rows[2]);
+const two = selection.toString();
+click('#copy-code');
+format('html');
+check(selected.checked && !selected.disabled && !colored.hidden && output.hidden && fits() &&
+    colored.textContent === two && !two.includes('4889e5') && !formatted.length && written.length === 3,
+    'preview selected colored rows without writing or exposing hidden bytes');
+const push = all('#copy-colored span').find(node => node.textContent === 'PUSH');
+check(push.style.color === 'rgb(18, 52, 86)' && getComputedStyle(push).color ===
+    getComputedStyle(rows[1].querySelector('.Keyword')).color, 'carry the custom keyword color into the preview');
+write.click();
+await Promise.resolve();
+check(formatted.length === 1 && !repeat.disabled && repeat.title.includes('Colored listing'),
+    'remember the colored format only after an explicit copy');
+check((await clipboardListing(two)).includes('rgb(18, 52, 86)'), 'preserve inline syntax colors on the clipboard');
+click('#copy-close');
+click('#bytes');
+selectRows(divide);
+const fullRow = selection.toString();
+press('r',true);
+await Promise.resolve();
+check(!dialog.open && formatted.length === 2 && fullRow.includes(divide.querySelector('.bytes').textContent.trim()),
+    'repeat the colored copy with the new selection and current byte visibility');
+await clipboardListing(fullRow);
+selection.removeAllRanges();
+repeat.click();
+check(dialog.open && write.disabled && mode.value === 'html' && !colored.textContent && formatted.length === 2,
+    'do not expand a missing repeated selection to the full listing');
+click('#copy-close');
+click('#bytes');
+for (const unavailable of [false,true]) {
+    const savedWrite = navigator.clipboard.write;
+    if (unavailable) navigator.clipboard.write = undefined;
+    denied = !unavailable;
+    selectRows(rows[1],rows[2]);
+    repeat.click();
+    await Promise.resolve();
+    check(dialog.open && document.activeElement === colored && selection.toString() === two &&
+        status.textContent.includes('Ctrl+C') && formatted.length === 2 && written.length === 3,
+        'select the colored preview for manual copying when rich clipboard access fails or is unavailable');
+    click('#copy-close');
+    selection.removeAllRanges();
+    navigator.clipboard.write = savedWrite;
+    denied = false;
+}
 await navigate(() => { location.hash = '#' + entries.find(e => e.listing.name === 'main').listing.at; });
 click('#copy-code');
 format('bare');
 check(output.value.includes('CALL gcd') && output.value.includes('LEA RDI,[place_10009ce]') &&
     !output.value.includes('classify:') && !output.value.includes(';') && fits(),
     'exclude referenced strings and trailing comments from instructions');
+format('html');
+check(colored.textContent.includes('CALL gcd') && colored.textContent.includes('main:') &&
+    !colored.querySelector('a,[href],[data-at]') && status.textContent.includes('All assembly pages') && fits(),
+    'include labels and call names as inert text when copying the entire listing');
+format('bare');
+check(colored.hidden && !colored.childElementCount && !output.hidden && output.value.includes('CALL gcd'),
+    'return to plain formats without retaining stale markup');
 click('#copy-close');
 const link = all('#source a').find(node => node.textContent === 'gcd');
 link.focus();
@@ -115,6 +204,29 @@ panes[0].lines = [];
 format('source');
 check(write.disabled && status.textContent.includes('unavailable'), 'handle missing pseudocode');
 panes[0].lines = saved;
+const assembly = panes[1].lines, truncated = entries[current].listing.truncated;
+const literal = '測試 🦀 </pre><img onerror="unexpected()"> & <b>text</b>';
+panes[1].lines = Array.from({length:401},() => [{text:'line'}]);
+panes[1].lines.push([{text:'; ',span:{ink:'Comment'}},{text:literal,span:{ink:'Text'}},{text:' <tail>'}]);
+entries[current].listing.truncated = true;
+format('html');
+const allLines = 'line\n'.repeat(401) + '; ' + literal + ' <tail>';
+check(colored.textContent === allLines && !colored.querySelector('img,b,tail') &&
+    status.textContent.includes('truncated') && formatted.length === 2, 'preview off-page literal text and truncation');
+write.click();
+await Promise.resolve();
+const payload = await clipboardListing(allLines);
+check(payload.includes('&lt;/pre&gt;&lt;img') && payload.includes('&amp;') && payload.includes('&lt;tail&gt;'),
+    'escape both styled and unstyled listing data');
+panes[1].lines = [[{text:'&'.repeat(1680000)}]];
+format('html');
+check(!colored.childElementCount && write.disabled && status.textContent.includes('8 MiB'),
+    'apply the copy budget to escaped HTML, including formatting');
+panes[1].lines = [];
+format('html');
+check(write.disabled && status.textContent.includes('No assembly'), 'handle an empty listing');
+panes[1].lines = assembly;
+entries[current].listing.truncated = truncated;
 click('#copy-close');
 
 const full = el('full-screen');
