@@ -1,0 +1,136 @@
+namespace gutted
+
+priv fn type_search_fixture() -> Session needs { gutted.model.Library, gutted.analysis.Monitor, std.tasks.Tasks } fails { Refusal } {
+    let session = Session.open(tiny(), Saved {})?
+    let header: Vec<gutted.types.Source> = [.{ name: "types.h", text: """
+        typedef struct Packet { unsigned count; const char *data; } Packet;
+        typedef const Packet Pair[2];
+        struct PacketId { unsigned data; unsigned tag; };
+        union Payload { int data; void *pointer; };
+        enum State : signed char { Bad = -1, Ready = 4, Waiting = 4 };
+        enum Mask : unsigned char { All = 255 };
+        typedef int (*Handler)(const Packet *packetArg);
+        int sendPacket(Packet packetArg, int flags);
+        """ }]
+    let imported = session.ask_with_sources(.Import { kind: .Types, file: "types.h" }, asker("import"), header)?
+    Session.open(tiny(), imported.additions)?
+}
+
+test "find types combines name, kinds, members, sizes and required offsets in a read-only request" {
+    provide { gutted.model.Library.Empty, Desk } {
+        let session = type_search_fixture()?
+        let request = cli.parse<Request>([
+            "find-types", "--name", "pack", "--kind", "union", "--kind", "struct", "--member", "DATA",
+            "--ignore-case", "--size", "8", "--size", "0x10..24", "--offset", "0", "--offset", "0x8"
+        ])?
+        let reply = session.ask(std.json.decode<Request>(std.json.encode(request))?, asker("view"))?
+        assert reply.additions == Saved {}
+        let .Table(page) = std.json.decode<Answer>(std.json.encode(reply.answer))? else { fail NotFound {} }
+        assert page.columns == ["name", "kind", "bytes", "match", "author"] && page.more.is_none()
+        assert coverage_cells(page) == [["struct Packet", "struct", "16", "+8 data", "person"]]
+        for i in [0u64, 3] {
+            assert page.rows[0].cells[i].spans[0].about == .Some(.Type(gutted.model.TypeId.of("struct Packet")))
+        }
+        let fields = hits(mut session, .FindTypes { member: .Some("data"), offset: ["0"] })?
+        assert locations(fields) == ["struct PacketId", "union Payload"]
+        assert locations(hits(mut session, .FindTypes { offset: ["8", "0", "0"] })?) == ["struct Packet"]
+        assert hits(mut session, .FindTypes { name: .Some("packet") })?.rows.is_empty()
+        assert hits(mut session, .FindTypes { offset: ["1"] })?.rows.is_empty()
+    }
+}
+
+test "find types measures aliases and pages by name across filtered declarations" {
+    provide { gutted.model.Library.Empty, Desk } {
+        let session = type_search_fixture()?
+        let first = hits(mut session, .FindTypes { name: .Some("Packet"), size: ["8", "16..32"], limit: 1 })?
+        assert coverage_cells(first) == [["Packet", "alias", "16", "", "person"]] && first.more.is_some()
+        let tail = hits(mut session, .FindTypes { name: .Some("Packet"), size: ["8", "16..32"], limit: 2, after: first.more.clone() })?
+        assert locations(tail) == ["struct Packet", "struct PacketId"] && tail.more.is_none()
+        assert locations(hits(mut session, .FindTypes { kind: [.Alias], size: ["0x20"] })?) == ["Pair"]
+        let _ = session.ask(.Undo, asker("undo"))?
+        assert hits(mut session, .FindTypes {})?.rows.is_empty()
+        let _ = session.ask(.Redo, asker("redo"))?
+        assert locations(hits(mut session, .FindTypes { kind: [.Alias], size: ["8..16"] })?) == ["Handler", "Packet"]
+    }
+}
+
+test "find types matches parameters on named prototypes and callbacks without assigning functions an object size" {
+    provide { gutted.model.Library.Empty, Desk } {
+        let session = type_search_fixture()?
+        let page = hits(mut session, .FindTypes { member: .Some("Arg") })?
+        assert coverage_cells(page) == [
+            ["Handler", "alias", "8", "packetArg", "person"],
+            ["sendPacket", "function", "?", "packetArg", "person"]
+        ]
+        let functions = hits(mut session, .FindTypes { kind: [.Function], member: .Some("flags") })?
+        assert locations(functions) == ["sendPacket"]
+        assert hits(mut session, .FindTypes { kind: [.Function], size: ["0..8"] })?.rows.is_empty()
+    }
+}
+
+test "find types respects enum width and sign and applies both filters to the same constant" {
+    provide { gutted.model.Library.Empty, Desk } {
+        let session = type_search_fixture()?
+        let negative = hits(mut session, cli.parse<Request>(["find-types", "--value", "-1"])?)?
+        assert coverage_cells(negative) == [["enum State", "enum", "1", "Bad = -1", "person"]]
+        assert locations(hits(mut session, .FindTypes { value: .Some("0xff") })?) == ["enum Mask"]
+        let same = hits(mut session, .FindTypes { value: .Some("4") })?
+        assert coverage_cells(same) == [["enum State", "enum", "1", "Ready = 4, Waiting = 4", "person"]]
+        let one = hits(mut session, .FindTypes { member: .Some("ead"), value: .Some("0x4") })?
+        assert one.rows[0].cells[3].text == "Ready = 4"
+        assert hits(mut session, .FindTypes { member: .Some("Bad"), value: .Some("4") })?.rows.is_empty()
+    }
+}
+
+test "find types searches beyond the preview and includes imported macro constants" {
+    provide { gutted.model.Library.Empty, Desk } {
+        let session = Session.open(tiny(), Saved {})?
+        let header: Vec<gutted.types.Source> = [.{ name: "many.h", text: """
+            #define READY 4
+            struct Many { char a1, a2, a3, a4, a5, a6, a7, a8, a9; };
+            """ }]
+        let _ = session.ask_with_sources(.Import { kind: .Types, file: "many.h" }, asker("import"), header)?
+        let fields = hits(mut session, .FindTypes { member: .Some("a") })?
+        assert fields.rows[0].cells[3].text == "+0 a1, +1 a2, +2 a3, +3 a4, +4 a5, +5 a6, +6 a7, +7 a8, 1 more"
+        let last = hits(mut session, .FindTypes { member: .Some("a9") })?
+        assert coverage_cells(last) == [["struct Many", "struct", "9", "+8 a9", "person"]]
+        let macro = std.json.decode<Request>(r#"{"FindTypes":{"member":"READY","value":"4"}}"#)?
+        assert coverage_cells(hits(mut session, macro)?) == [["constants from many.h", "enum", "8", "READY = 4", "person"]]
+    }
+}
+
+test "find types defers a wide escaped row and resumes from the previous declaration" {
+    provide { gutted.model.Library.Empty, Desk } {
+        let session = Session.open(tiny(), Saved {})?
+        let draft = gutted.model.Draft.new()
+        let wide = "Z"
+        wide.push("\n".repeat(1 << 18))
+        draft.say(.Type(.{ name: "A", shape: .Alias(.Bool) }))
+        draft.say(.Type(.{ name: wide.clone(), shape: .Alias(.Bool) }))
+        tell(mut session, PERSON, move draft)
+        let first = hits(mut session, .FindTypes {})?
+        assert locations(first) == ["A"] && first.more == .Some("1")
+        let last = hits(mut session, .FindTypes { after: first.more.clone() })?
+        assert locations(last) == [wide.clone()] && last.more.is_none()
+    }
+}
+
+test "find types validates filters and pagination and honours cancellation" {
+    provide { gutted.model.Library.Empty, Desk } {
+        let session = type_search_fixture()?
+        let invalid: Vec<Request> = [
+            .FindTypes { name: .Some(" ") }, .FindTypes { member: .Some("") }, .FindTypes { limit: 0 }, .FindTypes { limit: 1001 },
+            .FindTypes { after: .Some("+1") }, .FindTypes { after: .Some("xyz") }, .FindTypes { after: .Some("99") },
+            .FindTypes { size: ["8..4"] }, .FindTypes { size: ["2.."] }, .FindTypes { size: ["1..2..3"] },
+            .FindTypes { offset: ["-1"] }, .FindTypes { offset: ["0x"] }, .FindTypes { value: .Some("18446744073709551616") },
+            .FindTypes { value: .Some("-9223372036854775809") }, .FindTypes { kind: [.Alias], value: .Some("1") },
+            .FindTypes { kind: [.Enum], offset: ["0"] }, .FindTypes { offset: ["0"], value: .Some("1") }
+        ]
+        for request in invalid {
+            assert (try session.ask(request, asker("bad"))).err() is .Some(why) && why.reason == .BadInput
+        }
+        provide { Monitor.Stopping } {
+            assert (try session.ask(.FindTypes {}, asker("cancel"))).err() is .Some(why) && why.reason == .Cancelled
+        }
+    }
+}
