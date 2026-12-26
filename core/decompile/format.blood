@@ -1,15 +1,14 @@
 namespace gutted.decompile
 
-/// Arguments after the format string. A width or precision supplied by the caller uses
-/// its own register before the converted value.
+/// Widths after default argument promotions. A star consumes an int before the value.
 priv struct Conversions {
-    count: u64 = 0
+    widths: Vec<u8> = []
     strings: Vec<u64> = []
     floating: bool = false
     understood: bool = true
 }
 
-priv fn conversions(format: str) -> Conversions {
+priv fn conversions(format: str, long_size: Option<u8> = .None) -> Conversions {
     let result = Conversions {}
     let at = 0u64
     while at < format.len() {
@@ -25,7 +24,7 @@ priv fn conversions(format: str) -> Conversions {
             }
             if at < format.len() && format.byte(at) == '*' {
                 at += 1
-                result.count += 1
+                result.widths.push(4)
             } else {
                 while at < format.len() && format.byte(at) >= '0' && format.byte(at) <= '9' { at += 1 }
             }
@@ -41,15 +40,52 @@ priv fn conversions(format: str) -> Conversions {
         // Positional conversions and extensions cannot establish argument order.
         if kind >= 128 || !"diouxXcspnaAeEfFgG".contains(format[at..at + 1]) { result.understood = false; break }
         if "aAeEfFgG".contains(format[at..at + 1]) { result.floating = true }
-        if kind == 's' && at == start { result.strings.push(result.count) }
-        result.count += 1
+        if kind == 's' && at == start { result.strings.push(result.widths.len()) }
+        let length = format[start..at]
+        // A single l on an integer depends on the target's data model (LP64 or LLP64).
+        let size: u8 = if kind == 's' || kind == 'p' || kind == 'n' { 8 }
+            else if kind == 'c' || length.is_empty() || length == "h" || length == "hh" { 4 }
+            else if length == "ll" || length == "j" || length == "z" || length == "t" { 8 }
+            else if length == "l" && long_size is .Some(width) && (width == 4 || width == 8) { width }
+            else { 0 }
+        result.widths.push(size)
         at += 1
     }
     result
 }
 
+/// Stack promotion can reveal a constant format after removing the stores that supplied
+/// its arguments. Read those slots on the next lift, while the stores are still visible.
+priv fn stack_formats(mut lens: gutted.model.Lens, f: gutted.ir.Function, convention: Convention) -> Map<u64, Vec<u8>> {
+    let slots: Map<u64, Vec<u8>> = Map.new()
+    let left = MOST_STACK_READS
+    for block in f.order() {
+        for id in f.blocks[block.index].effects {
+            if !(f.op(id) is .Call) { continue }
+            let site = f.calls[f.values[id.index].number]
+            let .Some(to) = site.target else { continue }
+            let known = prototype_at(mut lens, gutted.model.Address.new(to)) ?? continue
+            if !known.variadic { continue }
+            let fixed = known.parameters.len()
+            let format = print_format(mut lens, to, fixed, f, f.args(id), convention.long_size) ?? continue
+            if !format.understood || format.floating || fixed + format.widths.len() > MOST_PARAMETERS { continue }
+            let in_registers: u64 = if convention.variadic_on_stack { 0 } else { convention.arguments.len().saturating_sub(fixed) }
+            if format.widths.len() <= in_registers { continue }
+            let stack = format.widths[in_registers..]
+            if stack.len > left || stack.any({ width => width == 0 }) { continue }
+            slots.insert(site.instruction, stack.to_vec())
+            left -= stack.len
+        }
+    }
+    slots
+}
+
+priv const MOST_STACK_READS: u64 = 4096
+
 /// Only known printf-family functions give a literal string authority to decide arity.
-priv fn print_format(mut lens: gutted.model.Lens, target: u64, fixed: u64, f: gutted.ir.Function, args: [gutted.ir.ValueId]) -> Option<Conversions> {
+priv fn print_format(
+    mut lens: gutted.model.Lens, target: u64, fixed: u64, f: gutted.ir.Function, args: [gutted.ir.ValueId], long_size: Option<u8> = .None,
+) -> Option<Conversions> {
     let position: u64 = match name_of(mut lens, target) {
         "printf" | "_printf" => 0,
         "fprintf" | "_fprintf" | "sprintf" | "_sprintf" | "dprintf" | "_dprintf" => 1,
@@ -58,5 +94,5 @@ priv fn print_format(mut lens: gutted.model.Lens, target: u64, fixed: u64, f: gu
     }
     if fixed != position + 1 || args.len <= position { return .None }
     let format = text_at(mut lens, f.constant(args[position])?)?
-    .Some(conversions(format))
+    .Some(conversions(format, long_size))
 }
