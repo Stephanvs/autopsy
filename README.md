@@ -50,6 +50,8 @@ unsigned gcd(unsigned a, unsigned b) {
 
 The project is saved in `control_flow-O0.gut` in the current folder. Open `gcd.svg` to see the four blocks of the loop. Run `./gut --json decompile gcd` to get the text, the addresses behind it and any warnings separately.
 
+Run `./gut tree gcd` to inspect the [syntax tree](docs/decompiler/README.md#inspect-a-syntax-tree). The `Binary %` row links the remainder calculation to `0x1001f55`. Use `./gut comment gcd+0x15 "Compute the remainder" --position before` to leave a note above that calculation. You can [list the notes and review their history](docs/disassembly/README.md#annotate-a-program).
+
 Run `./gut prototype gcd` to [review the inferred return type and parameters](docs/decompiler/README.md#review-a-recovered-prototype). You can save the declaration as one undoable edit after checking it against the callers.
 
 Check the result and save a [code browser](docs/interface/README.md#browse-an-offline-report) that works offline.
@@ -57,12 +59,12 @@ Check the result and save a [code browser](docs/interface/README.md#browse-an-of
 ```sh
 ./gut emulate gcd 48 18
 ./gut bookmark gcd+0x15 "Remainder" --group Arithmetic
-./gut export html gcd main --callees --bookmarks > control-flow.html
+./gut export html gcd main --callees --bookmarks --syntax > control-flow.html
 ```
 
 The [emulator](docs/emulation/README.md) returns `6` for these arguments. Open `control-flow.html` and click `%` to see the `DIV` instruction that implements the remainder. Select `main` to follow the call back to `gcd`. The report includes only the selected functions and their local callees. Bookmarks stay in the project unless you include `--bookmarks`.
 
-Press **Alt+F** to find text across the code and assembly, or **Alt+P** to search the report's commands. You can [filter and sort the results](docs/interface/README.md#filter-sort-and-share-results), copy one column or download a CSV. Use [`gut dump`](docs/cli.md#inspect-program-and-file-bytes) to check the underlying bytes against the original file.
+Press **Alt+T** to explore the syntax tree, **Alt+F** to find text across the code and assembly, or **Alt+P** to search the report's commands. Hover over a number to see it in several bases. You can [filter and sort the results](docs/interface/README.md#filter-sort-and-share-results), copy one column or download a CSV. Use [`gut dump`](docs/cli.md#inspect-program-and-file-bytes) to check the underlying bytes against the original file.
 
 Use `./gut export c gcd classify > selected.c` to save two functions together. The [export guide](docs/decompiler/README.md#export-pseudocode) covers whole projects, paging and incomplete results.
 

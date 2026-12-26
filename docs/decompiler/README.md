@@ -12,7 +12,7 @@ After you [open a project](../cli.md#projects), run `gut decompile NAME`. You ca
 
 In the control flow sample, run `gut rename-local gcd b divisor` and decompile `gcd` again. The parameter and each use of it now read `divisor`. Select a variable by its current spelling in the output. Names that would break C syntax get a valid spelling in the output. The original names stay in the project. A rename applies only to that function and supports `undo`, `redo` and `--suggest`.
 
-Use `gut comment gcd "Greatest common divisor"` to annotate the function. Comments follow the function entry and the instructions behind expressions and branches. A comment on an instruction that disappeared during simplification can be absent from the pseudocode.
+Use `gut comment gcd "Greatest common divisor" --position header` to annotate the function. [Positioned comments](../disassembly/README.md#annotate-a-program) follow the function entry and the instructions behind expressions and branches. A comment on an instruction that disappeared during simplification can be absent from the pseudocode.
 
 The [decompiler](../design/decompiler.md) uses the program's calling convention to recover integer and pointer arguments on x86-64 and little-endian AArch64. It follows typedefs and uses the width and signedness of enums. For example, `gut show push` can retain `uint32_t id` from DWARF while the pseudocode prints `unsigned id`.
 
@@ -22,9 +22,51 @@ When a parameter or local points to a known structure, Gutted can print a scalar
 
 The [C writer](../design/decompiler.md) uses compiler builtins for overflow and bit counts. A leading-zero count on a zero input returns the operand's bit width. When the result only feeds a comparison, a simpler test can replace the count. For example, a 32-bit word has 32 leading zeros exactly when it equals zero.
 
+Complementary logical shifts of one value can become a rotation such as `__builtin_rotateleft32(x, 7)`. Gutted also recognizes byte swaps such as `__builtin_bswap64(x)` when the masks and shifts account for each byte exactly once. It leaves the original operations visible when the widths, counts or source values disagree. Use Clang for C containing these builtins.
+
 For known `printf` family prototypes, a literal format can tell Gutted how many arguments to recover from registers and stack slots. It counts width and precision arguments such as the two stars in `%*.*s`. It reads the compiler's size of `long` and accounts for the macOS arm64 rule that puts all unnamed arguments on the stack. Positional arguments, floating-point conversions and formats computed at run time can leave a call incomplete.
 
 The decompiler refuses known signatures with unsupported values, including floating-point parameters and structures passed by value. Pointers to unsupported types can appear as `void *`. Missing declarations, unusual stack layouts and many vector operations can give incomplete results. A function without warnings can still contain mistakes. Use `gut disassemble NAME` to check a result.
+
+## Inspect a syntax tree
+
+Run `gut tree gcd` or `gut --json tree gcd+0x15` on the Linux x86-64 control flow sample. The declaration of `next` contains the remainder expression. Its operands refer to the same numbered variables as the parameters.
+
+```text
+    body  Declare next #2 [unsigned] @ 0x1001f55
+      value  Binary % [unsigned] @ 0x1001f55
+        left  Variable a #0 [unsigned] @ 0x1001f69
+        right  Variable b #1 [unsigned]
+```
+
+The JSON answer is a `SyntaxTree` with the function address, nodes in preorder and recovery warnings. A node's parent is the last earlier node one level shallower. Its `role` describes its relationship to that parent. Variable IDs identify a variable within this tree. The optional `at` is the first available instruction origin. A statement takes its first recorded origin from its children. Several nodes can share one instruction.
+
+Each function has a limit of 16,384 rows and 64 levels of descent. A case shows up to 64 values and a text literal up to 4,096 bytes. A `Truncated` row identifies an omission. To browse the same nodes alongside the code, use `gut export html gcd main --callees --syntax > tree.html` and press **Alt+T** in the [offline report](../interface/README.md#browse-an-offline-report).
+
+## Format pseudocode
+
+Use the same options with `decompile`, `export c` and the pseudocode pane of `export html`. They affect this request only. Instruction links use byte offsets in the resulting UTF-8 text.
+
+```sh
+gut decompile gcd --indent 2 --braces next,loop=same --align-assignments
+gut export c gcd main --width 80 --single-line-prototype --numbers hex > selected.c
+gut export html main --callees --syntax --show-convention --line-comments --comments header,before > main.html
+```
+
+| Option | Effect |
+|---|---|
+| `--indent N` | Use 0 to 16 spaces per level. The default is 4. |
+| `--braces RULES` | Choose `same`, `next` or `blank` for opening braces. Override individual block kinds with `function=`, `branch=`, `loop=`, `switch=` or `record=` in the same comma-separated value. |
+| `--always-brace` | Keep braces around a single statement. |
+| `--blank-lines` | Separate compound statements and labels with blank lines. |
+| `--align-assignments` | Align adjacent assignment signs, including compound assignments. |
+| `--width N` | Wrap at spaces near columns 20 through 256. The default, 0, leaves lines intact. Long tokens, comments and quoted strings can exceed the margin. |
+| `--single-line-prototype` | Exempt the function declaration from wrapping. |
+| `--numbers MODE` | Choose `natural` (default), `decimal` or `hex`. Preserve the sign and C suffixes required by the recovered type. |
+| `--show-convention` | Add a C comment with the calling convention from the prototype or the compiler specification's default name. An unknown convention stays blank. This label does not change how a C compiler passes arguments. |
+| `--comments KINDS` | Select `all` (default), `none` or a comma-separated list of `header`, `before`, `beside` and `after`. The assembly pane still includes listing comments. |
+| `--line-comments` | Print project comments with `//`. Comments that would hide a control statement's brace move above the statement. |
+| `--comment-indent N` | Start project comments at or beyond this zero-based column, from 0 to 256. |
 
 ## Review a recovered prototype
 

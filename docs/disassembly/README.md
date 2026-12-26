@@ -2,6 +2,29 @@
 
 A program file is a row of bytes. Some bytes are instructions, some are numbers, text, or addresses, and some are only padding. This area decides which is which, shows the result as readable lines, and lets a person correct and annotate it. It answers the first question of anybody who studies a binary: what is at this address, and what does it mean?
 
+## Annotate a program
+
+Open the Linux x86-64 `control_flow-O0` sample. Add a header for the function and two lines above its division instruction.
+
+```sh
+gut comment gcd "Euclidean algorithm" --position header
+gut comment gcd+0x15 "Compute the remainder" --position before
+gut comment gcd+0x15 "The divisor is nonzero here" --position before --append
+gut comment gcd+0x15 "a % b"
+gut list comments --matching remainder
+gut disassemble gcd
+gut decompile gcd --comments header,before
+gut remove comment gcd+0x15 --position before
+gut undo
+gut comment-history gcd+0x15 --position before
+```
+
+Each address has separate `before`, `beside`, `after` and `header` positions. Writing replaces the text at one position. Use `--append` to add a line instead. Editing and removing default to `beside`. A header belongs at a function entry or import. The table calls this position `function`. Use `--limit` and the returned `--after` cursor to page through comments, including several at the same address.
+
+The listing repeats a short version of a function header at its direct callers. A stub's own header takes precedence over the import's. When a note addresses a byte inside an instruction or data item, the listing shows its offset below the item. These previews are limited to 256 UTF-8 bytes and four interior notes per item. Use `gut list comments` for the full text.
+
+`gut comment-history PLACE` reports the author, Unix timestamp in seconds, request ID, action and previous and resulting text. Add `--position` for one position. The personal and suggestion journals each have their own history, including undo and redo. Rows preserve the order within each journal and use timestamps to interleave the two. Use `--json` to read multiline values with their original line breaks.
+
 ## What it covers
 
 The full list is in [features.tsv](features.tsv). The features fall into these groups.

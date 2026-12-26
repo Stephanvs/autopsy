@@ -19,13 +19,17 @@ gut graph flow gcd --format svg > gcd.svg
 gut graph callers gcd --format json
 gut graph neighborhood copy_twice --depth 2 --format svg > calls.svg
 gut decompile gcd
+gut tree gcd
+gut comment gcd "Euclidean algorithm" --position header
+gut list comments
+gut comment-history gcd
 gut find local b --function gcd
 gut export c gcd classify > selected.c
 gut emulate gcd 48 18
 gut bookmark gcd+0x15 "Remainder" --group Arithmetic
 gut list bookmarks
 gut export listing gcd > gcd.lst
-gut export html gcd main --callees --bookmarks > control-flow.html
+gut export html gcd main --callees --bookmarks --syntax > control-flow.html
 gut rename-local gcd b divisor
 gut rename gcd greatest_divisor
 gut --json decompile greatest_divisor
@@ -67,14 +71,17 @@ The first group makes Gutted useful for reading a program. Each later group open
 | `show PLACE` | Say what is known at a place, and who says it | [disassembly](disassembly/README.md) |
 | `dump PLACE` | Show bytes as numbers and text | [program and file bytes](#inspect-program-and-file-bytes) |
 | `disassemble PLACE` | Print instructions and data | [processors](processors/README.md), [disassembly](disassembly/README.md) |
-| `decompile FUNCTION [--argument-names]` | Print pseudocode and optionally label arguments at direct calls | [decompiler](decompiler/README.md#label-call-arguments) |
+| `decompile FUNCTION [--argument-names]` | Print pseudocode with optional argument labels and layout options | [decompiler](decompiler/README.md#format-pseudocode) |
+| `tree FUNCTION` | Read typed statements and expressions with variable IDs and instruction origins | [syntax trees](decompiler/README.md#inspect-a-syntax-tree) |
 | `prototype FUNCTION [--void-result] [--apply TOKEN]` | Review the inferred declaration, optionally discard the return value, or save the reviewed declaration | [decompiler](decompiler/README.md#review-a-recovered-prototype) |
 | `references PLACE` | List what uses a place, or what a place uses | [search](search/README.md) |
 | `find KIND QUERY` | Search stored text, instructions, memory or the original file | [search](search/README.md#search-a-project) |
 | **Change what is known** | | |
 | `bookmark PLACE TEXT [ALSO...] [--group NAME]` | Mark one or more places with a description | [search](search/README.md#bookmark-a-place) |
 | `rename-local FUNCTION VARIABLE NAME` | Rename a parameter or local variable using its current spelling in the pseudocode | [decompiler](decompiler/README.md) |
-| `rename`, `retype`, `comment`, `tag` | Give a place a name, a type, a comment or a tag | [types](types/README.md), [symbols](symbols/README.md) |
+| `comment PLACE TEXT [--position KIND] [--append]` | Set a function header or annotate an item before, beside or after it | [comments](disassembly/README.md#annotate-a-program) |
+| `list comments`, `comment-history PLACE` | Read the current notes or inspect past edits to a place | [comments](disassembly/README.md#annotate-a-program) |
+| `rename`, `retype`, `tag` | Give a place a name, a type or a tag | [types](types/README.md), [symbols](symbols/README.md) |
 | `define KIND PLACE`, `remove KIND PLACE` | Say that a function, code or data is there, or is not | [disassembly](disassembly/README.md) |
 | `patch PLACE BYTES` | Change bytes, or assemble an instruction in place | [disassembly](disassembly/README.md) |
 | `undo`, `redo`, `history` | Take back a change, make it again, list all of them | [collaboration](collaboration/README.md) |
@@ -168,7 +175,8 @@ The planned MCP server will read the same `Request` from a message. A graphical 
 | `list strings`, `list coverage` | Find [strings and their uses](disassembly/README.md#strings-and-typed-data-in-gutted) and check [how many executable bytes belong to functions](analysis/README.md#function-discovery-and-coverage) |
 | `import types`, `retype` | Import a [C header](types/README.md#import-a-c-header) or assign a type or prototype to a single place |
 | `import symbols`, `show type`, `disassemble --source` | Read [debug information](symbols/README.md#use-debug-information) and inspect types and source locations |
-| `decompile` | Recover [C-like pseudocode](decompiler/README.md) on x86-64 and AArch64 |
+| `decompile`, `tree` | Recover [C-like pseudocode](decompiler/README.md) or inspect its typed syntax tree on x86-64 and AArch64 |
+| `comment`, `remove comment`, `list comments`, `comment-history` | [Edit positioned comments and review their history](disassembly/README.md#annotate-a-program) |
 | `export c` | Write [selected functions or a page of project pseudocode](decompiler/README.md#export-pseudocode) to standard output. Add `--callees` to follow calls from selected functions. Both C and HTML accept [`--argument-names`](decompiler/README.md#label-call-arguments). |
 | `export listing`, `export html` | Save a [text listing](loading/README.md#export-assembly) or a [standalone code browser](interface/README.md#browse-an-offline-report) with assembly and pseudocode |
 | `graph flow`, `graph calls`, `graph callers`, `graph neighborhood` | Export [basic blocks and call sites](graphs/README.md#draw-a-graph) in nine formats. Use `--depth` to follow calls through several functions. |
