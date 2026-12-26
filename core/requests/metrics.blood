@@ -1,0 +1,87 @@
+namespace gutted
+
+/// Count distinct neighbors in the same one-level view as the call graph. Multiple
+/// operands and call sites count once, including calls back to the function itself.
+priv fn metric_neighbors(
+    session: Session, index: ReferenceIndex, mut lens: gutted.model.Lens, at: gutted.model.Address, callers: bool,
+) -> u64 fails { Refusal } {
+    let links = if callers { links_in(index, mut lens, at)? } else { links_out(index, session, mut lens, at)? }
+    let seen: Set<gutted.model.Address> = Set.new()
+    let previous: Option<gutted.model.Address> = .None
+    for (link, kind) in links {
+        if !(kind is .Call) || callers && previous == .Some(link.from) { continue }
+        previous = .Some(link.from)
+        for neighbor in call_neighbors(session, mut lens, link, callers)? { let _ = seen.insert(neighbor) }
+    }
+    seen.len()
+}
+
+/// Count the union of the visible body parts, excluding any gaps.
+priv fn metric_bytes(index: ReferenceIndex, at: gutted.model.Address) -> u64 {
+    let first = index.bodies.view_of().partition_point { pair => pair.0 < at }
+    let parts: Vec<gutted.model.Extent> = []
+    for (owner, part) in index.bodies[first..] {
+        if owner != at { break }
+        append_body_part(mut parts, part)
+    }
+    let bytes: u64 = 0
+    for part in parts { bytes += (part.last().since(part.start) ?? 0) + 1 }
+    bytes
+}
+
+priv fn function_metrics(
+    session: Session, function: Option<str>, limit: Option<u64>, after: Option<str>,
+) -> Answer needs { gutted.analysis.Monitor } fails { Refusal } {
+    check_listing_cancelled()?
+    let selection: Vec<str> = if function is .Some(place) { [place.clone()] } else { [] }
+    let starts = export_starts(session, selection, limit, after)?
+    let table = Table { columns: ["address", "name", "bytes", "blocks", "edges", "complexity", "callers", "callees"], rows: [] }
+    if starts.is_empty() { return .Table(move table) }
+    let focus: Option<gutted.model.Address> = if starts.len() == 1 { .Some(starts[0]) } else { .None }
+    let incoming = reference_index(session, true, focus, MOST_CALL_INDEX_ROWS)?
+    let outgoing = reference_index(session, false, focus, MOST_CALL_INDEX_ROWS)?
+    // Each flow graph scans the body table once and decodes at most one instruction
+    // per byte. Charge reference work to the same page, with a separate cap per function.
+    let scan: u64 = 0
+    for layer in session.layers { scan += session.program.layer(layer).facts.bodies.len() }
+    let left = MOST_CALL_INDEX_ROWS
+    let widest: u64 = 0
+    for at in starts {
+        check_listing_cancelled()?
+        if table.rows.len() == (limit ?? MOST_EXPORTED_FUNCTIONS) { break }
+        let bytes = metric_bytes(outgoing, at)
+        let name = session.name_of(at)
+        widest = std.num.max(widest, name.len() + 160)
+        if widest > MAX_STORED_OUTPUT { fail Refusal.bad_input("The function name at $at exceeds the output limit.", "") }
+        if !table.rows.is_empty() && (scan + bytes > left || widest > MAX_STORED_OUTPUT / (table.rows.len() + 1)) { break }
+        let lens = gutted.model.Lens.new(session.program, MOST_REFERENCE_STEPS)
+        let callers = metric_neighbors(session, incoming, mut lens, at, true)?
+        let callees = metric_neighbors(session, outgoing, mut lens, at, false)?
+        left = left.saturating_sub(scan + bytes + lens.spent())
+        let address = gutted.model.Text {}
+        address.write(session.address_text(at), .Address, .Some(at), .Some(.Function(at)))
+        let label = gutted.model.Text {}
+        label.write(name, .Name, .Some(at), .Some(.Name(at)))
+        let cells: Vec<gutted.model.Text> = [move address, move label, cell("$bytes", .Number, .None)]
+        match move try flow_graph(session, at, false) {
+            .Ok(graph) => {
+                // External targets and synthetic exits contribute edges but are not blocks of this function.
+                let blocks: u64 = 0
+                for node in graph.nodes { if node.kind != .External && node.key.is_some() { blocks += 1 } }
+                cells.push(cell("$blocks", .Number, .None))
+                cells.push(cell("${graph.edges.len()}", .Number, .None))
+                cells.push(cell("${graph.links().complexity(graph.entries)}", .Number, .None))
+            },
+            .Err(why) => {
+                if function.is_some() { fail move why }
+                for _ in 0..3 { cells.push(cell("unknown", .Warning, .None)) }
+            },
+        }
+        cells.push(cell("$callers", .Number, .None))
+        cells.push(cell("$callees", .Number, .None))
+        table.rows.push(.{ cells: move cells })
+    }
+    check_listing_cancelled()?
+    if table.rows.len() < starts.len() { table.more = .Some(starts[table.rows.len() - 1].offset_text()) }
+    .Table(move table)
+}
