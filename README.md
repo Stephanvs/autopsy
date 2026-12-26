@@ -68,7 +68,7 @@ The library cannot open files, use the network or start programs. Its package as
 | [`core/`](core), [`cli/`](cli) | The library and the command |
 | [`docs/`](docs) | The feature index, with a folder for each area |
 | [`samples/`](samples) | Small programs, compiled for ten systems |
-| [`tools/`](tools) | Programs that check the index, compile the samples, draw graphs and compare the processor engine with Ghidra |
+| [`tools/`](tools) | Programs that check the index, compile the samples, draw graphs, decode names, and compare the processor engine with Ghidra |
 | [`third_party/ghidra/`](third_party/ghidra) | Processor definitions from Ghidra |
 
 Before you send a change, run the checks that CI runs:
