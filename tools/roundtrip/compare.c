@@ -151,6 +151,51 @@ int main(void)
         SCALAR(weighted_total, row[0], row[1], row[2], row[3], row[4], row[5], row[6], row[7], s, bias);
         ARRAY(combine_rows, words, s, bias);
         SCALAR(swap_rows, row[0], row[1], row[2], row[3], row[4], row[5], row[6], row[7], s, bias);
+
+        static const int divisors[] = {-97, -3, -1, 1, 2, 19, 65536};
+        int divisor = divisors[i % (sizeof divisors / sizeof *divisors)];
+        if (arg == INT32_MIN && divisor == -1)
+            divisor = 1;
+        SCALAR(signed_quotient, arg, divisor);
+        SCALAR(partial_wide, bias, g);
+
+        static const uint64_t edges[][2] = {
+            {UINT64_MAX, UINT64_MAX}, {UINT64_MAX, 1}, {UINT64_MAX, 0},
+            {INT32_MAX, 1}, {INT32_MIN, 1}, {INT32_MIN, -1}, {INT32_MAX, -1},
+            {INT64_MIN, INT64_MIN}, {INT64_MIN, -1}, {INT64_MAX, INT64_MAX}
+        };
+        uint64_t left = bias;
+        uint64_t right = ((uint64_t)original.values[0] << 32) | original.values[1];
+        if (i < sizeof edges / sizeof *edges) {
+            left = edges[i][0];
+            right = edges[i][1];
+        }
+        SCALAR(wide_product, left, right);
+        SCALAR(signed_wide_product, (int64_t)left, (int64_t)right);
+        SCALAR(carry_sum, (uint32_t)left, (uint32_t)right);
+        SCALAR(carry_sum64, left, right);
+        SCALAR(signed_add_overflow, (int32_t)left, (int32_t)right);
+        SCALAR(signed_sub_overflow, (int32_t)left, (int32_t)right);
+
+        ARRAY(mix_store, values, i % 65, digits);
+
+        int offset = i % 2;
+        check("alias_update", i, alias_update(original.words, original.words + offset, arg),
+              recovered_alias_update(copy.words, copy.words + offset, arg));
+        alter(original.words);
+        recovered_alter(copy.words);
+        check("alter", i, 0, 0);
+        SCALAR(stack_escape, arg);
+        check("tail_alter", i, tail_alter(original.words), recovered_tail_alter(copy.words));
+        check("increment_read", i, increment_read(original.words), recovered_increment_read(copy.words));
+        check("tail_forward", i, tail_forward(original.words), recovered_tail_forward(copy.words));
+        alter_bits((uint64_t)original.words);
+        recovered_alter_bits((uint64_t)copy.words);
+        check("alter_bits", i, 0, 0);
+        SCALAR(stack_escape_bits, arg);
+
+        SCALAR(eight, row[0], row[1], row[2], row[3], row[4], row[5], row[6], row[7]);
+        SCALAR(forward_eight, row[0], row[1], row[2], row[3], row[4], row[5], row[6], row[7]);
     }
     printf("%u comparisons passed\n", comparisons);
     return 0;

@@ -221,3 +221,115 @@ EXAMPLE uint64_t swap_rows(int a, int b, int c, int d, int e, int f, int g, int 
 {
     return weighted_total(e, f, g, h, a, b, c, d, scale, bias);
 }
+
+EXAMPLE uint32_t mix_store(uint32_t *p, uint32_t count, uint32_t salt)
+{
+    uint32_t sum = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        uint32_t value = p[i];
+        p[i] = (value + salt) ^ (value >> 3);
+        sum += p[i];
+    }
+    return sum;
+}
+
+EXAMPLE int32_t signed_quotient(int32_t value, int32_t divisor)
+{
+    return value / divisor + value % divisor;
+}
+
+EXAMPLE uint64_t partial_wide(uint64_t a, uint32_t b)
+{
+    return (a & ~0xFF00ull) | ((uint64_t)(b & 255) << 8);
+}
+
+EXAMPLE uint64_t wide_product(uint64_t a, uint64_t b)
+{
+    return (uint64_t)(((unsigned __int128)a * b) >> 64);
+}
+
+EXAMPLE uint32_t carry_sum(uint32_t a, uint32_t b)
+{
+    return a + b < a ? 7 : 9;
+}
+
+EXAMPLE int64_t signed_wide_product(int64_t a, int64_t b)
+{
+    return (int64_t)(((__int128)a * b) >> 64);
+}
+
+EXAMPLE uint64_t carry_sum64(uint64_t a, uint64_t b)
+{
+    return a + b < a ? 7 : 9;
+}
+
+EXAMPLE int32_t signed_add_overflow(int32_t a, int32_t b)
+{
+    int32_t sum;
+    return __builtin_add_overflow(a, b, &sum) ? 7 : 9;
+}
+
+EXAMPLE int32_t signed_sub_overflow(int32_t a, int32_t b)
+{
+    int32_t difference;
+    return __builtin_sub_overflow(a, b, &difference) ? 7 : 9;
+}
+
+EXAMPLE int32_t alias_update(int32_t *a, int32_t *b, int32_t n)
+{
+    *a = n;
+    *b += 3;
+    return *a;
+}
+
+EXAMPLE void alter(int32_t *p)
+{
+    *p = *p * 7 + 1;
+}
+
+EXAMPLE int32_t stack_escape(int32_t n)
+{
+    int32_t local = n;
+    alter(&local);
+    return local;
+}
+
+EXAMPLE int32_t tail_alter(int32_t *p)
+{
+    alter(p);
+    return 17;
+}
+
+EXAMPLE int32_t increment_read(int32_t *p)
+{
+    alter(p);
+    return *p;
+}
+
+EXAMPLE int32_t tail_forward(int32_t *p)
+{
+    return increment_read(p);
+}
+
+EXAMPLE int64_t eight(int64_t a, int64_t b, int64_t c, int64_t d, int64_t e, int64_t f, int64_t g, int64_t h)
+{
+    return a - b + c * d - e + f - g * h;
+}
+
+EXAMPLE int64_t forward_eight(int64_t a, int64_t b, int64_t c, int64_t d, int64_t e, int64_t f, int64_t g, int64_t h)
+{
+    return eight(a, b, c, d, e, f, g, h);
+}
+
+EXAMPLE void alter_bits(uint64_t address)
+{
+    int32_t *p = (int32_t *)address;
+    *p = *p * 7 + 1;
+}
+
+EXAMPLE int32_t stack_escape_bits(int32_t n)
+{
+    int32_t local = n;
+    alter_bits((uint64_t)&local);
+    return local;
+}

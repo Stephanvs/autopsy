@@ -192,6 +192,8 @@ I rejected matching shapes until the graph is one node, as Ghidra does, because 
 
 The writer assumes signed integers wrap, pointers of different types can refer to the same bytes, and plain `char` is signed. The first two assumptions correspond to `-fwrapv` and `-fno-strict-aliasing` in Clang. A 16-byte access may be unaligned, so the writer uses byte pointers and compiler builtins for those reads and writes. Wide expressions can use the Clang and GCC extension `__int128`.
 
+To recover the high half of a product, the writer widens an operand before multiplying and shifts the result by the original width. A 64-bit product uses `__int128` for the intermediate value. A 128-bit product needs Clang's `_BitInt(256)`. For carry and signed overflow, the destination of `__builtin_add_overflow` or `__builtin_sub_overflow` has the original operand type. This keeps the check at the instruction's width even when C would promote both inputs to `int`.
+
 Small or round numbers appear in decimal. Tokens can carry their source address, and editable names carry the `Slot` that an edit changes. The project writer puts entry comments above the signature. For other comments it prefers an expression with a more specific set of source instructions, breaking ties in reading order. Comment spans retain their original address and project slot.
 
 ## 10. Tests
@@ -206,9 +208,9 @@ Small or round numbers appear in decimal. Tokens can carry their source address,
 
 Run `blood run gutted.tools.roundtrip.main` from the repository root with Clang and LLD on the path. Clang needs the x86-64 and AArch64 targets, plus headers and a linker for the host.
 
-1. The [driver](../../tools/roundtrip.blood) builds [18 functions](../../tools/roundtrip/functions.c) as freestanding Linux executables for both processors at `-O0` and `-O2`. Three examples pass ten arguments, including a signed 16-bit value and an unsigned 64-bit value on the stack.
+1. The [driver](../../tools/roundtrip.blood) builds [37 functions](../../tools/roundtrip/functions.c) as freestanding Linux executables for both processors at `-O0` and `-O2`. Examples cover ten-argument calls, overlapping pointer arguments, escaped stack addresses, signed division, high products and arithmetic overflow.
 2. It supplies the C signatures and asks the decompiler to recover each body. A warning or missing function fails the run.
-3. Clang builds the [comparison program](../../tools/roundtrip/compare.c) with the original and recovered C on the host. The program compares return values and entire caller buffers for 1,000 deterministic inputs per function. It runs the same 72,000 cases at both native optimization levels.
+3. Clang builds the [comparison program](../../tools/roundtrip/compare.c) with the original and recovered C on the host. The program compares return values and entire caller buffers for 1,000 deterministic inputs per function. It runs the same 148,000 cases at both native optimization levels.
 
 The comparison only covers the branches those inputs reach. It supplies the signatures, so [separate tests](../../tools/decompile_tests.blood) check inferred parameters, variable names and the printed code.
 
