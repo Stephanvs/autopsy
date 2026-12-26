@@ -26,6 +26,36 @@ For known `printf` family prototypes, a literal format can tell Gutted how many 
 
 The decompiler refuses known signatures with unsupported values, including floating-point parameters and structures passed by value. Pointers to unsupported types can appear as `void *`. Missing declarations, unusual stack layouts and many vector operations can give incomplete results. A function without warnings can still contain mistakes. Use `gut disassemble NAME` to check a result.
 
+## Review a recovered prototype
+
+When a function has no declaration, you can review the parameters and return type that Gutted inferred. Saving the prototype lets Gutted use those types when decompiling callers.
+
+Open `samples/bin/linux-x86_64/control_flow-O0` and inspect the call in `main`.
+
+```sh
+gut decompile main
+gut prototype first_pair_with_sum
+```
+
+The preview shows `int32_t first_pair_with_sum(int32_t *a, int32_t b, int32_t c)` and a review token. Compare the argument count and widths with `gut disassemble first_pair_with_sum` and its uses in `main`. Inference can miss unused arguments. The preview assumes fixed arguments and the default calling convention.
+
+To save the declaration, replace `TOKEN` below with the value from your preview.
+
+```sh
+gut prototype first_pair_with_sum --apply TOKEN
+gut show first_pair_with_sum
+gut decompile main
+gut undo
+```
+
+After the edit, `main` passes `(int *)local_40` as the first argument. Undo restores the previous call. Saving a prototype leaves the function name and comments alone. Use `--suggest` on both commands to put the edit in the suggestions journal.
+
+The preview expires if the program, symbol inputs, either journal, the receiving role or the proposed declaration changes. Run the preview again to get a new token. In JSON, `Prototype.preview` contains the function address, declaration, structured prototype, suggestion flag and token.
+
+Gutted refuses to save a guess for a stub, an incomplete function or a decompilation with warnings. It also refuses types it cannot describe in the project, such as a structure without a declaration. Use `gut retype` to supply a known signature or replace an existing declaration.
+
+Run `python tools/check_prototype.py PATH_TO_GUT` to check the saved facts, caller output and edit history on x86-64 and AArch64. The macOS examples also check that the fortified `__snprintf_chk` call keeps the string argument passed on the stack.
+
 ## Search pseudocode
 
 Open `samples/bin/linux-x86_64/control_flow-O0` and try these searches.

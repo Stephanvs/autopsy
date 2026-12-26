@@ -49,6 +49,8 @@ unsigned gcd(unsigned a, unsigned b) {
 
 The project is saved in `control_flow-O0.gut` in the current folder. Open `gcd.svg` to see the four blocks of the loop. Run `./gut --json decompile gcd` to get the text, the addresses behind it and any warnings separately.
 
+Run `./gut prototype gcd` to [review the inferred return type and parameters](docs/decompiler/README.md#review-a-recovered-prototype). You can save the declaration as one undoable edit after checking it against the callers.
+
 Check the result and save a [code browser](docs/interface/README.md#browse-an-offline-report) that works offline.
 
 ```sh
