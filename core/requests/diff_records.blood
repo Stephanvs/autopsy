@@ -1,0 +1,148 @@
+namespace gutted
+
+@derive(Copy, Eq, cli.Value, std.Json, std.Name)
+pub enum RecordKind { Import, Export, Relocation, Problem, Property }
+
+@derive(Eq, std.Json)
+pub enum RecordValue {
+    Import { name: Option<str>, origin: Option<gutted.model.Import> }
+    Export { name: str }
+    Relocation { bytes: str, to: Option<gutted.model.Address> }
+    Problem { author: str, problem: gutted.model.Problem }
+    Property { name: str, value: str }
+}
+
+@derive(Eq, std.Json)
+pub struct RecordRow {
+    pub kind: RecordKind
+    pub at: Option<gutted.model.Address>
+    pub source: Option<RecordValue>
+    pub destination: Option<RecordValue>
+}
+
+@derive(Eq, std.Json)
+pub struct RecordDiff {
+    pub same: u64 = 0
+    pub changed: u64 = 0
+    pub removed: u64 = 0
+    pub added: u64 = 0
+    pub rows: Vec<RecordRow> = []
+    pub more: Option<str> = .None
+}
+
+priv struct IndexedRecord {
+    at: Option<gutted.model.Address>
+    value: RecordValue
+}
+
+/// Both records come from the same kind. An address can carry several unrelated
+/// problems, so only identical reports pair up. Repeated reports count separately.
+priv fn record_order(a: IndexedRecord, b: IndexedRecord) -> Ordering {
+    if a.at is .Some(x) && b.at is .Some(y) && x != y { return x.cmp(y) }
+    match (a.value, b.value) {
+        (.Property { name: x, .. }, .Property { name: y, .. }) => x.cmp(y),
+        (.Problem { author: x, problem: p }, .Problem { author: y, problem: q }) =>
+            x.cmp(y).then(p.cause.name().cmp(q.cause.name())).then(p.subject.cmp(q.subject)),
+        _ => .Equal,
+    }
+}
+
+priv struct RecordPages {
+    page: RecordDiff = .{}
+    skip: u64
+    limit: u64
+    left: u64 = MAX_STORED_OUTPUT
+}
+
+priv fn RecordPages.merge(
+    mut pages: RecordPages, kind: RecordKind, a: [IndexedRecord], b: [IndexedRecord],
+) needs { gutted.analysis.Monitor } fails { Refusal } {
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len || j < b.len {
+        check_comparison()?
+        let order: Ordering = if i == a.len { .Greater } else if j == b.len { .Less } else { record_order(a[i], b[j]) }
+        if order != .Greater { i += 1 }
+        if order != .Less { j += 1 }
+        if order == .Less { pages.page.removed += 1 }
+        else if order == .Greater { pages.page.added += 1 }
+        else if a[i - 1].value == b[j - 1].value {
+            pages.page.same += 1
+            continue
+        } else { pages.page.changed += 1 }
+        if pages.page.added + pages.page.removed + pages.page.changed <= pages.skip || pages.page.more.is_some() { continue }
+        let cursor = pages.skip + pages.page.rows.len()
+        if pages.page.rows.len() == pages.limit { pages.page.more = .Some("$cursor"); continue }
+        let row = RecordRow {
+            kind
+            at: if order == .Greater { b[j - 1].at } else { a[i - 1].at }
+            source: if order == .Greater { .None } else { .Some(a[i - 1].value.clone()) }
+            destination: if order == .Less { .None } else { .Some(b[j - 1].value.clone()) }
+        }
+        let size = std.num.max(std.json.encode(row).len() + 1, record_row_text(row).len())
+        if size > pages.left {
+            if pages.page.rows.is_empty() { fail Refusal.bad_input("A record difference exceeds the 2 MiB limit.", "") }
+            pages.page.more = .Some("$cursor")
+            continue
+        }
+        pages.left -= size
+        pages.page.rows.push(move row)
+    }
+}
+
+priv fn diff_records(
+    source: Session, destination: Session, kinds: [RecordKind], from: Option<str>, through: Option<str>, limit: u64, after: Option<str>,
+) -> Answer needs { gutted.analysis.Monitor } fails { Refusal } {
+    let (first, last, skip) = diff_selection(source, destination, from, through, limit, after)?
+    let pages = RecordPages { skip, limit }
+    let budget = RecordBudget {}
+    let order: Vec<RecordKind> = [.Import, .Export, .Relocation, .Problem, .Property]
+    for kind in order {
+        if !kinds.is_empty() && !kinds.any({ wanted => wanted == kind }) { continue }
+        let a = collect_records(source, kind, first, last, mut budget)?
+        let b = collect_records(destination, kind, first, last, mut budget)?
+        if kind == .Problem || kind == .Property {
+            a.sort_by { x, y => record_order(x, y) }
+            b.sort_by { x, y => record_order(x, y) }
+        }
+        pages.merge(kind, a, b)?
+    }
+    let count = pages.page.added + pages.page.removed + pages.page.changed
+    if skip > count { fail Refusal.bad_input("There are only $count differences.", "Leave out --after to start again.") }
+    .DiffRecords(move pages.page)
+}
+
+priv fn record_quote(text: str) -> str { escape_control_characters(std.json.encode(text)) }
+
+priv fn record_value_text(side: Option<RecordValue>) -> str {
+    let .Some(value) = side else { return "(none)" }
+    match value {
+        .Import { name, origin } => {
+            let out = if name is .Some(symbol) { record_quote(symbol) } else { "(unnamed)" }
+            if origin is .Some(item) {
+                out.push(" library ${record_quote(item.library)}")
+                if item.ordinal is .Some(number) { out.push(" ordinal $number") }
+                if item.version is .Some(version) { out.push(" version ${record_quote(version)}") }
+            }
+            out
+        },
+        .Export(name) => record_quote(name),
+        .Relocation { bytes, to } => if to is .Some(target) { "$bytes to $target" } else { bytes.clone() },
+        .Problem { author, problem } => "${record_quote(author)} ${problem.cause.name()} ${record_quote(problem.subject)}",
+        .Property { name, value: text } => "${record_quote(name)} = ${record_quote(text)}",
+    }
+}
+
+priv fn record_row_text(row: RecordRow) -> str {
+    let where_at = if row.at is .Some(at) { " $at" } else { "" }
+    let action = if row.source.is_none() { "added" } else if row.destination.is_none() { "removed" } else { "changed" }
+    "${row.kind.name()}$where_at  $action  ${record_value_text(row.source)} -> ${record_value_text(row.destination)}\n"
+}
+
+priv fn record_diff_text(page: RecordDiff) -> str {
+    let out = "${page.same} unchanged, ${page.changed} changed, ${page.removed} removed, ${page.added} added\n"
+    if !page.rows.is_empty() { out.push("\nSource -> destination\n") }
+    for row in page.rows { out.push(record_row_text(row)) }
+    if page.more is .Some(last) { out.push("Continue with --after ${escape_control_characters(last)}\n") }
+    out
+}

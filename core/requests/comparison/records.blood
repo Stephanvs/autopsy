@@ -1,0 +1,144 @@
+namespace gutted
+
+/// Shared by both projects and all selected kinds. Charge the scan even when a
+/// stronger layer hides a record, and charge text before making owned copies.
+priv struct RecordBudget {
+    entries: u64 = 1_000_000
+    bytes: u64 = 67_108_864
+}
+
+priv fn record_limit() -> Refusal {
+    Refusal.bad_input("Record comparison exceeds 1,000,000 entries or 64 MiB of text.", "Select fewer record kinds or a smaller address range.")
+}
+
+priv fn RecordBudget.scan(mut budget: RecordBudget, count: u64) needs { gutted.analysis.Monitor } fails { Refusal } {
+    check_comparison()?
+    if count > budget.entries { fail record_limit() }
+    budget.entries -= count
+}
+
+priv fn RecordBudget.keep(mut budget: RecordBudget, bytes: u64) -> bool {
+    if bytes > budget.bytes { return false }
+    budget.bytes -= bytes
+    true
+}
+
+/// Read the union of candidate keys, including external names without an import
+/// fact and ordinal imports without a name. Resolve visibility at the key so
+/// that skipping a long run of denied facts still consumes the work budget.
+priv fn next_record_key(session: Session, kind: RecordKind, from: gutted.model.Address) -> Option<gutted.model.Address> {
+    let first: Option<gutted.model.Address> = .None
+    for by in session.layers {
+        let facts = session.program.layer(by).facts
+        let key = if kind == .Relocation { facts.fixups.from(from) } else { facts.names.from(from) }
+        if key is .Some(at) && at <= (first ?? at) { first = key }
+        if kind == .Import && facts.imports.from(from) is .Some(at) && at <= (first ?? at) { first = .Some(at) }
+    }
+    first
+}
+
+priv fn import_record(session: Session, at: gutted.model.Address, mut budget: RecordBudget) -> Option<RecordValue> fails { Refusal } {
+    let name = session.program.name_at(at)
+    let origin = session.program.import_at(at)
+    if name.is_none() && origin.is_none() { return .None }
+    let bytes = if name is .Some(known) { known.value.text.len() } else { 0 }
+    if origin is .Some(known) {
+        bytes += known.value.library.len()
+        if known.value.version is .Some(version) { bytes += version.len() }
+    }
+    if !budget.keep(bytes) { fail record_limit() }
+    .Some(.Import {
+        name: if name is .Some(known) { .Some(known.value.text.clone()) } else { .None },
+        origin: if origin is .Some(known) { .Some(known.value.to_owned()) } else { .None }
+    })
+}
+
+priv fn layer_property_records(
+    program: gutted.model.Program, by: gutted.model.LayerId, mut seen: std.BTreeSet<gutted.model.PropertyId>,
+    mut budget: RecordBudget, mut out: Vec<IndexedRecord>,
+) needs { gutted.analysis.Monitor } fails { Refusal } {
+    let properties = program.layer(by).facts.properties
+    budget.scan(properties.len())?
+    let full = false
+    // list_properties starts after the empty name, even on its first page.
+    properties.for_each { id, _, item =>
+        if !full && seen.insert(id) && program.property(item.name) is .Some(known) && !known.value.name.is_empty() {
+            let property = known.value
+            if budget.keep(property.name.len() + property.value.len()) {
+                out.push(.{ at: .None, value: .Property { name: property.name.clone(), value: property.value.clone() } })
+            } else { full = true }
+        }
+    }
+    if full { fail record_limit() }
+}
+
+/// Properties have no address. Consult the program once per key, rather than
+/// copying and sorting every property's value before checking the text limit.
+priv fn property_records(session: Session, mut budget: RecordBudget) -> Vec<IndexedRecord> needs { gutted.analysis.Monitor } fails { Refusal } {
+    let out: Vec<IndexedRecord> = []
+    let seen: std.BTreeSet<gutted.model.PropertyId> = std.BTreeSet.new()
+    for by in session.layers {
+        layer_property_records(session.program, by, mut seen, mut budget, mut out)?
+    }
+    check_comparison()?
+    out
+}
+
+/// Problems do not compete. The program visitor respects denials and retains
+/// multiple subjects at the same address, even for the same author.
+priv fn problem_records(
+    session: Session, first: gutted.model.Address, last: Option<gutted.model.Address>, mut budget: RecordBudget,
+) -> Vec<IndexedRecord> needs { gutted.analysis.Monitor } fails { Refusal } {
+    for by in session.layers { budget.scan(session.program.layer(by).facts.problems.len())? }
+    let out: Vec<IndexedRecord> = []
+    let full = false
+    session.program.for_each_problem { by, at, problem =>
+        if !full && at >= first && at <= (last ?? at) {
+            let author = session.program.layer(by).author
+            if budget.keep(author.len() + problem.subject.len()) {
+                out.push(.{ at: .Some(at), value: .Problem { author: author.clone(), problem: problem.clone() } })
+            } else { full = true }
+        }
+    }
+    check_comparison()?
+    if full { fail record_limit() }
+    out
+}
+
+priv fn collect_records(
+    session: Session, kind: RecordKind, first: gutted.model.Address, last: Option<gutted.model.Address>, mut budget: RecordBudget,
+) -> Vec<IndexedRecord> needs { gutted.analysis.Monitor } fails { Refusal } {
+    check_comparison()?
+    if kind == .Property {
+        if last.is_some() { return [] }
+        return property_records(session, mut budget)?
+    }
+    if kind == .Problem { return problem_records(session, first, last, mut budget)? }
+    let out: Vec<IndexedRecord> = []
+    let start = if kind == .Import && last.is_none() { gutted.model.Space.external().at(0) } else { first }
+    if kind == .Import && !is_import(start) { return out }
+    let next = Option.Some(start)
+    while next is .Some(from) && from <= (last ?? from) {
+        let at = next_record_key(session, kind, from) ?? break
+        if at > (last ?? at) || kind == .Import && !is_import(at) { break }
+        budget.scan(1)?
+        next = gutted.model.next_address(at)
+        let value: RecordValue = match kind {
+            .Import => import_record(session, at, mut budget)? ?? continue,
+            .Export => {
+                let name = session.program.name_at(at) ?? continue
+                if name.value.role != .Export { continue }
+                if !budget.keep(name.value.text.len()) { fail record_limit() }
+                .Export { name: name.value.text.clone() }
+            },
+            .Relocation => {
+                let fixup = session.program.fixup_at(at) ?? continue
+                if !budget.keep(2 * fixup.value.size()) { fail record_limit() }
+                .Relocation { bytes: std.enc.hex_str(fixup.value.bytes()), to: fixup.value.to() }
+            },
+            .Property | .Problem => break,
+        }
+        out.push(.{ at: .Some(at), value: move value })
+    }
+    out
+}
