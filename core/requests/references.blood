@@ -4,18 +4,29 @@ priv fn references(session: Session, place: str, uses: bool, limit: u64, after: 
     let at = session.place(place)?
     if limit == 0 { fail Refusal.bad_input("The limit is 0, so there is nothing to list.", "") }
     let rows = Rows { table: Table { columns: if uses { ["address", "use", "place", "instruction"] } else { ["address", "function", "use", "instruction"] }, rows: [] }, matching: "", limit, last: "" }
-    let links = if uses { links_out(session, at) } else { links_in(session, at) }
     let first = row_after(after)?
+    let index = reference_index(session, !uses, .Some(at), std.u64.MAX)?
+    let lens = gutted.model.Lens.new(session.program)
+    let links = if uses { links_out(index, session, mut lens, at)? } else { links_in(index, mut lens, at)? }
+    let previous: Option<gutted.model.Address> = .None
+    let owner: Option<gutted.model.Address> = .None
+    let instruction = gutted.model.Text {}
     for number in std.num.min(first, links.len())..links.len() {
         let (link, kind) = links[number]
-        let owner = if gutted.model.Extent.new(link.from, 1) is .Some(byte) { session.program.functions_in(byte) } else { [] }
+        if previous != .Some(link.from) {
+            previous = .Some(link.from)
+            instruction = item_text(session, link.from)
+            if !uses && gutted.model.Extent.new(link.from, 1) is .Some(byte) {
+                owner = session.program.functions_in(byte).get_cloned(0)
+            }
+        }
         // Without `uses`, everybody knows where the reference leads.
-        let named: Option<gutted.model.Address> = if uses { .Some(link.to) } else if owner.is_empty() { .None } else { .Some(owner[0]) }
+        let named = if uses { Option.Some(link.to) } else { owner }
         let name = if named is .Some(other) { cell(session.name_of(other), .Name, .Some(.Name(other))) } else { cell("", .Name, .None) }
         let from = cell(session.address_text(link.from), .Address, .Some(.Link(link)))
         let used = cell(use_text(kind), .Keyword, .Some(.Link(link)))
         let cells: Vec<gutted.model.Text> = if uses { [move from, move used, move name] } else { [move from, move name, move used] }
-        cells.push(item_text(session, link.from))
+        cells.push(instruction.clone())
         if !add_row(mut rows, "${number + 1}", move cells) { break }
     }
     .Table(move rows.table)
@@ -31,35 +42,90 @@ priv fn use_text(kind: gutted.model.LinkKind) -> str {
     }
 }
 
-/// Every use of `at`. A use of a function that only jumps to `at` counts too, because that is how a
-/// program reaches a function in another file.
-priv fn links_in(session: Session, at: gutted.model.Address) -> Vec<(gutted.model.Link, gutted.model.LinkKind)> {
-    let out = session.program.links_to(at)
+/// The tables are ordered by stub address and instruction address. A walk needs the other
+/// direction once for each function it reaches. A single query keeps just its own rows.
+priv struct ReferenceIndex {
+    thunks: Vec<(gutted.model.Address, gutted.model.Address)> = []
+    bodies: Vec<(gutted.model.Address, gutted.model.Extent)> = []
+}
+
+priv fn call_work_limit() -> Refusal {
+    Refusal.bad_input("The call graph reached its work limit.", "Use 'gut references' to list the calls in pages.")
+}
+
+priv fn reference_index(session: Session, incoming: bool, focus: Option<gutted.model.Address>, limit: u64) -> ReferenceIndex fails { Refusal } {
+    let index = ReferenceIndex {}
+    if !incoming && focus is .Some(at) && session.program.function_at(at).is_none() { return index }
+    let remaining = limit
     for layer in session.layers {
-        session.program.layer(layer).facts.thunks.for_each { thunk, _, to =>
-            if to == at && session.program.thunk_at(thunk) is .Some(known) && known.value == at { out.append_move(session.program.links_to(thunk)) }
+        let facts = session.program.layer(layer).facts
+        let count = if incoming { facts.thunks.len() } else { facts.bodies.len() }
+        if count > remaining { fail call_work_limit() }
+        remaining -= count
+        if incoming {
+            facts.thunks.for_each { thunk, _, to =>
+                if thunk != to && (focus.is_none() || focus == .Some(to)) { index.thunks.push((to, thunk)) }
+            }
+        } else {
+            facts.bodies.for_each { part, _, size =>
+                if (focus.is_none() || focus == .Some(part.function)) && session.program.body_size(part) == .Some(size) &&
+                    gutted.model.Extent.new(part.at, size.to_u64()) is .Some(extent) {
+                    index.bodies.push((part.function, extent))
+                }
+            }
         }
     }
+    index.thunks.sort()
+    index.thunks.dedup()
+    index.bodies.sort_by { a, b => if a.0 == b.0 { a.1.start.cmp(b.1.start) } else { a.0.cmp(b.0) } }
+    index.bodies.dedup()
+    index
+}
+
+/// A use of a function that only jumps to `at` counts too. A stronger layer can retarget that stub.
+priv fn links_in(index: ReferenceIndex, mut lens: gutted.model.Lens, at: gutted.model.Address) -> Vec<(gutted.model.Link, gutted.model.LinkKind)> fails { Refusal } {
+    let out = lens.links_to(at)
+    if lens.is_exhausted() { fail call_work_limit() }
+    let start = index.thunks.view_of().partition_point { pair => pair.0 < at }
+    for (target, thunk) in index.thunks[start..] {
+        if target != at { break }
+        if lens.thunk_at(thunk) == .Some(at) { out.append_move(lens.links_to(thunk)) }
+        if lens.is_exhausted() { fail call_work_limit() }
+    }
     out.sort_by { a, b => a.0.cmp(b.0) }
-    out.dedup()
     out
 }
 
-/// What the function at `at` uses, or the instruction or datum there.
-priv fn links_out(session: Session, at: gutted.model.Address) -> Vec<(gutted.model.Link, gutted.model.LinkKind)> {
-    if session.program.function_at(at).is_none() { return session.program.links_from(at) }
+/// Seek to the first operand at each source and ask for all its visible links once, even
+/// when several layers claim the same instruction. The last address has no successor.
+priv fn links_out(
+    index: ReferenceIndex, session: Session, mut lens: gutted.model.Lens, at: gutted.model.Address,
+) -> Vec<(gutted.model.Link, gutted.model.LinkKind)> fails { Refusal } {
+    if session.program.function_at(at).is_none() {
+        let links = lens.links_from(at)
+        if lens.is_exhausted() { fail call_work_limit() }
+        return links
+    }
     let out: Vec<(gutted.model.Link, gutted.model.LinkKind)> = []
+    let seen: Set<gutted.model.Address> = Set.new()
     let zero = gutted.model.Address.new(0)
-    for part in body_of(session, at) {
-        let first = gutted.model.Link { from: part.start, operand: 0, to: zero }
-        let last = gutted.model.Link { from: part.last().plus(1) ?? part.last(), operand: 0, to: zero }
+    let start = index.bodies.view_of().partition_point { pair => pair.0 < at }
+    for (function, part) in index.bodies[start..] {
+        if function != at { break }
+        if !lens.step() { fail call_work_limit() }
         for layer in session.layers {
-            session.program.layer(layer).facts.links.for_each_in(first, last) { link, _, _ =>
-                for known in session.program.links_from(link.from) { if known.0 == link && part.contains(link.from) { out.push(known) } }
+            let table = session.program.layer(layer).facts.links
+            let source = part.start
+            while table.from(.{ from: source, to: zero }) is .Some(link) && part.contains(link.from) {
+                if !lens.step() { fail call_work_limit() }
+                if seen.insert(link.from) {
+                    out.append_move(lens.links_from(link.from))
+                    if lens.is_exhausted() { fail call_work_limit() }
+                }
+                source = link.from.plus(1) ?? break
             }
         }
     }
     out.sort_by { a, b => a.0.cmp(b.0) }
-    out.dedup()
     out
 }

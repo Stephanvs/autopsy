@@ -1,5 +1,8 @@
 namespace gutted
 
+/// One pass over body parts or stubs per direction, separate from the budget for following links.
+priv const MOST_CALL_INDEX_ROWS: u64 = 1_048_576
+
 @derive(Copy, Eq, Hash)
 priv struct CallEdge {
     site: gutted.model.Address
@@ -14,14 +17,22 @@ priv struct CallGraph {
     bytes: u64 = 0
 }
 
+priv fn CallGraph.label(mut calls: CallGraph, raw: str) -> str fails { Refusal } {
+    // A terminal escape inserted after serialization can be invalid JSON.
+    let remaining = MOST_GRAPH_NAME_BYTES - calls.bytes
+    if raw.len() <= remaining {
+        let name = escape_control_characters(raw)
+        if name.len() <= remaining {
+            calls.bytes += name.len()
+            return name
+        }
+    }
+    fail Refusal.bad_input("The names in the call graph exceed $MOST_GRAPH_NAME_BYTES bytes.", "Use 'gut references' to list the calls in pages.")
+}
+
 priv fn CallGraph.node(mut calls: CallGraph, session: Session, at: gutted.model.Address) -> gutted.graph.NodeId fails { Refusal } {
     if calls.nodes.lookup(at) is .Some(id) { return id }
-    // A terminal escape inserted after serialization can be invalid JSON.
-    let name = escape_control_characters(session.name_of(at))
-    if name.len() > MOST_GRAPH_NAME_BYTES - calls.bytes {
-        fail Refusal.bad_input("The names in the call graph exceed $MOST_GRAPH_NAME_BYTES bytes.", "Use 'gut references' to list the calls in pages.")
-    }
-    calls.bytes += name.len()
+    let name = calls.label(session.name_of(at))?
     let kind = function_kind(session, at)
     let id = gutted.graph.NodeId { index: calls.graph.nodes.len() }
     calls.graph.nodes.push(.{ kind, text: move name, key: .Some(graph_key(at)) })
@@ -35,13 +46,15 @@ priv fn CallGraph.connect(mut calls: CallGraph, session: Session, site: gutted.m
     if calls.graph.edges.len() >= MOST_GRAPH_EDGES {
         fail Refusal.bad_input("The call graph exceeds $MOST_GRAPH_EDGES edges.", "Use 'gut references' to list the calls in pages.")
     }
-    calls.graph.edges.push(.{ from, to, kind: .Call, key: .Some(graph_key(site)), text: escape_control_characters(session.address_text(site)) })
+    let text = calls.label(session.address_text(site))?
+    calls.graph.edges.push(.{ from, to, kind: .Call, key: .Some(graph_key(site)), text: move text })
 }
 
-priv fn call_neighbors(session: Session, link: gutted.model.Link, callers: bool) -> Vec<gutted.model.Address> fails { Refusal } {
+priv fn call_neighbors(session: Session, mut lens: gutted.model.Lens, link: gutted.model.Link, callers: bool) -> Vec<gutted.model.Address> fails { Refusal } {
     if callers {
         let byte = gutted.model.Extent.new(link.from, 1) ?? fail Refusal.not_found("${link.from}")
-        let owners = session.program.functions_in(byte)
+        let owners = lens.functions_in(byte)
+        if lens.is_exhausted() { fail call_work_limit() }
         if owners.is_empty() { owners.push(link.from) }
         return owners
     }
@@ -53,7 +66,11 @@ priv fn call_neighbors(session: Session, link: gutted.model.Link, callers: bool)
 }
 
 /// Visit each function at its shortest distance in this direction, even when a cycle returns to it.
-priv fn CallGraph.walk(mut calls: CallGraph, session: Session, entry: gutted.model.Address, depth: u64, callers: bool) fails { Refusal } {
+priv fn CallGraph.walk(
+    mut calls: CallGraph, session: Session, mut lens: gutted.model.Lens, entry: gutted.model.Address, depth: u64, callers: bool,
+) fails { Refusal } {
+    if !callers && session.program.import_at(entry).is_some() { return }
+    let index = reference_index(session, callers, if depth == 1 { .Some(entry) } else { .None }, MOST_CALL_INDEX_ROWS)?
     let seen: Set<gutted.model.Address> = Set.new()
     let _ = seen.insert(entry)
     let frontier: Vec<gutted.model.Address> = [entry]
@@ -62,10 +79,14 @@ priv fn CallGraph.walk(mut calls: CallGraph, session: Session, entry: gutted.mod
         for at in frontier {
             if !callers && session.program.import_at(at).is_some() { continue }
             let current = calls.node(session, at)?
-            let links = if callers { links_in(session, at) } else { links_out(session, at) }
+            let links = if callers { links_in(index, mut lens, at)? } else { links_out(index, session, mut lens, at)? }
+            let previous: Option<gutted.model.Address> = .None
             for (link, kind) in links {
                 if !(kind is .Call) { continue }
-                for other in call_neighbors(session, link, callers)? {
+                // Every operand of this call has the same owners and the same incoming destination.
+                if callers && previous == .Some(link.from) { continue }
+                previous = .Some(link.from)
+                for other in call_neighbors(session, mut lens, link, callers)? {
                     let neighbor = calls.node(session, other)?
                     let (from, to) = if callers { (neighbor, current) } else { (current, neighbor) }
                     calls.connect(session, link.from, from, to)?
@@ -80,13 +101,14 @@ priv fn CallGraph.walk(mut calls: CallGraph, session: Session, entry: gutted.mod
 
 priv fn call_graph(session: Session, entry: gutted.model.Address, kind: GraphKind, depth: u64) -> gutted.graph.Graph fails { Refusal } {
     let calls = CallGraph { nodes: Map.new(), sites: Set.new() }
+    let lens = gutted.model.Lens.new(session.program, MOST_REFERENCE_STEPS)
     let center = calls.node(session, entry)?
     let name = calls.graph.nodes[center.index].text
     calls.graph.title = if kind is .Neighborhood { "Call neighborhood of $name" } else if kind is .Callers { "Callers of $name" } else { "Calls from $name" }
     if kind is .Calls | .Neighborhood {
         calls.graph.entries.push(center)
-        calls.walk(session, entry, depth, false)?
+        calls.walk(session, mut lens, entry, depth, false)?
     }
-    if kind is .Callers | .Neighborhood { calls.walk(session, entry, depth, true)? }
+    if kind is .Callers | .Neighborhood { calls.walk(session, mut lens, entry, depth, true)? }
     move calls.graph
 }
