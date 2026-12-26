@@ -268,3 +268,137 @@ check(savedList.options.length === 16 && el('filter-save-status').textContent.in
       'limit saved filters per list');
 click('#filter-cancel');
 """
+
+RANGE_CHECKS = r"""
+const namesOfRows = () => all('.item span:first-child').map(node => node.textContent);
+const storageKey = id => 'gutted.filter.v1:' + location.pathname + ':' + id;
+const stored = id => JSON.parse(localStorage.getItem(storageKey(id)));
+const remember = el('filter-remember'), notice = el('filter-message');
+const change = (control,value) => {
+    control.value = value;
+    control.dispatchEvent(new Event('change'));
+};
+function newRule(key,match,text) {
+    click('#filter-options');
+    click('#filter-reset');
+    click('#filter-add');
+    const [column,kind,value] = el('filter-conditions').lastChild.children;
+    change(column,key);
+    change(kind,match);
+    value.value = text;
+    return {column,kind,value};
+}
+const {column,kind,value} = newRule('at','between','');
+check(kind.value === 'between' && el(value.getAttribute('aria-describedby')).textContent.includes('both ends'),
+      'address ranges have an accessible inclusive hint');
+change(column,'name');
+check(kind.value === 'contains' && !kind.querySelector('[value=between]') && !value.hasAttribute('aria-describedby'),
+      'switching to a text column removes numeric comparisons');
+change(column,'at');
+change(kind,'between');
+for (const invalid of ['1','2..1','..1','0..-1','0..1..2','0..0x','0..18446744073709551616']) {
+    value.value = invalid;
+    click('#filter-apply');
+    check(el('filter-dialog').open && document.activeElement === value && !value.validity.valid,
+          'reject malformed range ' + invalid);
+}
+const content = one('#filter-dialog .content');
+check(content.scrollWidth <= content.clientWidth && el('filter-apply').getBoundingClientRect().bottom <= innerHeight,
+      'range fields fit and actions stay in the viewport');
+const original = functions.slice(0,2).map(row => row.at);
+functions[0].at = '0xfffffffffffffffe';
+functions[1].at = '0xffffffffffffffff';
+value.value = '18446744073709551615 .. 0xffffffffffffffff';
+click('#filter-apply');
+check(namesOfRows().join() === functions[1].name && one('.item small mark').textContent === functions[1].at,
+      'adjacent 64-bit addresses remain distinct across decimal and hex');
+newRule('at','between','0xfffffffffffffffe..18446744073709551615');
+click('#filter-apply');
+check(namesOfRows().join() === functions.slice(0,2).map(row => row.name).join(), 'include both endpoints');
+search('gcd');
+check(namesOfRows().join() === 'gcd' && !stored('names'), 'quick query intersects the range without opting in');
+original.forEach((address,i) => { functions[i].at = address; });
+
+newRule('at','min','0');
+check(!remember.checked, 'remembering is off by default');
+remember.checked = true;
+el('filter-search').value = 'main';
+click('#filter-apply');
+const record = stored('names');
+check(record.search === 'main' && record.conditions[0].match === 'min' && !('columnHits' in record),
+      'persist applied settings and quick search without derived data');
+check(namesOfRows().join() === 'main' && el('name').textContent === 'gcd' && el('filter-reveal'),
+      'remembered filter keeps the selected function open');
+click('#filter-reveal');
+check(one('.item[aria-current] span').textContent === 'gcd' && all('.item').length === functions.length &&
+      stored('names').search === 'main', 'temporarily reveal the selection without changing persistence');
+click('#filter-reveal');
+check(namesOfRows().join() === 'main', 'resume the same filter');
+search('gcd');
+search('a'.repeat(4097));
+check(stored('names').search === 'gcd' && notice.textContent.includes('cannot be saved'),
+      'an oversized edit preserves the last valid browser copy');
+search('gcd');
+check(notice.hidden && namesOfRows().join() === 'gcd', 'restoring the previous query clears the storage warning');
+search('copy_twice');
+check(stored('names').search === 'copy_twice', 'remember quick edits after opt-in');
+click('#filter-options');
+remember.checked = false;
+click('#filter-cancel');
+check(stored('names').search === 'copy_twice', 'cancel leaves the browser copy intact');
+
+// Seed yet-unopened views to exercise the same restore path as reopening a report.
+const use = indexStrings().find(row => row.text.includes('%s%s'));
+localStorage.setItem(storageKey('strings'),JSON.stringify({...record,search:'copy_twice',
+    conditions:[{key:'storage',match:'number',text:String(BigInt(use.storage))}]}));
+click('#strings');
+check(el('query').value === 'copy_twice' && all('.use').length === 1 &&
+      one('.use small mark').textContent === use.storage, 'restore a search and typed storage rule together');
+click('#filter-options');
+check(remember.checked && all('#filter-conditions select')[1].value === 'number', 'show restored settings');
+remember.checked = false;
+click('#filter-apply');
+check(!stored('strings') && stored('names').search === 'copy_twice', 'forget only the active view');
+localStorage.setItem(storageKey('imports'),JSON.stringify({...record,
+    conditions:[{key:'symbol',match:'between',text:'0..2'}]}));
+click('#imports');
+check(!notice.hidden && notice.textContent.includes('invalid') && all('.import').length === views.imports.rows.length,
+      'invalid stored comparisons are ignored before compiling');
+const imports = views.imports.rows, symbol = imports[0].symbol;
+symbol.ordinal = '#7';
+newRule('ordinal','between','#7..0x7');
+click('#filter-apply');
+check(all('.import').length === imports.filter(row => row.symbol === symbol).length && !stored('imports'),
+      'match numeric import ordinals and remove the bad record on apply');
+newRule('ordinal','max','0');
+click('#filter-apply');
+check(!one('.import'), 'absent ordinals do not equal zero');
+imports[0].target = 'external:0x42';
+newRule('target','number','66');
+click('#filter-apply');
+check(one('.import')?.title.includes('external:0x42'), 'compare the offset of a qualified target');
+click('#names');
+check(el('query').value === 'copy_twice' && namesOfRows().join() === 'copy_twice', 'restore each list separately');
+click('#filter-options');
+remember.checked = false;
+click('#filter-apply');
+check(!stored('names'), 'opt out removes browser state');
+
+const setItem = Storage.prototype.setItem;
+try {
+    Storage.prototype.setItem = () => { throw new DOMException('Full','QuotaExceededError'); };
+    click('#filter-options');
+    remember.checked = true;
+    el('filter-search').value = 'gcd';
+    click('#filter-apply');
+    check(!notice.hidden && notice.textContent.includes('this tab only') && namesOfRows().join() === 'gcd' &&
+          !stored('names'), 'storage failure leaves filtering usable and reports the limitation');
+} finally {
+    Storage.prototype.setItem = setItem;
+}
+"""
+
+EXTRA_PROBES = {
+    "filter-ranges": ("functions", RANGE_CHECKS),
+    "filter-ranges-narrow": ("functions", RANGE_CHECKS, "390,844"),
+}

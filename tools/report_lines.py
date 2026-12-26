@@ -73,6 +73,27 @@ check(!link.dispatchEvent(new MouseEvent('click',{bubbles:true,cancelable:true,a
 selection.removeAllRanges();
 check(rows.map(row => row.textContent).join('\n') === original, 'preserve source text');
 
+const loop = rows[1].querySelector('.fold');
+loop.click();
+drag(rows[0],rows[6]);
+const visibleCode = [rows[0],rows[1],rows[6]].map(row => row.textContent).join('\n');
+check(selection.toString() === visibleCode && countSelection() === '3 addresses',
+    'count only the distinct addresses on visible lines across a folded loop');
+loop.click();
+check(selection.toString() === rows.slice(0,7).map(row => row.textContent).join('\n') &&
+    el('selection-size').textContent === '4 addresses', 'unfolding refreshes a live selection');
+loop.click();
+check(el('selection-size').textContent === '3 addresses' &&
+    source.dispatchEvent(new KeyboardEvent('keydown',{key:'c',ctrlKey:true,bubbles:true,cancelable:true})) &&
+    source.dispatchEvent(new ClipboardEvent('copy',{bubbles:true,cancelable:true})) &&
+    selection.toString() === visibleCode, 'leave Ctrl+C to the browser on the visible selection');
+click('#copy-code');
+check(el('copy-format').value === 'text' && el('copy-output').value === visibleCode,
+    'the copy dialog offers the same visible pseudocode as the native selection');
+click('#copy-close');
+selection.removeAllRanges();
+loop.click();
+
 function wheel(opts) {
     return asm.dispatchEvent(new WheelEvent('wheel',{bubbles:true,cancelable:true,deltaY:33,...opts}));
 }
