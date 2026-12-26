@@ -2,6 +2,21 @@
 
 A program file is a row of bytes. Some bytes are instructions, some are numbers, text, or addresses, and some are only padding. This area decides which is which, shows the result as readable lines, and lets a person correct and annotate it. It answers the first question of anybody who studies a binary: what is at this address, and what does it mean?
 
+## Format a listing
+
+On the Linux x86-64 control flow sample, locate the division in `gcd` and compare the same bytes in two coordinate systems.
+
+```sh
+gut disassemble gcd+0x15 --count 2 --address function --address-width 4 --byte-group 2
+gut disassemble gcd+0x15 --count 2 --address file --reverse-bytes --byte-separator : --uppercase
+```
+
+The first instruction starts at `gcd+0x0015`, or `file:0xF55`. The two commands show its bytes as `f775 f8` and `F8:75:F7`. The address links in JSON still refer to the program address `0x1001f55`.
+
+Choose `--address absolute` (the default), `qualified` for the memory block and address, or `function`, `file`, `rva` or `block` for an offset. An ambiguous function or missing mapping falls back to the absolute address. RVA requires a recorded image base. Use `--address-width 1` through `16` to set the minimum digit count. `--uppercase` changes the case of hexadecimal address and byte digits.
+
+`--bytes` displays up to 16 bytes per item. Any byte option also enables this column. Set `--byte-limit` and `--byte-group` between 1 and 64. Groups use a space unless you supply `--byte-separator` with up to four printable ASCII characters. `--reverse-bytes` reverses each instruction before applying the limit. Data stays in memory order. The next line always advances by the full item size.
+
 ## Annotate a program
 
 Open the Linux x86-64 `control_flow-O0` sample. Add a header for the function and two lines above its division instruction.

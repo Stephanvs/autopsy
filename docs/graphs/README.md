@@ -10,12 +10,28 @@ Use `gut metrics gcd` on the Linux x86-64 control flow sample. Its 46 bytes form
 
 Run `gut --json metrics --limit 50 > metrics.json` for a page of functions in address order. Each row contains address, name, byte size, blocks, edges, complexity, callers and callees. Use the returned `more` address with `--after`. If a graph cannot be built, the page shows `unknown` in its graph columns. Run `gut metrics FUNCTION` to see the reason.
 
+## Read a call tree
+
+```sh
+gut call-tree puts --callers --depth 2
+gut call-tree main --callees --depth 2 --matching puts
+gut call-tree fibonacci
+```
+
+The first command follows two paths back to `main` on the Linux x86-64 control flow sample. One passes through `countdown`, the other through `copy_twice`. Indentation shows the depth. The last command prints one recursive child even though `fibonacci` calls itself twice. Each parent lists a given neighbor once. A repeated function on another branch gets its own subtree.
+
+The default follows callees one level deep. Set `--depth` from 1 to 64. `--matching` filters names by a case-sensitive substring while the walk continues through nonmatching functions. A row can mark a recursive call, an external function, a leaf in the chosen direction or a depth limit. The tree only includes known calls. Select another function as the root to continue from a branch.
+
+Use `--json` for linked addresses and names. `--limit` accepts 1 to 1,000 rows. Pass the returned `more` cursor to `--after` with the same tree options. Narrow the depth if the walk exceeds its work limit.
+
 ## Draw a graph
 
 Open the [sample project](../cli.md#what-it-looks-like) and choose a function by name or by an address inside it.
 
 ```sh
 gut graph flow gcd --format svg > gcd.svg
+gut graph flow gcd --format matrix > gcd.matrix
+gut graph flow gcd --format dimacs > gcd.gr
 gut graph flow countdown --format json --layout layered
 gut graph calls countdown
 gut graph callers puts --format csv
@@ -35,6 +51,8 @@ Each edge carries the address of the call instruction. Recursive calls can lead 
 Call and reference graphs allow up to 10,000 edges and 65,536 lookup steps. Call graphs allow 4 MiB for node and edge labels together and scan at most 1,048,576 body parts or stubs per direction. If a graph reaches a limit, use `gut references` to read the links in pages.
 
 The command writes DOT by default. Choose `--format svg` for an image, `json` for nodes and edges, `csv` for an edge list, or `adjacency` for one CSV row per node. The other formats are `graphml`, `gml`, `gdl` and Gutted's own `text` format.
+
+Use `matrix` for a square matrix of directed edge counts. Each row represents a source node, each column a destination, in the same order as the JSON nodes. `dimacs` writes a DIMACS shortest-path file with a `p sp` header and one unit-cost arc per edge. Node numbers start at 1. Both formats preserve self-loops and parallel edges and omit names. The matrix allows up to 2,000 nodes, and both formats allow up to 400,000 edges within the graph construction limits above.
 
 `--layout` accepts `layered`, `tree`, `radial`, `circle` or `force`. SVG uses the layered layout by default. JSON includes coordinates and routes only when you request a layout. Use `--format json` to get the graph itself. The global `--json` option wraps the exported text in a normal command response.
 

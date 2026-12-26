@@ -15,6 +15,8 @@ gut find mnemonic DIV --function gcd
 gut show "next-function(gcd)"
 gut dump gcd --count 16 --marks
 gut disassemble gcd
+gut disassemble gcd+0x15 --count 2 --address function --byte-group 2
+gut call-tree puts --callers --depth 2
 gut graph flow gcd --format svg > gcd.svg
 gut graph callers gcd --format json
 gut graph neighborhood copy_twice --depth 2 --format svg > calls.svg
@@ -73,12 +75,13 @@ The first group makes Gutted useful for reading a program. Each later group open
 | `list KIND` | List functions, strings, imports, exports, regions, symbols, types or problems | [symbols](symbols/README.md), [search](search/README.md) |
 | `show PLACE` | Say what is known at a place, and who says it | [disassembly](disassembly/README.md) |
 | `dump PLACE` | Show bytes as numbers and text | [program and file bytes](#inspect-program-and-file-bytes) |
-| `disassemble PLACE` | Print instructions and data | [processors](processors/README.md), [disassembly](disassembly/README.md) |
+| `disassemble PLACE` | Print instructions and data with optional [address and byte formats](disassembly/README.md#format-a-listing) | [disassembly](disassembly/README.md) |
 | `decompile FUNCTION [--argument-names]` | Print pseudocode with optional argument labels and layout options | [decompiler](decompiler/README.md#format-pseudocode) |
 | `tree FUNCTION` | Read typed statements and expressions with variable IDs and instruction origins | [syntax trees](decompiler/README.md#inspect-a-syntax-tree) |
 | `calls FUNCTION [--argument-names]` | List direct calls with their recovered arguments | [call expressions](decompiler/README.md#inspect-calls-and-recovery-quality) |
 | `diagnose [FUNCTION] [--problems]` | Compare instruction counts with source size and inspect warnings | [diagnostics](decompiler/README.md#inspect-calls-and-recovery-quality) |
 | `metrics [FUNCTION]` | Count bytes, blocks, edges, complexity, callers and callees | [function metrics](graphs/README.md#measure-functions) |
+| `call-tree FUNCTION [--callers\|--callees] [--depth N]` | Trace each branch in call order, with recursion and import markers | [call trees](graphs/README.md#read-a-call-tree) |
 | `name-history PLACE`, `search-old-names NAME` | Read visible renames or look up a former spelling | [symbol history](symbols/README.md#follow-a-rename) |
 | `prototype FUNCTION [--void-result] [--apply TOKEN]` | Review the inferred declaration, optionally discard the return value, or save the reviewed declaration | [decompiler](decompiler/README.md#review-a-recovered-prototype) |
 | `references PLACE` | List what uses a place, or what a place uses | [search](search/README.md) |
@@ -101,7 +104,7 @@ The first group makes Gutted useful for reading a program. Each later group open
 | `transfer SOURCE KIND PLACE` | Review a name, comment or bookmark before copying it to a unique byte match | [comparison](comparison/README.md#review-and-copy-an-annotation) |
 | `merge OTHER` | Join the work of two people on one file | [collaboration](collaboration/README.md) |
 | **Take it further** | | |
-| `graph KIND PLACE` | Write a call graph, a flow graph or a reference graph as DOT, SVG or JSON | [graphs](graphs/README.md) |
+| `graph KIND PLACE` | Export a call, flow or reference graph in eleven formats | [graphs](graphs/README.md) |
 | `export KIND` | Write a listing, C code, a header, the patched program or the whole project | [loading](loading/README.md) |
 | `emulate FUNCTION [ARGUMENTS...] [--steps N]` | Evaluate an integer function in isolated memory | [emulation](emulation/README.md) |
 | `debug PROGRAM` | Run a program, or attach to one, with the same names and types | [debugging](debugging/README.md) |
@@ -191,7 +194,7 @@ The planned MCP server will read the same `Request` from a message. A graphical 
 | `comment`, `remove comment`, `list comments`, `comment-history` | [Edit positioned comments and review their history](disassembly/README.md#annotate-a-program) |
 | `export c` | Write [selected functions or a page of project pseudocode](decompiler/README.md#export-pseudocode) to standard output. Add `--callees` to follow calls from selected functions. Both C and HTML accept [`--argument-names`](decompiler/README.md#label-call-arguments). |
 | `export listing`, `export html` | Save a [text listing](loading/README.md#export-assembly) or a [standalone code browser](interface/README.md#browse-an-offline-report) with assembly and pseudocode |
-| `graph flow`, `graph calls`, `graph callers`, `graph neighborhood` | Export [basic blocks and call sites](graphs/README.md#draw-a-graph) in nine formats. Use `--depth` to follow calls through several functions. |
+| `call-tree`, `graph flow`, `graph calls`, `graph callers`, `graph neighborhood` | Read a [call tree](graphs/README.md#read-a-call-tree) or export [basic blocks and call sites](graphs/README.md#draw-a-graph). Use `--depth` to follow calls through several functions. |
 | `graph refs-from`, `graph refs-to` | Trace references from or to an exact address. Use `--depth` to follow more than one link. |
 | `rename`, `rename-local`, `comment`, `remove`, `accept`, `undo`, `redo` | Edit the project and review suggestions |
 | Other commands above | Planned |
