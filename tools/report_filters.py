@@ -173,4 +173,98 @@ click('#filter-apply');
 check(!el('filter-options').hasAttribute('data-count') && !one('.filter-hit'), 'reset removes column rules');
 click('#names');
 check(namesOfRows().join() === 'copy_twice,countdown,gcd', 'per-list filters survive another list reset');
+
+const savedList = el('filter-saved-list'), savedName = el('filter-save-name'), quick = el('filter-search');
+const savedLabel = '兩個 <img> functions';
+function openSaved() {
+    click('#filter-options');
+    click('#filter-saved summary');
+}
+function saveAs(name) {
+    savedName.value = name;
+    savedName.dispatchEvent(new Event('input'));
+    click('#filter-save');
+}
+search('gcd | countdown');
+openSaved();
+check(savedList.disabled && el('filter-load').disabled && el('filter-delete').disabled,
+      'saved filter list initially empty');
+saveAs('   ');
+check(savedList.disabled && document.activeElement === savedName, 'reject a blank filter name');
+saveAs('x'.repeat(49));
+check(savedList.disabled && el('filter-save-status').textContent.includes('48'), 'bound filter names');
+el('filter-terms').value = 'any';
+el('filter-terms').dispatchEvent(new Event('change'));
+el('filter-delimiter').value = '|';
+el('filter-case').checked = true;
+el('filter-match').value = 'exact';
+el('filter-action').value = 'mark';
+quick.value = 'gcd|'.repeat(17);
+saveAs('Too many terms');
+check(savedList.disabled && el('filter-save-status').textContent.includes('16 terms'),
+      'saved searches use the same validation as quick search');
+quick.value = 'x'.repeat(4097);
+saveAs('Too long');
+check(savedList.disabled && document.activeElement === quick, 'bound the size of saved search text');
+quick.value = 'gcd | countdown';
+saveAs('  ' + savedLabel + ' ');
+check(savedList.value === savedLabel && !one('#filter-saved img') &&
+      el('filter-dialog').scrollWidth <= el('filter-dialog').clientWidth, 'save a named filter as literal text');
+quick.value = 'main';
+one('#filter-conditions input').value = 'ma';
+el('filter-action').value = 'keep';
+click('#filter-apply');
+check(namesOfRows().join() === 'main', 'apply edits after saving a snapshot');
+openSaved();
+click('#filter-load');
+check(quick.value === 'gcd | countdown' && el('filter-match').value === 'exact' &&
+      el('filter-case').checked && el('filter-terms').value === 'any' && el('filter-delimiter').value === '|' &&
+      el('filter-combine').value === 'any' && one('#filter-conditions input').value === 'co',
+      'restore quick search, terms, case and independent column rules');
+one('#filter-conditions input').value = 'changed';
+saveAs('discarded');
+click('#filter-cancel');
+check(el('query').value === 'main' && namesOfRows().join() === 'main', 'cancel loading leaves the live filter alone');
+openSaved();
+check(savedList.options.length === 1 && savedList.value === savedLabel, 'cancel discards new saved filters');
+click('#filter-load');
+click('#filter-apply');
+check(all('.filter-hit span').map(s => s.textContent).join() === 'countdown,gcd' &&
+      el('total').textContent === '2 / 11', 'restore saved conditions after loading and editing them');
+openSaved();
+quick.value = 'copy_twice';
+saveAs(savedLabel);
+check(el('filter-save').textContent === 'Replace', 'require explicit replacement');
+click('#filter-load');
+check(quick.value === 'gcd | countdown', 'the first save attempt cannot overwrite an existing filter');
+quick.value = 'copy_twice';
+saveAs(savedLabel);
+click('#filter-save');
+quick.value = 'gcd';
+click('#filter-apply');
+openSaved();
+click('#filter-load');
+check(quick.value === 'copy_twice' && savedList.options.length === 1, 'replace one named snapshot');
+click('#filter-delete');
+check(savedList.disabled && el('filter-save-status').textContent.includes('Cancel'), 'deletion is reversible');
+click('#filter-cancel');
+click('#imports');
+openSaved();
+check(savedList.disabled, 'separate saved filters by list');
+saveAs(savedLabel);
+click('#filter-apply');
+click('#names');
+openSaved();
+click('#filter-load');
+check(quick.value === 'copy_twice' && one('#filter-conditions select').value === 'name',
+      'the same name in another list leaves the original intact');
+click('#filter-delete');
+click('#filter-apply');
+openSaved();
+check(savedList.disabled && one('.filter-hit span').textContent === 'copy_twice',
+      'commit deletion without affecting the active filter');
+for (let i=0; i<17; i++) saveAs('Filter ' + i);
+check(savedList.options.length === 16 && el('filter-save-status').textContent.includes('16'),
+      'limit saved filters per list');
+click('#filter-cancel');
 """
