@@ -8,6 +8,8 @@ from pathlib import Path
 import re
 import subprocess
 from tempfile import TemporaryDirectory
+import report_filters
+import report_settings
 
 ROOT = Path(__file__).resolve().parents[1]
 SAMPLE = ROOT / "samples/bin/linux-x86_64/control_flow-O0"
@@ -600,6 +602,9 @@ def verify(folder, executable, browser):
     gut("bookmark", "gcd+0x15", "Remainder", "--group", "Arithmetic")
     page = export("functions", "gcd", "main", "--callees", "--bookmarks")
     count = browse(folder, browser, "functions", page, BROWSE)
+    count += browse(folder, browser, "filters", page, report_filters.CHECKS)
+    count += browse(folder, browser, "settings", page, report_settings.CHECKS)
+    count += browse(folder, browser, "settings-narrow", page, report_settings.CHECKS, "390,844")
     count += browse(folder, browser, "narrow", page, NARROW, "390,844")
     paged = with_uses(page)
     count += browse(folder, browser, "string-pages", paged, STRING_PAGES)
