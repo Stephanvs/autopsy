@@ -1,0 +1,83 @@
+namespace gutted
+
+test "IR block agrees with the loop phi and branch in IR uses without modifying the project" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = sample()?
+        let before = session.program.revision()
+        let request = cli.parse<Request>(["ir-block", "0x1001f4e", "b4"])?
+        let reply = session.ask(std.json.decode<Request>(std.json.encode(request))?, assistant("block"))?
+        assert session.program.revision() == before && reply.additions == Saved {} && session.saved == Saved {}
+        assert std.json.decode<Answer>(std.json.encode(reply.answer))? == reply.answer
+        assert ir_block(session, "gcd", "4")? == reply.answer
+        let .IrBlock(page) = reply.answer else { fail NotFound {} }
+        assert page.at == at(0x1001f40) && page.block == 4 && page.warnings.is_empty()
+        assert page.predecessors == [1, 3] && page.successors == [2, 3]
+        assert [op.definition.id for op in page.operations] == [14, 40, 51, 73, 17]
+        assert [op.definition.id for op in page.operations if !op.live] == [51]
+        let .IrUses { definition, inputs, .. } = ir_uses(session, "gcd", "v14")? else { fail NotFound {} }
+        let phi = page.operations[0]
+        assert phi.definition == definition && phi.inputs == inputs && phi.live
+        assert phi.inputs[1].predecessor == .Some(3) && phi.inputs[1].value == definition
+        let load = page.operations[4]
+        assert load.definition.op == "load" && load.definition.at == .Some(at(0x1001f4a))
+        assert load.inputs[0].value.id == 16 && load.inputs[0].predecessor.is_none()
+        let .Branch { condition, yes, no } = page.terminator else { fail NotFound {} }
+        assert condition.id == 27 && condition.block.is_none() && condition.at == .Some(at(0x1001f4a))
+        assert yes == 2 && no == 3 && page.end_at == .Some(at(0x1001f4e))
+        assert reply.answer.to_text().contains("operand 1 from block 3: v14:8 = phi")
+        assert reply.answer.to_text().contains("v51:8 = phi @? in block 4 (dead)")
+        provide { Monitor.Stopping } {
+            assert (try session.ask(request, asker("cancel"))).err() is .Some(why) && why.reason == .Cancelled
+        }
+    } }
+}
+
+test "IR block keeps repeated switch targets, literal origins, effect argument slots and warnings" {
+    provide { gutted.analysis.Monitor.Silent } {
+        let f = gutted.ir.Function.new(0)
+        let index = f.literal(4, 42, f.one_origin(0x10))
+        let left = gutted.ir.BlockId { index: 1 }
+        let right = gutted.ir.BlockId { index: 2 }
+        f.names.push("special\noperation")
+        let effect = f.push(.Named, 0, [index, index], 0, f.one_origin(0x14))
+        f.tables.push(.{ values: [4, 7, 42], targets: [left, right, left] })
+        f.blocks.push(.{ effects: [effect], end: .Switch { index, table: 0, other: right }, end_origin: f.one_origin(0x18) })
+        f.blocks.push(.{ before: [gutted.ir.ENTRY], end: .Return { value: .None } })
+        f.blocks.push(.{ before: [gutted.ir.ENTRY], end: .Stop })
+        let page = ir_block_page(at(0), f, gutted.ir.ENTRY, [.{ at: 0x20, what: "missing code" }])?
+        assert page.predecessors.is_empty() && page.successors == [1, 2] && page.end_at == .Some(at(0x18))
+        let .Switch { index: input, cases, other } = page.terminator else { fail NotFound {} }
+        assert cases == [IrSwitchCase { number: 4, target: 1 }, .{ number: 7, target: 2 }, .{ number: 42, target: 1 }]
+        assert other == 2 && input.number == .Some(42) && input.at == .Some(at(0x10))
+        assert page.operations[0].definition.at == .Some(at(0x14))
+        for i in 0u32..2 {
+            let arg = page.operations[0].inputs[i]
+            assert arg.index == i && arg.value == input && arg.predecessor.is_none()
+        }
+        let text = ir_block_text(page)
+        assert text.starts_with("// Incomplete at 0x20: missing code\n") && text.contains("special\\x0aoperation")
+        assert ir_block_page(at(0), f, left, [])?.terminator == .Return { value: .None }
+        assert ir_block_page(at(0), f, right, [])?.terminator == .Stop
+    }
+}
+
+test "IR block rejects invalid IDs, unreachable blocks and oversized inputs" {
+    for bad in ["", "b", "B4", "v4", "bb4", " 4", "4 ", "+4", "b-1", "4_0", "0x4", "b١", "4294967296", "b12345678901"] {
+        assert (try ir_block_id(bad)).err() is .Some(why) && why.reason == .BadInput
+    }
+    assert ir_block_id("b0")? == gutted.ir.ENTRY && ir_block_id("4294967295")?.index == std.u32.MAX
+    provide { gutted.analysis.Monitor.Silent } {
+        let f = gutted.ir.Function.new(0)
+        let input = f.input(.StackPointer, 8)
+        f.names.push("many")
+        let many = f.push(.Named, 0, Vec.filled(MOST_IR_EDGES + 1, input), 0, gutted.ir.NOWHERE)
+        f.blocks.push(.{ effects: [many] })
+        f.blocks.push(.{})
+        for index in [1u32, 2u32] {
+            let missing = (try ir_block_page(at(0), f, .{ index }, [])).err() ?? fail NotFound {}
+            assert missing.reason == .NotFound && missing.message.contains("No reachable IR block")
+        }
+        let large = (try ir_block_page(at(0), f, gutted.ir.ENTRY, [])).err() ?? fail NotFound {}
+        assert large.reason == .BadInput && large.message.contains("inspection limit")
+    }
+}

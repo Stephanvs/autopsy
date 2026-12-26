@@ -1,0 +1,164 @@
+namespace gutted
+
+/// One definition placed in the block. The listing keeps unused phis and
+/// loads, while ir-uses accepts only live IDs.
+@derive(Eq, std.Json)
+pub struct IrBlockOperation {
+    pub definition: IrValue
+    pub live: bool
+    pub inputs: Vec<IrOperand>
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct IrSwitchCase { pub number: u64, pub target: u32 }
+
+@derive(Eq, std.Json)
+pub enum IrTerminator {
+    Jump { target: u32 }
+    Branch { condition: IrValue, yes: u32, no: u32 }
+    Switch { index: IrValue, cases: Vec<IrSwitchCase>, other: u32 }
+    Return { value: Option<IrValue> }
+    Stop
+}
+
+@derive(Eq, std.Json)
+pub struct IrBlockPage {
+    pub at: gutted.model.Address
+    pub block: u32
+    /// Ordered like the inputs to each phi.
+    pub predecessors: Vec<u32>
+    /// Each destination once, even for a switch with shared targets.
+    pub successors: Vec<u32>
+    pub operations: Vec<IrBlockOperation>
+    pub terminator: IrTerminator
+    pub end_at: Option<gutted.model.Address>
+    pub warnings: Vec<gutted.decompile.Trouble>
+}
+
+priv fn ir_block_id(text: str) -> gutted.ir.BlockId fails { Refusal } {
+    let bad = Refusal.bad_input("Invalid IR block ID.", "Use a decimal block ID from 'gut ir', such as b4 or 4.")
+    let digits = if text.starts_with("b") { text[1..] } else { text }
+    if digits.is_empty() || digits.len() > 10 { fail bad }
+    for i in 0..digits.len() { if digits.byte(i) < '0' || digits.byte(i) > '9' { fail bad } }
+    let number = std.num.parse_u64(digits) catch { _ => fail bad }
+    if number > std.u32.MAX.to_u64() { fail bad }
+    .{ index: number.to_u32() }
+}
+
+priv fn ir_block(session: Session, place: str, block: str) -> Answer needs { gutted.analysis.Monitor } fails { Refusal } {
+    check_ir_uses()?
+    let id = ir_block_id(block)?
+    let (at, f, warnings) = lift_ir(session, place)?
+    .IrBlock(ir_block_page(at, f, id, move warnings)?)
+}
+
+priv fn ir_terminator(
+    f: gutted.ir.Function, end: gutted.ir.End, owners: [Option<u32>],
+) -> IrTerminator needs { gutted.analysis.Monitor } fails { Refusal } {
+    match end {
+        .Jump(to) => .Jump(to.index),
+        .Branch { condition, yes, no } => .Branch {
+            condition: ir_value(f, condition, owners[condition.index])?, yes: yes.index, no: no.index
+        },
+        .Switch { index, table, other } => {
+            let cases: Vec<IrSwitchCase> = []
+            let targets = f.tables[table]
+            for i in 0..targets.values.len() {
+                if i % 256 == 0 { check_ir_uses()? }
+                cases.push(.{ number: targets.values[i], target: targets.targets[i].index })
+            }
+            .Switch { index: ir_value(f, index, owners[index.index])?, cases: move cases, other: other.index }
+        },
+        .Return { value } => .Return {
+            value: if value is .Some(id) { .Some(ir_value(f, id, owners[id.index])?) } else { .None }
+        },
+        .Stop => .Stop,
+    }
+}
+
+priv fn ir_block_limit() -> Refusal {
+    Refusal.bad_input("IR block exceeds the inspection limit of $MOST_IR_EDGES items or 2 MiB.", "Use 'gut ir' to inspect the full listing.")
+}
+
+priv fn ir_block_page(
+    at: gutted.model.Address, f: gutted.ir.Function, id: gutted.ir.BlockId, move warnings: Vec<gutted.decompile.Trouble>,
+) -> IrBlockPage needs { gutted.analysis.Monitor } fails { Refusal } {
+    check_ir_uses()?
+    let absent = Refusal {
+        reason: .NotFound, message: "No reachable IR block ${id.index} in the function at $at."
+        hint: "Choose a block from 'gut ir $at'."
+    }
+    if id.index >= f.blocks.len() { fail absent }
+    check_ir_size(f, warnings)?
+    let order = f.order()
+    check_ir_uses()?
+    if !order.contains(id) { fail absent }
+    let b = f.blocks[id.index]
+    let targets = f.targets(id)
+    let count = b.before.len() + targets.len() + b.phis.len() + b.effects.len()
+    if b.end is .Switch { table, .. } { count += f.tables[table].targets.len() }
+    if count > MOST_IR_EDGES { fail ir_block_limit() }
+    let (_, live) = f.live_values(order)
+    let owners: Vec<Option<u32>> = Vec.filled(f.values.len(), .None)
+    for block in order {
+        check_ir_uses()?
+        for phi in f.blocks[block.index].phis { owners[phi.index] = .Some(block.index) }
+        for effect in f.blocks[block.index].effects { owners[effect.index] = .Some(block.index) }
+    }
+    // Follow only direct inputs. In particular a loop phi can refer to itself.
+    let operations: Vec<IrBlockOperation> = []
+    let placed = b.phis.clone()
+    placed.append_copy(b.effects)
+    for value in placed {
+        check_ir_uses()?
+        let args = f.args(value)
+        count += args.len()
+        if count > MOST_IR_EDGES { fail ir_block_limit() }
+        let inputs: Vec<IrOperand> = []
+        for i in 0..args.len() {
+            if i % 256 == 0 { check_ir_uses()? }
+            inputs.push(.{
+                index: i.to_u32(), value: ir_value(f, args[i], owners[args[i].index])?
+                predecessor: ir_predecessor(f, value, .Some(id.index), i)
+            })
+        }
+        operations.push(.{ definition: ir_value(f, value, .Some(id.index))?, live: live[value.index], inputs: move inputs })
+    }
+    let page = IrBlockPage {
+        at, block: id.index, predecessors: [p.index for p in b.before], successors: [s.index for s in targets]
+        operations: move operations, terminator: ir_terminator(f, b.end, owners)?, end_at: ir_origin(f, b.end_origin)
+        warnings: move warnings
+    }
+    check_ir_uses()?
+    if std.json.encode(page).len() > MAX_STORED_OUTPUT || ir_block_text(page).len() > MAX_STORED_OUTPUT { fail ir_block_limit() }
+    check_ir_uses()?
+    move page
+}
+
+priv fn ir_block_text(page: IrBlockPage) -> str {
+    let out = warning_text(page.warnings)
+    out.push("Function ${page.at}, block ${page.block}\nPredecessors (${page.predecessors.len()})")
+    for block in page.predecessors { out.push(" $block") }
+    out.push("\nSuccessors (${page.successors.len()})")
+    for block in page.successors { out.push(" $block") }
+    out.push("\nOperations (${page.operations.len()})\n")
+    for op in page.operations {
+        out.push("  ${ir_value_text(op.definition)}")
+        if !op.live { out.push(" (dead)") }
+        out.push("\n")
+        for edge in op.inputs { out.push("    ${ir_slot(edge.index, edge.predecessor)}: ${ir_value_text(edge.value)}\n") }
+    }
+    out.push("Terminator ${ir_site(page.end_at)}\n")
+    match page.terminator {
+        .Jump(to) => out.push("  go to $to\n"),
+        .Branch { condition, yes, no } => out.push("  if v${condition.id} go to $yes, else to $no\n    ${ir_value_text(condition)}\n"),
+        .Switch { index, cases, other } => {
+            out.push("  switch v${index.id}\n    ${ir_value_text(index)}\n")
+            for item in cases { out.push("    ${item.number} to ${item.target}\n") }
+            out.push("    else to $other\n")
+        },
+        .Return { value } => if value is .Some(v) { out.push("  return v${v.id}\n    ${ir_value_text(v)}\n") } else { out.push("  return\n") },
+        .Stop => out.push("  stop\n"),
+    }
+    out
+}
