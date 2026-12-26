@@ -1,0 +1,135 @@
+namespace gutted
+
+priv fn coverage_region(mut draft: gutted.model.Draft, name: str, at: gutted.model.Address, size: u64) {
+    draft.say(.Region { at, mapped: .{ name: name.clone(), size, access: .{ execute: true }, file_offset: 0, file_size: 0 } })
+}
+
+priv fn coverage_cells(table: Table) -> Vec<Vec<str>> {
+    [[cell.text.clone() for cell in row.cells] for row in table.rows]
+}
+
+test "coverage respects shorter and denied bodies and counts an owner beyond the region" {
+    provide { gutted.model.Library.Empty, Desk } {
+        let session = Session.open(tiny(), Saved {})?
+        let entry = gutted.model.Address.new(0x1000)
+        let tail = gutted.model.Address.new(0x1004)
+        let old = gutted.model.Draft.new()
+        old.body(entry, gutted.model.Extent.new(entry, 8) ?? fail NotFound {})
+        old.body(entry, gutted.model.Extent.new(tail, 6) ?? fail NotFound {})
+        tell(mut session, ASSISTANT, move old)
+        let now = gutted.model.Draft.new()
+        coverage_region(mut now, "text", entry, 16)
+        now.body(entry, gutted.model.Extent.new(entry, 2) ?? fail NotFound {})
+        now.deny(.Body(.{ at: tail, function: entry }))
+        now.body(gutted.model.Address.new(0x3000), gutted.model.Extent.new(gutted.model.Address.new(0x100f), 1) ?? fail NotFound {})
+        tell(mut session, PERSON, move now)
+        let .Table(table) = session.ask(.List { kind: .Coverage, after: .None }, asker("view"))?.answer else { fail NotFound {} }
+        assert coverage_cells(table)[0] == ["text", "16 bytes", "3 in functions (18.7%)", "0 padding", "0 data", "13 unknown"]
+    }
+}
+
+test "coverage splits bodies, data and padding across regions and keeps the total on later pages" {
+    provide { gutted.model.Library.Empty, Desk } {
+        let session = Session.open(tiny(), Saved {})?
+        let draft = gutted.model.Draft.new()
+        let entry = gutted.model.Address.new(0x1100)
+        coverage_region(mut draft, "left", entry, 8)
+        coverage_region(mut draft, "right", gutted.model.Address.new(0x1108), 8)
+        coverage_region(mut draft, "last", gutted.model.Address.new(0x1110), 8)
+        draft.body(entry, gutted.model.Extent.new(gutted.model.Address.new(0x10fc), 8) ?? fail NotFound {})
+        draft.body(entry, gutted.model.Extent.new(gutted.model.Address.new(0x1104), 10) ?? fail NotFound {})
+        for offset in [0x10feu64, 0x1106] {
+            draft.say(.Cover { at: gutted.model.Address.new(offset), cover: .Data { size: 4, of: .Unknown(4) } })
+        }
+        draft.say(.Cover { at: gutted.model.Address.new(0x110c), cover: .Nothing(5) })
+        tell(mut session, PERSON, move draft)
+        let .Table(page) = session.ask(.List { kind: .Coverage, after: .None, limit: 2 }, asker("first"))?.answer else { fail NotFound {} }
+        assert page.more == .Some("2")
+        assert coverage_cells(page) == [
+            ["left", "8 bytes", "4 in functions (50.0%)", "0 padding", "4 data", "0 unknown"]
+            ["right", "8 bytes", "2 in functions (25.0%)", "4 padding", "2 data", "0 unknown"]
+        ]
+        let .Table(rest) = session.ask(.List { kind: .Coverage, after: page.more.clone(), limit: 2 }, asker("second"))?.answer else { fail NotFound {} }
+        assert rest.more.is_none()
+        assert coverage_cells(rest) == [
+            ["last", "8 bytes", "0 in functions (0.0%)", "1 padding", "0 data", "7 unknown"]
+            ["total", "24 bytes", "6 in functions (25.0%)", "5 padding", "6 data", "7 unknown"]
+        ]
+    }
+}
+
+test "coverage reads the visible slice of a data item whose start is hidden by code" {
+    provide { gutted.model.Library.Empty, Desk } {
+        let session = Session.open(tiny(), Saved {})?
+        let start = gutted.model.Address.new(0x1000)
+        let old = gutted.model.Draft.new()
+        old.say(.Cover { at: gutted.model.Address.new(0x1001), cover: .Data { size: 6, of: .Unknown(6) } })
+        tell(mut session, ASSISTANT, move old)
+        let now = gutted.model.Draft.new()
+        coverage_region(mut now, "text", start, 8)
+        now.body(start, gutted.model.Extent.new(start, 8) ?? fail NotFound {})
+        now.say(.Cover { at: start, cover: .Code { size: 3 } })
+        now.say(.Cover { at: gutted.model.Address.new(0x1005), cover: .Nothing(2) })
+        tell(mut session, PERSON, move now)
+        let .Table(table) = session.ask(.List { kind: .Coverage, after: .None }, asker("view"))?.answer else { fail NotFound {} }
+        assert coverage_cells(table)[0] == ["text", "8 bytes", "4 in functions (50.0%)", "2 padding", "2 data", "0 unknown"]
+    }
+}
+
+test "coverage jumps over sparse ranges and includes the last byte of a space" {
+    provide { gutted.model.Library.Empty, Desk } {
+        let session = Session.open(tiny(), Saved {})?
+        let draft = gutted.model.Draft.new()
+        let start = gutted.model.Address.new(1)
+        let last = gutted.model.Address.new(std.u64.MAX)
+        coverage_region(mut draft, "sparse", start, std.u64.MAX)
+        draft.body(start, gutted.model.Extent.new(last, 1) ?? fail NotFound {})
+        draft.say(.Cover { at: gutted.model.Address.new(std.u64.MAX - 1), cover: .Nothing(1) })
+        tell(mut session, PERSON, move draft)
+        let .Table(table) = session.ask(.List { kind: .Coverage, after: .None }, asker("view"))?.answer else { fail NotFound {} }
+        assert coverage_cells(table)[0] == ["sparse", "18446744073709551615 bytes", "1 in functions (0.0%)", "1 padding", "0 data", "18446744073709551613 unknown"]
+    }
+}
+
+test "coverage across gaps and spaces agrees with asking about each byte" (seed: u64) {
+    provide { gutted.model.Library.Empty, Desk } {
+        let session = Session.open(tiny(), Saved {})?
+        let state = seed + 1
+        let spaces = [gutted.model.Space.main(), gutted.model.Space.of("bank")]
+        for author in [ASSISTANT, PERSON] {
+            let draft = gutted.model.Draft.new()
+            for space in spaces {
+                for i in 0..32 {
+                    let at = space.at(0x13e0 + next_random(mut state) % 96)
+                    let size = 1 + next_random(mut state) % 16
+                    match i % 5 {
+                        0 => draft.say(.Cover { at, cover: .Data { size, of: .Unknown(size.to_u32()) } }),
+                        1 => draft.say(.Cover { at, cover: .Nothing(size) }),
+                        2 => draft.say(.Cover { at, cover: .Code { size } }),
+                        _ => draft.body(space.at(i), gutted.model.Extent.new(at, size) ?? fail NotFound {}),
+                    }
+                }
+            }
+            tell(mut session, author, move draft)
+        }
+        let scan = BodyScan { from: gutted.model.Address.new(0) }
+        for space in spaces {
+            for i in 0..8 {
+                let start = space.at(0x13e4 + 12 * i)
+                let extent = gutted.model.Extent.new(start, 8) ?? fail NotFound {}
+                let actual = covered(session, extent, mut scan)
+                let expected = Coverage {}
+                for j in 0..8 {
+                    let at = start.plus(j) ?? fail NotFound {}
+                    if session.program.cover_at(at) is .Some(found) {
+                        if found.value is .Data { .. } { expected.data += 1; continue }
+                        if found.value is .Nothing(_) { expected.padding += 1; continue }
+                    }
+                    let byte = gutted.model.Extent.new(at, 1) ?? fail NotFound {}
+                    if !session.program.functions_in(byte).is_empty() { expected.functions += 1 }
+                }
+                assert (actual.functions, actual.padding, actual.data) == (expected.functions, expected.padding, expected.data)
+            }
+        }
+    }
+}

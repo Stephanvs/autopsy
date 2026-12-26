@@ -8,32 +8,74 @@ priv struct Coverage {
     data: u64 = 0
 }
 
-/// Count a shared tail once. A function can have many pieces, and several functions can own a piece.
-priv fn covered(session: Session, extent: gutted.model.Extent) -> Coverage {
+/// Visit each body start once, including starts in gaps between executable regions. All
+/// the parts that reach the next region overlap there, so only the furthest end matters.
+@derive(Copy)
+priv struct BodyScan {
+    from: gutted.model.Address
+    through: Option<gutted.model.Address> = .None
+}
+
+priv fn body_ranges(session: Session, extent: gutted.model.Extent, mut scan: BodyScan) -> Vec<(u64, u64)> {
     let first = extent.start
     let last = extent.last()
-    let total = Coverage { bytes: (last.since(first) ?? 0).saturating_add(1) }
     let parts: Vec<(u64, u64)> = []
-    let low = gutted.model.Part { at: first, function: gutted.model.Address.new(0) }
-    let high = gutted.model.Part { at: last, function: last }
+    if scan.from.space != first.space { scan.from = first.space.at(0) }
+    if scan.through is .Some(end) && end >= first { parts.push((0, (end.since(first) ?? 0).saturating_add(1))) }
+    let zero = gutted.model.Address.new(0)
+    let low = gutted.model.Part { at: scan.from, function: zero }
+    // The address of the owner can exceed the end of the region.
+    let high = if gutted.model.next_address(last) is .Some(behind) { gutted.model.Part { at: behind, function: zero } }
+        else { gutted.model.Part { at: last, function: last } }
     for layer in session.layers {
-        let facts = session.program.layer(layer).facts
-        facts.bodies.for_each_in(low, high) { part, _, size =>
-            if part.at.since(first) is .Some(offset) { parts.push((offset, size.to_u64())) }
-        }
-        facts.cover.for_each_in(first, last) { at, _, cover =>
-            if !(cover is .Code { .. }) && session.program.cover_at(at) is .Some(found) && found.begins == at && found.by == layer {
-                let end = if found.extent.last() < last { found.extent.last() } else { last }
-                let size = (end.since(at) ?? 0).saturating_add(1)
-                parts.push(((at.since(first) ?? 0), size))
-                if cover is .Nothing(_) { total.padding = total.padding.saturating_add(size) } else { total.data = total.data.saturating_add(size) }
+        session.program.layer(layer).facts.bodies.for_each_in(low, high) { part, _, size =>
+            if part.at <= last && gutted.model.Extent.new(part.at, size.to_u64()) is .Some(span) &&
+                span.last() >= first && session.program.body_size(part) == .Some(size) {
+                let end = span.last()
+                parts.push((part.at.since(first) ?? 0, (end.since(first) ?? 0).saturating_add(1)))
+                if end > (scan.through ?? last) { scan.through = .Some(end) }
             }
         }
     }
+    scan.from = high.at
+    parts
+}
+
+priv fn cover_after(session: Session, at: gutted.model.Address) -> Option<gutted.model.Address> {
+    let next: Option<gutted.model.Address> = .None
+    for layer in session.layers {
+        let candidate = session.program.layer(layer).facts.cover.above(at) ?? continue
+        if next is .Some(before) && before <= candidate { continue }
+        next = .Some(candidate)
+    }
+    next
+}
+
+/// Count a shared tail once. Ranges use a start and an exclusive end relative to this region.
+priv fn covered(session: Session, extent: gutted.model.Extent, mut scan: BodyScan) -> Coverage {
+    let first = extent.start
+    let last = extent.last()
+    let total = Coverage { bytes: (last.since(first) ?? 0).saturating_add(1) }
+    let parts = body_ranges(session, extent, mut scan)
+    // A visible slice can begin inside a cover when a stronger claim hides its first bytes.
+    let at = first
+    while at <= last {
+        let .Some(found) = session.program.cover_at(at) else {
+            at = cover_after(session, at) ?? break
+            continue
+        }
+        let end = if found.extent.last() < last { found.extent.last() } else { last }
+        if !(found.value is .Code { .. }) && found.value.size() > 0 {
+            let size = (end.since(at) ?? 0).saturating_add(1)
+            parts.push((at.since(first) ?? 0, (end.since(first) ?? 0).saturating_add(1)))
+            if found.value is .Nothing(_) { total.padding += size } else { total.data += size }
+        }
+        at = end.plus(1) ?? break
+    }
     parts.sort()
     let next: u64 = 0
-    for (offset, size) in parts {
-        let end = std.num.min(total.bytes, offset.saturating_add(size))
+    for (offset, behind) in parts {
+        let end = std.num.min(total.bytes, behind)
         total.functions += end.saturating_sub(std.num.max(offset, next))
         next = std.num.max(next, end)
     }
@@ -54,12 +96,13 @@ priv fn coverage_row(mut rows: Rows, number: u64, name: str, counts: Coverage) -
 
 priv fn list_coverage(session: Session, after: u64, mut rows: Rows) {
     let total = Coverage {}
+    let scan = BodyScan { from: gutted.model.Address.new(0) }
     let number: u64 = 0
     let next: Option<gutted.model.Address> = .Some(gutted.model.Address.new(0))
     while next is .Some(start) && session.program.region_from(start) is .Some(mapped) {
         next = gutted.model.next_address(mapped.extent.last())
         if !mapped.value.access.execute { continue }
-        let counts = covered(session, mapped.extent)
+        let counts = covered(session, mapped.extent, mut scan)
         total.bytes = total.bytes.saturating_add(counts.bytes)
         total.functions = total.functions.saturating_add(counts.functions)
         total.padding = total.padding.saturating_add(counts.padding)
