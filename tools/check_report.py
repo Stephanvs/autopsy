@@ -298,6 +298,7 @@ NO_MARKS = """
 check(all('.item').length === 1, 'one selected function');
 check(el('marks').hidden && !one('[data-note]'), 'omit bookmarks by default');
 check(JSON.parse(el('data').textContent).bookmarks === null, 'omit bookmark data');
+check(el('coverage').hidden && JSON.parse(el('data').textContent).coverage === null, 'omit project coverage by default');
 click('#strings');
 check(!one('.use') && one('#functions .message').textContent.includes('in this export'), 'only the selected code');
 click('#imports');
@@ -314,8 +315,66 @@ PAGE = """
 check(all('.item').length === 3, 'limited page');
 const cursor = JSON.parse(el('data').textContent).more;
 check(cursor?.startsWith('0x') && !el('more').hidden &&
-      one('#more code').textContent === 'gut export html --bookmarks --after ' + cursor,
-      'continuation with bookmarks');
+      one('#more code').textContent === 'gut export html --bookmarks --coverage --after ' + cursor,
+      'continuation with bookmarks and coverage');
+click('#coverage');
+check(el('scope').textContent.includes('3 functions') && el('project-counts').textContent.includes('1888 executable bytes'),
+      'paged functions retain project totals');
+"""
+
+COVERAGE = """
+check(!el('coverage').hidden && !el('coverage-dialog').open, 'coverage available on demand');
+click('[data-layout=source]');
+click('#coverage');
+check(el('coverage-dialog').open && el('scope').textContent.includes('entire project'), 'project coverage scope');
+check(all('#project-counts .counts b').map(b => b.textContent).join() ===
+      'In functions 1693 (88.9%),Padding 135,Data 0,Unknown 76', 'project byte counts');
+check(all('#regions summary strong').map(s => s.textContent).join() === '.text,segment 3,.plt',
+      'only executable regions');
+const region = all('#regions details')[2];
+region.querySelector('summary').click();
+const gaps = Array.from(region.querySelectorAll('.gap'));
+check(gaps.length === 7 && gaps[0].querySelector('b').textContent === '0x1002030 – 0x100203f · 16 bytes',
+      'exact unexplained ranges with inclusive ends');
+check(gaps[0].querySelector('small').textContent === 'ff 35 ca 11 00 00 ff 25 cc 11 00 00 0f 1f 40 00' &&
+      gaps[0].querySelector('code').textContent === 'gut disassemble 0x1002030 --bytes --count 1',
+      'byte preview and inspection command');
+check(!gaps.at(-1).querySelector('a') && gaps[0].querySelector('a').textContent.includes('puts'),
+      'adjacent links only for listed instructions');
+press('j');
+check(!location.hash, 'modal keeps keyboard focus');
+await navigate(() => gaps[0].querySelector('a').click());
+check(!el('coverage-dialog').open && el('name').textContent === 'puts' && el('assembly').offsetHeight &&
+      el('status').textContent === '0x1002040' && one('#assembly .active')?.textContent.includes('JMP'),
+      'jump from the gap to the following stub');
+click('#coverage');
+check(region.open, 'return to expanded region');
+click('#close-coverage');
+check(!el('coverage-dialog').open && el('name').textContent === 'puts', 'dismiss coverage without moving');
+"""
+
+SELECTED_COVERAGE = """
+click('#coverage');
+check(el('scope').textContent.includes('1 function.') && el('project-counts').textContent.includes('Unknown 86'),
+      'project coverage in a single-function export');
+all('#regions summary')[2].click();
+check(all('#regions .gap code').length === 8 && !one('#regions a'), 'no dead links to omitted stubs');
+const modal = el('coverage-dialog');
+check(modal.scrollWidth <= modal.clientWidth && modal.getBoundingClientRect().right <= window.innerWidth,
+      'coverage fits a narrow viewport');
+"""
+
+LIMITED_COVERAGE = """
+click('#coverage');
+check(el('region-limit').textContent.includes('gut list coverage --after 26'), 'region continuation');
+check(all('#regions details').length === 25 && !one('#regions img'), 'bound region page and escape names');
+click('#regions > .paging button:last-child');
+check(all('#regions details').length === 1, 'last region page');
+click('#regions summary');
+check(one('#regions .limited').textContent.includes('26 of 27'), 'explicitly limited unknown ranges');
+click('#regions details .paging button:last-child');
+check(all('#regions .gap').length === 1 && one('#regions .gap b').textContent.includes('0x1002096'),
+      'last range page');
 """
 
 UNICODE = """
@@ -433,6 +492,20 @@ def with_uses(page):
     return page.replace(payload, json.dumps(report).replace("<", "\\u003c"), 1)
 
 
+def with_coverage_pages(page):
+    """Force both paging limits without generating a large executable."""
+    payload = page.split(DATA)[1].split("</script>", 1)[0]
+    report = json.loads(payload)
+    coverage = report["coverage"]
+    first, _, last = coverage["regions"]
+    first["name"] = "測試 <img>"
+    last["gaps"] = [last["gaps"][0]] * 25 + [last["gaps"][-1]]
+    last["gap_count"] = 27
+    coverage["regions"] = [first] * 25 + [last]
+    coverage["region_count"] = 27
+    return page.replace(payload, json.dumps(report).replace("<", "\\u003c"), 1)
+
+
 def verify(folder, executable, browser):
     comparisons = 0
 
@@ -453,6 +526,17 @@ def verify(folder, executable, browser):
             raise RuntimeError(f"{name} contains unescaped markup in the embedded data")
         if json.loads(payload) != expected:
             raise RuntimeError(f"{name} disagrees with the JSON export")
+        if "--coverage" in args:
+            coverage = expected["coverage"]
+            rows = json.loads(gut("--json", *prefix, "list", "coverage"))["Table"]["table"]["rows"]
+            actual = [[cell["text"] for cell in row["cells"]] for row in rows]
+            counts = [(region["name"], region["counts"]) for region in coverage["regions"]]
+            counts.append(("total", coverage["total"]))
+            reported = [[label, f"{c['bytes']} bytes", f"{c['functions']} in functions ({c['percent']})",
+                         f"{c['padding']} padding", f"{c['data']} data", f"{c['unknown']} unknown"]
+                        for label, c in counts]
+            if reported != actual:
+                raise RuntimeError(f"{name} disagrees with gut list coverage")
         comparisons += 1
         return page
 
@@ -468,7 +552,10 @@ def verify(folder, executable, browser):
     count += browse(folder, browser, "matching-limit", with_source(page, "()" * 4097), TOO_MANY)
     count += browse(folder, browser, "no-marks", export("no-marks", "gcd"), NO_MARKS)
     count += browse(folder, browser, "empty", export("empty", "--after", "0xffffffffffffffff"), EMPTY)
-    count += browse(folder, browser, "limited", export("limited", "--limit", "3", "--bookmarks"), PAGE)
+    limited = export("limited", "--limit", "3", "--bookmarks", "--coverage")
+    count += browse(folder, browser, "limited", limited, PAGE)
+    selected = export("coverage-selected", "gcd", "--coverage")
+    count += browse(folder, browser, "coverage-selected", selected, SELECTED_COVERAGE, "390,844")
     gut("comment", "gcd", COMMENT)
     count += browse(folder, browser, "unicode", export("unicode", "gcd"), UNICODE)
     gut("undo")
@@ -478,9 +565,11 @@ def verify(folder, executable, browser):
     gut("retype", "classify", "double classify(void)")
     count += browse(folder, browser, "refusal", export("refusal", "classify"), REFUSAL)
     gut("open", STRIPPED)
-    stripped = export("stripped", project=STRIPPED.name + ".gut")
+    stripped = export("stripped", "--coverage", project=STRIPPED.name + ".gut")
     count += browse(folder, browser, "stripped", stripped, STRINGS)
     count += browse(folder, browser, "imports", stripped, IMPORTS)
+    count += browse(folder, browser, "coverage", stripped, COVERAGE)
+    count += browse(folder, browser, "coverage-pages", with_coverage_pages(stripped), LIMITED_COVERAGE)
     print(f"Passed {count} browser checks and {comparisons} HTML/JSON comparisons.")
 
 

@@ -39,6 +39,14 @@ In the same optimized report, choose **Imports** and search for `snprintf`. Two 
 
 The filter accepts a name, library, ordinal, version, address or calling function. The report lists uses visible in the exported instructions, including calls through a recognized stub outside the selection. Run `gut list imports` for the whole project's import table.
 
+### Inspect unexplained bytes
+
+Run `gut export html --coverage > coverage.html` on the optimized x86-64 control flow sample. Select **Coverage**. The report counts 1,904 bytes in executable regions. Functions account for 1,693 bytes and padding accounts for 135. The remaining 76 bytes fall in seven ranges in `.plt`.
+
+Expand `.plt` to see the first range from `0x1002030` through `0x100203f`. Inspect the bytes with `gut disassemble 0x1002030 --bytes --count 1` or follow the link to the next listed instruction at `0x1002040`. Unknown bytes can contain instructions outside any recovered function.
+
+Coverage always describes the whole project, even in a report that shows just one function. It uses the same counts as `gut list coverage`. Each range includes up to 16 preview bytes. The viewer reports omissions beyond 1,000 regions or 1,000 ranges. Omit `--coverage` to keep these details out of the report.
+
 ## What it covers
 
 - **Windows and layouts.** Panels sit beside each other, share a space as tabs, or live in their own window. A person can save an arrangement and load it again.
