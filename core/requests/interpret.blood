@@ -1,0 +1,94 @@
+namespace gutted
+
+@derive(Copy, Eq, cli.Value, std.Json, std.Name)
+pub enum InterpretKind { Guid, Uuid, Uleb128, Sleb128, Filetime, Unix32, Unix64 }
+
+@derive(Eq, std.Json)
+pub struct Interpretation {
+    pub at: gutted.model.Address
+    pub kind: InterpretKind
+    pub size: u64
+    /// Hex in address order, limited to the bytes consumed.
+    pub bytes: str
+    /// Decimal integers stay exact even for clients with only floating-point numbers.
+    pub value: str
+}
+
+/// Read one value without assigning a type. Program addresses include fixups and
+/// patches. Only an explicit file address selects bytes from the original file.
+pub fn Session.interpret(session: Session, place: str, kind: InterpretKind) -> Interpretation needs { gutted.analysis.Monitor } fails { Refusal } {
+    if gutted.analysis.Monitor.cancelled() { fail Refusal { reason: .Cancelled, message: "Interpretation cancelled." } }
+    let at = session.place(place)?
+    if at.space != gutted.model.Space.file() { check_debug_file(session)? }
+    let width: u64 = match kind {
+        .Guid | .Uuid => 16,
+        .Uleb128 | .Sleb128 => 10,
+        .Filetime | .Unix64 => 8,
+        .Unix32 => 4,
+    }
+    let bytes: Vec<u8> = Vec.filled(width, 0)
+    let read = session.program.read(at, mut bytes)
+    if read == 0 {
+        fail Refusal { reason: .NotFound, message: "No bytes at $at.", hint: "Use 'gut list regions' or a file offset such as file:0x0." }
+    }
+    let (value, size) = if kind is .Uleb128 | .Sleb128 {
+        interpret_leb(bytes[..read], kind == .Sleb128)?
+    } else {
+        if read < width {
+            fail Refusal { reason: .NotFound, message: "${kind.name()} needs $width bytes at $at, but only $read are available." }
+        }
+        let text = if kind is .Guid | .Uuid {
+            interpret_id(bytes, kind == .Guid)
+        } else {
+            interpret_time(bytes, kind == .Filetime, session.target.big_endian)?
+        }
+        (move text, width)
+    }
+    Interpretation { at, kind, size, bytes: std.enc.hex_str(bytes[..size]), value: move value }
+}
+
+priv fn interpretation_text(result: Interpretation) -> str {
+    let kind = std.text.ascii_lower_str(result.kind.name())
+    "${result.at}  $kind  ${counted(result.size, "byte")}  ${escape_control_characters(result.bytes)}  ${escape_control_characters(result.value)}\n"
+}
+
+/// Only the first three fields are little-endian in the Windows layout.
+priv fn interpret_id(bytes: [u8], windows: bool) -> str {
+    let a = dump_hex(bytes[..4], !windows)
+    let b = dump_hex(bytes[4..6], !windows)
+    let c = dump_hex(bytes[6..8], !windows)
+    "$a-$b-$c-${std.enc.hex_str(bytes[8..10])}-${std.enc.hex_str(bytes[10..])}"
+}
+
+/// Accept padded encodings within 64 bits. Only one bit remains in the tenth
+/// byte, so its other bits must be zero or the extension of that sign bit.
+priv fn interpret_leb(bytes: [u8], signed: bool) -> (str, u64) fails { Refusal } {
+    let name = if signed { "SLEB128" } else { "ULEB128" }
+    let bits: u64 = 0
+    for i in 0..bytes.len() {
+        let byte = bytes[i]
+        if i == 9 && byte != 0 && byte != (if signed { 0x7f } else { 1 }) {
+            fail Refusal.bad_input("$name overflows 64 bits at byte 10.", "Check the starting address and signedness.")
+        }
+        bits |= (byte & 0x7f).to_u64() << (7 * i)
+        if byte & 0x80 == 0 {
+            let size = i + 1
+            if signed && byte & 0x40 != 0 && size < 10 { bits |= std.u64.MAX << (7 * size) }
+            return (if signed { "${bits.to_i64()}" } else { "$bits" }, size)
+        }
+    }
+    fail Refusal { reason: .NotFound, message: "Truncated $name after ${counted(bytes.len(), "byte")}.", hint: "Every available byte has its continuation bit set." }
+}
+
+priv fn interpret_time(bytes: [u8], filetime: bool, big: bool) -> str fails { Refusal } {
+    let raw = number_of(bytes, !filetime && big)
+    // FILETIME counts 100 ns ticks since 1601. Split off the fraction before
+    // shifting the epoch so pre-1970 values keep their positive fraction.
+    let seconds = if filetime { (raw / 10000000).to_i64() - 11644473600 } else { signed_number(raw, bytes.len()) }
+    if seconds < -62135596800 || seconds > 253402300799 {
+        fail Refusal.bad_input("Timestamp outside UTC years 0001 to 9999.", "Check the starting address and timestamp format.")
+    }
+    let ns = if filetime { (raw % 10000000).to_i64() * 100 } else { 0 }
+    // A nanosecond Timestamp alone cannot represent 1601. Shift by whole seconds.
+    std.time.format_datetime_utc(std.time.at_offset(.{ ns }, seconds))
+}
