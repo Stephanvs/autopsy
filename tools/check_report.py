@@ -10,6 +10,8 @@ import subprocess
 from tempfile import TemporaryDirectory
 import report_filters
 import report_settings
+import report_share
+import report_sort
 
 ROOT = Path(__file__).resolve().parents[1]
 SAMPLE = ROOT / "samples/bin/linux-x86_64/control_flow-O0"
@@ -603,10 +605,14 @@ def verify(folder, executable, browser):
     page = export("functions", "gcd", "main", "--callees", "--bookmarks")
     count = browse(folder, browser, "functions", page, BROWSE)
     count += browse(folder, browser, "filters", page, report_filters.CHECKS)
+    count += browse(folder, browser, "sort", page, report_sort.CHECKS)
+    count += browse(folder, browser, "share", page, report_share.CHECKS)
     count += browse(folder, browser, "settings", page, report_settings.CHECKS)
     count += browse(folder, browser, "settings-narrow", page, report_settings.CHECKS, "390,844")
     count += browse(folder, browser, "narrow", page, NARROW, "390,844")
     paged = with_uses(page)
+    count += browse(folder, browser, "sort-paged", paged, report_sort.PAGED, "390,844")
+    count += browse(folder, browser, "share-paged", paged, report_share.PAGED, "390,844")
     count += browse(folder, browser, "string-pages", paged, STRING_PAGES)
     count += browse(folder, browser, "import-pages", paged, IMPORT_PAGES, "810,800")
     count += browse(folder, browser, "literals", with_source(page, FRAGMENT), LITERALS)
