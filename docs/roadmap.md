@@ -51,7 +51,9 @@ Run `python -B tools/check_cli.py PATH_TO_GUT --only ir_corpus ir_float float_so
 
 With Clang or GCC installed, the last check compiles six recovered copies of `average_temperature` at two optimization levels. It compares each result bit for bit with the original C for 79 lists, including the empty list. It also checks the types and layout in `push` without executing its absolute-address write.
 
-Next, trace the ten-byte x87 input to `FLOAT_ABS` at `0x140006936` in the Windows x86-64 `data_types-O0.exe` sample. Verify the precision and register stack against the instructions. Keep a diagnostic wherever Gutted still uses a placeholder.
+The corpus check also counts individual operations. A warning appears once per operation name in each function, so repeated uses can share one warning. All 2,788 remaining floating-point placeholders in the optimized graphs involve a ten-byte input or result. Of these, 1,496 have two ten-byte inputs and a ten-byte result.
+
+Start with the [x87 widths](decompiler/README.md#distinguish-x87-precision-from-storage) at `0x140006936` in the Windows x86-64 `data_types-O0.exe` sample. Follow each stack register through the surrounding loads, operations and pops. Compare the resulting values with extended-precision arithmetic before replacing a placeholder.
 
 ## Work in parallel
 

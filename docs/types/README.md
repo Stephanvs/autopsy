@@ -127,6 +127,14 @@ The first search finds both `Packet` and `struct Packet`. The second requires fi
 
 Each type appears once in name order, with up to eight matching members and a count of the rest. Use `--limit` to request 1 to 1000 types per page. Repeat the same search with the printed `--after` number to continue.
 
+## Choose a floating-point storage width
+
+The header reader accepts `float16`, `float32`, `float64`, `float80` and `float128` for objects of 2, 4, 8, 10 and 16 bytes. An explicit typedef takes precedence. These spellings are Gutted extensions. The type display uses `float` and `double` for the four- and eight-byte cases.
+
+For example, import a header containing `struct Readings { float80 pair[2]; long double native; };` and run `gut layout "struct Readings"`. The pair occupies 20 bytes on both Linux and Windows x86-64. The native field takes 16 bytes in the Linux sample and 8 in the Windows sample. Its alignment can leave a gap after the pair.
+
+The stored type records byte size. A padded x87 value and an IEEE binary128 number can both occupy 16 bytes. Check the [original operation widths](../decompiler/README.md#distinguish-x87-precision-from-storage) to tell which arithmetic the instructions use.
+
 ## Use integers of 3, 5, 6 or 7 bytes
 
 The header reader accepts `int24_t`, `int40_t`, `int48_t` and `int56_t` for signed values. The unsigned names are `uint24_t`, `uint40_t`, `uint48_t` and `uint56_t`. An explicit typedef with the same spelling takes precedence. These names are extensions to the reader. A C compiler may need its own definitions.

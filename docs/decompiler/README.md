@@ -130,7 +130,13 @@ Omit function names to export the project in address order. Pass `more` back as 
 
 A function's `float_result_bytes` is 4 for a recovered single-precision return or 8 for double precision. It is `null` when no floating-point result was recovered. In `average_temperature` above, the field is 8 and both return paths supply eight-byte values.
 
-Check each function's `warnings` and `refusal` before using its graph. On the Windows x86-64 `data_types-O0.exe` sample, `gut export ir 0x140006900` preserves `FLOAT_ABS` at `0x140006936` as a named operation and reports a warning. A ten-byte x87 value occupies a 16-byte IR register here. A function that fails recovery has a refusal and empty block and operation lists. Other functions remain available.
+Check each function's `warnings` and `refusal` before using its graph. A function that fails recovery has a refusal and empty block and operation lists. Other functions remain available.
+
+### Distinguish x87 precision from storage
+
+On the Windows x86-64 `data_types-O0.exe` sample, run `gut ir 0x140006900 --stage optimized`. Find `FLOAT_ABS` at `0x140006936`. Its result uses a 16-byte IR slot, but the suffix `[p-code bytes 10 -> 10]` shows the original input and result sizes. The nearby comparison `FLOAT_LESS` has two ten-byte inputs and a one-byte result.
+
+`gut export ir 0x140006900` preserves those operations by name and reports warnings. For `FLOAT_LESS`, the entry's `value.float_widths` is `{"inputs":[10,10],"output":1}`. The same field appears in the JSON from `ir-block` and `ir-uses` at every stage. It is `null` for operations outside this floating-point fallback. The field describes the precision of the original operation. Gutted still needs to recover the x87 stack and arithmetic to produce equivalent C.
 
 ## Inspect a syntax tree
 
