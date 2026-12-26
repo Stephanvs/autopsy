@@ -157,7 +157,9 @@ To test CSS or JavaScript edits to an existing report module, reuse a CLI built 
 python -B tools/check_report.py PATH_TO_GUT PATH_TO_CHROMIUM --overlay preview
 ```
 
-The runner checks the exported data against JSON, then replaces the module's two raw literals in a temporary page. It runs the module's desktop, phone and extra checks. Repeat `--overlay` for related modules or add `--only` to select checks. If the build predates `HEAD`, supply its revision with `--overlay-base REV`. Both original literals must match the build exactly once. Rebuild after adding a module, changing report data or editing shared code. Always run the integrated checks on the rebuilt CLI before shipping.
+The runner checks the exported data against JSON, then replaces the module's two raw literals in a temporary page. It runs the module's desktop, phone and extra checks. Repeat `--overlay` for related modules or add `--only` to select checks. If the build predates `HEAD`, supply its revision with `--overlay-base REV`. Both original literals must match the build exactly once.
+
+For a new module, use `--overlay-new NAME` with its matching `tools/report_NAME.py`. The module must be absent from the base revision. The runner inserts its CSS at the end of the style sheet and its JavaScript just before report startup. Combine this with `--overlay commands` to exercise a new command while another contributor works on the shared export file. Report data and Blood logic changes require a rebuild. Always register the module in `core/requests/report/export.blood` and run the integrated checks on the rebuilt CLI before shipping.
 
 To compare decompiled functions with their [C source](tools/roundtrip/functions.c), run `blood run gutted.tools.roundtrip.main`. This extra check needs Clang with x86-64 and AArch64 support, LLD, and a working native C toolchain. See [how the comparison works](docs/design/decompiler.md#10-tests).
 

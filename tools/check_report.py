@@ -739,19 +739,24 @@ def main():
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--list", action="store_true", help="list probe names and exit")
     modes.add_argument("--only", choices=PROBES, nargs="+", metavar="NAME", help="run only the named probes")
-    parser.add_argument("--overlay", choices=FEATURE_PROBES, action="append", metavar="MODULE",
+    parser.add_argument("--overlay", choices=FEATURE_PROBES, action="append", default=[], metavar="MODULE",
                         help="test changed CSS/JS against an existing build, e.g. --overlay calls "
                              "(repeatable, runs that module's probes unless --only is supplied)")
+    parser.add_argument("--overlay-new", choices=FEATURE_PROBES, action="append", default=[], metavar="MODULE",
+                        help="insert a new raw CSS/JS pair before </style> and report startup in a temporary page "
+                             "(repeatable in order, runs the named modules' probes). Example: --overlay commands "
+                             "--overlay-new calculator --only calculator calculator-narrow")
     parser.add_argument("--overlay-base", metavar="REV",
                         help="Git revision of the original report modules in the build (default HEAD)")
     parser.add_argument("--jobs", type=int, default=DEFAULT_JOBS,
                         help="maximum concurrent browsers (default up to 3, use 1 to run serially)")
     args = parser.parse_args()
-    if args.overlay_base is not None and not args.overlay:
-        parser.error("--overlay-base requires --overlay")
+    modules = args.overlay + args.overlay_new
+    if args.overlay_base is not None and not modules:
+        parser.error("--overlay-base requires --overlay or --overlay-new")
     if args.list:
-        if args.overlay:
-            parser.error("--overlay cannot be combined with --list")
+        if modules:
+            parser.error("overlay options cannot be combined with --list")
         print(*PROBES, sep="\n")
         return
     if not args.gut or not args.browser:
@@ -763,13 +768,13 @@ def main():
             parser.error(f"Cannot find {path}")
     with TemporaryDirectory(prefix="gutted-report-") as temp:
         paths = Path(temp).resolve(), args.gut.resolve(), args.browser.resolve()
-        if not args.overlay:
+        if not modules:
             verify(*paths, args.jobs, args.only)
             return
         from overlay_report import OverlayError, prepare_overlay
-        only = args.only or [probe for module in args.overlay for probe in FEATURE_PROBES[module]]
+        only = args.only or [probe for module in modules for probe in FEATURE_PROBES[module]]
         try:
-            overlay = prepare_overlay(ROOT, args.overlay, args.overlay_base or "HEAD")
+            overlay = prepare_overlay(ROOT, args.overlay, args.overlay_base or "HEAD", args.overlay_new)
             verify(*paths, args.jobs, only, overlay)
         except OverlayError as error:
             parser.error(str(error))
