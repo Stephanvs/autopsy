@@ -1,0 +1,159 @@
+"""Compare gut dump with the bytes of a bundled ELF and an unmapped test trailer."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+from tempfile import TemporaryDirectory
+from unittest import TestCase
+
+ROOT = Path(__file__).resolve().parents[1]
+SAMPLE = ROOT / "samples/bin/linux-x86_64/control_flow-O0"
+check = TestCase()
+
+
+def tokens(cell, ink):
+    """The CLI links each token to its first byte, even when the displayed text is wider."""
+    data = cell["text"].encode("utf-8")
+    end = 0
+    result = []
+    for span in cell["spans"]:
+        start, stop = span["from"], span["to"]
+        check.assertTrue(end <= start < stop <= len(data), span)
+        check.assertFalse(data[end:start].strip())
+        check.assertEqual(span["ink"], ink)
+        result.append((span["at"], data[start:stop].decode("utf-8")))
+        end = stop
+    check.assertFalse(data[end:].strip())
+    return result
+
+
+def ascii_column(data):
+    return "".join(chr(b) if 32 <= b < 127 else "." for b in data)
+
+
+def check_numbers(dump, file, start, group, order, radix, signed):
+    # Leave 19 positions blank, then fill a short first row, one full row and a short last row.
+    args = ["--columns", "64", "--offset", "19", "--count", "127", "--marks",
+            "--group", str(group), "--order", order, "--radix", str(radix)]
+    if signed:
+        args.append("--signed")
+    rows = dump(f"file:{start:#x}", *args)
+    check.assertEqual(len(rows), 3)
+    for row, size, offset in zip(rows, (45, 64, 18), (19, 0, 0)):
+        address, numbers, text, marks = row["cells"]
+        data = file[start:start + size]
+        origins = [f"file:{i:#x}" for i in range(start, start + size)]
+        check.assertEqual(tokens(address, "Address"), [(origins[0], origins[0])])
+        check.assertEqual(text["text"], " " * offset + ascii_column(data))
+        check.assertEqual(tokens(text, "Text"), list(zip(origins, ascii_column(data))))
+        check.assertEqual(marks["text"], " " * offset + "F" * size)
+        check.assertEqual(tokens(marks, "Keyword"), list(zip(origins, "F" * size)))
+        expected = []
+        for column in range(offset // group * group, offset + size, group):
+            i = max(0, column - offset)
+            part = data[i:column + group - offset]
+            number = int.from_bytes(part, order, signed=signed)
+            code = {2: "b", 8: "o", 10: "d", 16: "x"}[radix]
+            digits = format(number, code)
+            if radix != 10:
+                digits = digits.zfill(len(format(256 ** len(part) - 1, code)))
+            expected.append((origins[i], digits))
+        check.assertEqual(tokens(numbers, "Number"), expected, (group, order, radix, signed))
+        start += size
+
+
+def verify(folder, executable):
+    # Append patterns outside the ELF mappings. Never change the tracked sample.
+    data = SAMPLE.read_bytes()
+    start = len(data)
+    data += b"\xff" * 16 + (1 << 127).to_bytes(16, "little") + (1 << 127).to_bytes(16, "big")
+    data += bytes(range(16)) + bytes(range(238, 256)) + b"\0\0"
+    texts = []
+    for encoding, order, codec in [
+        ("utf8", "native", "utf-8"), ("utf16", "little", "utf-16-le"),
+        ("utf16", "big", "utf-16-be"), ("utf32", "little", "utf-32-le"), ("utf32", "big", "utf-32-be"),
+    ]:
+        chars = "Á😀€"
+        glyphs = "".join(c + "·" * (len(c.encode(codec)) - 1) for c in chars)
+        texts.append((len(data), encoding, order, glyphs))
+        data += chars.encode(codec).ljust(16, b"\0")
+    source = folder / SAMPLE.name
+    source.write_bytes(data)
+    env = {**os.environ, "GUT_LIBRARY": str(ROOT / "library"), "GUT_CACHE": str(folder / "cache")}
+
+    def journals():
+        return {p.name: p.read_bytes() for p in folder.glob("*.gut/*.jsonl")}
+
+    def gut(*args, reason=None, plain=False):
+        flags = [] if plain else ["--json"]
+        result = subprocess.run([executable, *flags, *args], cwd=folder, env=env, capture_output=True, timeout=60)
+        if args[0] == "dump":
+            check.assertEqual(journals(), before)
+        check.assertEqual(result.returncode, int(reason is not None), (args, result.stderr))
+        if reason:
+            check.assertFalse(result.stdout)
+            check.assertEqual(json.loads(result.stderr)["reason"], reason)
+            return
+        return result.stdout.decode("utf-8-sig").splitlines() if plain else json.loads(result.stdout)
+
+    def dump(place, *args):
+        table = gut("dump", place, *args)["Table"]["table"]
+        check.assertEqual(table["columns"], ["address", "values", "text"] + (["marks"] if "--marks" in args else []))
+        check.assertIsNone(table["more"])
+        return table["rows"]
+
+    gut("open", source)
+    gut("comment", "gcd", "Keep this note")
+    gut("--suggest", "bookmark", "gcd", "Keep this suggestion")
+    before = journals()
+    check.assertEqual(set(before), {"journal.jsonl", "suggestions.jsonl"})
+    check.assertTrue(all(before.values()))
+    for group in (1, 2, 4, 8, 16):
+        for order in ("little", "big"):
+            for radix in (2, 8, 10, 16):
+                check_numbers(dump, data, start - 45, group, order, radix, False)
+            check_numbers(dump, data, start - 45, group, order, 10, True)
+
+    for at, encoding, order, glyphs in texts:
+        rows = dump(f"file:{at:#x}", "--columns", "3", "--count", str(len(glyphs)),
+                    "--encoding", encoding, "--order", order)
+        actual = [token for row in rows for token in tokens(row["cells"][2], "Text")]
+        check.assertEqual(actual, [(f"file:{at+i:#x}", c) for i, c in enumerate(glyphs)])
+
+    # The executable segment starts at 0x1001cd0 and maps file offset 0xcd0.
+    row, = dump("gcd", "--count", "4", "--group", "4", "--order", "native")
+    word = int.from_bytes(data[0xf40:0xf44], "little")
+    check.assertEqual(tokens(row["cells"][1], "Number"), [("0x1001f40", f"{word:08x}")])
+    for place, address, offset, labels, covers in [
+        ("previous-padding(gcd)", 0x1001f3f, 0xf3f, "-CCC", [0x1001f38] + [0x1001f40] * 3),
+        ("0x1000988", 0x1000988, 0x988, "DDDD", [0x1000988] * 4),
+        ("next-undefined(gcd)", 0x10023b0, 0x13b0, "????", [None] * 4),
+    ]:
+        row, = dump(place, "--count", "4", "--marks")
+        addr, values, text, marks = row["cells"]
+        check.assertEqual(addr["text"], hex(address))
+        check.assertEqual(values["text"], data[offset:offset+4].hex(" "))
+        check.assertEqual(text["text"], ascii_column(data[offset:offset+4]))
+        check.assertEqual(tokens(marks, "Keyword"), [(hex(address+i), mark) for i, mark in enumerate(labels)])
+        check.assertEqual([s["about"] for s in marks["spans"]],
+                          [{"Cover": {"at": hex(at)}} if at else None for at in covers])
+    check.assertEqual(gut("dump", "file-offset(gcd)", "--count", "4", "--offset", "1",
+                          "--group", "2", "--marks", plain=True), ["file:0xf40    55 8948 e5   UH..   FFFF"])
+    check.assertEqual(len(dump("file:0x0", "--count", "4096", "--columns", "64")), 64)
+    last, = dump(f"file:{len(data)-1:#x}")
+    check.assertEqual(last["cells"][1]["text"], "00")
+    gut("dump", f"file:{len(data):#x}", reason="NotFound")
+    for args in ["--count 0", "--count 4097", "--columns 0", "--columns 65", "--offset 16",
+                 "--group 3", "--group 4 --columns 6", "--radix 3", "--signed"]:
+        gut("dump", "gcd", *args.split(), reason="BadInput")
+    print("50 numeric formats, five Unicode layouts, mapped covers, bounds and read-only journals passed.")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("gut", type=Path, help="path to the built gut executable")
+    args = parser.parse_args()
+    with TemporaryDirectory(prefix="gutted-dump-") as directory:
+        verify(Path(directory).resolve(), args.gut.resolve(strict=True))

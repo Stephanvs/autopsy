@@ -1,0 +1,182 @@
+namespace gutted
+
+@derive(Copy)
+priv struct DumpFormat {
+    columns: u64
+    group: u64
+    radix: u64
+    signed: bool
+    big: bool
+    encoding: TextEncoding
+    marks: bool
+}
+
+priv fn dump(session: Session, request: Request) -> Answer needs { gutted.analysis.Monitor } fails { Refusal } {
+    let .Dump { place, count, columns, group, radix, signed, order, offset, encoding, marks } = request
+        else { fail Refusal.bad_input("Expected a byte dump.", "") }
+    if count == 0 || count > 4096 { fail Refusal.bad_input("--count must be between 1 and 4096 bytes.", "") }
+    if columns == 0 || columns > 64 { fail Refusal.bad_input("--columns must be between 1 and 64 bytes.", "") }
+    if !(group is 1 | 2 | 4 | 8 | 16) || columns % group != 0 {
+        fail Refusal.bad_input("--group must be 1, 2, 4, 8 or 16 and divide --columns evenly.", "")
+    }
+    if !(radix is 2 | 8 | 10 | 16) { fail Refusal.bad_input("--radix must be 2, 8, 10 or 16.", "") }
+    if signed && radix != 10 { fail Refusal.bad_input("--signed requires --radix 10.", "") }
+    if offset >= columns { fail Refusal.bad_input("--offset must be smaller than --columns.", "") }
+    let big = match order { .Native => session.target.big_endian, .Big => true, .Little => false }
+    let format = DumpFormat { columns, group, radix, signed, big, encoding, marks }
+    let start = session.place(place)?
+    let table = Table { columns: ["address", "values", "text"], rows: [] }
+    if marks { table.columns.push("marks") }
+    let file = start.space == gutted.model.Space.file()
+    if !file { check_debug_file(session)? }
+    let skip: u64 = 0
+    while skip < count {
+        check_dump_cancelled()?
+        let at = start.plus(skip) ?? break
+        let first = if file { at } else { session.program.resolve(at) }
+        let size = count - skip
+        let block: Option<gutted.model.Slot> = .None
+        if !file {
+            let .Some(mapped) = session.program.region_at(first) else {
+                skip += 1
+                continue
+            }
+            block = .Some(.Region(mapped.begins))
+            size = std.num.min(size - 1, mapped.extent.last().offset() - first.offset()) + 1
+            // An overlay can resume partway through the region below it.
+            if first.space != at.space {
+                for i in 1..size {
+                    if session.program.resolve(at.plus(i) ?? break).space != first.space { size = i; break }
+                }
+            }
+        }
+        let bytes: Vec<u8> = Vec.filled(size, 0)
+        let read = session.program.read(first, mut bytes)
+        if read == 0 { break }
+        dump_rows(session, mut table, format, first, block, bytes[..read], (offset + skip) % columns)?
+        skip += read
+        if file { break }
+    }
+    if table.rows.is_empty() {
+        fail Refusal { reason: .NotFound, message: "There are no bytes in the requested range at ${session.address_text(start)}.", hint: "Use 'gut list regions' or a file offset such as file:0x0." }
+    }
+    .Table(move table)
+}
+
+priv fn check_dump_cancelled() needs { gutted.analysis.Monitor } fails { Refusal } {
+    if gutted.analysis.Monitor.cancelled() { fail Refusal { reason: .Cancelled, message: "Byte dump cancelled." } }
+}
+
+/// One visible region at a time. Never combine unrelated bytes into a number or a character.
+priv fn dump_rows(
+    session: Session, mut table: Table, format: DumpFormat, first: gutted.model.Address,
+    block: Option<gutted.model.Slot>, bytes: [u8], offset: u64,
+) needs { gutted.analysis.Monitor } fails { Refusal } {
+    let continuation: u64 = 0
+    let i: u64 = 0
+    while i < bytes.len() {
+        check_dump_cancelled()?
+        let skip = if i == 0 { offset } else { 0 }
+        let end = std.num.min(bytes.len(), i + format.columns - skip)
+        let start = first.plus(i) ?? break
+        let address = gutted.model.Text {}
+        address.write(session.address_text(start), .Address, .Some(start), block)
+        let values = dump_values(format, start, bytes[i..end], skip)
+        let text = gutted.model.Text { text: " ".repeat(skip) }
+        let marks = gutted.model.Text { text: " ".repeat(skip) }
+        for index in i..end {
+            let at = first.plus(index) ?? break
+            let part = dump_character(format, at, bytes[index..], mut continuation)
+            text.write(part, .Text, .Some(at), .None)
+            if format.marks {
+                if block.is_none() {
+                    marks.write("F", .Keyword, .Some(at), .None)
+                } else if session.program.cover_at(at) is .Some(known) {
+                    let mark = match known.value { .Code { .. } => "C", .Data { .. } => "D", .Nothing(_) => "-" }
+                    marks.write(mark, .Keyword, .Some(at), .Some(.Cover(known.begins)))
+                } else {
+                    marks.write("?", .Keyword, .Some(at), .None)
+                }
+            }
+        }
+        let cells: Vec<gutted.model.Text> = [move address, move values, move text]
+        if format.marks { cells.push(move marks) }
+        table.rows.push(.{ cells: move cells })
+        i = end
+    }
+}
+
+/// A code point can cross a display row. Its remaining byte positions still have their own addresses.
+priv fn dump_character(format: DumpFormat, at: gutted.model.Address, bytes: [u8], mut continuation: u64) -> str {
+    if continuation > 0 { continuation -= 1; return "·" }
+    if format.encoding == .Ascii && bytes[0] >= 128 { return "." }
+    let width: u64 = match format.encoding { .Ascii | .Utf8 => 1, .Utf16 => 2, .Utf32 => 4 }
+    if at.offset() % width != 0 { return "." }
+    let (value, size) = gutted.analysis.character(bytes, width, format.big) ?? return "."
+    continuation = size - 1
+    if value < 32 || value >= 127 && value < 160 || is_invisible(value) { return "." }
+    let out = ""
+    out.push_char(std.text.Char(value))
+    out
+}
+
+priv fn dump_width(format: DumpFormat, size: u64) -> u64 {
+    match format.radix {
+        2 => size * 8,
+        8 => (size * 8 + 2) / 3,
+        10 => {
+            // Decimal digits in up to 128 bits, plus an optional sign.
+            let sign = if format.signed { 1u64 } else { 0u64 }
+            ((size * 8 - sign) * 30103 + 99999) / 100000 + sign
+        },
+        _ => size * 2,
+    }
+}
+
+priv fn dump_values(format: DumpFormat, start: gutted.model.Address, bytes: [u8], skip: u64) -> gutted.model.Text {
+    let width = dump_width(format, format.group)
+    let values = gutted.model.Text { text: " ".repeat((width + 1) * (skip / format.group)) }
+    let i: u64 = 0
+    while i < bytes.len() {
+        let room = format.group - (skip + i) % format.group
+        let size = std.num.min(bytes.len() - i, room)
+        let digits = dump_number(format, bytes[i..i + size])
+        if i > 0 { values.plain(" ") }
+        let padding = width - dump_width(format, room)
+        if format.radix == 10 { padding += dump_width(format, size) - digits.len() }
+        if padding > 0 { values.plain(" ".repeat(padding)) }
+        values.write(digits, .Number, start.plus(i), .None)
+        i += size
+    }
+    values
+}
+
+/// Keep wide groups exact even for a 16-byte word. Accumulate base-256 digits into the requested radix.
+priv fn dump_number(format: DumpFormat, bytes: [u8]) -> str {
+    if format.radix == 16 {
+        if format.big || bytes.len() == 1 { return std.enc.hex_str(bytes) }
+        let reversed = bytes.to_vec()
+        reversed.reverse()
+        return std.enc.hex_str(reversed)
+    }
+    let negative = format.signed && bytes[if format.big { 0 } else { bytes.len() - 1 }] >= 128
+    let digits: Vec<u64> = [0]
+    for i in 0..bytes.len() {
+        let byte = bytes[if format.big { i } else { bytes.len() - 1 - i }].to_u64()
+        let carry = if negative { 255 - byte } else { byte }
+        if negative && i + 1 == bytes.len() { carry += 1 }
+        for j in 0..digits.len() {
+            let next = digits[j] * 256 + carry
+            digits[j] = next % format.radix
+            carry = next / format.radix
+        }
+        while carry > 0 {
+            digits.push(carry % format.radix)
+            carry /= format.radix
+        }
+    }
+    let out = if negative { "-" } else { "" }
+    if format.radix != 10 { out.push("0".repeat(dump_width(format, bytes.len()) - digits.len())) }
+    while digits.try_pop() is .Some(digit) { out.push_char(std.text.Char(48 + digit.to_u32())) }
+    out
+}
