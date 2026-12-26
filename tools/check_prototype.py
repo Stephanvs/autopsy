@@ -44,9 +44,15 @@ def verify(folder, executable, sample, name, at, declaration, result, parameters
             text = gut("decompile", "main")["Pseudocode"]["text"]["text"]
             cast = "(int *)" if applied else ""
             check.assertIn(f"first_pair_with_sum({cast}local_40, 6,", text)
+            check.assertIn("stack_chk_fail();", text)
         if name == "_copy_twice":
-            text = gut("decompile", "_main")["Pseudocode"]["text"]["text"]
+            caller = gut("decompile", "_main")["Pseudocode"]
+            text = caller["text"]["text"]
             check.assertIn('_copy_twice("cut ")', text)
+            if sample.endswith("-O0"):
+                check.assertEqual(caller["warnings"], [])
+                check.assertIn("stack_chk_fail();", text)
+                check.assertEqual(gut("prototype", "_main")["Prototype"]["preview"]["prototype"]["result"], INT)
 
     gut("open", SAMPLES / sample)
     flags = ("--suggest",) if suggest else ()

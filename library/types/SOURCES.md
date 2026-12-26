@@ -23,6 +23,8 @@ added during normalization. The `_Noreturn` annotations come from declarations.
 * The `__snprintf_chk` row in `posix.tsv` describes the fortified libc call in
   the macOS control flow sample. It adds the check flag and object size before
   the format argument.
+* The [LSB interface for `__stack_chk_fail`](https://refspecs.linuxfoundation.org/LSB_5.0.0/LSB-Core-generic/LSB-Core-generic/baselib---stack-chk-fail-1.html)
+  takes no arguments and never returns. The Linux and macOS samples both use it.
 * The other rows in `c.tsv` and `posix.tsv` use musl's `generic-musl` headers under the MIT license.
   The public header exception in musl's COPYRIGHT permits omission of the
   copyright and permission notices. The headers are `ctype.h`, `dlfcn.h`,
