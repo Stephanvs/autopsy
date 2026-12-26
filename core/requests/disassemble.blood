@@ -132,8 +132,9 @@ pub fn strings_of(session: Session) -> Vec<gutted.model.Extent> {
     let out: Vec<gutted.model.Extent> = []
     for layer in session.layers {
         session.program.layer(layer).facts.cover.for_each { at, _, cover =>
-            if cover is .Data { of, .. } && is_text(of) && session.program.cover_at(at) is .Some(found)
-                && found.by == layer && found.begins == at && found.value is .Data { of: visible, .. } && is_text(visible) { out.push(found.extent) }
+            if cover is .Data { .. } && session.program.cover_at(at) is .Some(found)
+                && found.by == layer && found.begins == at && found.value is .Data { of, size } &&
+                text_width(session.program, of, size).is_some() { out.push(found.extent) }
         }
     }
     out.sort_by { a, b => a.start.cmp(b.start) }
@@ -141,7 +142,30 @@ pub fn strings_of(session: Session) -> Vec<gutted.model.Extent> {
     out
 }
 
-priv fn is_text(of: gutted.model.Type) -> bool { if of is .Array { of: letter, .. } { letter is .Character(_) } else { false } }
+/// Resolve just the outer representation. The spelling in the listing still comes
+/// from the original declaration, even for an array of aliases. Cycles stop here.
+priv fn stored_type(program: gutted.model.Program, of: gutted.model.Type, depth: u64 = 0) -> Option<gutted.model.Type> {
+    if depth >= MOST_NESTING { return .None }
+    match of {
+        .Const(inner) | .Volatile(inner) => stored_type(program, inner, depth + 1),
+        .Named(id) => {
+            let known = program.declaration(id)?
+            if known.value.shape is .Alias(inner) { return stored_type(program, inner, depth + 1) }
+            .Some(.Named(id))
+        },
+        .Array { of: element, count } => .Some(.Array { of: stored_type(program, element, depth + 1)?, count }),
+        // The text keeps the original pointee. Reading the pointer needs only its bits.
+        .Pointer(_) => .Some(.Pointer(.Void)),
+        .Function(_) | .Void => .None,
+        _ => .Some(of.clone()),
+    }
+}
+
+priv fn text_width(program: gutted.model.Program, of: gutted.model.Type, size: u64) -> Option<u64> {
+    let .Array { of: .Character(width), count } = stored_type(program, of)? else { return .None }
+    if !(width is 1 | 2 | 4) || size == 0 || size % width.to_u64() != 0 || size / width.to_u64() != count { return .None }
+    .Some(width.to_u64())
+}
 
 /// Prints lines from `at` on, up to `last` or to the end of the bytes. It answers what comes next.
 priv fn print_from(session: Session, mut page: Listing, at: gutted.model.Address, last: Option<gutted.model.Address>) -> Option<gutted.model.Address> {
@@ -296,8 +320,8 @@ priv fn print_known(session: Session, mut page: Listing, at: gutted.model.Addres
                 let visible = std.num.min(size - 1, found.extent.last().offset() - at.offset()) + 1
                 if found.begins == at && visible == size {
                     if print_value(session, mut page, at, size, of) { return size }
-                } else if of is .Array { of: .Character { size: 1 }, .. } {
-                    let part = gutted.model.Type.Array { of: .Character { size: 1 }, count: visible }
+                } else if text_width(program, of, size) is .Some(width) && visible % width == 0 && (at.since(found.begins) ?? 0) % width == 0 {
+                    let part = gutted.model.Type.Array { of: .Character(width.to_u8()), count: visible / width }
                     if print_value(session, mut page, at, visible, part) { return visible }
                 }
             }
@@ -377,13 +401,13 @@ priv fn print_bytes(mut page: Listing, bytes: [u8]) {
 
 /// Prints a value by its type, or answers `false` when the type does not say how.
 priv fn print_value(session: Session, mut page: Listing, at: gutted.model.Address, size: u64, of: gutted.model.Type) -> bool {
+    let stored = stored_type(session.program, of) ?? return false
     let bytes: Vec<u8> = Vec.filled(std.num.min(size, LONGEST_TEXT), 0)
     let count = session.program.read(at, mut bytes)
-    let big_endian = if session.knowledge.processor is .Some(processor) { processor.is_big_endian() } else { false }
+    let big_endian = session.target.big_endian
     let number: Option<u64> = if size <= 8 && count == size { .Some(number_of(bytes, big_endian)) } else { .None }
     let kind = type_text(session.program, of, "")
-    let value: str = match of {
-        .Const(inner) | .Volatile(inner) => return print_value(session, mut page, at, size, inner),
+    let value: str = match stored {
         .Pointer { .. } => {
             let to = place_of_pointer(session, at, number ?? return false)
             print_bytes(mut page, bytes[0..count])
@@ -392,20 +416,24 @@ priv fn print_value(session: Session, mut page: Listing, at: gutted.model.Addres
             page.text.write(session.name_of(to), .Name, .Some(at), .Some(.Name(to)))
             return true
         }
-        .Array { of: .Character(width), .. } => quoted(bytes[0..count], width.to_u64(), big_endian, count < size),
-        .Array { of: element, count: length } => {
+        .Array { of: .Character(letter), count: length } => {
+            let width = letter.to_u64()
+            if !(width is 1 | 2 | 4) || size % width != 0 || size / width != length { return false }
+            quoted(bytes[0..count], width, big_endian, count < size)
+        },
+        .Array { of: item, count: length } => {
             if length == 0 || size == 0 || size % length != 0 { return false }
             let width = size / length
             let shown = std.num.min(length, 16)
             if width > count / shown { return false }
             let elements: Vec<str> = []
             for i in 0..shown {
-                elements.push(scalar_text(bytes[i * width..(i + 1) * width], big_endian, element) ?? return false)
+                elements.push(scalar_text(session.program, bytes[i * width..(i + 1) * width], big_endian, item) ?? return false)
             }
             if shown < length { elements.push("...") }
             "{${std.text.join(elements, ", ")}}"
         }
-        _ => if count == size { scalar_text(bytes, big_endian, of) ?? return false } else { return false },
+        _ => if count == size { scalar_text(session.program, bytes, big_endian, stored) ?? return false } else { return false },
     }
     print_bytes(mut page, bytes[0..count])
     page.text.write(kind, .Type, .Some(at), .Some(.Cover(at)))
@@ -414,11 +442,22 @@ priv fn print_value(session: Session, mut page: Listing, at: gutted.model.Addres
     true
 }
 
-priv fn scalar_text(bytes: [u8], big: bool, of: gutted.model.Type) -> Option<str> {
+priv fn scalar_text(program: gutted.model.Program, bytes: [u8], big: bool, of: gutted.model.Type) -> Option<str> {
     let size = bytes.len()
     if size == 0 { return .None }
     let number = if size <= 8 { number_of(bytes, big) } else { 0u64 }
     match of {
+        .Integer { size: width, .. } | .Character(width) | .Float(width) if width.to_u64() != size => .None,
+        .Named(id) if size <= 8 => {
+            let known = program.declaration(id)?
+            let .Enum { size: width, signed, members } = known.value.shape else { return .None }
+            if size != width.to_u64() { return .None }
+            let mask = std.u64.MAX >> (64 - size * 8)
+            for entry in members[..std.num.min(4096, members.len())] {
+                if entry.value & mask == number { return .Some(entry.name.clone()) }
+            }
+            .Some(member_value(number, width, signed))
+        },
         .Float(4) if size == 4 => .Some("${std.f32.from_bits(number.to_u32())}"),
         .Float(8) if size == 8 => .Some("${std.f64.from_bits(number)}"),
         .Unknown(_) | .Integer { .. } if size > 8 => .Some("0x${std.enc.hex_str(bytes)}"),
@@ -470,13 +509,13 @@ priv fn quoted(bytes: [u8], width: u64, big: bool, clipped: bool) -> str {
 /// The string at or containing a reference. Compilers can share the ends of literals.
 priv fn string_value(session: Session, at: gutted.model.Address, limit: u64 = LONGEST_TEXT) -> Option<str> {
     let found = session.program.cover_at(at)?
-    let .Data { of: .Array { of: .Character(width), .. }, .. } = found.value else { return .None }
-    if width == 0 || (at.since(found.begins) ?? return .None) % width.to_u64() != 0 { return .None }
+    let .Data { of, size: total } = found.value else { return .None }
+    let width = text_width(session.program, of, total)?
+    if (at.since(found.begins) ?? return .None) % width != 0 { return .None }
     let size = (found.extent.last().since(at) ?? return .None).saturating_add(1)
     let bytes: Vec<u8> = Vec.filled(std.num.min(size, limit), 0)
     let count = session.program.read(at, mut bytes)
-    let big = if session.knowledge.processor is .Some(processor) { processor.is_big_endian() } else { false }
-    .Some(quoted(bytes[0..count], width.to_u64(), big, count < size))
+    .Some(quoted(bytes[0..count], width, session.target.big_endian, count < size))
 }
 
 priv fn print_referenced_data(session: Session, mut page: Listing, at: gutted.model.Address, start: u64) {
