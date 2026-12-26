@@ -139,7 +139,7 @@ file:0x0  7f 45 4c 46  .ELF  FFFF
 | `--count` | `128` | Range length in bytes, 1 to 4096, including unmapped addresses |
 | `--columns` | `16` | Bytes per row, 1 to 64 |
 | `--offset` | `0` | Blank byte positions before the first byte. Must be less than `--columns`. |
-| `--group` | `1` | Bytes per number. Choose 1, 2, 4, 8, 10 or 16. The group size must divide `--columns` evenly. |
+| `--group` | `1` | Bytes per number. Choose 1 through 8, 10 or 16. The group size must divide `--columns` evenly. |
 | `--radix` | `16` | Number base, 2, 8, 10 or 16 |
 | `--signed` | Off | Show signed integers. Requires `--radix 10`. |
 | `--formats` | Off | Choose columns in order from `hex`, `decimal`, `signed`, `octal`, `binary`, `float` and `hexfloat`. Omit `--radix` and `--signed` when using this option. |
@@ -147,7 +147,7 @@ file:0x0  7f 45 4c 46  .ELF  FFFF
 | `--encoding` | `ascii` | Text encoding, `ascii`, `utf8`, `utf16` or `utf32` |
 | `--marks` | Off | Add one mark per byte. `C` means code, `D` data, `-` padding, `?` unknown and `F` original file. |
 
-For example, `gut dump gcd --group 4 --order little --radix 10 --signed` reads signed 32-bit little-endian integers.
+For example, `gut dump gcd --group 4 --order little --radix 10 --signed` reads signed 32-bit little-endian integers. Use `--columns 12 --group 3 --formats hex,signed` for four [24-bit integers](types/README.md#use-integers-of-3-5-6-or-7-bytes) per row.
 
 Use `gut dump gcd --count 16 --group 4 --formats hex,decimal,signed,float` to see four interpretations of the same words. The `float` column prints decimal readings of 4-byte or 8-byte IEEE values. For an [exact hexadecimal reading](types/README.md#interpret-bytes-at-an-address), use `hexfloat` with groups of 2, 4, 8, 10 or 16 bytes. For example, `--columns 20 --group 10 --formats hex,hexfloat` reads two x87 values per row. Both floating-point formats honor `--order` and show partial groups as hexadecimal bytes with a `0x` prefix. Each column keeps its own links to the same addresses.
 
@@ -201,6 +201,9 @@ The planned MCP server will read the same `Request` from a message. A graphical 
 | `list strings`, `list coverage` | Find [strings and their uses](disassembly/README.md#strings-and-typed-data-in-gutted) and check [how many executable bytes belong to functions](analysis/README.md#function-discovery-and-coverage) |
 | `import types`, `retype` | Import a [C header](types/README.md#import-a-c-header) or assign a type or prototype to a single place |
 | `interpret PLACE KIND` | [Read an identifier, variable-length integer, timestamp, packed color or floating-point value](types/README.md#interpret-bytes-at-an-address) without editing the project |
+| `preview-values PLACE` | [Compare several readings](types/README.md#preview-several-readings) of the same bytes in the order you choose |
+| `enum-value NAME VALUE` | [Explain an integer](types/README.md#read-an-enum-value) using an enum's constants and any remaining bits |
+| `layout NAME` | [Inspect member offsets, sizes and padding](types/README.md#inspect-a-record-layout) in nested structures and unions |
 | `import symbols`, `show type`, `disassemble --source` | Read [debug information](symbols/README.md#use-debug-information) and inspect types and source locations |
 | `decompile`, `tree` | Recover [C-like pseudocode](decompiler/README.md) or inspect its typed syntax tree on x86-64 and AArch64 |
 | `ir FUNCTION [--stage STAGE]` | [Inspect a decompiler stage](decompiler/README.md#choose-an-ir-stage) and [trace constants to instructions](decompiler/README.md#trace-a-constant-to-an-instruction) |

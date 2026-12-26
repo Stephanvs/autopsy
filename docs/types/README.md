@@ -31,13 +31,28 @@ The first four bytes of `gcd` are `55 48 89 e5`. The Windows GUID begins with `e
 | `float16`, `float32`, `float64`, `float128` | Read an IEEE 754 binary number in target byte order at the indicated bit width. |
 | `float80` | Read ten bytes in target byte order with the explicit integer bit of the x87 extended format. |
 
-For example, open `samples/bin/linux-x86_64/data_types-O0` and run `gut interpret 0x10008e8 float64`. The result `0x1.2p+2` means 1 + 2/16 multiplied by 2², or `4.5`. It is the constant in [the recovered addition in `push`](../decompiler/README.md#read-floating-point-arithmetic).
+For example, open `samples/bin/linux-x86_64/data_types-O0` and run `gut interpret 0x10008e8 float64`. The result `0x1.2p+2` means (1 + 2/16) × 2², or `4.5`. It is the constant in [the recovered addition in `push`](../decompiler/README.md#read-floating-point-arithmetic).
 
 Hexadecimal notation preserves every significant bit, even for the smallest subnormal and the last bit of a 128-bit value. The sign of zero is visible. Infinity and NaN appear as `inf` and `nan` with an optional minus sign. Check the original bytes for a NaN payload. The x87 reader treats a pseudo-denormal as its normal equivalent and shows `invalid` for a nonzero exponent with a clear integer bit. For a padded x87 value, point to the first of its ten data bytes.
 
 Colors use `#RRGGBB` or `#RRGGBBAA`, with alpha last. For example, `gut interpret gcd bgra32` shows the raw bytes `554889e5` and the color `#894855E5`. The same bytes read as `rgba32` give `#554889E5`. A partial color returns `NotFound`.
 
 Dates use UTC and support years 0001 through 9999. In JSON, `Interpret.result` includes the resolved address, kind, size, original byte order in hex and the value as text. Use `size` to advance past a variable-length integer. A program address includes visible fixups and edits. Use a file offset such as `file:0x0` for the original file bytes.
+
+## Preview several readings
+
+`gut preview-values PLACE` tries every `interpret` format at the same address. Repeat `--kind` to choose the readings and their order. Give each kind once. In the Linux x86-64 `control_flow-O0` sample, compare how many bytes each reading consumes.
+
+```console
+$ gut preview-values gcd --kind bgra32 --kind uleb128 --kind rgb24
+0x1001f40  bgra32   4  554889e5  #894855E5
+0x1001f40  uleb128  1  55        85
+0x1001f40  rgb24    3  554889    #554889
+```
+
+Try `gut preview-values file:0x0` on the same file. The first byte `7f` gives 127 as ULEB128 and −1 as SLEB128. The eight-byte Unix timestamp falls outside the supported years. Its row explains the problem and the other readings remain available. A short read also gives a warning in its own row. If the first byte is missing, the command returns `NotFound`.
+
+With `--json`, `Table.table` has the columns `address`, `kind`, `size`, `bytes`, `value` and `issue`. The preview leaves the project unchanged.
 
 ## Import a C header
 
@@ -71,6 +86,28 @@ Use UTF-8 headers. Keep literal includes under the directory of the file you imp
 
 Check the import summary before you continue. Gutted keeps usable declarations even when others fail. It reports up to ten problems with file names and line numbers, then counts the rest. If there are no usable declarations, the project stays unchanged.
 
+## Inspect a record layout
+
+After importing `sample.h`, run `gut layout Packet`. The first row shows the size of the whole record. On Linux x86-64, `count` takes four bytes at offset 0. The next four bytes are padding, so the pointer `data` begins at offset 8.
+
+To see nested fields, save the following as `message.h` and import it in the same project.
+
+```c
+union Payload { Packet pair; uint32_t raw; };
+struct Message { char kind; union Payload data; };
+```
+
+```sh
+gut import types message.h
+gut layout "struct Message"
+gut layout "struct Message" --depth 0 --hex
+gut --json layout "struct Message"
+```
+
+Offsets start at the outer record. Both `data.pair` and `data.raw` begin at byte 8. The nested pointer `data.pair.data` begins at byte 16. Padding inside the nested record carries the path `data.pair`. At each level Gutted marks only whole bytes outside all members. If a member's extent is unknown, its size reads `?` and that record gets no padding rows.
+
+The `bits` column gives a bit field's first bit and width, as in `3:6`. Count from the low bit of the displayed bytes in target byte order. Arrays occupy one row and pointers stop expansion. Use `--depth 0` for just direct members, or choose up to 16 nested levels. The default is 4. Use `--hex` for hexadecimal offsets and byte counts. A layout is limited to 10,000 rows and 2 MiB of formatted text.
+
 ## Find a type
 
 `gut find-types` searches the named declarations in the project, including types copied from libraries. Try these searches after importing `sample.h`.
@@ -89,6 +126,52 @@ The first search finds both `Packet` and `struct Packet`. The second requires fi
 - Sizes, offsets and values accept decimal or `0x` hexadecimal numbers. Enum values use the sign shown by `gut show type`, so `-1` and `255` differ. With `--member`, the named constant must have the requested value or the named field must start at one of the requested offsets.
 
 Each type appears once in name order, with up to eight matching members and a count of the rest. Use `--limit` to request 1 to 1000 types per page. Repeat the same search with the printed `--after` number to continue.
+
+## Use integers of 3, 5, 6 or 7 bytes
+
+The header reader accepts `int24_t`, `int40_t`, `int48_t` and `int56_t` for signed values. The unsigned names are `uint24_t`, `uint40_t`, `uint48_t` and `uint56_t`. An explicit typedef with the same spelling takes precedence. These names are extensions to the reader. A C compiler may need its own definitions.
+
+Save this example as `wire.h` beside `sample.h`. The packing directive places each field immediately after the previous one.
+
+```c
+#pragma pack(push, 1)
+struct Wire {
+	int24_t tag;
+	uint48_t time;
+	uint40_t values[2];
+	int56_t tail;
+};
+#pragma pack(pop)
+
+enum Delta : int24_t { Minimum = (int24_t)0x800000, Lost = -1 };
+enum Access : unsigned char { Read = 1, Write = 2, Both = 3, Execute = 4 };
+typedef enum Access Mode;
+```
+
+Run these commands in the same project.
+
+```sh
+gut import types wire.h
+gut show type "struct Wire"
+gut find-types --kind struct --size 26 --offset 19
+```
+
+`struct Wire` occupies 26 bytes. The two five-byte values begin at offsets 9 and 14, so `tail` starts at 19. Without the packing directive the target's alignment rules can add padding between fields or at the end.
+
+## Read an enum value
+
+After importing `wire.h`, use `gut enum-value` with an enum tag, its full name or a typedef. The output shows the enum, its size in bytes, the decimal value, the stored bits and an expression.
+
+```sh
+gut enum-value Access 3
+gut enum-value Mode 0x85
+gut enum-value "enum Delta" -- -1
+gut enum-value Delta 0xffffff
+```
+
+An exact match takes precedence, so 3 prints as `Both`. For `0x85`, Gutted combines the recognized flags and keeps the remaining bits in hexadecimal as `Read | Execute | 0x80`.
+
+Put `--` before a negative argument. Decimal values must fit the enum's signed or unsigned range. Hexadecimal input can specify the full bit pattern. In the signed three-byte `Delta`, both `-1` and `0xffffff` give `Lost`. The command supports enums from one through eight bytes and leaves the declaration unchanged.
 
 ## Change a prototype or a data type
 
