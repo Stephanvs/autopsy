@@ -54,6 +54,22 @@ configure('exact','mark');
 search('classify');
 check(all('.item').length === 11 && one('.filter-hit span').textContent === 'classify' &&
       el('total').textContent === '1 / 11', 'highlight in place with accurate total');
+const move = key => el('query').dispatchEvent(new KeyboardEvent('keydown',{key,bubbles:true}));
+await navigate(() => move('Enter'));
+check(el('name').textContent === 'classify' && el('next').disabled && el('prev').disabled,
+      'enter jumps to the first highlighted match');
+configure('contains','mark','any');
+search('gcd,main');
+await navigate(() => move('ArrowDown'));
+check(el('name').textContent === 'main' && all('.item').length === 11 && el('next').disabled,
+      'skip nonmatching rows while keeping them visible');
+await navigate(() => move('ArrowUp'));
+check(el('name').textContent === 'gcd' && el('prev').disabled, 'previous highlighted match');
+search('no-such-result');
+move('Enter');
+check(el('next').disabled && el('prev').disabled && el('name').textContent === 'gcd',
+      'no navigation without a highlighted result');
+configure('exact','mark');
 click('#strings');
 search('%s%s');
 check(all('.use').length === 1 && one('.use mark').textContent === '%s%s', 'string use matches by default');

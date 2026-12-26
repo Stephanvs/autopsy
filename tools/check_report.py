@@ -11,6 +11,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 from threading import current_thread
 
+import report_commands
 import report_filters
 import report_find
 import report_settings
@@ -651,6 +652,8 @@ def verify(folder, executable, browser, jobs=DEFAULT_JOBS):
     paged = with_uses(page)
     probes = [
         ("functions", page, BROWSE),
+        ("commands", page, report_commands.CHECKS),
+        ("commands-narrow", page, report_commands.CHECKS, "390,844"),
         ("find", page, report_find.CHECKS),
         ("find-long", with_source(page, "}(]\n" * 405 + "測試"), report_find.LONG, "390,844"),
         ("find-limit", with_source(page, "a" * 4097 + "\n" * 2100 + "last row"), report_find.LIMITS),
