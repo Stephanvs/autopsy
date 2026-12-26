@@ -1,0 +1,188 @@
+namespace gutted
+
+/// The ID belongs to this lift. Width is in bytes, including zero for effects
+/// without a result. Only effects and phis have a block in the listing.
+@derive(Eq, std.Json)
+pub struct IrValue {
+    pub id: u32
+    pub op: str
+    pub width: u8
+    pub block: Option<u32>
+    pub at: Option<gutted.model.Address>
+    pub number: Option<u64> = .None
+    pub location: Option<str> = .None
+    pub target: Option<gutted.model.Address> = .None
+    pub name: Option<str> = .None
+}
+
+/// A zero-based slot in the selected definition. A phi's slot also
+/// identifies the block supplying its argument.
+@derive(Eq, std.Json)
+pub struct IrOperand {
+    pub index: u32
+    pub value: IrValue
+    pub predecessor: Option<u32>
+}
+
+@derive(Eq, std.Json)
+pub enum IrUser {
+    Operand { index: u32, value: IrValue, predecessor: Option<u32> }
+    Branch { block: u32, at: Option<gutted.model.Address> }
+    Switch { block: u32, at: Option<gutted.model.Address> }
+    Return { block: u32, at: Option<gutted.model.Address> }
+}
+
+priv const MOST_IR_WORK: u64 = 4_000_000
+priv const MOST_IR_EDGES: u64 = 10_000
+
+priv fn check_ir_uses() needs { gutted.analysis.Monitor } fails { Refusal } {
+    if gutted.analysis.Monitor.cancelled() { fail Refusal { reason: .Cancelled, message: "IR lookup cancelled." } }
+}
+
+priv fn ir_value_id(text: str) -> gutted.ir.ValueId fails { Refusal } {
+    let bad = Refusal.bad_input("Invalid IR value ID.", "Use a decimal value ID from 'gut ir', such as v12 or 12.")
+    let digits = if text.starts_with("v") { text[1..] } else { text }
+    if digits.is_empty() || digits.len() > 10 { fail bad }
+    for i in 0..digits.len() { if digits.byte(i) < '0' || digits.byte(i) > '9' { fail bad } }
+    let number = std.num.parse_u64(digits) catch { _ => fail bad }
+    if number > std.u32.MAX.to_u64() { fail bad }
+    .{ index: number.to_u32() }
+}
+
+priv fn ir_uses(session: Session, place: str, value: str) -> Answer needs { gutted.analysis.Monitor } fails { Refusal } {
+    check_ir_uses()?
+    let id = ir_value_id(value)?
+    let (at, f, warnings) = lift_ir(session, place)?
+    ir_neighbors(at, f, id, move warnings)?
+}
+
+/// Bound the work of order() and live_values() before they allocate their stacks.
+priv fn check_ir_size(f: gutted.ir.Function, warnings: [gutted.decompile.Trouble]) needs { gutted.analysis.Monitor } fails { Refusal } {
+    let large = Refusal.bad_input("The lifted function exceeds the IR lookup work limit.", "Choose a smaller function.")
+    let work = f.values.len() + f.blocks.len()
+    if work > MOST_IR_WORK { fail large }
+    for i in 0..f.values.len() {
+        if i % 256 == 0 { check_ir_uses()? }
+        work += f.args(.{ index: i.to_u32() }).len()
+        if work > MOST_IR_WORK { fail large }
+    }
+    for i in 0..f.blocks.len() {
+        if i % 256 == 0 { check_ir_uses()? }
+        let block = f.blocks[i]
+        work += block.phis.len() + block.effects.len()
+        if block.end is .Switch { table, .. } { work += f.tables[table].targets.len() }
+        if work > MOST_IR_WORK { fail large }
+    }
+    let bytes = 0u64
+    for i in 0..warnings.len() {
+        if i % 256 == 0 { check_ir_uses()? }
+        bytes += warnings[i].what.len() + 64
+        if bytes > MOST_SOURCE_BYTES { fail large }
+    }
+}
+
+priv fn ir_edge_limit() -> Refusal {
+    Refusal.bad_input("This value has more than $MOST_IR_EDGES inputs and uses combined.", "Use 'gut ir' to inspect the full listing.")
+}
+
+priv fn ir_neighbors(
+    at: gutted.model.Address, f: gutted.ir.Function, id: gutted.ir.ValueId, move warnings: Vec<gutted.decompile.Trouble>,
+) -> Answer needs { gutted.analysis.Monitor } fails { Refusal } {
+    check_ir_uses()?
+    if id.index >= f.values.len() {
+        fail Refusal {
+            reason: .NotFound, message: "No IR value v${id.index} in the function at $at."
+            hint: "Choose a value from 'gut ir $at'. Constant IDs are in 'gut --json ir $at'."
+        }
+    }
+    check_ir_size(f, warnings)?
+    let order = f.order()
+    check_ir_uses()?
+    let (_, live) = f.live_values(order)
+    check_ir_uses()?
+    if !live[id.index] {
+        fail Refusal {
+            reason: .NotFound, message: "IR value v${id.index} (${f.op(id).name()}) is dead in the function at $at."
+            hint: "Choose a live value. 'gut ir' also lists unused loads and phis."
+        }
+    }
+    let args = f.args(id)
+    if args.len() > MOST_IR_EDGES { fail ir_edge_limit() }
+    let blocks: Vec<Option<u32>> = Vec.filled(f.values.len(), .None)
+    for block in order {
+        check_ir_uses()?
+        for phi in f.blocks[block.index].phis { blocks[phi.index] = .Some(block.index) }
+        for effect in f.blocks[block.index].effects { blocks[effect.index] = .Some(block.index) }
+    }
+    let inputs: Vec<IrOperand> = []
+    for i in 0..args.len() {
+        if i % 256 == 0 { check_ir_uses()? }
+        inputs.push(.{
+            index: i.to_u32(), value: ir_value(f, args[i], blocks[args[i].index])?
+            predecessor: ir_predecessor(f, id, blocks[id.index], i)
+        })
+    }
+    // Scan each live definition once, including loop phis. Preserve repeated slots.
+    let users: Vec<IrUser> = []
+    for i in 0..live.len() {
+        if i % 256 == 0 { check_ir_uses()? }
+        if !live[i] { continue }
+        let user = gutted.ir.ValueId { index: i.to_u32() }
+        let operands = f.args(user)
+        for slot in 0..operands.len() {
+            if slot > 0 && slot % 256 == 0 { check_ir_uses()? }
+            if operands[slot] != id { continue }
+            if inputs.len() + users.len() >= MOST_IR_EDGES { fail ir_edge_limit() }
+            users.push(.Operand {
+                index: slot.to_u32(), value: ir_value(f, user, blocks[i])?
+                predecessor: ir_predecessor(f, user, blocks[i], slot)
+            })
+        }
+    }
+    for block in order {
+        check_ir_uses()?
+        let b = f.blocks[block.index]
+        if b.end.reads() != .Some(id) { continue }
+        if inputs.len() + users.len() >= MOST_IR_EDGES { fail ir_edge_limit() }
+        let site = ir_origin(f, b.end_origin)
+        match b.end {
+            .Branch { .. } => users.push(.Branch { block: block.index, at: site }),
+            .Switch { .. } => users.push(.Switch { block: block.index, at: site }),
+            .Return { .. } => users.push(.Return { block: block.index, at: site }),
+            .Jump(_) | .Stop => {},
+        }
+    }
+    .IrUses { at, definition: ir_value(f, id, blocks[id.index])?, inputs: move inputs, users: move users, warnings: move warnings }
+}
+
+priv fn ir_predecessor(f: gutted.ir.Function, user: gutted.ir.ValueId, block: Option<u32>, slot: u64) -> Option<u32> {
+    if f.op(user) is .Phi { .Some(f.blocks[block?].before[slot].index) } else { .None }
+}
+
+priv fn ir_origin(f: gutted.ir.Function, origin: gutted.ir.OriginId) -> Option<gutted.model.Address> {
+    if origin == gutted.ir.NOWHERE { return .None }
+    let sites = f.addresses(origin)
+    if sites.len() == 1 { .Some(gutted.model.Address.new(sites[0])) } else { .None }
+}
+
+priv fn ir_value(f: gutted.ir.Function, id: gutted.ir.ValueId, block: Option<u32>) -> IrValue fails { Refusal } {
+    let v = f.values[id.index]
+    let value = IrValue { id: id.index, op: v.op.name(), width: v.width, block, at: .None }
+    // A mask made by the lifter can have an operation origin without a literal origin.
+    if v.op is .Constant {
+        value.number = .Some(v.number)
+        if f.constant_address(id) is .Some(site) { value.at = .Some(gutted.model.Address.new(site)) }
+        return value
+    }
+    value.at = ir_origin(f, v.origin)
+    match v.op {
+        .Input => value.location = .Some("${f.inputs[v.number]}"),
+        .Call => if f.calls[v.number].target is .Some(target) { value.target = .Some(gutted.model.Address.new(target)) },
+        .Named => {
+            if f.names[v.number].len() > 256 { fail Refusal.bad_input("IR operation name exceeds 256 bytes.", "Use 'gut ir' to inspect the full listing.") }
+            value.name = .Some(f.names[v.number].clone())
+        },
+        _ => {},
+    }
+    value
+}
