@@ -39,6 +39,13 @@ def verify(folder, executable, arch, prefix):
     original_at = next(t[2] for t in tokens(original["text"]) if t[0] == "84")
     check.assertIsNotNone(original_at)
     check.assertIn(("0124ll", "Number", original_at, None), tokens(result["text"]))
+    expected = tokens(original["text"])
+    index = expected.index(("84", "Number", original_at, None))
+    ordinal = sum(t[1] == "Number" for t in expected[:index + 1])
+    expected[index] = ("0x54ll", "Number", original_at, None)
+    edited = source(main, "--literal", f"{ordinal}=hex")
+    check.assertEqual(tokens(edited["text"]), expected)
+    check.assertIn("/* π (int)84 */", edited["text"]["text"])
 
     cases = source(days, *flags)
     check.assertIn("case 0xa: case 0xc:", cases["text"]["text"])
