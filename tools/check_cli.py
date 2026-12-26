@@ -11,7 +11,7 @@ from time import perf_counter
 from check_compare import ARCHES
 
 TOOLS = Path(__file__).resolve().parent
-CHECKS = ("compare", "transfer", "prototype", "dump", "argument_names", "diff")
+CHECKS = ("compare", "transfer", "prototype", "dump", "argument_names", "diff", "reading")
 
 
 def run(name, executable, options):

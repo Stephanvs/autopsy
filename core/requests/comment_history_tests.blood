@@ -1,0 +1,125 @@
+namespace gutted
+
+test "comment history CLI and JSON read a reopened project without appending to either journal" {
+    provide { gutted.model.Library.Empty, Desk } {
+        let session = Session.open(tiny(), Saved {})?
+        let _ = session.ask(.Comment { place: "entry", text: "start", position: .Some(.Before) }, asker("first"))?
+        let _ = session.ask(.Comment { place: "entry", text: "latest", position: .Some(.Before) }, asker("second"))?
+        let reopened = Session.open(tiny(), session.saved)?
+        let request = cli.parse<Request>(["comment-history", "entry", "--position", "before", "--limit", "1", "--after", "1"])?
+        let reply = reopened.ask(std.json.decode<Request>(std.json.encode(request))?, asker("read"))?
+        assert reply.additions == Saved {} && reopened.saved == session.saved
+        assert std.json.decode<Answer>(std.json.encode(reply.answer))? == reply.answer
+        let .Table(page) = reply.answer else { fail NotFound {} }
+        assert page.more.is_none() && page.rows.len() == 1
+        assert page.rows[0].cells[7].text == "start" && page.rows[0].cells[8].text == "latest"
+    }
+}
+
+test "comment history restores the prior text across removal, undo, redo and pagination" {
+    provide { gutted.model.Library.Empty, Desk } {
+        let session = Session.open(tiny(), Saved {})?
+        let _ = session.ask(.Comment { place: "entry", text: "café" }, asker("first"))?
+        let _ = session.ask(.Comment { place: "entry", text: "second", append: true }, asker("append"))?
+        let _ = session.ask(.Comment { place: "entry", text: "prologue", position: .Some(.Before) }, asker("other"))?
+        let _ = session.ask(.Remove { place: "entry", kind: .Comment }, asker("delete"))?
+        let _ = session.ask(.Undo, asker("back"))?
+        let _ = session.ask(.Redo, asker("again"))?
+        let .Table(page) = comment_history(session, "entry", .Some(.Beside), 2, .None)? else { fail NotFound {} }
+        assert page.columns == ["address", "position", "journal", "time", "author", "id", "action", "before", "after"]
+        assert page.more == .Some("2")
+        assert coverage_cells(page) == [
+            ["0x1000", "beside", "person", "0", "ada", "first", "set", "", "café"],
+            ["0x1000", "beside", "person", "0", "ada", "append", "set", "café", "café\nsecond"]
+        ]
+        let .Table(tail) = comment_history(session, "0x1000", .Some(.Beside), 3, page.more)? else { fail NotFound {} }
+        assert tail.more.is_none()
+        assert [[cell.text.clone() for cell in row.cells[5..]] for row in tail.rows] == [
+            ["delete", "remove", "café\nsecond", ""], ["back", "undo", "", "café\nsecond"], ["again", "redo", "café\nsecond", ""]
+        ]
+        let remark = gutted.model.Remark { at: at(0x1000), place: .Beside }
+        for i in [0u64, 1, 7, 8] {
+            let span = page.rows[1].cells[i].spans[0]
+            assert span.at == .Some(remark.at) && span.about == .Some(.Comment(remark))
+        }
+        assert session.program.comment_at(remark).is_none() && session.journal.entries().len() == 6
+    }
+}
+
+test "comment history separates the two journals and keeps their stamps and positions" {
+    provide { gutted.model.Library.Empty, Desk } {
+        let session = Session.open(tiny(), Saved {})?
+        let tool = Asker { role: .Assistant, stamp: .{ id: "proposal", time: 12, author: "helper" } }
+        let person = Asker { role: .Person, stamp: .{ id: "human", time: 15, author: "Grace" } }
+        let _ = session.ask(.Comment { place: "entry", text: "suggested" }, tool)?
+        let _ = session.ask(.Comment { place: "entry", text: "confirmed" }, person)?
+        let _ = session.ask(.Undo, .{ role: .Assistant, stamp: .{ id: "undo", time: 18, author: "helper" } })?
+        let _ = session.ask(.Comment { place: "entry", position: .Some(.After), text: "tail" }, asker("earlier clock"))?
+        let _ = session.ask(.Comment { place: "0x1010", text: "elsewhere" }, asker("elsewhere"))?
+        let .Table(all) = comment_history(session, "entry", .None, 1000, .None)? else { fail NotFound {} }
+        assert all.rows.len() == 4 && all.more.is_none()
+        assert [row.cells[5].text.clone() for row in all.rows] == ["proposal", "human", "earlier clock", "undo"]
+        assert [row.cells[2].text.clone() for row in all.rows] == ["assistant", "person", "person", "assistant"]
+        assert all.rows[1].cells[3].text == "15" && all.rows[1].cells[4].text == "Grace"
+        assert all.rows[1].cells[7].text == "" && all.rows[3].cells[7].text == "suggested"
+        assert all.rows[2].cells[1].text == "after" && all.rows[2].cells[8].text == "tail"
+        let .Table(none) = comment_history(session, "entry", .Some(.Before), 1, .None)? else { fail NotFound {} }
+        assert none.rows.is_empty() && none.more.is_none()
+    }
+}
+
+test "comment history respects atomic groups and ignores a redo invalidated by a later edit" {
+    provide { gutted.model.Library.Empty, Desk } {
+        let journal = gutted.model.Journal.new()
+        let header = gutted.model.Remark { at: at(0x1000), place: .Function }
+        let data = journal.record(asker("first").stamp, "group", [
+            .Say(.Comment { remark: header, text: "temporary" }),
+            .Say(.Comment { remark: .{ at: at(0x1000), place: .Before }, text: "before" }),
+            .Say(.Comment { remark: header, text: "title" })
+        ]).line
+        data.push(journal.record(asker("second").stamp, "withdraw", [.Withdraw(.Comment(header))]).line)
+        data.push((journal.undo(asker("third").stamp) ?? fail NotFound {}).line)
+        let stale = (journal.redo(asker("stale").stamp) ?? fail NotFound {}).line
+        data.push(journal.record(asker("fourth").stamp, "new", [.Say(.Comment { remark: header, text: "replacement" })]).line)
+        data.push(stale)
+        let session = Session.open(tiny(), Saved { journal: move data })?
+        let .Table(log) = comment_history(session, "entry", .Some(.Header), 1000, .None)? else { fail NotFound {} }
+        assert [[cell.text.clone() for cell in row.cells[6..]] for row in log.rows] == [
+            ["set", "", "title"], ["withdraw", "title", ""], ["undo", "", "title"], ["set", "title", "replacement"]
+        ]
+        assert log.rows[0].cells[1].text == "header" && log.rows[0].cells[8].spans[0].about == .Some(.Comment(header))
+        let .Table(rest) = comment_history(session, "entry", .None, 1, .Some("1"))? else { fail NotFound {} }
+        assert rest.rows[0].cells[1].text == "before" && rest.more == .Some("2")
+    }
+}
+
+test "comment history validates cursors, limits and cancellation even for an empty journal" {
+    provide { gutted.model.Library.Empty, Desk } {
+        let session = Session.open(tiny(), Saved {})?
+        for invalid in ["+1", "x", "18446744073709551616"] {
+            assert (try comment_history(session, "entry", .None, 1, .Some(invalid.clone()))).err() is .Some(why) && why.reason == .BadInput
+        }
+        for limit in [0u64, 1001] {
+            assert (try comment_history(session, "entry", .None, limit, .None)).err() is .Some(why) && why.reason == .BadInput
+        }
+        provide { Monitor.Stopping } {
+            assert (try comment_history(session, "entry", .None, 1, .None)).err() is .Some(why) && why.reason == .Cancelled
+        }
+    }
+}
+
+test "comment history defers a wide row without clipping it or stranding the cursor" {
+    provide { gutted.model.Library.Empty, Desk } {
+        let session = Session.open(tiny(), Saved {})?
+        for i in 0..2 {
+            let remark = gutted.model.Remark { at: at(0x1000), place: if i == 0 { .Before } else { .After } }
+            let _ = session.journal.record(asker("id $i").stamp, "note", [
+                .Say(.Comment { remark, text: if i == 0 { "small" } else { "x".repeat(1 << 20) } })
+            ])
+        }
+        let first = hits(mut session, .CommentHistory { place: "entry" })?
+        assert first.rows.len() == 1 && first.more == .Some("1")
+        let last = hits(mut session, .CommentHistory { place: "entry", after: first.more.clone() })?
+        assert last.more.is_none() && last.rows.len() == 1 && last.rows[0].cells[8].text.len() == 1 << 20
+    }
+}

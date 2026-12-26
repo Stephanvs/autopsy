@@ -1,0 +1,138 @@
+namespace gutted
+
+/// Index the original edit in its journal. Redo restores that edit in its original position.
+priv struct CommentLog {
+    targets: Vec<Option<u64>>
+    next: u64 = 0
+    active: Vec<gutted.model.Track<u64, u64>>
+}
+
+priv fn comment_log(journal: gutted.model.Journal) -> CommentLog {
+    CommentLog { targets: journal.edit_targets(), active: [gutted.model.Track.new() for _ in 0..4] }
+}
+
+priv struct CommentPage {
+    rows: Rows
+    at: gutted.model.Address
+    address: str
+    only: Option<gutted.model.Remark>
+    after: u64
+    number: u64 = 0
+    widest: u64 = 0
+}
+
+priv fn check_comment_history() needs { gutted.analysis.Monitor } fails { Refusal } {
+    if gutted.analysis.Monitor.cancelled() { fail Refusal { reason: .Cancelled, message: "Comment history cancelled." } }
+}
+
+priv fn comment_history(
+    session: Session, place: str, position: Option<CommentPosition>, limit: u64, after: Option<str>,
+) -> Answer needs { gutted.analysis.Monitor } fails { Refusal } {
+    if limit == 0 || limit > 1000 { fail Refusal.bad_input("--limit must be between 1 and 1000.", "") }
+    if after is .Some(raw) && (raw.len() > 20 || raw.starts_with("+")) {
+        fail Refusal.bad_input("The cursor must be a decimal row number.", "")
+    }
+    let first = row_after(after)?
+    let at = session.place(place)?
+    let columns: Vec<str> = ["address", "position", "journal", "time", "author", "id", "action", "before", "after"]
+    let page = CommentPage {
+        rows: .{ table: .{ columns: move columns, rows: [] }, matching: "", limit, last: "" }
+        at, address: session.address_text(at), after: first
+        only: if position is .Some(where) { .Some(comment_remark(at, where)) } else { .None }
+    }
+    check_comment_history()?
+    let personal = session.journal.entries()
+    let suggestions = session.suggestions.entries()
+    let people = comment_log(session.journal)
+    let assistants = comment_log(session.suggestions)
+    // The files have independent undo stacks and clocks. Preserve append order within each one.
+    while people.next < personal.len() || assistants.next < suggestions.len() {
+        if (people.next + assistants.next) % 256 == 0 { check_comment_history()? }
+        if assistants.next == suggestions.len() || people.next < personal.len() &&
+            personal[people.next].stamp.time <= suggestions[assistants.next].stamp.time {
+            if !history_entry(mut page, mut people, personal, PERSON)? { break }
+        } else {
+            if !history_entry(mut page, mut assistants, suggestions, ASSISTANT)? { break }
+        }
+    }
+    .Table(move page.rows.table)
+}
+
+priv fn latest_revision(active: gutted.model.Track<u64, u64>) -> Option<(u64, u64)> {
+    let cursor = active.floor(std.u64.MAX)?
+    .Some((active.key_at(cursor)?, active.value_at(cursor)?))
+}
+
+priv fn revision_text(entries: [gutted.model.Entry], revision: Option<(u64, u64)>) -> view str {
+    if revision is .Some((index, edit)) && entries[index].act is .Did(edits) &&
+        edits[edit] is .Say(.Comment { text, .. }) { return text }
+    ""
+}
+
+priv fn history_entry(
+    mut page: CommentPage, mut log: CommentLog, entries: [gutted.model.Entry], journal: str,
+) -> bool needs { gutted.analysis.Monitor } fails { Refusal } {
+    let index = log.next
+    log.next += 1
+    let target = log.targets[index] ?? return true
+    let .Did(edits) = entries[target].act else { return true }
+    // Each group is atomic. Only its last word at each position becomes visible.
+    let changes: Vec<(gutted.model.Remark, u64)> = []
+    for i in 0..edits.len() {
+        if i > 0 && i % 256 == 0 { check_comment_history()? }
+        let .Comment(remark) = edits[i].slot() else { continue }
+        if remark.at != page.at || page.only is .Some(wanted) && remark != wanted { continue }
+        if changes.find_index({ pair => pair.0 == remark }) is .Some(old) {
+            changes[old] = (remark, i)
+        } else { changes.push((remark, i)) }
+    }
+    for (remark, edit) in changes {
+        let (slot, position) = match remark.place {
+            .Before => (0u64, "before"), .Beside => (1u64, "beside"),
+            .After => (2u64, "after"), .Function => (3u64, "header"),
+        }
+        let before = latest_revision(log.active[slot])
+        if entries[index].act is .Undid(_) {
+            let _ = log.active[slot].remove(target)
+        } else {
+            let _ = log.active[slot].put(target, edit)
+        }
+        page.number += 1
+        if page.number <= page.after { continue }
+        let action = match entries[index].act {
+            .Undid(_) => "undo", .Redid(_) => "redo",
+            .Did(_) => match edits[edit] { .Say(_) => "set", .Deny(_) => "remove", .Withdraw(_) => "withdraw" },
+        }
+        let after = latest_revision(log.active[slot])
+        if !history_row(mut page, remark, position, journal, entries[index].stamp, action,
+            revision_text(entries, before), revision_text(entries, after))? { return false }
+    }
+    true
+}
+
+priv fn history_cell(text: str, ink: gutted.model.Ink, remark: gutted.model.Remark) -> gutted.model.Text {
+    let out = gutted.model.Text {}
+    if !text.is_empty() { out.write(text, ink, .Some(remark.at), .Some(.Comment(remark))) }
+    out
+}
+
+priv fn history_row(
+    mut page: CommentPage, remark: gutted.model.Remark, position: str, journal: str, stamp: gutted.model.Stamp,
+    action: str, before: str, after: str,
+) -> bool fails { Refusal } {
+    // The terminal pads every column to its widest cell. A long previous value can widen every row.
+    let width = page.address.len() + stamp.author.len() + stamp.id.len() + before.len() + after.len() + 80
+    page.widest = std.num.max(page.widest, width)
+    let used = page.rows.table.rows.len()
+    if used == page.rows.limit || page.widest > MAX_STORED_OUTPUT / (used + 1) {
+        if used == 0 { fail Refusal.bad_input("A comment history row exceeds the 2 MiB limit.", "") }
+        page.rows.table.more = .Some(page.rows.last.clone())
+        return false
+    }
+    append_row(mut page.rows, "${page.number}", [
+        history_cell(page.address, .Address, remark), history_cell(position, .Keyword, remark),
+        cell(journal, .Keyword, .None), cell("${stamp.time}", .Number, .None),
+        cell(stamp.author, .Text, .None), cell(stamp.id, .Text, .None), cell(action, .Keyword, .None),
+        history_cell(before, .Comment, remark), history_cell(after, .Comment, remark)
+    ])
+}
