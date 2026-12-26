@@ -79,7 +79,9 @@ The first group makes Gutted useful for reading a program. Each later group open
 | **Use other knowledge** | | |
 | `import types FILE`, `import symbols FILE` | Read a C header, a type library, a PDB or DWARF data | [types](types/README.md), [symbols](symbols/README.md) |
 | `signatures make`, `signatures apply` | Recognize the functions of known libraries | [signatures](signatures/README.md) |
-| `compare OTHER` | Match the functions of two versions, and carry names over | [comparison](comparison/README.md) |
+| `compare SOURCE` | Find matching, ambiguous and unmatched functions across two projects | [comparison](comparison/README.md) |
+| `diff SOURCE OLD NEW` | Read two functions side by side and see which instructions changed | [comparison](comparison/README.md#compare-two-functions) |
+| `transfer SOURCE KIND PLACE` | Review a name, comment or bookmark before copying it to a unique byte match | [comparison](comparison/README.md#review-and-copy-an-annotation) |
 | `merge OTHER` | Join the work of two people on one file | [collaboration](collaboration/README.md) |
 | **Take it further** | | |
 | `graph KIND PLACE` | Write a call graph, a flow graph or a reference graph as DOT, SVG or JSON | [graphs](graphs/README.md) |

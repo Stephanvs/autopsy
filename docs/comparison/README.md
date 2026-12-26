@@ -28,6 +28,31 @@ Use `--limit 5` and continue with the returned `--after` value, keeping both pro
 
 Run `python tools/check_compare.py PATH_TO_GUT` to check the results against disassembly on x86-64 and AArch64.
 
+## Compare two functions
+
+Use `diff` when you know which functions to compare, even if `compare` found no exact match. Give the source project, its function and then the function in the current project. Each function can be an entry name or address.
+
+```sh
+gut --project control_flow-O2 diff control_flow-O0 gcd function_1001ad0
+gut --project control_flow-O2 diff control_flow-O0 0x10023e0 0x1002040
+```
+
+In the first example, look for `DIV` at `0x1001f55` on the left. The optimized build uses `DIV ECX` at `0x1001ae4` on the right. In the second example, both jumps have the same bytes. Their operands point at different addresses.
+
+| Mark | Meaning |
+|---|---|
+| `=` | Bytes and decoded instruction text agree. |
+| `bytes` | Only the encoding changed. |
+| `operands` | The same bytes decode to different operands at these addresses. |
+| `both` | The bytes and operands changed. |
+| `-` or `+` | The instruction appears only on the source or destination side of the alignment. |
+
+Gutted pairs the longest sequence of matching mnemonics in order. If several alignments have the same length, it favors the one with more identical instructions. It shows raw operands so local renames do not hide address changes. Repeated instructions can have several plausible counterparts. A row is a reading aid and never authorizes a transfer.
+
+The two functions must decode completely on the same processor variant. The command accepts up to 65,536 instructions per function and up to 4,194,304 pairs of positions to consider. Use `--limit` and `--after` to page through the result. In JSON, `Diff.page.rows` contains `Same`, `Changed`, `Removed` and `Added` rows. The counts cover the full alignment.
+
+Run `python tools/check_diff.py PATH_TO_GUT` to check the rows against both disassemblies.
+
 ## Review and copy an annotation
 
 With the two projects above, add a comment at the old function entry and preview its transfer.
@@ -47,7 +72,17 @@ gut --project control_flow-O2 redo
 
 Each transfer records a single edit in the destination. You can also choose `name` or `bookmark` in place of `comment`. A bookmark includes its group. Use `--suggest` on both preview and apply to write to the separate suggestions journal.
 
-The source must have a personal annotation at the function entry. Accept a source suggestion first if you want to use it. A transfer requires a unique byte match and excludes stubs. The command replaces the selected annotation only. It cannot infer whether a call reaches the same code in both projects. Review the instructions first.
+You can also copy a comment or bookmark at an instruction inside a function. Try the instruction that restores the frame pointer.
+
+```sh
+gut --project control_flow-O2 diff control_flow-O0 0x10023a0 0x1002020
+gut --project control_flow-O0 comment 0x10023a4 "Restore the frame pointer"
+gut --project control_flow-O2 transfer control_flow-O0 comment 0x10023a4
+```
+
+The preview shows `POP RBP` at `0x10023a4` and `0x1002024`. Check the two instructions before applying the token. Gutted pairs instruction starts in body order, skipping gaps. It requires the same instruction boundaries, mnemonics and entry positions. It refuses a shared instruction or an address inside an instruction. Names still require a function entry.
+
+The annotation must be a personal edit. Accept a source suggestion first if you want to use it. A transfer requires a unique byte match and excludes stubs. The command replaces the selected annotation only. It cannot infer whether a call reaches the same code in both projects.
 
 Run `python tools/check_transfer.py PATH_TO_GUT` to test transfers, stale reviews and journal history.
 

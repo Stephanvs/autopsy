@@ -72,9 +72,10 @@ Open the optimized build to [compare both projects](docs/comparison/README.md#co
 ./gut --project control_flow-O2 compare control_flow-O0
 ./gut --project control_flow-O2 compare control_flow-O0 --by mnemonics
 ./gut --project control_flow-O2 compare control_flow-O0 --unmatched
+./gut --project control_flow-O2 diff control_flow-O0 gcd function_1001ad0
 ```
 
-The report separates unique pairs from ambiguous groups. Identical instruction bytes can call different functions. Check the addresses before [copying a name, comment or bookmark](docs/comparison/README.md#review-and-copy-an-annotation). Once both projects exist, use `--project` to select one.
+The last command shows how optimization changed `gcd`. The two `DIV` instructions line up even though one reads from the stack and the other reads a register. Use `diff` to inspect a pair before [copying a name, comment or bookmark](docs/comparison/README.md#review-and-copy-an-annotation). Identical bytes can still refer to different addresses.
 
 The [sample programs](samples/README.md) include source code so you can check what the decompiler recovered.
 
