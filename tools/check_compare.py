@@ -56,7 +56,9 @@ def read_project(gut, sample):
         body = None
         if at not in failed:
             body = instructions(gut(*prefix, "disassemble", at, "--bytes")["Page"]["text"])
-        bodies.append((dict(at=at, name=name), body))
+        details = gut(*prefix, "show", at)["Table"]["table"]["rows"]
+        stub = any(row["cells"][0]["text"] == "only jumps to" for row in details)
+        bodies.append((dict(at=at, name=name, stub=stub), body))
     return bodies
 
 
