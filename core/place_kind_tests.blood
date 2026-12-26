@@ -1,0 +1,145 @@
+namespace gutted
+
+test "kind queries leave the current run and land on the nearest matching byte in the sample" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = sample()?
+        assert session.place("next-code(gcd+4)")? == at(0x1001f70)
+        assert session.place("previous-code(gcd)")? == at(0x1001f37)
+        assert session.place("next-padding(gcd)")? == at(0x1001f6e)
+        assert session.place("previous-padding( gcd + 4 )")? == at(0x1001f3f)
+        assert session.place("next-data(gcd)")? == at(0x1003430)
+        assert session.place("previous-data(gcd)")? == at(0x1000a61)
+        assert session.place("next-undefined(gcd)")? == at(0x10023b0)
+        assert session.place("previous-undefined(gcd)")? == at(0x1000ccb)
+        let request = cli.parse<Request>(["disassemble", "next-code(gcd)", "--count", "1"])?
+        let listing = told(mut session, request)
+        assert listing.contains("0x1001f70") && listing.contains("PUSH RBP")
+    } }
+}
+
+test "kind navigation combines adjacent mapped claims but a hole starts a new run" {
+    provide { gutted.model.Library.Empty, Desk } {
+        let session = Session.open(tiny(), Saved {})?
+        let draft = gutted.model.Draft.new()
+        for start in [0x1000u64, 0x1004, 0x100a, 0x1010] { coverage_region(mut draft, "part", at(start), 4) }
+        draft.say(.Cover { at: at(0x1001), cover: .Code { size: 2 } })
+        draft.say(.Cover { at: at(0x1003), cover: .Code { size: 10 } })
+        draft.say(.Cover { at: at(0x100e), cover: .Nothing(2) })
+        tell(mut session, PERSON, move draft)
+        assert session.place("next-code(0x1001)")? == at(0x100a)
+        assert session.place("previous-code(0x100c)")? == at(0x1007)
+        assert session.place("next-undefined(0x1000)")? == at(0x100d)
+        assert session.place("next-undefined(0x100d)")? == at(0x1010)
+        assert session.place("previous-undefined(0x1013)")? == at(0x100d)
+        assert session.place("previous-code(0x1009)")? == at(0x1007)
+        assert session.place("next-code(0x1009)")? == at(0x100a)
+        let .Err(why) = try session.place("next-padding(0x1000)") else { fail NotFound {} }
+        assert why.reason == .NotFound && why.message.contains("address space") && !why.hint.is_empty()
+    }
+}
+
+test "reverse navigation sees the visible tails of regions and covers hidden at their starts" {
+    provide { gutted.model.Library.Empty, Desk } {
+        let session = Session.open(tiny(), Saved {})?
+        let weak = gutted.model.Draft.new()
+        coverage_region(mut weak, "outer", at(0x1010), 16)
+        weak.say(.Cover { at: at(0x1014), cover: .Data { size: 8, of: .Unknown(8) } })
+        weak.say(.Cover { at: at(0x1017), cover: .Nothing(1) })
+        coverage_region(mut weak, "denied", at(0x2000), 8)
+        tell(mut session, ASSISTANT, move weak)
+        let strong = gutted.model.Draft.new()
+        coverage_region(mut strong, "leading", at(0x100c), 6)
+        strong.say(.Cover { at: at(0x1012), cover: .Code { size: 4 } })
+        strong.deny(.Cover(at(0x1017)))
+        strong.deny(.Region(at(0x2000)))
+        tell(mut session, PERSON, move strong)
+        assert session.place("previous-undefined(0x2100)")? == at(0x101f)
+        assert session.place("previous-data(0x2100)")? == at(0x101b)
+        assert session.place("next-data(0x1000)")? == at(0x1016)
+        assert session.place("previous-code(0x101a)")? == at(0x1015)
+        assert session.place("next-undefined(0x1013)")? == at(0x101c)
+        assert session.place("previous-undefined(0x101c)")? == at(0x1011)
+    }
+}
+
+test "kind navigation jumps across sparse addresses without wrapping or leaving the space" {
+    provide { gutted.model.Library.Empty, Desk } {
+        let session = Session.open(tiny(), Saved {})?
+        let draft = gutted.model.Draft.new()
+        let bank = gutted.model.Space.of("bank")
+        draft.say(.Space(.{ name: "bank" }))
+        coverage_region(mut draft, "large", bank.at(0), std.u64.MAX)
+        coverage_region(mut draft, "end", bank.at(std.u64.MAX), 1)
+        draft.say(.Cover { at: bank.at(0), cover: .Code { size: 1 } })
+        draft.say(.Cover { at: bank.at(std.u64.MAX), cover: .Code { size: 1 } })
+        coverage_region(mut draft, "other", at(0), 1)
+        draft.say(.Cover { at: at(0), cover: .Nothing(1) })
+        tell(mut session, PERSON, move draft)
+        assert session.place("next-code(bank:0x0)")? == bank.at(std.u64.MAX)
+        assert session.place("previous-code(bank:0xffffffffffffffff)")? == bank.at(0)
+        assert session.place("previous-undefined(bank:0xffffffffffffffff)")? == bank.at(std.u64.MAX - 1)
+        for expr in ["previous-code(bank:0x0)", "next-code(bank:0xffffffffffffffff)", "previous-padding(bank:0x1)", "next-code(0x0)"] {
+            assert (try session.place(expr)).err() is .Some(why) && why.reason == .NotFound
+        }
+    }
+}
+
+priv fn kind_at_byte(session: Session, at: gutted.model.Address) -> Option<SearchItem> {
+    if session.program.region_at(at).is_none() { return .None }
+    let .Some(cover) = session.program.cover_at(at) else { return .Some(.Undefined) }
+    .Some(cover_kind(cover.value))
+}
+
+test "kind navigation across layered regions agrees with a byte-by-byte walk" (seed: u64) {
+    provide { gutted.model.Library.Empty, Desk } {
+        let session = Session.open(tiny(), Saved {})?
+        let state = seed.wrapping_add(1)
+        for author in [ASSISTANT, PERSON] {
+            let draft = gutted.model.Draft.new()
+            for i in 0..24 {
+                let start = at(next_random(mut state) % 48)
+                let size = next_random(mut state) % 16 + 1
+                match i % 6 {
+                    0 | 1 => coverage_region(mut draft, "layered", start, size),
+                    2 => draft.say(.Cover { at: start, cover: .Code { size } }),
+                    3 => draft.say(.Cover { at: start, cover: .Data { size, of: .Unknown(size.to_u32()) } }),
+                    4 => draft.say(.Cover { at: start, cover: .Nothing(size) }),
+                    _ => draft.deny(.Cover(start)),
+                }
+            }
+            tell(mut session, author, move draft)
+        }
+        let kinds = [kind_at_byte(session, at(i)) for i in 0..64]
+        for start in 0..64 {
+            for before in [false, true] {
+                for item in [SearchItem.Code, .Data, .Padding, .Undefined] {
+                    let expected: Option<gutted.model.Address> = .None
+                    let skip = true
+                    for j in 0..64 {
+                        let offset = if before { 63 - j } else { j }
+                        if (before && offset > start) || (!before && offset < start) { continue }
+                        if kinds[offset] != .Some(item) { skip = false }
+                        else if !skip { expected = .Some(at(offset)); break }
+                    }
+                    let actual = try kind_neighbor(session, at(start), item, before)
+                    if expected.is_none() { assert actual is .Err(why) && why.reason == .NotFound }
+                    assert actual.ok() == expected
+                }
+            }
+        }
+    }
+}
+
+test "kind navigation refuses a walk that reaches its work limit before the answer" {
+    provide { gutted.model.Library.Empty, Desk } {
+        let session = Session.open(tiny(), Saved {})?
+        let draft = gutted.model.Draft.new()
+        coverage_region(mut draft, "long", at(0), 65_537)
+        for i in 0..65_536 { draft.say(.Cover { at: at(i), cover: .Nothing(1) }) }
+        draft.say(.Cover { at: at(65_536), cover: .Code { size: 1 } })
+        tell(mut session, PERSON, move draft)
+        assert session.place("next-code(0x1)")? == at(65_536)
+        let .Err(why) = try session.place("next-code(0x0)") else { fail NotFound {} }
+        assert why.reason == .BadInput && why.message.contains("work limit") && !why.hint.is_empty()
+    }
+}

@@ -129,12 +129,22 @@ These expressions work wherever a command takes a place. Quote parentheses in a 
 | `gcd+4`, `0x1001f50-0x10` | One decimal or hexadecimal displacement from an address, name or source location |
 | `next-function(gcd)`, `previous-function(digits)` | The closest visible function start strictly after or before the place |
 | `next-label(gcd)`, `previous-label(digits)` | The closest address with a primary name in the same address space |
+| `next-code(gcd)`, `previous-data(gcd)` | The closest byte of the requested kind after leaving the current run |
+| `next-padding(gcd)`, `previous-undefined(gcd)` | The nearest padding or unclassified byte in mapped memory |
+| `next-different-byte(file:0x7)` | The first different value after the current run of equal bytes |
+| `previous-same-byte(gcd)` | The nearest earlier occurrence of the starting value beyond the current run |
 | `file:0x11a0` | A byte in the original file |
 | `offset:0x11a0` | The memory address where the loader mapped that byte |
 | `file-offset(main)` | The original file position of the byte at `main` |
 | `rva:0x1400` | A mapped address measured from the recorded image base |
 
 An exact symbol name takes precedence over arithmetic. Parentheses accept one place with an optional displacement. Queries cannot nest. A file offset with several mappings gives a choice of addresses. Zero-filled memory has no corresponding file byte. If the loader did not record an image base, an RVA lookup fails.
+
+Use either `next-` or `previous-` with `code`, `data`, `padding`, `undefined`, `same-byte` or `different-byte`. On the unoptimized Linux x86-64 sample, `gut show "next-padding(gcd)"` lands at `0x1001f6e` and `gut disassemble "next-code(gcd)" --count 1` starts at `digits`. A backward query returns the nearest matching byte, which can be inside an instruction.
+
+Item queries skip holes between mapped regions. Byte values can also be compared in the original file with `file:` addresses. Byte queries stop at an unreadable gap. In the sample ELF header, the zero run at `file:0x7` ends at `file:0xf`. The next different byte is at `file:0x10` and the next zero after that is at `file:0x11`.
+
+Item navigation stops after 65,536 steps across regions and classifications. A byte query can inspect up to 64 KiB plus eight times the file size, capped at 16 MiB and 65,536 reads. A work limit produces an error. Start closer to the target or use a paged byte search.
 
 ## What it covers
 
