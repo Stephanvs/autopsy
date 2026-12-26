@@ -1,5 +1,7 @@
 """Verify the optional syntax tree without touching the system clipboard."""
 
+FIXTURE = "syntax"
+
 CHECKS = r"""
 const written = [];
 let denied = false;

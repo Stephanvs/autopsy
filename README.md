@@ -145,6 +145,8 @@ For parallel development, give each independent change a checkout with its own `
 
 For a report change, run `python -B tools/check_report.py --list` to see the available checks. For example, `python -B tools/check_report.py PATH_TO_GUT PATH_TO_CHROMIUM --only commands commands-narrow` checks keyboard control at two widths with one export. Independent browser workers each use a private profile. Pass `--jobs 1` to run one browser at a time.
 
+Put browser checks for a new feature in `tools/report_NAME.py`. The runner discovers its `CHECKS` script and runs it against the same export at desktop and phone widths. Set `FIXTURE` to choose another export or add `EXTRA_PROBES` for edge cases, as in [the text search checks](tools/report_find.py). Each feature can add tests without changing the runner.
+
 To compare decompiled functions with their [C source](tools/roundtrip/functions.c), run `blood run gutted.tools.roundtrip.main`. This extra check needs Clang with x86-64 and AArch64 support, LLD, and a working native C toolchain. See [how the comparison works](docs/design/decompiler.md#10-tests).
 
 Run `python tools/check_optimized.py PATH_TO_GUT` with Clang on your path to recompile the optimized x86-64 and AArch64 `main` functions. This checks their output and return values using the sample's original C helpers and lookup tables.

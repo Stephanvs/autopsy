@@ -4,6 +4,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 from functools import cache
 import html
+from importlib import import_module
 import json
 import os
 from pathlib import Path
@@ -11,18 +12,6 @@ import re
 import subprocess
 from tempfile import TemporaryDirectory
 from threading import current_thread
-
-import report_commands
-import report_copy
-import report_filters
-import report_find
-import report_highlights
-import report_lines
-import report_preview
-import report_settings
-import report_share
-import report_sort
-import report_syntax
 
 ROOT = Path(__file__).resolve().parents[1]
 SAMPLE = ROOT / "samples/bin/linux-x86_64/control_flow-O0"
@@ -590,34 +579,21 @@ def with_coverage_pages(page):
     return page.replace(payload, json.dumps(report).replace("<", "\\u003c"), 1)
 
 
-# Probe name -> (fixture, checks, optional viewport). Prepare samples in this order
-# even when --only lists them in reverse, so the retype and second project come last.
+def feature_probes():
+    """Each report_NAME.py owns its checks, including any extra fixtures."""
+    for path in sorted(Path(__file__).parent.glob("report_*.py")):
+        module = import_module(path.stem)
+        name = path.stem.removeprefix("report_").replace("_", "-")
+        fixture = getattr(module, "FIXTURE", "functions")
+        yield name, (fixture, module.CHECKS)
+        yield name + "-narrow", (fixture, module.CHECKS, "390,844")
+        yield from getattr(module, "EXTRA_PROBES", {}).items()
+
+
+# Probe name -> (fixture, checks, optional viewport).
 PROBES = {
     "functions": ("functions", BROWSE),
-    "highlights": ("functions", report_highlights.CHECKS),
-    "highlights-narrow": ("functions", report_highlights.CHECKS, "390,844"),
-    "copy": ("functions", report_copy.CHECKS),
-    "copy-narrow": ("functions", report_copy.CHECKS, "390,844"),
-    "syntax": ("syntax", report_syntax.CHECKS),
-    "syntax-narrow": ("syntax", report_syntax.CHECKS, "390,844"),
-    "lines": ("functions", report_lines.CHECKS),
-    "lines-narrow": ("functions", report_lines.CHECKS, "390,844"),
-    "preview": ("functions", report_preview.CHECKS),
-    "preview-narrow": ("functions", report_preview.CHECKS, "390,844"),
-    "commands": ("functions", report_commands.CHECKS),
-    "commands-narrow": ("functions", report_commands.CHECKS, "390,844"),
-    "find": ("functions", report_find.CHECKS),
-    "find-long": ("find-long", report_find.LONG, "390,844"),
-    "find-limit": ("find-limit", report_find.LIMITS),
-    "filters": ("functions", report_filters.CHECKS),
-    "filters-narrow": ("functions", report_filters.CHECKS, "390,844"),
-    "sort": ("functions", report_sort.CHECKS),
-    "share": ("functions", report_share.CHECKS),
-    "settings": ("functions", report_settings.CHECKS),
-    "settings-narrow": ("functions", report_settings.CHECKS, "390,844"),
     "narrow": ("functions", NARROW, "390,844"),
-    "sort-paged": ("paged", report_sort.PAGED, "390,844"),
-    "share-paged": ("paged", report_share.PAGED, "390,844"),
     "string-pages": ("paged", STRING_PAGES),
     "import-pages": ("paged", IMPORT_PAGES, "810,800"),
     "literals": ("literals", LITERALS),
@@ -634,6 +610,10 @@ PROBES = {
     "coverage": ("stripped", COVERAGE),
     "coverage-pages": ("coverage-pages", LIMITED_COVERAGE),
 }
+for name, probe in feature_probes():
+    if name in PROBES or not re.fullmatch(r"[a-z0-9-]+", name):
+        raise ValueError(f"Duplicate or invalid report probe name: {name}")
+    PROBES[name] = probe
 
 
 def verify(folder, executable, browser, jobs=DEFAULT_JOBS, only=None):
@@ -734,9 +714,13 @@ def verify(folder, executable, browser, jobs=DEFAULT_JOBS, only=None):
             return export(fixture, "classify")
         raise ValueError(f"Unknown report fixture {fixture}")
 
-    # Finish all project commands before giving the immutable pages to browser workers.
-    probes = [(name, page(fixture), *args) for name, (fixture, *args) in PROBES.items()
-              if only is None or name in only]
+    # Finish shared sample exports before the retype and the second project.
+    # A probe can request any fixture regardless of module discovery order.
+    selected = [(name, fixture, args) for name, (fixture, *args) in PROBES.items()
+                if only is None or name in only]
+    last = {"refusal": 1, "stripped": 2, "coverage-pages": 2}
+    selected.sort(key=lambda item: last.get(item[1], 0))
+    probes = [(name, page(fixture), *args) for name, fixture, args in selected]
     count = browse_all(folder, browser, probes, jobs)
     noun = "comparison" if comparisons == 1 else "comparisons"
     print(f"Passed {count} browser checks and {comparisons} HTML/JSON {noun}.")

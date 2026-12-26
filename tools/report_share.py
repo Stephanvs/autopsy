@@ -141,3 +141,5 @@ toggle('name');
 check(output.value.split('\n').length === 101 && !el('share-copy').disabled, 'recover by omitting one column');
 click('#share-close');
 '''
+
+EXTRA_PROBES = {"share-paged": ("paged", PAGED, "390,844")}

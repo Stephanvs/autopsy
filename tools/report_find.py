@@ -131,3 +131,5 @@ await new Promise(resolve => setTimeout(resolve,30));
 check(String(currentRange()) === 'last row' && currentLine().dataset.line === '2101',
       'resume a fresh search through all batches');
 """
+
+EXTRA_PROBES = {"find-long": ("find-long", LONG, "390,844"), "find-limit": ("find-limit", LIMITS)}

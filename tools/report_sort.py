@@ -101,3 +101,5 @@ check(names().slice(0,2).join() === '"item 2","item 3"', 'compare variable-width
 search('測試');
 check(sites().join() === '0x1001f41,0x1001f40', 'preserve every address bit');
 """
+
+EXTRA_PROBES = {"sort-paged": ("paged", PAGED, "390,844")}
