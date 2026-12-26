@@ -200,7 +200,7 @@ The planned MCP server will read the same `Request` from a message. A graphical 
 | `strings-report` | [Count or save string definitions](search/README.md#save-a-string-report) by address and text |
 | `list strings`, `list coverage` | Find [strings and their uses](disassembly/README.md#strings-and-typed-data-in-gutted) and check [how many executable bytes belong to functions](analysis/README.md#function-discovery-and-coverage) |
 | `import types`, `retype` | Import a [C header](types/README.md#import-a-c-header) or assign a type or prototype to a single place |
-| `interpret PLACE KIND` | [Read an identifier, variable-length integer or timestamp](types/README.md#interpret-bytes-at-an-address) without editing the project |
+| `interpret PLACE KIND` | [Read an identifier, variable-length integer, timestamp, packed color or floating-point value](types/README.md#interpret-bytes-at-an-address) without editing the project |
 | `import symbols`, `show type`, `disassemble --source` | Read [debug information](symbols/README.md#use-debug-information) and inspect types and source locations |
 | `decompile`, `tree` | Recover [C-like pseudocode](decompiler/README.md) or inspect its typed syntax tree on x86-64 and AArch64 |
 | `ir FUNCTION [--stage STAGE]` | [Inspect a decompiler stage](decompiler/README.md#choose-an-ir-stage) and [trace constants to instructions](decompiler/README.md#trace-a-constant-to-an-instruction) |

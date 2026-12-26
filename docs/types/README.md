@@ -28,6 +28,12 @@ The first four bytes of `gcd` are `55 48 89 e5`. The Windows GUID begins with `e
 | `rgb565` | Read a 16-bit word in target byte order. Red occupies bits 15–11, green 10–5 and blue 4–0. Repeat each channel's high bits to fill eight bits. |
 | `rgb24` | Read red, green and blue as three bytes in increasing address order. |
 | `rgba32`, `bgra32` | Read four bytes in increasing address order. RGBA stores red, green, blue, alpha. BGRA stores blue, green, red, alpha. |
+| `float16`, `float32`, `float64`, `float128` | Read an IEEE 754 binary number in target byte order at the indicated bit width. |
+| `float80` | Read ten bytes in target byte order with the explicit integer bit of the x87 extended format. |
+
+For example, open `samples/bin/linux-x86_64/data_types-O0` and run `gut interpret 0x10008e8 float64`. The result `0x1.2p+2` means 1 + 2/16 multiplied by 2², or `4.5`. It is the constant in [the recovered addition in `push`](../decompiler/README.md#read-floating-point-arithmetic).
+
+Hexadecimal notation preserves every significant bit, even for the smallest subnormal and the last bit of a 128-bit value. The sign of zero is visible. Infinity and NaN appear as `inf` and `nan` with an optional minus sign. Check the original bytes for a NaN payload. The x87 reader treats a pseudo-denormal as its normal equivalent and shows `invalid` for a nonzero exponent with a clear integer bit. For a padded x87 value, point to the first of its ten data bytes.
 
 Colors use `#RRGGBB` or `#RRGGBBAA`, with alpha last. For example, `gut interpret gcd bgra32` shows the raw bytes `554889e5` and the color `#894855E5`. The same bytes read as `rgba32` give `#554889E5`. A partial color returns `NotFound`.
 
