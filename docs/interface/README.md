@@ -14,6 +14,7 @@ Open the file in a browser with JavaScript enabled. The report contains the sele
 
 - Press `/` to filter by name or address and Enter to open the first match. Press J or K to move between matching functions. Escape clears the filter and highlights.
 - Click a line or an operator such as `%` in `gcd` to highlight the corresponding instructions. Click an instruction to follow the link back. A local variable highlights its other occurrences on the displayed page. Some expressions have only one recorded origin, and some instructions have no matching statement.
+- Click a brace, bracket or parenthesis in the pseudocode. **Match** (Alt+M) goes to its partner. **Outer** (Alt+U) goes to the opening symbol of the enclosing pair. Symbols in comments and quoted text are ignored. Matching stops with a warning above 8,192 delimiters on one page or 131,072 in one function.
 - Use **Code**, **Split** or **Assembly** to choose the layout. Clear **Sync lines** to read the panes independently. Turn on **Bytes** to see instruction encodings.
 - Follow underlined names, branch targets and caller addresses inside the export. Browser Back and Forward retrace those jumps. An amber dot marks a function with a warning, a missing decompilation or a truncated listing. Read the message in the affected pane.
 - Add `--bookmarks` to include [bookmarks](../search/README.md#bookmark-a-place) at displayed addresses. Use the bookmark menu to jump to a marked line. Project comments, source locations and names can appear even when bookmarks are omitted. Review the file before sharing it.

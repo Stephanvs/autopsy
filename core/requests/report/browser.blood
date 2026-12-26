@@ -87,12 +87,63 @@ function linesOf(text) {
     append(from, bytes.length, null);
     return lines;
 }
+// Index the displayed text once, including lines on later pages. The offsets are
+// local to a decoded fragment, so multibyte characters never shift an instruction.
+function indexBrackets(lines) {
+    const closing = {'(':')', '[':']', '{':'}'};
+    const marks = [];
+    let open, block = false, quote = '', onPage = 0;
+    for (const [row, parts] of lines.entries()) {
+        if (row % pageSize === 0) onPage = 0;
+        const text = parts.map(p => p.span?.ink === 'Comment' || p.span?.ink === 'Text'
+            ? ' '.repeat(p.text.length) : p.text).join('');
+        let part = 0, start = 0;
+        for (let i=0; i<text.length; i++) {
+            const ch = text[i], next = text[i+1];
+            if (block) {
+                if (ch === '*' && next === '/') { block = false; i++; }
+                continue;
+            }
+            if (quote) {
+                if (ch === '\\') i++;
+                else if (ch === quote) quote = '';
+                continue;
+            }
+            if (ch === '/' && next === '/') break;
+            if (ch === '/' && next === '*') { block = true; i++; continue; }
+            if (ch === '"' || ch === "'") { quote = ch; continue; }
+            if (!'()[]{}'.includes(ch)) continue;
+            // Bound both the index and the extra DOM nodes on a single page.
+            if (++onPage > 8192 || marks.length >= 131072) return null;
+            while (i >= start + parts[part].text.length) start += parts[part++].text.length;
+            const mark = {row, ch, offset:i-start, index:marks.length};
+            marks.push(mark);
+            (parts[part].brackets ??= []).push(mark);
+            if (closing[ch]) {
+                mark.outer = open;
+                open = mark;
+            } else if (open && closing[open.ch] === ch) {
+                mark.partner = open;
+                open.partner = mark;
+                mark.outer = open.outer;
+                open = open.outer;
+            } else {
+                // Never pair across a mismatched closer.
+                open = undefined;
+            }
+        }
+        if (!text.endsWith('\\')) quote = '';
+    }
+    return marks;
+}
 function pane(id, text, warning) {
     const section = byId(id), box = section.querySelector('.code');
+    const lines = text?.text ? linesOf(text) : [];
+    const brackets = id === 'source' ? indexBrackets(lines) : undefined;
+    if (brackets === null) warning += (warning ? '\n' : '') + 'Too many delimiters for bracket matching.';
     const info = section.querySelector('.warning');
     info.hidden = !warning;
     info.textContent = warning;
-    const lines = text?.text ? linesOf(text) : [];
     const origins = new Map();
     lines.forEach((parts, row) => {
         const sites = new Set();
@@ -105,7 +156,7 @@ function pane(id, text, warning) {
             origins.get(at).push(row);
         }
     });
-    const pane = {id, lines, origins, box, paging:section.querySelector('.paging'), start:0};
+    const pane = {id, lines, origins, brackets, box, paging:section.querySelector('.paging'), start:0};
     render(pane, 0);
     return pane;
 }
@@ -129,6 +180,21 @@ function token(part, assembly) {
     if (s.at && !s.about?.Link) el.dataset.at = s.at;
     return el;
 }
+function bracketed(part) {
+    const parent = part.span ? token(part, false) : document.createDocumentFragment();
+    parent.textContent = '';
+    let start = 0;
+    for (const mark of part.brackets) {
+        if (mark.offset > start) parent.append(part.text.slice(start, mark.offset));
+        const symbol = element('span', mark.ch);
+        symbol.dataset.bracket = mark.index;
+        symbol.title = mark.partner ? 'Match on line ' + (mark.partner.row+1) : 'Unmatched ' + mark.ch;
+        parent.append(symbol);
+        start = mark.offset+1;
+    }
+    if (start < part.text.length) parent.append(part.text.slice(start));
+    return parent;
+}
 function render(p, number) {
     const {box, lines, paging} = p;
     p.start = Math.floor(number / pageSize) * pageSize;
@@ -141,8 +207,8 @@ function render(p, number) {
         forward.title = 'Next lines';
         back.disabled = p.start === 0;
         forward.disabled = end === lines.length;
-        back.onclick = () => render(p, p.start - pageSize);
-        forward.onclick = () => render(p, end);
+        back.onclick = () => { clearSelection(); render(p, p.start - pageSize); };
+        forward.onclick = () => { clearSelection(); render(p, end); };
         paging.append(back, (p.start+1) + '–' + end + ' / ' + lines.length, forward);
     }
     for (let i=p.start; i<end; i++) {
@@ -155,6 +221,8 @@ function render(p, number) {
             // Hide the alignment padding together with the byte column.
             if (!part.span && line.lastChild?.classList?.contains('bytes') && /^ +$/.test(part.text)) {
                 line.lastChild.append(part.text);
+            } else if (p.brackets && part.brackets) {
+                line.append(bracketed(part));
             } else {
                 line.append(token(part, p.id === 'assembly'));
             }
@@ -167,6 +235,8 @@ function render(p, number) {
 }
 function clearSelection() {
     document.querySelectorAll('.active,.marked').forEach(el => el.classList.remove('active','marked'));
+    document.querySelectorAll('.picked,.partner').forEach(el => el.classList.remove('picked','partner'));
+    byId('pair').hidden = true;
     byId('status').textContent = '';
 }
 function highlight(p, sites) {
@@ -184,22 +254,50 @@ function highlight(p, sites) {
 byId('panes').addEventListener('click', event => {
     const row = event.target.closest('.row');
     if (!row || event.target.closest('a') || !window.getSelection().isCollapsed) return;
+    selectToken(event.target, row);
+});
+function selectToken(target, row) {
     clearSelection();
     row.classList.add('active');
-    const local = event.target.dataset.local;
+    const local = target.dataset.local;
     if (local) {
         for (const el of byId('source').querySelectorAll('[data-local]')) {
             if (el.dataset.local === local) el.classList.add('marked');
         }
     }
-    const at = event.target.dataset.at;
+    const at = target.closest('[data-at]')?.dataset.at;
     const sites = new Set(at ? [at] : Array.from(row.querySelectorAll('[data-at]'), el => el.dataset.at));
     const other = panes.find(p => !p.box.contains(row));
     const follow = byId('sync').checked;
     const linked = follow && highlight(other, sites);
     const status = sites.size ? Array.from(sites).slice(0,4).join(' · ') : 'No instruction origin';
     byId('status').textContent = status + (follow && sites.size && !linked ? ' · No matching line' : '');
-});
+    if (target.hasAttribute('data-bracket')) showPair(target);
+}
+function bracketNode(mark) {
+    return panes[0].box.querySelector('[data-bracket="' + mark.index + '"]');
+}
+function showPair(target) {
+    const {partner, outer, row, ch} = panes[0].brackets[target.dataset.bracket];
+    target.classList.add('picked');
+    if (partner) bracketNode(partner)?.classList.add('partner');
+    byId('status').textContent = 'Line ' + (row+1) + (partner ? ' ↔ ' + (partner.row+1) : ' · Unmatched ' + ch);
+    byId('pair').hidden = false;
+    for (const [action, mark] of [['match', partner], ['outer', outer?.partner && outer]]) {
+        const button = byId(action);
+        button.disabled = !mark;
+        button.dataset.target = mark?.index ?? '';
+    }
+}
+function jumpToBracket(button) {
+    if (byId('pair').hidden || button.disabled) return;
+    const p = panes[0], mark = p.brackets[button.dataset.target];
+    if (mark.row < p.start || mark.row >= p.start + pageSize) render(p, mark.row);
+    const target = bracketNode(mark);
+    selectToken(target, target.closest('.row'));
+    target.scrollIntoView({block:'nearest', inline:'nearest'});
+}
+for (const button of byId('pair').querySelectorAll('button')) button.onclick = () => jumpToBracket(button);
 function navigate() {
     if (!entries.length) {
         byId('name').textContent = 'Empty export';
@@ -271,13 +369,21 @@ for (const button of layouts) {
     button.onclick = () => {
         for (const choice of layouts) choice.setAttribute('aria-pressed', choice === button);
         const mode = button.dataset.layout;
+        if (mode === 'assembly' && !byId('pair').hidden) clearSelection();
         byId('source').hidden = mode === 'assembly';
         byId('assembly').hidden = mode === 'source';
         byId('panes').classList.toggle('single', mode !== 'both');
     };
 }
 document.addEventListener('keydown', event => {
-    if (event.ctrlKey || event.metaKey || event.altKey || event.isComposing) return;
+    if (event.ctrlKey || event.metaKey || event.isComposing) return;
+    if (event.altKey) {
+        if (!byId('pair').hidden && event.target !== query && (event.key === 'm' || event.key === 'u')) {
+            event.preventDefault();
+            jumpToBracket(byId(event.key === 'm' ? 'match' : 'outer'));
+        }
+        return;
+    }
     if (event.key === 'Escape') {
         query.value = '';
         query.blur();

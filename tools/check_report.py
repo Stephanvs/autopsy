@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 
 ROOT = Path(__file__).resolve().parents[1]
 SAMPLE = ROOT / "samples/bin/linux-x86_64/control_flow-O0"
-COMMENT = "測試 🦀 </ScRiPt><script>window.accidental=true</script> & <b>"
+COMMENT = "測試 🦀 </ScRiPt><script>window.accidental=true</script> & <b> [(}"
 DATA = '<script id="data" type="application/json">'
 
 
@@ -40,7 +40,7 @@ PROBE = r"""
     const one = selector => document.querySelector(selector);
     const all = selector => Array.from(document.querySelectorAll(selector));
     const click = selector => one(selector).click();
-    const press = key => document.dispatchEvent(new KeyboardEvent('keydown', {key}));
+    const press = (key, altKey=false) => document.dispatchEvent(new KeyboardEvent('keydown', {key, altKey}));
     function search(value) {
         el('query').value = value;
         el('query').dispatchEvent(new Event('input'));
@@ -71,10 +71,26 @@ PROBE = r"""
 </script>
 """
 
-BROWSE = """
+BROWSE = r"""
 check(el('name').textContent === 'gcd', 'first function');
 check(all('.item').length === 11, 'selection with callees');
 check(one('#source .code').textContent.includes('a % b;'), 'pseudocode');
+const source = JSON.parse(el('data').textContent).functions[0].source.Recovered.text.text;
+const condition = all('#source [data-line="2"] [data-bracket]');
+condition[0].click();
+check(condition[0].classList.contains('picked') && condition[1].classList.contains('partner'),
+      'nested parentheses');
+check(all('#assembly .active').some(line => line.textContent.includes('CMP')), 'synchronize a paired line');
+click('#match');
+check(condition[1].classList.contains('picked'), 'jump to closing parenthesis');
+press('u', true);
+check(one('.picked').textContent === '{' && one('.partner').textContent === '}', 'enclosing function');
+check(el('outer').disabled && !el('match').disabled, 'outermost pair');
+press('m', true);
+check(one('.picked').closest('.row').dataset.line === '8', 'matching brace shortcut');
+check(all('#source .row').map(row => row.textContent).join('\n') === source, 'unchanged code text');
+press('Escape');
+check(el('pair').hidden && !one('.picked,.partner'), 'clear pair');
 const percent = all('#source span').find(s => s.textContent === '%');
 check(percent?.dataset.at === '0x1001f55', 'remainder origin');
 percent.click();
@@ -135,6 +151,8 @@ check(window.innerWidth <= 560, 'narrow viewport');
 check(el('source').offsetHeight && el('assembly').offsetHeight, 'visible panes');
 check(el('source').getBoundingClientRect().bottom <= el('assembly').getBoundingClientRect().top,
       'stacked panes');
+click('#source [data-bracket]');
+check(!el('pair').hidden && el('outer').getBoundingClientRect().right <= window.innerWidth, 'pair controls fit');
 """
 
 NO_MARKS = """
@@ -160,9 +178,52 @@ UNICODE = """
 check(el('name').textContent === 'gcd', 'commented function');
 check(one('#source .code').textContent.includes(COMMENT), 'literal Unicode comment');
 check(!window.accidental && all('script').length === 3, 'comment stays inert');
+check(!one('.Comment [data-bracket]'), 'ignore comment brackets');
 const percent = all('#source .Punctuation').find(s => s.textContent === '%');
 check(percent?.dataset.at === '0x1001f55', 'byte offsets after Unicode comment');
 """.replace("COMMENT", json.dumps(COMMENT).replace("<", "\\u003c"))
+
+LONG_FUNCTION = """
+check(all('#source .row').length === 400, 'first code page');
+check(!one('.Comment [data-bracket]'), 'skip comment across pages');
+const loop = all('#source [data-bracket]').filter(s => s.textContent === '{')[1];
+loop.click();
+check(!one('.partner') && !el('match').disabled, 'off-page partner');
+click('#match');
+check(one('.picked').textContent === '}' && Number(one('.picked').closest('.row').dataset.line) > 400,
+      'jump to the second page');
+click('#outer');
+check(one('.picked').closest('.row').dataset.line === '1', 'jump back to the enclosing function');
+click('#source .paging button:last-child');
+check(el('pair').hidden && !one('.picked'), 'manual page change clears pair controls');
+"""
+
+# Exercise partial code and escaped literals independently of the compiler's spelling.
+FRAGMENT = r'''{
+    call("🦀 \"]})", items['}']); // [
+    /* {
+    }) */ values[(i + 1)] = '(';
+}
+([)'''
+
+LITERALS = """
+const symbols = all('#source [data-bracket]');
+check(symbols.map(s => s.textContent).join('') === '{([])[()]}([)', 'ignore escaped strings, chars and comments');
+symbols[2].click();
+check(symbols[3].classList.contains('partner'), 'brackets after Unicode');
+click('#outer');
+check(symbols[1].classList.contains('picked') && symbols[4].classList.contains('partner'), 'same-line outer pair');
+for (const symbol of symbols.slice(-3)) {
+    symbol.click();
+    check(el('match').disabled && !one('.partner') && el('status').textContent.includes('Unmatched'),
+          'unmatched symbol');
+}
+"""
+
+TOO_MANY = """
+check(one('#source .warning').textContent.includes('Too many delimiters'), 'matching limit');
+check(!one('[data-bracket]') && one('#source .code').textContent === '()'.repeat(4097), 'plain code at the limit');
+"""
 
 REFUSAL = """
 check(one('#source .warning').textContent.includes('Could not decompile'), 'decompiler refusal');
@@ -188,6 +249,14 @@ def browse(folder, browser, name, page, checks, size="1450,800"):
         raise RuntimeError(f"{name} failed\n{result}")
     print(f"{name} passed {passed[1]} browser checks", flush=True)
     return int(passed[1])
+
+
+def with_source(page, source):
+    """Put a synthetic edge case in a disposable copy of a verified export."""
+    payload = page.split(DATA)[1].split("</script>", 1)[0]
+    report = json.loads(payload)
+    report["functions"][0]["source"]["Recovered"]["text"] = {"text": source, "spans": []}
+    return page.replace(payload, json.dumps(report).replace("<", "\\u003c"), 1)
 
 
 def verify(folder, executable, browser):
@@ -217,11 +286,16 @@ def verify(folder, executable, browser):
     page = export("functions", "gcd", "main", "--callees", "--bookmarks")
     count = browse(folder, browser, "functions", page, BROWSE)
     count += browse(folder, browser, "narrow", page, NARROW, "390,844")
+    count += browse(folder, browser, "literals", with_source(page, FRAGMENT), LITERALS)
+    count += browse(folder, browser, "matching-limit", with_source(page, "()" * 4097), TOO_MANY)
     count += browse(folder, browser, "no-marks", export("no-marks", "gcd"), NO_MARKS)
     count += browse(folder, browser, "empty", export("empty", "--after", "0xffffffffffffffff"), EMPTY)
     count += browse(folder, browser, "limited", export("limited", "--limit", "3", "--bookmarks"), PAGE)
     gut("comment", "gcd", COMMENT)
     count += browse(folder, browser, "unicode", export("unicode", "gcd"), UNICODE)
+    gut("undo")
+    gut("comment", "gcd+0x15", "}(]\n" * 405 + "測試")
+    count += browse(folder, browser, "long-function", export("long-function", "gcd"), LONG_FUNCTION)
     gut("undo")
     gut("retype", "classify", "double classify(void)")
     count += browse(folder, browser, "refusal", export("refusal", "classify"), REFUSAL)
