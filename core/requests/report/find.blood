@@ -20,8 +20,9 @@ priv const REPORT_FIND_CSS: str = r#"
 }
 #find-count { font-size:12px; font-variant-numeric:tabular-nums; white-space:nowrap; padding-inline:4px; color:var(--muted) }
 #find-bar button { padding:3px 6px; min-width:28px; font-size:15px }
-#find-case { font:600 13px var(--mono) }
-#find-code[aria-expanded=true], #find-case[aria-pressed=true] {
+#find-case, #find-regex { font:600 13px var(--mono) }
+#find-text[aria-invalid=true] { border-color:#c45c31 }
+#find-code[aria-expanded=true], #find-bar [aria-pressed=true] {
     color:var(--accent); background:var(--highlight); border-color:currentColor
 }
 ::highlight(find-all) { background:#ffe899; color:#382b00 }
@@ -36,6 +37,105 @@ priv const REPORT_FIND_CSS: str = r#"
 "#
 
 priv const REPORT_FIND_JS: str = r#"
+// Native regexes only test one atom at a time. Compile groups and repetitions
+// into an ordered graph so an ambiguous expression never backtracks.
+const reportRegexLimit = new Error('Too complex');
+function compileReportRegex(source,matchCase,budget = {remaining:4000000}) {
+    if (!source || source.length > 256) throw reportRegexLimit;
+    const flags = matchCase ? 'uy' : 'iuy';
+    const tokens = source.match(/\\(?:u\{[\da-fA-F]+\}|u[\da-fA-F]{4}|x[\da-fA-F]{2}|[pP]\{[\w=]+\}|.)|\[(?:\\.|[^\]\\])*\]|\(\?:|\{\d+(?:,\d*)?\}|./gu);
+    const repeat = /^([*+?]|\{(\d+)(?:,(\d*))?\})$/;
+    const end = {};
+    let index = 0, capacity = 512;
+    function state(node) {
+        if (--capacity < 0) throw reportRegexLimit;
+        return node;
+    }
+    function group() {
+        const alternatives = [[]];
+        while (index < tokens.length && tokens[index] !== ')') {
+            const token = tokens[index++];
+            if (token === '|') { alternatives.push([]); continue; }
+            let atom;
+            if (token === '(' || token === '(?:') {
+                atom = group();
+                if (tokens[index++] !== ')') throw SyntaxError();
+            } else {
+                const test = new RegExp(token,flags);
+                atom = next => state({test,next});
+            }
+            const spec = repeat.exec(tokens[index]);
+            if (!spec) { alternatives.at(-1).push(atom); continue; }
+            if (['^','$','\\b','\\B'].includes(token)) throw SyntaxError();
+            index++;
+            const lazy = tokens[index] === '?';
+            if (lazy) index++;
+            const min = spec[2] === undefined ? Number(spec[1] === '+') : Number(spec[2]);
+            const max = spec[1] === '?' ? 1 : spec[2] === undefined || spec[3] === '' ?
+                Infinity : Number(spec[3] ?? spec[2]);
+            if (max < min) throw SyntaxError();
+            if (min > 256 || max !== Infinity && max > 256) throw reportRegexLimit;
+            alternatives.at(-1).push(next => {
+                const fork = (left,right) => state(lazy ? {left:right,right:left} : {left,right});
+                if (max === Infinity) {
+                    const loop = fork(null,next);
+                    loop[lazy ? 'right' : 'left'] = atom(loop);
+                    next = loop;
+                } else {
+                    for (let i=min; i<max; i++) next = fork(atom(next),next);
+                }
+                for (let i=0; i<min; i++) next = atom(next);
+                return next;
+            });
+        }
+        return next => {
+            state(null); // Bound expansion even for repeated empty groups.
+            return alternatives.map(sequence => sequence.reduceRight((tail,build) => build(tail),next))
+                .reduceRight((right,left) => state({left,right}));
+        };
+    }
+    const start = group()(end);
+    if (index !== tokens.length) throw SyntaxError();
+    let stamp = 0;
+    return function scan(text,record) {
+        let lineBudget = 200000, offset = 0;
+        while (offset < text.length) {
+            let active = [], best;
+            for (let at=offset; at<=text.length; at += text.codePointAt(at) > 65535 ? 2 : 1) {
+                const next = [];
+                let won = false;
+                stamp++;
+                // Visit a state once per character. An earlier start, then a
+                // higher priority branch, wins over later paths to that state.
+                function visit(node,from) {
+                    if (won || node.stamp === stamp) return;
+                    if (--lineBudget < 0 || --budget.remaining < 0) throw reportRegexLimit;
+                    if (node === end) {
+                        if (at > from) { best = {from,to:at}; won = true; }
+                        return;
+                    }
+                    node.stamp = stamp;
+                    if (node.test) {
+                        node.test.lastIndex = at;
+                        if (!node.test.test(text)) return;
+                        if (node.test.lastIndex === at) visit(node.next,from);
+                        else next.push({node:node.next,from});
+                    } else {
+                        visit(node.left,from);
+                        visit(node.right,from);
+                    }
+                }
+                for (const path of active) visit(path.node,path.from);
+                if (!best) visit(start,at);
+                if (best && !next.length) break;
+                active = next;
+            }
+            if (!best || !record(best.from,best.to)) break;
+            offset = best.to;
+        }
+    };
+}
+
 const refreshFind = (() => {
     const limit = 4096;
     const bar = element('div',''), input = element('input',''), count = element('span','');
@@ -65,10 +165,12 @@ const refreshFind = (() => {
     open.disabled = !entries.length;
     const sensitive = button('case','Aa','Match case');
     sensitive.setAttribute('aria-pressed','false');
+    const regex = button('regex','.*','Regular expression per line. Empty matches are skipped.');
+    regex.setAttribute('aria-pressed','false');
     const previous = button('prev','↑','Previous match (Shift+Enter)');
     const next = button('next','↓','Next match (Enter)');
     const close = button('close','×','Close find (Escape)');
-    bar.append(input,count,sensitive,previous,next,close);
+    bar.append(input,count,sensitive,regex,previous,next,close);
     document.querySelector('.tools nav').append(open);
     document.querySelector('.tools').append(bar);
 
@@ -172,7 +274,15 @@ const refreshFind = (() => {
         limited = false;
         next.disabled = previous.disabled = true;
         count.textContent = count.title = '';
+        input.removeAttribute('aria-invalid');
         clearPaint();
+    }
+    function error(problem) {
+        reset();
+        input.setAttribute('aria-invalid','true');
+        count.textContent = problem === reportRegexLimit ? 'Too complex' : 'Invalid regex';
+        count.title = problem === reportRegexLimit ? 'Simplify the expression or search one pane at a time.' :
+            'Check the pattern. Backreferences and lookaround are not supported.';
     }
     function search(jump) {
         reset();
@@ -182,13 +292,23 @@ const refreshFind = (() => {
         input.setAttribute('aria-label',input.placeholder);
         if (!input.value) return;
         if (input.value.length > input.maxLength) { count.textContent = 'Too long'; return; }
-        // Only literal strings. Unicode case-insensitive matching preserves the
-        // original UTF-16 offsets even when lowercasing would change the length.
-        const literal = input.value.replace(/[.*+?^\$\{\}()|[\]\\]/g,'\\$&');
-        const pattern = new RegExp(literal, sensitive.getAttribute('aria-pressed') === 'true' ? 'gu' : 'giu');
+        const matchCase = sensitive.getAttribute('aria-pressed') === 'true';
+        let pattern, scan;
+        if (regex.getAttribute('aria-pressed') === 'true') {
+            try { scan = compileReportRegex(input.value,matchCase); }
+            catch (problem) { error(problem); return; }
+        } else {
+            const literal = input.value.replace(/[.*+?^\$\{\}()|[\]\\]/g,'\\$&');
+            pattern = new RegExp(literal,matchCase ? 'gu' : 'giu');
+        }
         let paneIndex = 0, row = 0;
+        function record(from,to) {
+            if (matches.length === limit) { limited = true; return false; }
+            matches.push({pane:shown[paneIndex],row,from,to});
+            return true;
+        }
         function batch() {
-            let budget = 524288, lines = 2048;
+            let budget = scan ? 16384 : 524288, lines = scan ? 256 : 2048;
             while (paneIndex < shown.length && !limited) {
                 const pane = shown[paneIndex];
                 if (row === pane.lines.length) { paneIndex++; row = 0; continue; }
@@ -199,10 +319,12 @@ const refreshFind = (() => {
                 }
                 const text = lineText(pane,pane.lines[row]);
                 budget -= text.length;
-                let hit;
-                while ((hit = pattern.exec(text))) {
-                    if (matches.length === limit) { limited = true; break; }
-                    matches.push({pane,row,from:hit.index,to:pattern.lastIndex});
+                if (scan) {
+                    try { scan(text,record); }
+                    catch (problem) { error(problem); return; }
+                } else {
+                    let hit;
+                    while ((hit = pattern.exec(text))) if (!record(hit.index,pattern.lastIndex)) break;
                 }
                 row++;
             }
@@ -233,8 +355,8 @@ const refreshFind = (() => {
     };
     previous.onclick = () => show(selected < 0 ? -1 : selected-1);
     next.onclick = () => show(selected+1);
-    sensitive.onclick = () => {
-        sensitive.setAttribute('aria-pressed',sensitive.getAttribute('aria-pressed') !== 'true');
+    for (const toggle of [sensitive,regex]) toggle.onclick = () => {
+        toggle.setAttribute('aria-pressed',toggle.getAttribute('aria-pressed') !== 'true');
         search(true);
         input.focus();
     };

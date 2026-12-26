@@ -115,7 +115,8 @@ const {filteredRows, decorateFilterRow, filterCount, resultMatches, rememberedFi
     saved.append(summary,scope,savedRow,saveRow,status);
     content.append(saved);
     const modes = {
-        contains:'Contains', prefix:'Starts with', exact:'Equals', word:'Whole word', fuzzy:'Fuzzy', glob:'Wildcards'
+        contains:'Contains', prefix:'Starts with', exact:'Equals', word:'Whole word', fuzzy:'Fuzzy', glob:'Wildcards',
+        regex:'Regular expression'
     };
     const comparisons = {number:'Number equals', min:'At least', max:'At most', between:'Between'};
     const match = choice('match','Match',modes);
@@ -123,7 +124,8 @@ const {filteredRows, decorateFilterRow, filterCount, resultMatches, rememberedFi
         contains:'Find the text anywhere in a field.', prefix:'Match the beginning of a field.',
         exact:'Match an entire field.', word:'Letters, digits, combining marks and underscores form words.',
         fuzzy:'Find the characters in order, allowing gaps. For example, ctw matches copy_twice.',
-        glob:'Match a whole field. Use * for any run of characters and ? for one. Up to 128 characters per pattern.'
+        glob:'Match a whole field. Use * for any run of characters and ? for one. Up to 128 characters per pattern.',
+        regex:'Match part of a field. Try ^(gcd|main)$. Use up to 256 characters without lookaround or backreferences.'
     };
     match.setAttribute('aria-describedby',hint.id);
     content.append(hint);
@@ -219,6 +221,7 @@ const {filteredRows, decorateFilterRow, filterCount, resultMatches, rememberedFi
         conditions.lastChild.firstChild.focus();
     };
     function load(settings) {
+        quick.setCustomValidity('');
         match.value = settings.match;
         sensitive.checked = settings.sensitive;
         terms.value = settings.terms;
@@ -314,6 +317,7 @@ const {filteredRows, decorateFilterRow, filterCount, resultMatches, rememberedFi
     reset.onclick = () => { clearPrompt(); load(defaults); };
     cancel.onclick = () => dialog.close();
     quick.onkeydown = event => { if (event.key === 'Enter' && !event.isComposing) apply.click(); };
+    quick.oninput = () => quick.setCustomValidity('');
     // Addresses are strings, including offsets above Number.MAX_SAFE_INTEGER.
     // Compare only the offset of a qualified address. A missing ordinal never means zero.
     function integer(value, ordinal) {
@@ -342,12 +346,23 @@ const {filteredRows, decorateFilterRow, filterCount, resultMatches, rememberedFi
             return true;
         };
     }
+    function regexError(term) {
+        if (term.length > 256) return 'Use at most 256 characters per regular expression.';
+        try { compileReportRegex(term,false); }
+        catch (problem) {
+            if (problem === reportRegexLimit) return 'Regular expression too complex. Simplify the pattern.';
+            if (problem instanceof SyntaxError) return 'Invalid regular expression. Check groups, escapes and repeat counts.';
+            throw problem;
+        }
+        return '';
+    }
     function ruleError(rule,columns) {
         const column = columns.find(c => c.key === rule.key);
         if (!column || typeof rule.match !== 'string') return 'Select a column and match mode.';
         if (typeof rule.text !== 'string' || !rule.text.trim()) return 'Enter a value or remove this rule.';
         if (rule.text.length > 256) return 'Use at most 256 characters per rule.';
         if (rule.match === 'glob' && Array.from(rule.text).length > 128) return 'Use at most 128 characters per wildcard pattern.';
+        if (rule.match === 'regex') return regexError(rule.text);
         if (Object.hasOwn(modes,rule.match)) return '';
         if (!numeric(column) || !Object.hasOwn(comparisons,rule.match)) return 'Choose a match mode for this column.';
         if (bounds(rule)) return '';
@@ -371,10 +386,11 @@ const {filteredRows, decorateFilterRow, filterCount, resultMatches, rememberedFi
     }
     function activate(id,settings) {
         const columns = resultColumns(id);
+        const budget = {remaining:4000000};
         const rules = settings.conditions.map(rule => {
             const index = columns.findIndex(c => c.key === rule.key);
             const test = Object.hasOwn(comparisons,rule.match) ? compareNumber(rule) :
-                compile(rule.text, {match:rule.match, sensitive:settings.sensitive});
+                compile(rule.text, {match:rule.match, sensitive:settings.sensitive},budget);
             return {...rule,index,test,value:columns[index].value};
         });
         // The report is immutable. Sorting only changes the order, so query edits can reuse these matches.
@@ -391,9 +407,17 @@ const {filteredRows, decorateFilterRow, filterCount, resultMatches, rememberedFi
     apply.onclick = () => {
         const settings = readSettings();
         if (!settings) return;
+        quick.setCustomValidity(parseQuery(quick.value.trim(),settings).error ?? '');
+        if (!quick.reportValidity()) return;
+        try { activate(mode,settings); }
+        catch (problem) {
+            if (problem !== reportRegexLimit) throw problem;
+            quick.setCustomValidity('Column rules are too complex. Simplify the regular expressions.');
+            quick.reportValidity();
+            return;
+        }
         revealing = false;
         savedByMode.set(mode,draft);
-        activate(mode,settings);
         if (remember.checked) storeFilter(mode,{...settings, search:quick.value});
         else if (remembered.has(mode) || storageIssues.has(mode)) forgetFilter(mode);
         query.value = quick.value;
@@ -422,7 +446,23 @@ const {filteredRows, decorateFilterRow, filterCount, resultMatches, rememberedFi
         while (pattern[p] === '*') p++;
         return p === pattern.length;
     }
-    function compile(term, settings) {
+    function compile(term, settings, budget) {
+        if (settings.match === 'regex') {
+            const scan = compileReportRegex(term,settings.sensitive,budget);
+            // Painting or paging a result must not spend the search budget again.
+            const matches = new Map();
+            return (value,ranges) => {
+                if (!ranges && !matches.has(value)) {
+                    scan(value,(start,end) => {
+                        matches.set(value,[start,end]);
+                        return false;
+                    });
+                }
+                const hit = matches.get(value);
+                if (hit && ranges) ranges.push(hit);
+                return !!hit;
+            };
+        }
         const fold = value => settings.sensitive ? value : value.toLowerCase();
         const needle = fold(term);
         const pattern = settings.match === 'glob' && Array.from(needle, c => c === '*' || c === '?' ? c : c.codePointAt(0));
@@ -490,6 +530,12 @@ const {filteredRows, decorateFilterRow, filterCount, resultMatches, rememberedFi
         if (words.length > 16) return {error:'Use at most 16 terms.'};
         if (settings.match === 'glob' && words.some(word => Array.from(word).length > 128))
             return {error:'Use at most 128 characters per wildcard pattern.'};
+        if (settings.match === 'regex') {
+            for (const word of words) {
+                const error = regexError(word);
+                if (error) return {error};
+            }
+        }
         return {words};
     }
     // Keep only the applied search and options, never rows, compiled predicates or saved drafts.
@@ -597,7 +643,18 @@ const {filteredRows, decorateFilterRow, filterCount, resultMatches, rememberedFi
             return [];
         }
         if (!words.length && !count) return rows;
-        tests = words.map(word => compile(word,active));
+        try { return matchingRows(rows,words,count,record,issue); }
+        catch (problem) {
+            if (problem !== reportRegexLimit) throw problem;
+            hits = null;
+            tests = [];
+            filterNotice('Regular expression too complex. Simplify the pattern.',false);
+            return [];
+        }
+    }
+    function matchingRows(rows,words,count,record,issue) {
+        const budget = {remaining:4000000};
+        tests = words.map(word => compile(word,active,budget));
         const rules = tests.map(rowTest);
         const matches = row => (!count || active.columnHits.has(row)) &&
             (!rules.length || (active.terms === 'all' ? rules.every(rule => rule(row)) : rules.some(rule => rule(row))));

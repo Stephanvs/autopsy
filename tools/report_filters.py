@@ -398,7 +398,81 @@ try {
 }
 """
 
+REGEX_CHECKS = r"""
+const names = () => all('.item span:first-child').map(node => node.textContent);
+const find = el('filter-search'), match = el('filter-match'), warning = el('filter-message');
+click('#filter-options');
+match.value = 'regex';
+match.dispatchEvent(new Event('change'));
+check(el('filter-hint').textContent.includes('256'), 'explain expression limits');
+find.value = '^(GCD|main)$';
+el('filter-remember').checked = true;
+click('#filter-apply');
+check(names().join() === 'gcd,main' && all('.item mark').map(node => node.textContent).join() === 'gcd,main',
+      'match alternatives without changing the displayed case');
+const stored = () => JSON.parse(localStorage.getItem('gutted.filter.v1:' + location.pathname + ':names'));
+for (const bad of ['[a', '(?=a)', 'a{700}', 'a'.repeat(257)]) {
+    search(bad);
+    check(!warning.hidden && !one('.item') && stored().search === '^(GCD|main)$',
+        'invalid or excessive expressions do not replace a saved search ' + bad.length);
+}
+search('^$');
+check(el('filter-reveal') && !one('.item') && stored().search === '^$', 'empty matches never select a row');
+search('^c.p[y]\\w+');
+check(names().join() === 'copy_twice' && one('.item mark').textContent === 'copy_twice',
+      'character classes and repeated word characters');
+click('#filter-options');
+find.value = '^GCD$';
+el('filter-case').checked = true;
+el('filter-action').value = 'exclude';
+click('#filter-apply');
+check(names().length === 11, 'case sensitive exclusion');
+search('^gcd$');
+check(names().length === 10 && !names().includes('gcd'), 'exclude a name');
+click('#filter-options');
+find.value = '[';
+click('#filter-apply');
+check(el('filter-dialog').open && !find.validity.valid, 'keep invalid changes in the dialog');
+find.value = '^[cm];^0x';
+el('filter-terms').value = 'all';
+el('filter-delimiter').value = ';';
+el('filter-action').value = 'mark';
+click('#filter-apply');
+check(names().length === 11 && all('.filter-hit').length >= 3 &&
+      all('.filter-hit').every(row => row.querySelectorAll('mark').length === 2),
+      'separate terms match the name and address in a row');
+click('#imports');
+click('#filter-options');
+click('#filter-add');
+const [column,kind,value] = el('filter-conditions').lastChild.children;
+column.value = 'version';
+kind.value = 'regex';
+value.value = '(';
+click('#filter-apply');
+check(el('filter-dialog').open && !value.validity.valid, 'refuse malformed column patterns');
+value.value = '^GLIBC_2\\.2\\.5$';
+find.value = 'snprintf';
+click('#filter-apply');
+check(all('.import').length === 2, 'regular expression against a hidden field and literal quick search');
+click('#strings');
+click('#filter-options');
+match.value = 'regex';
+find.value = '(%s){2}';
+click('#filter-apply');
+check(all('.use').length === 1 && one('.use mark').textContent === '%s%s', 'mark a matched part of a string');
+const before = views.strings.rows[0].text;
+views.strings.rows[0].text = 'a'.repeat(50000);
+search('(a+)+b');
+check(!warning.hidden && warning.textContent.includes('too complex') && !one('.use'),
+      'excessive work clears all rows with a diagnostic');
+views.strings.rows[0].text = before;
+search('(%s){2}');
+check(warning.hidden && all('.use').length === 1, 'a new query gets a fresh work budget');
+"""
+
 EXTRA_PROBES = {
+    "filter-regex": ("functions", REGEX_CHECKS),
+    "filter-regex-narrow": ("functions", REGEX_CHECKS, "390,844"),
     "filter-ranges": ("functions", RANGE_CHECKS),
     "filter-ranges-narrow": ("functions", RANGE_CHECKS, "390,844"),
 }
