@@ -29,6 +29,8 @@ The first search returns `0x1000988  string  %s%s`. The second finds the same fo
 
 These six searches match a substring by default. `--wildcard` gives `?` the meaning of one Unicode character and `*` the meaning of any sequence, including an empty one. `--whole-word` treats Unicode letters, numbers and underscores as part of a word. `--ignore-case` folds ASCII letters. Instruction searches use the code and processor mode known to the disassembler. They skip data, unclaimed bytes and listing comments.
 
+Use `gut find pseudocode snprintf` to search recovered C across the project. To see the lines that mention an exact local variable, use `gut find local b --function gcd`. The [pseudocode search guide](../decompiler/README.md#search-pseudocode) explains the result columns, diagnostics and cursors.
+
 ### Bytes and numbers
 
 ```sh

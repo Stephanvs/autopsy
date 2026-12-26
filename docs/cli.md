@@ -16,6 +16,7 @@ gut graph flow gcd --format svg > gcd.svg
 gut graph callers gcd --format json
 gut graph neighborhood copy_twice --depth 2 --format svg > calls.svg
 gut decompile gcd
+gut find local b --function gcd
 gut export c gcd classify > selected.c
 gut rename-local gcd b divisor
 gut rename gcd greatest_divisor
@@ -112,6 +113,7 @@ The planned MCP server will read the same `Request` from a message. A graphical 
 | `identify`, `open`, `analyze` | Identify files, make a project and repeat the full analysis |
 | `list`, `show`, `references`, `disassemble` | Inspect project facts, references and instructions |
 | `find` | Search [names, comments and instructions](search/README.md#names-comments-and-instructions) or [bytes, encoded text and numbers](search/README.md#bytes-and-numbers). Use `--preview` to check a byte pattern. |
+| `find pseudocode`, `find local` | [Search recovered lines](decompiler/README.md#search-pseudocode) and follow a local variable through a function |
 | `list strings`, `list coverage` | Find [strings and their uses](disassembly/README.md#strings-and-typed-data-in-gutted) and check [how many executable bytes belong to functions](analysis/README.md#function-discovery-and-coverage) |
 | `import types`, `retype` | Import a [C header](types/README.md#import-a-c-header) or assign a type or prototype to a single place |
 | `import symbols`, `show type`, `disassemble --source` | Read [debug information](symbols/README.md#use-debug-information) and inspect types and source locations |

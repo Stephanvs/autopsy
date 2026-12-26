@@ -22,6 +22,27 @@ For known `printf` family prototypes, a literal format can tell Gutted how many 
 
 The decompiler refuses known signatures with unsupported values, including floating-point parameters and structures passed by value. Pointers to unsupported types can appear as `void *`. Missing declarations, unusual stack layouts and many vector operations can give incomplete results. A function without warnings can still contain mistakes. Use `gut disassemble NAME` to check a result.
 
+## Search pseudocode
+
+Open `samples/bin/linux-x86_64/control_flow-O0` and try these searches.
+
+```sh
+gut find pseudocode snprintf --whole-word
+gut find pseudocode "a % b" --function gcd
+gut find local b --function gcd --limit 2
+gut find local b --function gcd --limit 2 --after 0x1001f40/2
+```
+
+The first command finds the two calls in `copy_twice` and the declaration in the `snprintf` stub. The second returns the line that computes the remainder. Each row gives the function's entry address, name, line number and full line of pseudocode. Line numbers start at one. Use `--function` with a name or an address inside the function to search just that body.
+
+`find pseudocode` includes comments and declarations. It accepts the same [wildcards, word boundaries and case options](../search/README.md#names-comments-and-instructions) as a name search. A match stays within one line. Each matching line appears once.
+
+`find local` looks up one parameter or local variable by its current exact name. It needs `--function`. On the sample it returns five lines for `b`, including the declaration. After `gut rename-local gcd b divisor`, use `gut find local divisor --function gcd`. The search follows the same variable through its uses and ignores unrelated text in comments or other identifiers. It does not distinguish reads from writes.
+
+In JSON, `SourceMatches.table` holds the rows and the `more` cursor. The last cell keeps the [token spans](#export-pseudocode) from the decompiler, with UTF-8 byte offsets relative to the line. `SourceMatches.diagnostics` reports incomplete or skipped functions separately. Read those diagnostics before concluding that a search found every use. A request for a single function fails if the decompiler cannot recover it.
+
+Pass the cursor back with `--after` and the same query. It records a function address and the number of lines already scanned. A page examines up to 64 functions, 8 MiB of source and diagnostics, and 500,000 spans. It returns up to 1,000 matching lines or 2 MiB of row text. Follow the cursor even if a page has no matches. Restart the search after editing the project.
+
 ## Export pseudocode
 
 Use `gut export c` to write the project's functions in address order. To choose the order yourself, give a list of function names or addresses. If two choices refer to the same body, only the first counts.
