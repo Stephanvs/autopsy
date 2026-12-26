@@ -9,6 +9,8 @@ gut open samples/bin/linux-x86_64/control_flow-O0
 gut list functions
 gut list coverage
 gut list strings --matching "%s%s"
+gut find operand snprintf
+gut show "next-function(gcd)"
 gut disassemble gcd
 gut graph flow gcd --format svg > gcd.svg
 gut graph callers gcd --format json
@@ -22,7 +24,7 @@ gut undo
 gut undo
 ```
 
-A command reads as a sentence: a verb, what it is about, and a place. A place is a name such as `main`, an address such as `0x401000`, or a generated name such as `function_401000`. The same three forms work in every command.
+A place can be a name such as `main`, an address such as `0x401000`, or a generated name such as `function_401000`. You can also use `main+4` or [navigate by file offset, RVA or nearby function](search/README.md#navigate-by-address).
 
 ## Projects
 
@@ -56,7 +58,7 @@ The first group makes Gutted useful for reading a program. Each later group open
 | `disassemble PLACE` | Print instructions and data | [processors](processors/README.md), [disassembly](disassembly/README.md) |
 | `decompile FUNCTION` | Print a function as pseudocode | [decompiler](decompiler/README.md) |
 | `references PLACE` | List what uses a place, or what a place uses | [search](search/README.md) |
-| `find bytes`, `find text`, `find instruction`, `find number` | Search the whole program | [search](search/README.md) |
+| `find KIND QUERY` | Search stored text, instructions, memory or the original file | [search](search/README.md#search-a-project) |
 | **Change what is known** | | |
 | `rename-local FUNCTION VARIABLE NAME` | Rename a parameter or local variable using its current spelling in the pseudocode | [decompiler](decompiler/README.md) |
 | `rename`, `retype`, `comment`, `tag` | Give a place a name, a type, a comment or a tag | [types](types/README.md), [symbols](symbols/README.md) |
@@ -109,6 +111,7 @@ The planned MCP server will read the same `Request` from a message. A graphical 
 |---|---|
 | `identify`, `open`, `analyze` | Identify files, make a project and repeat the full analysis |
 | `list`, `show`, `references`, `disassemble` | Inspect project facts, references and instructions |
+| `find` | Search [names, comments and instructions](search/README.md#names-comments-and-instructions) or [bytes, encoded text and numbers](search/README.md#bytes-and-numbers). Use `--preview` to check a byte pattern. |
 | `list strings`, `list coverage` | Find [strings and their uses](disassembly/README.md#strings-and-typed-data-in-gutted) and check [how many executable bytes belong to functions](analysis/README.md#function-discovery-and-coverage) |
 | `import types`, `retype` | Import a [C header](types/README.md#import-a-c-header) or assign a type or prototype to a single place |
 | `import symbols`, `show type`, `disassemble --source` | Read [debug information](symbols/README.md#use-debug-information) and inspect types and source locations |

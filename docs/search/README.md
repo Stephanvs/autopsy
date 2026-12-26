@@ -2,6 +2,89 @@
 
 A program can hold millions of instructions, and only a few of them matter for the question at hand. This area is about reaching those few. It covers searches for bytes, text, numbers, and instructions, the references that connect one address to another, and the ways to move, mark, and select. For a person who is studying a binary, it answers two questions: "where is this?" and "who uses it?"
 
+## Search a project
+
+Open the Linux sample and find the format string that `copy_twice` passes to `snprintf`.
+
+```sh
+gut open samples/bin/linux-x86_64/control_flow-O0
+gut find string "%s%s"
+gut find text "%s%s" --region .rodata
+gut references 0x1000988
+gut find operand snprintf
+```
+
+The first search returns `0x1000988  string  %s%s`. The second finds the same four bytes, `25732573`, even if nobody has identified them as a string. The other two commands show where the program uses the address and where it names the function.
+
+### Names, comments and instructions
+
+| Command | What it searches |
+|---|---|
+| `gut find name "gc?" --wildcard` | Primary names and aliases, including names from earlier analysis |
+| `gut find comment total --whole-word` | Comments before, beside or after an item, and comments on functions |
+| `gut find string "%s"` | Decoded strings, including text beyond the preview in the listing |
+| `gut find mnemonic call --ignore-case --whole-word` | The instruction name alone |
+| `gut find operand puts` | Operands as printed, including resolved names |
+| `gut find instruction "CALL*puts" --wildcard` | The mnemonic and operands together |
+
+These six searches match a substring by default. `--wildcard` gives `?` the meaning of one Unicode character and `*` the meaning of any sequence, including an empty one. `--whole-word` treats Unicode letters, numbers and underscores as part of a word. `--ignore-case` folds ASCII letters. Instruction searches use the code and processor mode known to the disassembler. They skip data, unclaimed bytes and listing comments.
+
+### Bytes and numbers
+
+```sh
+gut find bytes '7f "ELF"' --file
+gut find bytes "127 69 76 70" --radix 10 --file
+gut find bytes "4? ?? ?1" --item code --align 2
+gut find bits "010?0001" --preview
+gut find text "Hello" --encoding utf16 --order big
+gut find number --width 2 -- -12
+gut find float 1.5 --width 8
+gut find pointer gcd --preview
+```
+
+By default these searches read mapped memory after the loader has applied fixups. `--file` reads the bytes of the original file, including its headers. The first two commands both return `file:0x0  7f454c46`. Matches can overlap and cross adjacent mappings. They cannot cross a gap.
+
+Hex bytes may touch or have spaces between them. A question mark replaces one hex digit. A standalone `?` or `??` replaces a byte. Single or double quotes insert UTF-8 bytes, with escapes such as `\0` and `\n`. For `--radix 2`, `8` or `10`, separate the byte values with spaces. In a bit pattern each question mark replaces one bit. Supply whole bytes, most significant bit first.
+
+`--preview` shows the bytes followed by a mask. A one in the mask requires that bit to match. For example, `010?0001` gives `41  ef`. A pattern may contain up to 4,096 encoded bytes.
+
+| Kind | How the query becomes bytes |
+|---|---|
+| `text` | UTF-8 by default. Choose `ascii`, `utf8`, `utf16` or `utf32` with `--encoding`. No terminator is added. `--ignore-case` works for ASCII letters in each encoding. |
+| `number` | Decimal or `0x` hexadecimal in 1, 2, 4 or 8 bytes. Put `--` before a negative argument and put all options first. |
+| `float` | A finite decimal value in 4 or 8 bytes, matched by its exact floating-point representation. |
+| `pointer` | The address of a place, using the target's pointer size by default. |
+| `rva` | The distance of a place from the recorded image base, in 4 or 8 bytes. For example, open `samples/bin/windows-x86_64/hello-O2.exe` and run `gut find rva offset:0x800 --file --through 0xff` to find the entry RVA at `file:0xa0`. |
+
+Numbers, floats and RVAs default to 4 bytes. Use `--width` to change the size. Numbers, pointers, RVAs and wide text use the program's byte order unless you choose `--order little` or `--order big`. A byte match alone cannot prove that the program uses the value as a pointer or an operand.
+
+Use `--from gcd --through gcd+15` to restrict the entire match to the first 16 bytes of `gcd`. Both ends are inclusive and must be in the same address space. `--align N` requires a starting address divisible by N. For mapped memory, `--region NAME` restricts the match to one visible region of that name. `--item` requires all matched bytes to be `code`, `data`, `padding` or `undefined`.
+
+### Continue a search
+
+```sh
+gut find string "%s" --limit 1
+gut find string "%s" --limit 1 --after 2
+```
+
+On the Linux sample the first page shows `%s%s` and the second shows `%s`. Each page holds up to 1,000 matches. Repeat the same query with the `--after` value printed by the command or returned as `Table.table.more` in JSON. Stored text uses an item number because several names or comments can share an address. Byte and instruction searches use an address. A page may end at a work limit before it has any matches. Keep going until there is no cursor. Restart the query after editing the project.
+
+## Navigate by address
+
+These expressions work wherever a command takes a place. Quote parentheses in a shell.
+
+| Place | Meaning |
+|---|---|
+| `gcd+4`, `0x1001f50-0x10` | One decimal or hexadecimal displacement from an address, name or source location |
+| `next-function(gcd)`, `previous-function(digits)` | The closest visible function start strictly after or before the place |
+| `next-label(gcd)`, `previous-label(digits)` | The closest address with a primary name in the same address space |
+| `file:0x11a0` | A byte in the original file |
+| `offset:0x11a0` | The memory address where the loader mapped that byte |
+| `file-offset(main)` | The original file position of the byte at `main` |
+| `rva:0x1400` | A mapped address measured from the recorded image base |
+
+An exact symbol name takes precedence over arithmetic. Parentheses accept one place with an optional displacement. Queries cannot nest. A file offset with several mappings gives a choice of addresses. Zero-filled memory has no corresponding file byte. If the loader did not record an image base, an RVA lookup fails.
+
 ## What it covers
 
 The full list is in [features.tsv](features.tsv). The rows fall into these groups:

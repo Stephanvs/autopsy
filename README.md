@@ -50,7 +50,7 @@ The project is saved in `control_flow-O0.gut` in the current folder. Open `gcd.s
 
 Use `./gut export c gcd classify > selected.c` to save two functions together. The [export guide](docs/decompiler/README.md#export-pseudocode) covers whole projects, paging and incomplete results.
 
-Try `./gut list strings --matching "%s%s"` to find the format string in `copy_twice`. Run `./gut decompile copy_twice` to see how the program uses it. Gutted knows the signatures of common imported functions such as `snprintf`. You can [supply your own declarations](docs/types/README.md#import-a-c-header) with `./gut import types FILE`.
+Try `./gut find string "%s%s"` to find a format string, then `./gut find operand snprintf` to see the calls that use this library function. Run `./gut decompile copy_twice` to read the surrounding code. The [search guide](docs/search/README.md#search-a-project) also covers byte patterns, numbers and addresses. You can [supply your own declarations](docs/types/README.md#import-a-c-header) with `./gut import types FILE`.
 
 The [sample programs](samples/README.md) include source code so you can check what the decompiler recovered.
 
