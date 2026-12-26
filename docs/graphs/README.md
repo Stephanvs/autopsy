@@ -4,6 +4,12 @@ A graph shows a program as boxes joined by lines. The boxes are pieces of the pr
 
 The full list is in [features.tsv](features.tsv), and the evidence for each row is in [sources.tsv](sources.tsv).
 
+## Measure functions
+
+Use `gut metrics gcd` on the Linux x86-64 control flow sample. Its 46 bytes form four basic blocks with four edges and cyclomatic complexity 2. One function calls `gcd`, which calls no other function. Repeated calls to one destination count once. A recursive call counts the function itself.
+
+Run `gut --json metrics --limit 50 > metrics.json` for a page of functions in address order. Each row contains address, name, byte size, blocks, edges, complexity, callers and callees. Use the returned `more` address with `--after`. If a graph cannot be built, the page shows `unknown` in its graph columns. Run `gut metrics FUNCTION` to see the reason.
+
 ## Draw a graph
 
 Open the [sample project](../cli.md#what-it-looks-like) and choose a function by name or by an address inside it.

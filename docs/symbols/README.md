@@ -2,6 +2,20 @@
 
 A symbol ties a name to an address. This area covers names, the scopes that hold them, and every source that can supply them: the symbol table of a file, its imports and exports, debug information, and encoded C++ names. It answers the question "what did the authors call this, and which line of source code did it come from?" A program with good symbols reads almost like its source. A program without them starts as thousands of numbered functions.
 
+## Follow a rename
+
+After opening the control flow sample, try a rename and look up its former spelling.
+
+```sh
+gut rename gcd greatest_divisor
+gut search-old-names gcd
+gut name-history greatest_divisor
+gut undo
+gut name-history gcd
+```
+
+`name-history` follows changes to the visible primary symbol at an address, including removals, undo and redo. Edits to aliases and local variables are outside this history. The initial name comes from the current underlying program layers because journal entries store the new spelling. `search-old-names` matches a former spelling exactly, including case, and excludes addresses that currently use that spelling. Both commands support `--limit` and `--after`.
+
 ## Use debug information
 
 When opening a program, Gutted reads embedded DWARF and looks for matching debug files beside the program. You can supply a local file with `gut import symbols FILE`. Supported companions include PDB, separate ELF debug files and split DWARF in `.dwo` or `.dwp` files. The project saves a copy of each accepted file. Symbol lookup works offline.

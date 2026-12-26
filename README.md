@@ -54,6 +54,8 @@ Run `./gut tree gcd` to inspect the [syntax tree](docs/decompiler/README.md#insp
 
 Run `./gut prototype gcd` to [review the inferred return type and parameters](docs/decompiler/README.md#review-a-recovered-prototype). You can save the declaration as one undoable edit after checking it against the callers.
 
+Use `./gut calls gcd` to see which arguments the caller passes. Run `./gut metrics gcd` to count blocks, edges and callers, or `./gut diagnose --problems` to list incomplete decompilations across the project.
+
 Check the result and save a [code browser](docs/interface/README.md#browse-an-offline-report) that works offline.
 
 ```sh
@@ -137,7 +139,9 @@ blood run gutted.tools.index.main
 blood run gutted.tools.samples.main -- --check
 ```
 
-Run `python -B tools/check_cli.py PATH_TO_GUT` after building the CLI. The checks use separate temporary projects and caches. Add `--browser PATH_TO_CHROMIUM` to exercise offline reports too. The runner starts up to six workflows at once, capped by the available CPU count. Use `--only compare transfer` for a focused run or `--jobs 1` to run serially. CI runs native tests and CLI workflows on separate runners for each operating system.
+Run `python -B tools/check_cli.py PATH_TO_GUT` after building the CLI. The checks use separate temporary projects and caches. Add `--browser PATH_TO_CHROMIUM` to exercise offline reports too. The runner starts up to six workflows at once, capped by the available CPU count. Use `--only reading dump` for a focused run or `--jobs 1` to run serially. CI runs native tests and CLI workflows on separate runners for each operating system.
+
+For parallel development, give each independent change a checkout with its own `.blood/` and `build/`. Keep the request implementation and its tests together in `core/requests/`. Put new commands beside their related cases in `core/request.blood` so separate changes usually merge cleanly. Batch related native checks in one invocation, for example `blood test -k "call site snippets" -k "function metrics"`. Once the CLI is built, the Python workflows can run alongside native tests. Regenerate the shared feature scoreboard after integrating the changes.
 
 For a report change, run `python -B tools/check_report.py --list` to see the available checks. For example, `python -B tools/check_report.py PATH_TO_GUT PATH_TO_CHROMIUM --only commands commands-narrow` checks keyboard control at two widths with one export. Independent browser workers each use a private profile. Pass `--jobs 1` to run one browser at a time.
 

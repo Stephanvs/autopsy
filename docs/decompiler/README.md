@@ -129,6 +129,21 @@ The call reads `gcd(/* dividend */ v2, /* divisor */ 84)`. Each label in the JSO
 
 The option uses named parameters of direct calls, including declarations found through stubs. It skips unnamed parameters, variadic extras and indirect calls. Names over 256 bytes are omitted and each function has a 1 MiB limit for labels. Run `python tools/check_argument_names.py PATH_TO_GUT` to compare all three outputs on x86-64 and AArch64.
 
+## Inspect calls and recovery quality
+
+On the Linux x86-64 control flow sample, run `gut calls snprintf`. Both calls go through an import stub. Each row gives the call instruction, its caller, the destination and the recovered expression.
+
+```text
+0x100214f  copy_twice  snprintf  snprintf(v1, 64, "%s", a)
+0x100216e  copy_twice  snprintf  snprintf(v2, 64, "%s%s", v1, v1)
+```
+
+Add `--argument-names` to label arguments where a declaration supplies names. The command uses direct call references, so a comment containing `snprintf(` never becomes a result. It cannot resolve an arbitrary indirect call. The JSON `SourceMatches` answer includes linked expressions and diagnostics for skipped or incomplete callers. A page recovers up to 64 callers. Use `--limit` to cap rows and pass the returned cursor to `--after`.
+
+Use `gut diagnose gcd` to compare the decoded instruction count with the pseudocode's line count and size in UTF-8 bytes. The sample has 18 instructions. Project comments can change both source measurements. A dash means a measurement was unavailable.
+
+Run `gut diagnose --problems --limit 25` to inspect up to 25 functions and list those with recovery warnings or refusals. An empty page can still have a continuation. Pass its address to `--after`. The report shows the decompiler's diagnostics. A function marked `ok` can still contain mistakes.
+
 ## Search pseudocode
 
 Open `samples/bin/linux-x86_64/control_flow-O0` and try these searches.

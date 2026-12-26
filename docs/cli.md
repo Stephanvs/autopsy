@@ -20,6 +20,9 @@ gut graph callers gcd --format json
 gut graph neighborhood copy_twice --depth 2 --format svg > calls.svg
 gut decompile gcd
 gut tree gcd
+gut calls snprintf
+gut diagnose gcd
+gut metrics gcd
 gut comment gcd "Euclidean algorithm" --position header
 gut list comments
 gut comment-history gcd
@@ -73,6 +76,10 @@ The first group makes Gutted useful for reading a program. Each later group open
 | `disassemble PLACE` | Print instructions and data | [processors](processors/README.md), [disassembly](disassembly/README.md) |
 | `decompile FUNCTION [--argument-names]` | Print pseudocode with optional argument labels and layout options | [decompiler](decompiler/README.md#format-pseudocode) |
 | `tree FUNCTION` | Read typed statements and expressions with variable IDs and instruction origins | [syntax trees](decompiler/README.md#inspect-a-syntax-tree) |
+| `calls FUNCTION [--argument-names]` | List direct calls with their recovered arguments | [call expressions](decompiler/README.md#inspect-calls-and-recovery-quality) |
+| `diagnose [FUNCTION] [--problems]` | Compare instruction counts with source size and inspect warnings | [diagnostics](decompiler/README.md#inspect-calls-and-recovery-quality) |
+| `metrics [FUNCTION]` | Count bytes, blocks, edges, complexity, callers and callees | [function metrics](graphs/README.md#measure-functions) |
+| `name-history PLACE`, `search-old-names NAME` | Read visible renames or look up a former spelling | [symbol history](symbols/README.md#follow-a-rename) |
 | `prototype FUNCTION [--void-result] [--apply TOKEN]` | Review the inferred declaration, optionally discard the return value, or save the reviewed declaration | [decompiler](decompiler/README.md#review-a-recovered-prototype) |
 | `references PLACE` | List what uses a place, or what a place uses | [search](search/README.md) |
 | `find KIND QUERY` | Search stored text, instructions, memory or the original file | [search](search/README.md#search-a-project) |
@@ -123,11 +130,14 @@ file:0x0  7f 45 4c 46  .ELF  FFFF
 | `--group` | `1` | Bytes per number. Choose 1, 2, 4, 8 or 16. The group size must divide `--columns` evenly. |
 | `--radix` | `16` | Number base, 2, 8, 10 or 16 |
 | `--signed` | Off | Show signed integers. Requires `--radix 10`. |
+| `--formats` | Off | Choose columns in order from `hex`, `decimal`, `signed`, `octal`, `binary` and `float`. Omit `--radix` and `--signed` when using this option. |
 | `--order` | `native` | Byte order for numbers, UTF-16 and UTF-32. Use the program's order (`native`), `little` or `big`. |
 | `--encoding` | `ascii` | Text encoding, `ascii`, `utf8`, `utf16` or `utf32` |
 | `--marks` | Off | Add one mark per byte. `C` means code, `D` data, `-` padding, `?` unknown and `F` original file. |
 
 For example, `gut dump gcd --group 4 --order little --radix 10 --signed` reads signed 32-bit little-endian integers.
+
+Use `gut dump gcd --count 16 --group 4 --formats hex,decimal,signed,float` to see four interpretations of the same words. Floating-point columns read 4-byte or 8-byte IEEE values in the chosen byte order. Partial groups appear as hexadecimal bytes with a `0x` prefix. Each column keeps its own links to the same addresses.
 
 Each row starts with the address of its first byte. Gutted skips holes, leaves blank positions to preserve alignment and marks each subsequent region with `new region`. A partial group uses only the available bytes. Numbers and characters stop at region boundaries. The dump stops at the end of the file or address space. If the range contains no readable bytes, the command returns `NotFound`.
 
@@ -176,6 +186,8 @@ The planned MCP server will read the same `Request` from a message. A graphical 
 | `import types`, `retype` | Import a [C header](types/README.md#import-a-c-header) or assign a type or prototype to a single place |
 | `import symbols`, `show type`, `disassemble --source` | Read [debug information](symbols/README.md#use-debug-information) and inspect types and source locations |
 | `decompile`, `tree` | Recover [C-like pseudocode](decompiler/README.md) or inspect its typed syntax tree on x86-64 and AArch64 |
+| `calls`, `diagnose`, `metrics` | Read [call expressions and recovery diagnostics](decompiler/README.md#inspect-calls-and-recovery-quality) or [measure control flow](graphs/README.md#measure-functions) |
+| `name-history`, `search-old-names` | [Follow a renamed symbol](symbols/README.md#follow-a-rename) through edits, undo and redo |
 | `comment`, `remove comment`, `list comments`, `comment-history` | [Edit positioned comments and review their history](disassembly/README.md#annotate-a-program) |
 | `export c` | Write [selected functions or a page of project pseudocode](decompiler/README.md#export-pseudocode) to standard output. Add `--callees` to follow calls from selected functions. Both C and HTML accept [`--argument-names`](decompiler/README.md#label-call-arguments). |
 | `export listing`, `export html` | Save a [text listing](loading/README.md#export-assembly) or a [standalone code browser](interface/README.md#browse-an-offline-report) with assembly and pseudocode |
