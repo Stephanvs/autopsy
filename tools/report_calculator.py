@@ -66,7 +66,9 @@ for (const [source,reason] of [
 ]) reject(source,reason);
 // Exercise ambiguous and unusual symbols alongside the real fixture, before the lazy index is built.
 const aliases = [{name:'two words',at:'0x1001f40'}, {name:'repeated',at:'0x1'}, {name:'repeated',at:'0x2'},
-    {name:'foreign',at:'#deadbeef:0x1001f40'}];
+    {name:'foreign',at:'#deadbeef:0x1001f40'}, {name:'odd "name" <img>',at:'0x1001f40'},
+    {name:'42nd',at:'0x2a'}, {name:'測試',at:'0x3'}, {name:'X'.repeat(242),at:'0x42'},
+    ...Array.from({length:20},(_,i) => ({name:'many_' + i,at:'0x1'}))];
 functions.push(...aliases.map(f => ({i:0,...f})));
 expect('"two words" - gcd',0);
 functions.splice(-aliases.length);
@@ -76,6 +78,74 @@ reject('GCD','Unknown');
 reject('window.calculatorExecuted = 1','Unknown');
 reject('"<img onerror=alert(1)>"','Unknown');
 check(!window.calculatorExecuted && !one('#calculator-dialog img') && fits(), 'expressions never run as code or markup');
+const list = el('calculator-list'), suggestions = () => all('#calculator-list [role=option]');
+const active = () => el(field.getAttribute('aria-activedescendant'));
+const dismissed = () => list.hidden && !list.childElementCount && field.getAttribute('aria-expanded') === 'false' &&
+    !field.hasAttribute('aria-activedescendant');
+function typeAt(value,caret) {
+    field.value = value;
+    field.setSelectionRange(caret,caret);
+    field.dispatchEvent(new Event('input'));
+}
+function key(key,modifiers={}) {
+    return !field.dispatchEvent(new KeyboardEvent('keydown',{key,bubbles:true,cancelable:true,...modifiers}));
+}
+check(dismissed() && field.getAttribute('role') === 'combobox' && field.getAttribute('aria-autocomplete') === 'list' &&
+    field.getAttribute('aria-controls') === list.id && list.getAttribute('role') === 'listbox',
+    'no stale completions and an accessible name picker');
+typeAt('2 * (GCx + 1)',7);
+check(!list.hidden && field.getAttribute('aria-expanded') === 'true' && active() === suggestions()[0] &&
+    active().getAttribute('aria-selected') === 'true' && active().firstChild.textContent === 'gcd' &&
+    active().lastChild.textContent === '0x1001f40' && fits(), 'match before the caret and preserve exported case');
+check(key('ArrowDown') && active() === suggestions()[1] && key('ArrowUp') && active() === suggestions()[0] &&
+    one('#calculator-list [aria-selected=true]') === active() && document.activeElement === field,
+    'choose with arrows without moving text focus');
+check(key('Enter') && dismissed() && field.value === '2 * (gcd + 1)' && field.selectionStart === 8 &&
+    field.selectionEnd === 8 && decimal.textContent === String(2 * (0x1001f40 + 1)),
+    'replace only the partial name, place the caret after the insertion and evaluate');
+type('gcd::place_1001f4');
+check(key('Enter') && field.value === 'gcd::place_1001f4a' && hex.textContent === '0x1001f4a' &&
+    !go.hidden && picker.open && !location.hash, 'accept a scoped label without jumping');
+type('odd');
+check(!one('#calculator-list img') && active().firstChild.textContent.includes('<img>'),
+    'never interpret a suggested name as markup');
+check(!active().dispatchEvent(new MouseEvent('mousedown',{bubbles:true,cancelable:true})),
+    'pressing an option keeps focus in the expression');
+active().click();
+check(dismissed() && field.value === '"odd ""name"" <img>"' && hex.textContent === '0x1001f40' &&
+    document.activeElement === field && !location.hash, 'pointer insertion quotes spaces and doubles embedded quotes');
+typeAt('1 + "two w" - gcd',10);
+check(key('Enter') && field.value === '1 + "two words" - gcd' && decimal.textContent === '1',
+    'replace a quoted name without losing its surrounding expression');
+type('"42');
+check(key('Enter') && field.value === '"42nd"' && decimal.textContent === '42', 'complete a leading digit inside quotes');
+type('測');
+check(key('Enter') && field.value === '測試' && decimal.textContent === '3', 'complete a Unicode name');
+for (const prefix of ['repe','fore']) {
+    type(prefix);
+    check(!suggestions().some(row => ['repeated','foreign'].includes(row.firstChild.textContent)),
+        'skip ambiguous and non-main addresses');
+}
+type('many_');
+check(suggestions().length === 8 && key('ArrowUp') && active() === suggestions().at(-1) && fits(),
+    'bound the suggestion list and wrap the selection');
+check(key('Escape') && dismissed() && picker.open && field.value === 'many_' && !key('Enter'),
+    'Escape dismisses only the list, leaving no stale action');
+type('xx');
+check(fits() && list.scrollWidth <= list.clientWidth, 'wrap long names inside the picker');
+type(' '.repeat(20) + 'xx');
+check(dismissed(), 'never insert an expression too long to evaluate');
+type('gc');
+field.setSelectionRange(0,0);
+check(!key('Enter') && dismissed() && field.value === 'gc', 'moving the caret invalidates old completions');
+field.setSelectionRange(2,2);
+field.dispatchEvent(new InputEvent('input',{isComposing:true}));
+check(dismissed() && !key('Enter',{isComposing:true}), 'leave input method composition alone');
+for (const source of ["'gc", "'gc'", '0x', '0x1', '$', 'gc + ', 'gc'.repeat(129)]) {
+    type(source);
+    check(dismissed(), 'no symbol suggestions for ' + source.slice(0,16));
+}
+reject('"gcdd','Expected');
 expect('gcd::place_1001f4a - gcd',10);
 expect('place_1001f4a + 11',0x1001f55);
 expect('gcd + 2',0x1001f42);
@@ -99,6 +169,7 @@ EMPTY = SETUP + r"""
 check(field.value === '0' && go.hidden && fits(), 'an empty export still has a calculator');
 reject('$','no current address');
 reject('main','Unknown');
+check(el('calculator-list').hidden && field.getAttribute('aria-expanded') === 'false', 'empty exports have no suggestions');
 expect('2 + 3 * 4',14);
 check(go.hidden, 'no invented destinations in an empty export');
 """
