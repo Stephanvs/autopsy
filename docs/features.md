@@ -14,7 +14,7 @@ Each area links to an explanation. Each total links to the table of features.
 | [Analysis](analysis/README.md) | [116](analysis/features.tsv) | 99 | 10 | 7 | 7 | 41 |
 | [Assistants](assistants/README.md) | [144](assistants/features.tsv) | 0 | 9 | 135 | 0 | 0 |
 | [Collaboration](collaboration/README.md) | [239](collaboration/features.tsv) | 121 | 44 | 74 | 0 | 0 |
-| [Comparison](comparison/README.md) | [127](comparison/features.tsv) | 25 | 80 | 22 | 0 | 0 |
+| [Comparison](comparison/README.md) | [127](comparison/features.tsv) | 25 | 80 | 22 | 3 | 3 |
 | [Debugging](debugging/README.md) | [293](debugging/features.tsv) | 148 | 70 | 75 | 0 | 0 |
 | [Decompiler](decompiler/README.md) | [317](decompiler/features.tsv) | 207 | 31 | 79 | 42 | 56 |
 | [Disassembly](disassembly/README.md) | [202](disassembly/features.tsv) | 132 | 45 | 25 | 0 | 12 |
@@ -30,7 +30,7 @@ Each area links to an explanation. Each total links to the table of features.
 | [Signatures](signatures/README.md) | [184](signatures/features.tsv) | 77 | 52 | 55 | 0 | 0 |
 | [Symbols](symbols/README.md) | [193](symbols/features.tsv) | 96 | 64 | 33 | 19 | 21 |
 | [Types](types/README.md) | [252](types/features.tsv) | 147 | 51 | 54 | 23 | 35 |
-| **Total** | 3950 | 1967 | 931 | 1052 | 219 | 381 |
+| **Total** | 3950 | 1967 | 931 | 1052 | 222 | 384 |
 
 ## By layer
 
@@ -38,7 +38,7 @@ The layer is the lowest part of Gutted that has to implement the feature.
 
 | Layer | Features | In both | Ghidra only | IDA Pro only | Done | Partial |
 |---|---:|---:|---:|---:|---:|---:|
-| Core library | 3262 | 1679 | 779 | 804 | 214 | 357 |
+| Core library | 3262 | 1679 | 779 | 804 | 217 | 360 |
 | Command line | 78 | 34 | 17 | 27 | 1 | 4 |
 | Graphical interface | 414 | 219 | 113 | 82 | 4 | 20 |
 | Server or network service | 196 | 35 | 22 | 139 | 0 | 0 |

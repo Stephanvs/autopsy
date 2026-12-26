@@ -1,0 +1,136 @@
+namespace gutted
+
+priv struct ComparisonWork {
+    bytes: u64
+    steps: u64
+    reader: Reader = new_reader()
+}
+
+priv fn comparison_limit() -> Refusal {
+    Refusal.bad_input("Function comparison reached its work limit.", "Choose smaller programs.")
+}
+
+priv fn ComparisonWork.spend(mut work: ComparisonWork, bytes: u64) needs { gutted.analysis.Monitor } fails { Refusal } {
+    check_comparison()?
+    if work.steps == 0 || bytes > work.bytes { fail comparison_limit() }
+    work.steps -= 1
+    work.bytes -= bytes
+}
+
+/// A failed walk can leave a readable prefix. The problem can be outside the
+/// body, at the instruction the walk could not decode.
+priv fn incomplete_bodies(session: Session, limit: u64) -> std.BTreeSet<gutted.model.Address> fails { Refusal } {
+    let entries: std.BTreeSet<gutted.model.Address> = std.BTreeSet.new()
+    if session.program.layer_of(gutted.analysis.flow_pass().name) is .Some(layer) {
+        let problems = session.program.layer(layer).facts.problems
+        if problems.len() > limit { fail comparison_limit() }
+        problems.for_each { _, unit, _ =>
+            if unit is .Function(entry) { let _ = entries.insert(entry) }
+        }
+    }
+    entries
+}
+
+priv fn collect_functions(
+    session: Session, side: ComparisonSide, by: MatchBy, mut candidates: Vec<Candidate>,
+) -> ComparisonCounts needs { gutted.analysis.Monitor } fails { Refusal } {
+    check_comparison()?
+    let size = std.num.min(session.program.file.len(), 64 << 20)
+    let limit = std.num.min(4096 + 4 * size, 1_048_576)
+    if session.program.function_claims() > limit { fail comparison_limit() }
+    let index = reference_index(session, false, .None, limit) catch {
+        Refusal { reason: .BadInput, .. } => fail comparison_limit(),
+        _ => ?,
+    }
+    let incomplete = incomplete_bodies(session, limit)?
+    let work = ComparisonWork { bytes: std.num.min(65536 + 32 * size, 64 << 20), steps: 4 * limit }
+    let counts = ComparisonCounts {}
+    let next: Option<gutted.model.Address> = .Some(gutted.model.Address.new(0))
+    let cursor: u64 = 0
+    let parts: Vec<gutted.model.Extent> = []
+    while next is .Some(start) && session.program.function_from(start) is .Some(at) {
+        next = gutted.model.next_address(at)
+        if is_import(at) { continue }
+        work.spend(0)?
+        counts.total += 1
+        parts.clear()
+        while cursor < index.bodies.len() && index.bodies[cursor].0 <= at {
+            let (owner, part) = index.bodies[cursor]
+            if owner == at { append_body_part(mut parts, part) }
+            cursor += 1
+        }
+        if incomplete.contains(at) || !parts.any({ part => part.contains(at) }) {
+            counts.incomplete += 1
+            continue
+        }
+        if function_key(session, parts, by, mut work)? is .Some(key) {
+            candidates.push(.{ key: move key, side, at })
+        } else { counts.incomplete += 1 }
+    }
+    counts
+}
+
+/// Concatenate visible code in address order. Gaps never contribute bytes.
+priv fn function_key(
+    session: Session, parts: [gutted.model.Extent], by: MatchBy, mut work: ComparisonWork,
+) -> Option<FunctionKey> needs { gutted.analysis.Monitor } fails { Refusal } {
+    let size: u64 = 0
+    for part in parts {
+        let length = (part.last().since(part.start) ?? std.u64.MAX).saturating_add(1)
+        work.spend(length)?
+        size += length
+    }
+    let code: Vec<u8> = Vec.filled(size, 0)
+    let names = std.bytes.Bytes.new()
+    let instructions: u64 = 0
+    let offset: u64 = 0
+    for part in parts {
+        let at = part.start
+        while at <= part.last() {
+            work.spend(0)?
+            let found = session.program.cover_at(at) ?? return .None
+            let .Code { context, .. } = found.value else { return .None }
+            let last = std.num.min(found.extent.last(), part.last())
+            let count = last.offset() - at.offset() + 1
+            if session.program.read(at, mut code[offset..offset + count]) != count { return .None }
+            if by == .Mnemonics {
+                let more = append_mnemonics(session, at, context, code[offset..offset + count], mut names, mut work)? ?? return .None
+                instructions += more
+            }
+            offset += count
+            at = last.plus(1) ?? break
+        }
+    }
+    if by == .Bytes { .Some(.{ length: size, sequence: move code }) }
+    else { .Some(.{ length: instructions, sequence: names.into_vec() }) }
+}
+
+priv fn append_mnemonics(
+    session: Session, start: gutted.model.Address, context: [u32], code: [u8], mut names: std.bytes.Bytes, mut work: ComparisonWork,
+) -> Option<u64> needs { gutted.analysis.Monitor } fails { Refusal } {
+    let .Some(processor) = session.knowledge.processor else { return .None }
+    let offset: u64 = 0
+    let count: u64 = 0
+    let mode = gutted.processors.Context.from_words(context)
+    while offset < code.len() {
+        let at = start.plus(offset) ?? return .None
+        if context.is_empty() { mode = default_context(session, at) }
+        let bytes = code[offset..std.num.min(code.len(), offset + LONGEST_INSTRUCTION)]
+        if (try processor.decode(bytes, at.offset(), mode, mut work.reader.instruction)).is_err() { return .None }
+        let length = work.reader.instruction.length().to_u64()
+        if length == 0 || length > bytes.len() { return .None }
+        work.reader.text.clear()
+        work.reader.spans.clear()
+        processor.write_spans(mut work.reader.instruction, mut work.reader.text, mut work.reader.spans)
+        let first = work.reader.spans.get_view(0) ?? return .None
+        if first.shows != .Mnemonic { return .None }
+        let mnemonic = work.reader.text.view_of()[first.from..first.to]
+        if mnemonic.is_empty() || mnemonic.eq(b"UNKNOWN") { return .None }
+        work.spend(mnemonic.len() + 4)?
+        names.push_u32_le(mnemonic.len().to_u32())
+        names.push_bytes(mnemonic)
+        count += 1
+        offset += length
+    }
+    .Some(count)
+}

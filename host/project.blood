@@ -63,15 +63,45 @@ pub fn Project.find(wanted: Option<str>) -> Project needs { std.sys.Fs } fails {
     Project { folder: found[0].clone() }
 }
 
+priv struct ProjectInputs {
+    program: Vec<u8>
+    saved: gutted.Saved
+    symbols: Vec<Vec<u8>>
+}
+
+/// The caller holds the project lock while reading all three inputs.
+priv fn Project.inputs(project: Project) -> ProjectInputs needs { std.sys.Fs } fails { gutted.Refusal, std.sys.IoError } {
+    let saved = gutted.Saved { journal: project.read_journal(JOURNAL)?, suggestions: project.read_journal(SUGGESTIONS)? }
+    let program = read_file(std.path.join(project.folder, PROGRAM), .ReadNonBlockNoFollow, MOST_PROGRAM_BYTES)?
+    ProjectInputs { program: move program, saved: move saved, symbols: saved_symbols(project)? }
+}
+
+priv fn Project.snapshot(
+    project: Project, cache: Cache,
+) -> gutted.Session needs { std.sys.Fs, gutted.model.Library, gutted.analysis.Monitor, std.tasks.Tasks } fails { gutted.Refusal, std.sys.IoError } {
+    let ProjectInputs { program, saved, symbols } = {
+        let lock = project.lock()?
+        defer std.sys.Fs.close_quiet(move lock)
+        project.inputs()?
+    }
+    let (session, name) = cache.open_with_symbols(move program, saved, symbols)?
+    let _ = session.analyze()
+    cache.keep_session(session, name)
+    session
+}
+
 /// Answers one request. What it changes is on disk before this returns.
 pub fn Project.ask(
     project: Project, request: gutted.Request, asker: gutted.Asker, cache: Cache,
 ) -> gutted.Answer needs { std.sys.Fs, gutted.model.Library, gutted.analysis.Monitor, std.tasks.Tasks } fails { gutted.Refusal, std.sys.IoError } {
+    // Never hold two project locks. Two readers can compare the same pair in opposite directions.
+    let other: Option<gutted.Session> = match request {
+        .Compare { source, .. } => .Some(Project.find(.Some(source.clone()))?.snapshot(cache)?),
+        _ => .None,
+    }
     let lock = project.lock()?
     defer std.sys.Fs.close_quiet(move lock)
-    let saved = gutted.Saved { journal: project.read_journal(JOURNAL)?, suggestions: project.read_journal(SUGGESTIONS)? }
-    let program = read_file(std.path.join(project.folder, PROGRAM), .ReadNonBlockNoFollow, MOST_PROGRAM_BYTES)?
-    let symbols = saved_symbols(project)?
+    let ProjectInputs { program, saved, symbols } = project.inputs()?
     if request is .Analyze {
         // The request runs the analysis itself and leaves both journals alone.
         let fresh = gutted.Session.open_with_symbols(move program, saved, symbols)?
@@ -83,7 +113,7 @@ pub fn Project.ask(
     if request is .Import { kind: .Symbols, file } { return import_symbols(project, mut session, move symbols, file)? }
     let _ = session.analyze()
     let sources: Vec<gutted.types.Source> = if request is .Import { kind: .Types, file } && !session.has_request(asker) { read_headers(file)? } else { [] }
-    let reply = move try session.ask_with_sources(request, asker, sources)
+    let reply = move try session.ask_with_inputs(request, asker, sources, other)
     if reply is .Ok(done) {
         append(std.path.join(project.folder, JOURNAL), done.additions.journal)?
         append(std.path.join(project.folder, SUGGESTIONS), done.additions.suggestions)?

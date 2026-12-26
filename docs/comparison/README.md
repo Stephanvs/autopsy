@@ -4,6 +4,30 @@ Comparison answers two questions about a binary that somebody has already studie
 
 The full list is in [features.tsv](features.tsv).
 
+## Compare two builds
+
+Start in the repository root. Open both builds once. If you have already opened a sample, reuse its project.
+
+```sh
+gut open samples/bin/linux-x86_64/control_flow-O0
+gut open samples/bin/linux-x86_64/control_flow-O2
+gut --project control_flow-O2 compare control_flow-O0
+gut --project control_flow-O2 compare control_flow-O0 --by mnemonics
+gut --project control_flow-O2 compare control_flow-O0 --unmatched
+```
+
+The argument to `compare` names the source project. The current project is the destination. Both projects keep their edits and suggestions. The comparison reads one snapshot at a time and requires the same processor variant on both sides.
+
+The default comparison uses every byte in the recovered body, including byte edits. It reads body parts in address order, skips gaps and counts overlaps once. The sample has six unique byte pairs. One links `__libc_csu_fini` at `0x10023a0` to `function_1002020` at `0x1002020`. The other five show why you should check the operands. For example, the same six-byte jump at two addresses leads to `snprintf` in one build and `puts` in the other. The terminal marks these functions with `[stub]`.
+
+With `--by mnemonics`, Gutted compares ordered instruction names and ignores operands. Seven jump stubs on the source side and six on the destination side share one sequence. Each appears separately in the ambiguous group identified by `0x10023c0`. Only a sequence that occurs once on each side produces a unique pair.
+
+Use `--unmatched` to list complete functions with no counterpart under the chosen method. A missing or unreadable body or a failed flow walk counts as incomplete. Check `gut list problems` in the affected project before drawing conclusions about missing code.
+
+Use `--limit 5` and continue with the returned `--after` value, keeping both projects and the options unchanged. Each page reports totals for the whole comparison. In `--json` output, `Comparison.page.rows` contains unique pairs, members of ambiguous groups or unmatched functions. Each address belongs to the indicated project. Length counts bytes or instructions according to the method.
+
+Run `python tools/check_compare.py PATH_TO_GUT` to check the results against disassembly on x86-64 and AArch64.
+
 ## What it covers
 
 - **Matching two versions.** Algorithms pair the functions and data of two programs. Some need identical bytes. Others compare names, shared references, or the behavior that the decompiler recovered.
