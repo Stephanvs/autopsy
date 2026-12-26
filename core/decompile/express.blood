@@ -225,11 +225,69 @@ priv fn Expresser.as_shift(mut e: Expresser, id: ExpressionId) -> ExpressionId {
     let .Binary { operator: .Multiply, left, right } = e.tree.expressions[id.index].form else { return id }
     let .Number(factor) = e.tree.expressions[right.index].form else { return id }
     if factor < 2 || factor & (factor - 1) != 0 { return id }
-    let of = e.tree.type_of(id)
-    // The operand of a shift is not widened by the other one.
-    let wide = if e.tree.type_of(left).size() < of.size() { e.convert(left, of) } else { left }
-    let count = e.number(63 - factor.leading_zeros(), CType.integer(4, true))
-    e.binary(.ShiftLeft, wide, count, of, e.tree.expressions[id.index].origin)
+    let of = CType.integer(e.tree.type_of(id).size(), false)
+    let amount = 63 - factor.leading_zeros()
+    if amount >= 8 * of.size().to_u64() { return id }
+    let origin = e.tree.expressions[id.index].origin
+    let wide = e.shift_operand(left, of, origin)
+    e.binary(.ShiftLeft, wide, e.number(amount, CType.integer(4, true)), of, origin)
+}
+
+/// C promotes each operand separately. Even a small literal must have the intended width and sign.
+priv fn Expresser.shift_operand(mut e: Expresser, left: ExpressionId, of: CType, origin: gutted.ir.OriginId) -> ExpressionId {
+    let value = e.convert(left, of)
+    if e.is_number(value) { e.tree.express(.Cast(value), of, origin) } else { value }
+}
+
+/// A mask such as `n & 31` already bounds the count for a 32-bit shift.
+priv fn guarded_shift(f: gutted.ir.Function, id: gutted.ir.ValueId) -> bool {
+    if !(f.op(id) is .Shl | .Shr | .Sar) { return false }
+    let amount = f.arg(id, 1)
+    if f.constant(amount).is_some() { return false }
+    let bits = f.bits(amount)
+    bits >= 8 || 1u32 << bits > 8 * f.width(id).to_u32()
+}
+
+priv fn Expresser.shift(mut e: Expresser, id: gutted.ir.ValueId) -> ExpressionId {
+    let v = e.plan.f.values[id.index]
+    let bits = 8 * v.width.to_u64()
+    let unsigned = CType.integer(v.width, false)
+    let integer = CType.integer(4, true)
+    let left = e.read_arg(id, 0)
+    let own = e.tree.type_of(left)
+    let amount = e.plan.f.constant(e.plan.f.arg(id, 1))
+    if amount is .Some(n) && n >= bits && !(v.op is .Sar) {
+        let zero = e.tree.express(.Number(0), unsigned, v.origin)
+        // An inlined call on the left still has to run.
+        if e.tree.expressions[left.index].form is .Variable(_) | .Number(_) { return zero }
+        return e.binary(.BitAnd, e.convert(left, unsigned), zero, unsigned, v.origin)
+    }
+    let of = CType.integer(v.width, v.op is .Sar)
+    // Signed left shift requires both a nonnegative input and a representable result.
+    let safe = e.is_small(e.plan.f.arg(id, 0)) && (!(v.op is .Shl) || e.is_small(id))
+    if own != BOOL && !own.is_pointer() && own.size() == v.width && !e.is_number(left) && (own.is_signed() == of.is_signed() || safe) {
+        of = own
+    } else {
+        left = e.shift_operand(left, of, v.origin)
+    }
+    let count = if amount is .Some(n) { e.number(std.num.min(n, bits - 1), integer) } else { e.read_arg(id, 1) }
+    if e.tree.type_of(count).is_pointer() { count = e.convert(count, unsigned) }
+    let valid: Option<ExpressionId> = .None
+    if guarded_shift(e.plan.f, id) {
+        let condition = e.binary(.Less, e.convert(count, unsigned), e.number(bits, integer), BOOL, v.origin)
+        if v.op is .Sar {
+            count = e.tree.express(.Choice { condition, yes: count, no: e.number(bits - 1, integer) }, e.tree.type_of(count), v.origin)
+        } else {
+            valid = .Some(condition)
+        }
+    }
+    let operator: Operator = if v.op is .Shl { .ShiftLeft } else { .ShiftRight }
+    let promoted = if v.width < 4 { integer } else { of }
+    let result = e.binary(operator, left, count, promoted, v.origin)
+    if valid is .Some(condition) {
+        result = e.tree.express(.Choice { condition, yes: result, no: e.number(0, integer) }, promoted, v.origin)
+    }
+    if v.width < 4 { e.tree.express(.Cast(result), of, v.origin) } else { result }
 }
 
 priv fn Expresser.read_arg(mut e: Expresser, id: gutted.ir.ValueId, at: u32) -> ExpressionId { e.read(e.plan.f.arg(id, at)) }
@@ -364,18 +422,7 @@ pub fn Expresser.compute(mut e: Expresser, id: gutted.ir.ValueId) -> ExpressionI
         } else {
             e.arithmetic(.BitXor, id)
         },
-        .Shl | .Shr | .Sar => {
-            let of = if v.op is .Sar { signed } else { unsigned }
-            let left = e.read_arg(id, 0)
-            let own = e.tree.type_of(left)
-            let keeps = !own.is_pointer() && own.size() == v.width && !e.is_number(left) && (v.op is .Shl || own.is_signed() == of.is_signed() || e.is_small(e.plan.f.arg(id, 0)))
-            if !keeps { left = if e.is_number(left) { e.tree.express(.Cast(e.convert(left, of)), of, origin) } else { e.convert(left, of) } } else { of = own }
-            let count = e.read_arg(id, 1)
-            if e.is_number(count) { count = e.convert(count, CType.integer(4, true)) }
-            let operator: Operator = if v.op is .Shl { .ShiftLeft } else { .ShiftRight }
-            if v.width < 4 { return e.tree.express(.Cast(e.binary(operator, left, count, CType.integer(4, true), origin)), of, origin) }
-            e.binary(operator, left, count, of, origin)
-        },
+        .Shl | .Shr | .Sar => e.shift(id),
         .Div | .Rem | .SignedDiv | .SignedRem => {
             let has_sign = v.op is .SignedDiv | .SignedRem
             let operator: Operator = if v.op is .Div | .SignedDiv { .Divide } else { .Remainder }
