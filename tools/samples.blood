@@ -1,0 +1,163 @@
+namespace gutted.tools.samples
+
+pub struct Target {
+    pub folder: str
+    pub triple: str
+    pub programs: Programs
+}
+
+@derive(Copy)
+pub enum Programs {
+    /// The two programs that exercise a decompiler, optimized.
+    Essential
+    /// Every C program, and unoptimized code to compare with.
+    Every
+}
+
+pub struct Build {
+    pub source: str
+    pub triple: str
+    pub level: str
+    pub output: str
+}
+
+priv const ZIG_VERSION: str = "0.17.1"
+
+priv const TARGETS: [Target; 10] = [
+    Target { folder: "linux-x86_64", triple: "x86_64-linux-gnu", programs: .Every },
+    Target { folder: "linux-x86", triple: "x86-linux-gnu", programs: .Essential },
+    Target { folder: "linux-aarch64", triple: "aarch64-linux-gnu", programs: .Essential },
+    Target { folder: "linux-arm", triple: "arm-linux-gnueabihf", programs: .Essential },
+    Target { folder: "linux-riscv64", triple: "riscv64-linux-gnu", programs: .Essential },
+    Target { folder: "linux-mips", triple: "mips-linux-gnueabi", programs: .Essential },
+    Target { folder: "windows-x86_64", triple: "x86_64-windows-gnu", programs: .Every },
+    Target { folder: "windows-x86", triple: "x86-windows-gnu", programs: .Essential },
+    Target { folder: "macos-aarch64", triple: "aarch64-macos", programs: .Every },
+    Target { folder: "macos-x86_64", triple: "x86_64-macos", programs: .Essential },
+]
+
+pub fn builds() -> Vec<Build> {
+    let out: Vec<Build> = []
+    for target in TARGETS {
+        for program in ["control_flow", "data_types"] {
+            out.push(build_of(target, program, "O2"))
+            if target.programs is .Every { out.push(build_of(target, program, "O0")) }
+        }
+        if target.programs is .Every {
+            for program in ["hello", "crackme"] { out.push(build_of(target, program, "O2")) }
+        }
+    }
+    out
+}
+
+priv fn build_of(target: Target, program: str, level: str) -> Build {
+    let extension = if target.folder.starts_with("windows-") { ".exe" } else { "" }
+    Build {
+        source: "samples/src/$program.c"
+        triple: target.triple.clone()
+        level: level.clone()
+        output: "samples/bin/${target.folder}/$program-$level$extension"
+    }
+}
+
+/// This process's environment with the variable that makes linkers write a fixed build time.
+/// Without it, unoptimized Windows files differ each time they are compiled.
+priv fn environment() -> Vec<str> needs { std.sys.Env } {
+    let out = ["$name=$value" for (name, value) in std.sys.Env.vars() if name != "SOURCE_DATE_EPOCH"]
+    out.push("SOURCE_DATE_EPOCH=0")
+    out
+}
+
+/// The undefined behavior checks that Zig adds by default are off, because they are not in the
+/// programs that people study. `-s` is always there, because the debug information of Zig's own C
+/// library contains paths from the machine that compiled it. That also removes the names of
+/// functions, and `-rdynamic` brings them back on Linux.
+priv fn command(build: Build, env: Vec<str>) -> std.sys.Command {
+    let args: Vec<str> = ["cc", "-target", build.triple.clone(), "-${build.level}", "-fno-sanitize=undefined", "-g0", "-s"]
+    if build.level == "O0" && build.triple.contains("linux") { args.push("-rdynamic") }
+    args.push("-o")
+    args.push(build.output.clone())
+    args.push(build.source.clone())
+    std.sys.Command { args: move args, env: .Some(env.clone()), ..std.sys.command("zig") }
+}
+
+priv const MOST_COMPILERS_AT_ONCE: u64 = 8
+
+priv fn compile(build: Build, env: Vec<str>) -> Result<(), str> needs { std.sys.Process } {
+    try {
+        let _ = std.sys.Process.run(command(build, env))?
+        .Ok(())
+    } catch {
+        std.sys.IoError { path, kind } => .Err("$path: $kind"),
+        std.sys.Nonzero { output } => .Err("${build.output}: the compiler failed\n${output.stderr}"),
+    }
+}
+
+priv const SUMS: str = "samples/bin/SHA256SUMS"
+
+priv fn current_sums() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = ""
+    for build in builds() {
+        let digest = std.crypto.sha256(std.sys.Fs.read(build.output)?)
+        text.push("${std.enc.hex_32(digest)}  ${build.output.strip_prefix("samples/bin/") ?? build.output}\n")
+    }
+    text
+}
+
+/// Compile the sample programs
+@derive(cli.Command, Copy)
+@cli.Command(name: "samples")
+priv struct Args {
+    @cli.Command(help: "Check the compiled files against SHA256SUMS instead of compiling")
+    check: bool
+}
+
+priv fn run(args: Args) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.sys.Nonzero, std.Malformed } {
+    if args.check {
+        if current_sums()? != std.sys.Fs.read_text(SUMS)? {
+            std.sys.Stdio.eprintln("samples: the files in samples/bin differ from $SUMS")
+            return 1
+        }
+        std.sys.Stdio.write_out("${builds().len()} samples match $SUMS\n")?
+        return 0
+    }
+    let version = std.sys.Process.run(std.sys.Command { args: ["version"], ..std.sys.command("zig") })?.stdout.trim()
+    if version != ZIG_VERSION {
+        std.sys.Stdio.eprintln("samples: needs Zig $ZIG_VERSION, found $version. Another version emits other code.")
+        return 1
+    }
+    let all = builds()
+    for build in all { std.sys.Fs.make_dir_all(std.path.parent(build.output) ?? ".")? }
+    let env = environment()
+    let failed = false
+    for outcome in std.tasks.for_n_bounded(all.len(), MOST_COMPILERS_AT_ONCE, { i => compile(all[i], env) }) {
+        if outcome is .Err(message) {
+            std.sys.Stdio.eprintln("samples: $message")
+            failed = true
+        }
+    }
+    if failed { return 1 }
+    std.sys.write_text(SUMS, current_sums()?)?
+    std.sys.Stdio.write_out("compiled ${all.len()} samples\n")?
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    try {
+        provide { std.tasks.PoolTasks } { run(cli.parse<Args>(std.os.args())?)? }
+    } catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("samples: $path: $kind")
+            1
+        },
+        std.sys.Nonzero { output } => {
+            std.sys.Stdio.eprintln("samples: zig version failed\n${output.stderr}")
+            1
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("samples: $SUMS is not valid UTF-8")
+            1
+        },
+        usage => cli.report(usage),
+    }
+}
