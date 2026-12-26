@@ -363,6 +363,11 @@ check(inspect.getAttribute('aria-expanded') === 'true' && panel.offsetHeight &&
 const displayed = Array.from(panel.querySelectorAll('tbody tr'), row => Array.from(row.cells, c => c.textContent));
 check(JSON.stringify(displayed) === JSON.stringify(expected), 'show addresses, encodings and raw operands');
 const evidence = panel.querySelector('.evidence').textContent;
+check(region.querySelector('.exclusion').textContent.includes('procedure linkage tables') &&
+      inspection.instructions[1].flow === 'COMPUTED_JUMP' && panel.querySelector('.flow').textContent.includes('0x1002036 computed jump'),
+      'distinguish region search policy from the control flow of the preview');
+check(inspection.incoming_count === 0 && panel.querySelector('.incoming').textContent.includes('No recorded references'),
+      'no entry references recorded on this sample');
 check(inspection.known_code === false && inspection.prologue === false &&
       evidence.includes('No code marking') && evidence.includes('No function start pattern match'),
       'distinguish decoded instructions from evidence of a function');
@@ -411,6 +416,16 @@ click('#regions .gap button.inspect');
 check(one('#regions .inspection tbody').textContent.includes('測試 <img>') && !one('#regions img'),
       'render instruction text literally');
 check(one('#regions .evidence').textContent.includes('Function start pattern matches'), 'matching pattern');
+check(one('#regions .incoming').textContent.includes('12 references to the first byte. Showing the first 8.') &&
+      all('#regions .sites li').length === 8 && all('#regions .sites a').length === 1,
+      'show total references and only link sites with an exported instruction');
+check(one('#regions .sites li').textContent.includes('Call from puts') &&
+      all('#regions .sites li')[1].textContent.includes('Read from 0x7fff · operand 2'),
+      'distinguish incoming calls and reads');
+await navigate(() => click('#regions .sites a'));
+check(!el('coverage-dialog').open && el('name').textContent === 'puts' && el('status').textContent === '0x1002040',
+      'navigate to the referring instruction');
+click('#coverage');
 click('#regions details .paging button:last-child');
 check(all('#regions .gap').length === 1 && one('#regions .gap b').textContent.includes('0x1002096'),
       'last range page');
@@ -420,6 +435,7 @@ check(evidence.includes('Marked as code') && evidence.includes('Function start p
       'distinguish unavailable patterns from a failed match');
 check(!one('#regions table') && one('#regions .stop').textContent.includes('No file bytes'),
       'explain an empty preview after paging');
+check(one('#regions .incoming').textContent.includes('work limit'), 'incomplete lookup is not a negative result');
 """
 
 UNICODE = """
@@ -571,7 +587,11 @@ def with_coverage_pages(page):
     preview = last["gaps"][0]["inspection"]
     preview["instructions"][0]["text"] = "測試 <img>"
     preview["prologue"] = True
-    last["gaps"][-1]["inspection"] = dict(known_code=True, prologue=None, instructions=[], stop="No file bytes")
+    preview["incoming_count"] = 12
+    preview["incoming"] = [{"from": "0x1002040", "kind": "Call", "operand": 0}] + [
+        {"from": hex(0x7fff + i), "kind": "Read", "operand": 2} for i in range(7)]
+    last["gaps"][-1]["inspection"] = dict(known_code=True, prologue=None, instructions=[], stop="No file bytes",
+                                           incoming_count=None, incoming=[])
     last["gaps"] = [last["gaps"][0]] * 25 + [last["gaps"][-1]]
     last["gap_count"] = 27
     coverage["regions"] = [first] * 25 + [last]
