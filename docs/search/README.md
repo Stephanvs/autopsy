@@ -6,6 +6,21 @@ A program can hold millions of instructions, and only a few of them matter for t
 
 Open an [HTML export](../interface/README.md#find-text-and-run-commands). Press Alt+F to find text across the pseudocode and assembly of the current function. Enter advances and Shift+Enter goes back, including across page boundaries. To [find rows without hiding their neighbors](../interface/README.md#filter-sort-and-share-results), choose **Highlight in place** in the sidebar filter and step through matches with the arrow keys.
 
+## Jump to code
+
+Press **G** in an [offline report](../interface/README.md#browse-an-offline-report), or click the address beside the function name. Type `gcd+0x15` and check the preview for `DIV`. Enter goes there. Press **G** again and type `-2` to go back two bytes to `XOR`. Relative jumps start at the selected instruction or the function entry. An address must be an instruction start or a function entry in this export.
+
+- Use decimal by default, or select hexadecimal, octal or binary. Explicit `0x`, `0o` and `0b` prefixes override the picker.
+- Type `gcd::next` for the local variable or `unsigned` for the first use of that type in each function. Type `%s%s` for an instruction using that string. Function names, labels, imports, comments and included bookmarks are searchable too. With `--coverage`, a region such as `.text` leads to its first exported function.
+- Exact matches precede prefixes and other substrings. The picker shows up to 100 matches. Use ↑ and ↓ to preview them without leaving the current location. Escape cancels the jump.
+- Reopen the picker to see up to 20 recent queries and their destinations. Choosing an earlier relative jump takes you back to the original address. **Clear recent** forgets these entries.
+
+**Alt+V** opens the visit history. Filter by function, address or line, then pick a row to return to it. `Alt+[` and `Alt+]` step back and forward. `Alt+,` and `Alt+.` skip stops in the current function. Choose **Pseudocode** or **Assembly** for separate histories. The shortcuts then follow the last pane you used. Links appear in both lists. Choose **Shared** to follow all visits together.
+
+Each history holds up to 500 visits in this tab. **Clear all histories** clears the report's visit lists. Your browser maintains its own history for links.
+
+In **Settings** → **Starting location**, choose the lowest function address, the first function with an exact name such as `main`, or the last visited instruction. These choices save the preference in browser storage for this report path. A direct link takes precedence. **First exported function** restores the default and removes the preference.
+
 ## Bookmark a place
 
 ```sh
@@ -14,13 +29,16 @@ gut bookmark gcd "Review parameters" digits --group Functions
 gut list bookmarks --matching Arithmetic
 gut show "next-bookmark(gcd)"
 gut disassemble "previous-bookmark(digits)" --count 1
-gut remove bookmark gcd
+gut show "next-bookmark(gcd, Functions)"
+gut remove bookmark gcd digits
 gut undo
 ```
 
 Each address has one bookmark. Repeat `gut bookmark` to change its description. Omitting `--group` keeps the existing group. An empty group clears it. Add more places after the description to mark them in one undoable change. Gutted checks every place before saving and ignores duplicates. One request accepts up to 1,000 places, 4,096 bytes of description and 256 bytes of group name.
 
-Bookmarks survive renames and reanalysis. `gut list bookmarks` shows the current name, address, group, description and author. Use `--limit` and `--after` to page through them. Navigation skips the starting address, stays in the same address space and considers every group. The [offline report](../interface/README.md#browse-an-offline-report) can include selected bookmarks.
+Bookmarks survive renames and reanalysis. `gut list bookmarks` shows the current name, address, group, description and author. Use `--limit` and `--after` to page through them. Navigation skips the starting address and stays in the same address space. Supply a case-sensitive group name as the second argument of `next-bookmark` or `previous-bookmark` to skip other groups.
+
+Remove up to 1,000 bookmarks at once. If any address is invalid or lacks a bookmark, the entire selection stays intact. Repeated addresses count once and a single `gut undo` restores all the removed bookmarks. The [offline report](../interface/README.md#browse-an-offline-report) can include selected bookmarks.
 
 ## Search a project
 

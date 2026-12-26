@@ -16,10 +16,11 @@ gut --project control_flow-O0 export html gcd main --callees --syntax > control-
 Open the file in a browser with JavaScript enabled. The report contains the selected code and needs no server or network connection. It is a read-only snapshot. Export again after changing the project. Omit `--syntax` for a smaller report without the tree.
 
 - Choose **Functions**, **Strings** or **Imports**. Press `/` to filter the list. The arrow keys follow matches as you type. The arrows above a long list page through 100 results at a time.
-- Click a line or an operator such as `%` in `gcd` to highlight the corresponding instructions. Click an instruction to follow the link back. A local variable highlights its other occurrences on the displayed page. Some expressions have only one recorded origin, and some instructions have no matching statement.
+- Click a line or an operator such as `%` in `gcd` to highlight the corresponding instructions. Click an instruction to follow the link back. Some expressions have only one recorded origin, and some instructions have no matching statement.
 - Click a brace, bracket or parenthesis in the pseudocode. **Match** (Alt+M) goes to its partner. **Outer** (Alt+U) goes to the opening symbol of the enclosing pair. Symbols in comments and quoted text are ignored. Matching stops with a warning above 8,192 delimiters on one page or 131,072 in one function.
 - Use **Code**, **Split** or **Assembly** to choose the layout. Clear **Sync lines** to read the panes independently. Turn on **Bytes** to see instruction encodings.
-- Follow underlined names, branch targets and caller addresses inside the export. Browser Back and Forward retrace those jumps. An amber dot marks a function with a warning, a missing decompilation or a truncated listing. Read the message in the affected pane.
+- Follow underlined names, branch targets and caller addresses inside the export. Press G to [jump to code](../search/README.md#jump-to-code) or Alt+V to revisit earlier jumps and selections. Browser Back and Forward still work for links.
+- An amber dot marks a function with a warning, a missing decompilation or a truncated listing. Read the message in the affected pane.
 - Add `--bookmarks` to include [bookmarks](../search/README.md#bookmark-a-place) at displayed addresses. Use the bookmark menu to jump to a marked line. Project comments, source locations and names can appear even when bookmarks are omitted. Review the file before sharing it.
 
 For a whole project use `gut export html --limit 25`. The page shows the command to continue when more functions remain. The [assembly](../loading/README.md#export-assembly) and [pseudocode](../decompiler/README.md#export-pseudocode) budgets apply independently. Both panes stop at the same function. The viewer shows up to 400 lines per pane at once. The arrow buttons in a longer pane move between pages.
@@ -36,15 +37,33 @@ Try the argument `84` in `main`. Its preview shows `0x54`, `0o124`, `0b1010100` 
 
 By default, hovering takes 350 ms and keyboard focus opens the preview immediately. Code previews start with five lines. Turn the wheel over the preview to change the size by one line, or hold Shift to change it by four. Excerpts use up to 16 lines from a 16 KiB window. In **Settings**, search for `hover` to adjust the defaults, choose **Keyboard focus** or turn previews off.
 
+### Move through code and fold blocks
+
+Press Alt+2 to focus pseudocode or Alt+3 for assembly. The footer shows the cursor's line and column. The pane stays still when the destination is already visible.
+
+| Move by | Keys |
+|---|---|
+| Character or line | ← and → move by character. ↑ and ↓ skip folded lines and cross page boundaries. |
+| Screen | Page Up and Page Down move by a screen. Ctrl+↑ and Ctrl+↓ jump to the top and bottom visible lines. |
+| Line or listing | Home and End go to the ends of a line. Ctrl+Home and Ctrl+End go to the ends of the current function's listing. |
+
+In `gcd`, click the arrow beside the `while` loop on line 2. The next visible line is now 7. Search for `a % b;` with Alt+F to reopen the loop at the match. Following the corresponding `DIV` instruction with **Sync lines** enabled also reveals the expression.
+
+In `copy_twice`, the arrow on line 2 folds three local declarations together. Open **Commands** and choose **Fold declarations**, **Unfold declarations** or **Unfold all pseudocode**. To start with declarations folded, enable **Fold local declarations by default** in **Settings** and choose **Apply**.
+
 ### Select lines and count addresses
 
 Drag to select part of a line. Hold Alt and drag in either pane to select whole lines on the current page. For example, select the first two instructions of `gcd`, `PUSH RBP` and `MOV RBP,RSP`. The footer shows **2 addresses**. It counts distinct instruction addresses on every line the selection touches. One pseudocode line can refer to several instructions.
 
+Ctrl+A or ⌘A selects the displayed code on the focused pane's current page, including lines outside the screen. Folded lines and hidden instruction bytes stay out of the selection. To copy across pages, use [Copy code](#copy-code).
+
 Use Alt with the wheel over a code pane to scroll sideways. Pseudocode line numbers start at 1 for each function and continue across pages. To hide them, clear **Pseudocode line numbers** under **Settings** → **Reading code**, then choose **Apply**.
 
-### Pin highlights on names
+### Follow exact matches and pin highlights
 
-Click the parameter `a` in `gcd` and press Alt+H. Choose a color and select **Pin**. Repeat for `b`. Both colors stay visible after you clear the selection. The viewer distinguishes locals by function, storage and defining instruction, so pinning `a` in `gcd` leaves `a` in `main` unchanged.
+Click `RBP` in the assembly for `gcd`. The footer counts occurrences in the current function. Alt+N moves to the next occurrence and Alt+B goes back. Both wrap, cross pages and open folded matches in the visible panes. Names and numbers match whole tokens with the same spelling and case. Underlined links still follow their targets.
+
+Click the parameter `a` in `gcd` and press Alt+H. Choose a color and select **Pin**. Repeat for `b`. Close the picker and press Escape to clear temporary highlights. Both pins stay visible. The viewer distinguishes locals by function, storage and defining instruction, so pinning `a` in `gcd` leaves `a` in `main` unchanged.
 
 To follow a symbol across functions, open **Pinned highlights** and filter for `gcd`. Pin the symbol at `0x1001f40`. Its definition and the calls in `main` now share a color in both code panes. The picker searches all pages of the current function. It lists names with a recorded identity and skips register names.
 
@@ -83,9 +102,15 @@ In **Functions**, open the filter options beside the search box. Choose **Fuzzy*
 
 To find uses of `snprintf` in just one function, open **Imports**. Add a column rule that the **Function** equals `copy_twice`, then type `snprintf` into the search box. The search and the column rules both have to match. **Hide matches** reverses the result. **Highlight in place** keeps the surrounding rows visible while the arrow keys move between hits.
 
+In **Functions**, clear the search box, add an **Address** rule and choose **Between**. Enter `0x1001f40..0x10021a0` and choose **Apply**. The range includes both endpoints, `gcd` and `main`. Address and import ordinal columns also offer **Number equals**, **At least** and **At most**. Use unsigned 64-bit decimal or `0x` hexadecimal values. A qualified address such as `external:0x42` compares by its offset, 66. A missing ordinal never matches zero.
+
 Each list keeps its own options while the page is open. Combine up to eight column rules and up to 16 search terms. Each group can require all or any. Choose a delimiter for the terms. A wildcard pattern accepts up to 128 characters. Underlines show the first match per term in each displayed field, up to 64 matching characters for fuzzy searches. A match in a hidden field such as the import version can also bring a row into the list.
 
 To reuse the query and its rules, open **Saved filters**, enter a name, choose **Save**, then **Apply**. To recall it, choose **Load** and **Apply**. Cancel discards changes, including deletions. Reusing an existing name requires **Replace**. Each list holds up to 16 filters in the open tab. Closing or reloading the report clears them.
+
+**Remember this filter** is off by default. Check it and choose **Apply** to keep this list's active search and rules in browser storage for this report path. Later search edits also persist. Anyone using the same browser profile could see those terms when reopening the file. The HTML file stays unchanged. Uncheck the option and choose **Apply** to forget this list's filter. **Functions**, **Strings** and **Imports** each have their own setting.
+
+If a remembered filter hides the open function, **Show all** temporarily reveals it. **Resume filter** restores the list. When browser storage is unavailable, edits last only in this tab. An invalid search or one longer than 4,096 characters leaves the last valid browser copy intact.
 
 **Sort** orders the whole list before paging. Add columns to break ties and choose the direction for each. Addresses keep all their bits and names sort `item 2` before `item 10`. **Original order** followed by **Apply** clears the sort.
 
@@ -104,10 +129,11 @@ Press **Alt+F** in `gcd` and type `a % b;`. The match spans several syntax token
 | Open Commands | Alt+P or `?` |
 | Filter results | `/`, then ↑ or ↓ to follow matches. Enter accepts the current match or opens the first one. |
 | Move outside the filter | J advances and K goes back |
+| [Jump to code or revisit a selection](../search/README.md#jump-to-code) | G opens **Go to**. Alt+V opens **Visit history**. |
 | Find in code | Alt+F, then Enter or Shift+Enter to cycle through matches |
 | Switch panels | F6 and Shift+F6 cycle through visible panels. Alt+1, Alt+2 and Alt+3 focus results, pseudocode and assembly. Alt+4 returns to the previous panel. |
 | Follow a bracket | Alt+M goes to the matching bracket and Alt+U to the enclosing pair |
-| Manage pinned highlights | Alt+H opens the picker for the selected name or focused link |
+| Follow or pin highlights | Alt+N advances and Alt+B goes back. Alt+H opens the picker for the selected name or focused link. |
 | Copy code | Alt+C previews the copy. Alt+R repeats the last format. |
 | Open the syntax tree | Alt+T in a report exported with `--syntax` |
 | Toggle full screen | Alt+G or the **Full screen** button in the header, when supported by the browser |

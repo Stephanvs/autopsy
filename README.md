@@ -56,6 +56,8 @@ Run `./gut prototype gcd` to [review the inferred return type and parameters](do
 
 Use `./gut calls gcd` to see which arguments the caller passes. Run `./gut metrics gcd` to count blocks, edges and callers, or `./gut diagnose --problems` to list incomplete decompilations across the project.
 
+Try `./gut call-tree puts --callers --depth 2` to follow two paths back to `main`. Add `--sites` to see each call instruction. Use [listing formats](docs/disassembly/README.md#format-a-listing) to switch between program addresses, function offsets and file offsets.
+
 Check the result and save a [code browser](docs/interface/README.md#browse-an-offline-report) that works offline.
 
 ```sh
@@ -66,7 +68,7 @@ Check the result and save a [code browser](docs/interface/README.md#browse-an-of
 
 The [emulator](docs/emulation/README.md) returns `6` for these arguments. Open `control-flow.html` and click `%` to see the `DIV` instruction that implements the remainder. Select `main` to follow the call back to `gcd`. The report includes only the selected functions and their local callees. Bookmarks stay in the project unless you include `--bookmarks`.
 
-Press **Alt+T** to explore the syntax tree, **Alt+F** to find text across the code and assembly, or **Alt+P** to search the report's commands. Hover over a number to see it in several bases. You can [filter and sort the results](docs/interface/README.md#filter-sort-and-share-results), copy one column or download a CSV. Use [`gut dump`](docs/cli.md#inspect-program-and-file-bytes) to check the underlying bytes against the original file.
+Press **G** and type `gcd::next` to [jump to the local variable](docs/search/README.md#jump-to-code). **Alt+V** shows earlier visits. Press **Alt+T** to explore the syntax tree, **Alt+F** to find text across the code and assembly, or **Alt+P** to search the report's commands. Hover over a number to see it in several bases. You can [filter and sort the results](docs/interface/README.md#filter-sort-and-share-results), copy one column or download a CSV. Use [`gut dump`](docs/cli.md#inspect-program-and-file-bytes) to check the underlying bytes against the original file.
 
 Use `./gut export c gcd classify > selected.c` to save two functions together. The [export guide](docs/decompiler/README.md#export-pseudocode) covers whole projects, paging and incomplete results.
 
