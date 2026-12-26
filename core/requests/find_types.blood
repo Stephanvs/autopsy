@@ -1,0 +1,209 @@
+namespace gutted
+
+@derive(Copy, Eq, cli.Value, std.Json, std.Name)
+pub enum TypeKind { Struct, Union, Enum, Alias, Function }
+
+priv fn type_kind(shape: gutted.model.Shape) -> TypeKind {
+    match shape {
+        .Struct { .. } => .Struct, .Union { .. } => .Union, .Enum { .. } => .Enum,
+        .Alias(.Function(_)) => .Function, .Alias(_) => .Alias,
+    }
+}
+
+priv fn size_range(text: str) -> (u64, u64) fails { Refusal } {
+    let bad = Refusal.bad_input("Invalid --size.", "Give a byte count or an inclusive range such as 8..32.")
+    if (try text.find("..")) is .Ok(i) {
+        let low = place_distance(text[..i]) ?? fail bad
+        let high = place_distance(text[i + 2..]) ?? fail bad
+        if low > high { fail bad }
+        return (low, high)
+    }
+    let size = place_distance(text) ?? fail bad
+    (size, size)
+}
+
+/// Compare the mathematical value printed by show type, including the sign of narrow enums.
+priv fn wanted_value(text: str) -> str fails { Refusal } {
+    let negative = text.starts_with("-")
+    let digits = if negative { text[1..] } else { text }
+    let magnitude = place_distance(digits) ?? fail Refusal.bad_input("Invalid --value.", "Give a decimal or 0x-prefixed integer with an optional minus sign.")
+    if negative && magnitude > (1u64 << 63) { fail Refusal.bad_input("--value is below the signed 64-bit minimum.", "") }
+    if negative && magnitude > 0 { "-$magnitude" } else { "$magnitude" }
+}
+
+priv fn type_needle(query: Option<str>, flag: str, fold: bool) -> str fails { Refusal } {
+    let .Some(text) = query else { return "" }
+    if text.len() > 4096 || text.trim().is_empty() {
+        fail Refusal.bad_input("$flag needs nonblank text of at most 4096 bytes.", "")
+    }
+    if fold { std.text.ascii_lower_str(text) } else { text.clone() }
+}
+
+priv fn type_contains(name: str, needle: str, fold: bool) -> bool {
+    needle.is_empty() || (if fold { std.text.ascii_lower_str(name).contains(needle) } else { name.contains(needle) })
+}
+
+priv struct MemberQuery {
+    name: str
+    fold: bool
+    offsets: Set<u64> = Set.new()
+    value: Option<str> = .None
+}
+
+priv struct MemberMatches {
+    shown: Vec<str> = []
+    count: u64 = 0
+}
+
+priv fn MemberMatches.add(mut matches: MemberMatches, move text: str) {
+    matches.count += 1
+    if matches.shown.len() < MOST_MEMBERS { matches.shown.push(move text) }
+}
+
+/// Function pointer typedefs also carry parameter names. Stop at a reference to
+/// another declaration so that a referring type does not inherit its members.
+priv fn parameter_matches(
+    of: gutted.model.Type, query: MemberQuery, mut matches: MemberMatches, depth: u64 = 0,
+) needs { gutted.analysis.Monitor } fails { Refusal } {
+    if depth >= MOST_NESTING { return }
+    match of {
+        .Pointer(inner) | .Const(inner) | .Volatile(inner) | .Array { of: inner, .. } =>
+            parameter_matches(inner, query, mut matches, depth + 1)?,
+        .Function(prototype) => for i in 0..prototype.parameters.len() {
+            if i % 256 == 0 { check_stored_cancelled()? }
+            let name = prototype.parameters[i].name
+            if type_contains(name, query.name, query.fold) { matches.add(name.clone()) }
+        },
+        _ => {},
+    }
+}
+
+priv fn matching_members(
+    shape: gutted.model.Shape, query: MemberQuery,
+) -> Option<str> needs { gutted.analysis.Monitor } fails { Refusal } {
+    if query.name.is_empty() && query.offsets.is_empty() && query.value.is_none() { return .Some("") }
+    let matches = MemberMatches {}
+    match shape {
+        .Struct { fields, .. } | .Union { fields, .. } => {
+            if query.value.is_some() { return .None }
+            let seen: Set<u64> = Set.new()
+            for i in 0..fields.len() {
+                if i % 256 == 0 { check_stored_cancelled()? }
+                let field = fields[i]
+                if !query.offsets.is_empty() {
+                    if !query.offsets.contains(field.offset) { continue }
+                    let _ = seen.insert(field.offset)
+                }
+                if type_contains(field.name, query.name, query.fold) { matches.add("+${field.offset} ${field.name}") }
+            }
+            if seen.len() != query.offsets.len() { return .None }
+        },
+        .Enum { size, signed, members } => {
+            if !query.offsets.is_empty() { return .None }
+            for i in 0..members.len() {
+                if i % 256 == 0 { check_stored_cancelled()? }
+                let member = members[i]
+                if !type_contains(member.name, query.name, query.fold) { continue }
+                let value = member_value(member.value, size, signed)
+                if query.value is .Some(wanted) && value != wanted { continue }
+                matches.add("${member.name} = $value")
+            }
+        },
+        .Alias(of) => {
+            if !query.offsets.is_empty() || query.value.is_some() { return .None }
+            parameter_matches(of, query, mut matches)?
+        },
+    }
+    if matches.count == 0 { return .None }
+    if matches.count > MOST_MEMBERS { matches.shown.push("${matches.count - MOST_MEMBERS} more") }
+    .Some(std.text.join(matches.shown, ", "))
+}
+
+/// Record and enum sizes are already stored. Resolve aliases against these sizes
+/// with the same target widths and overflow checks as C declarations.
+priv fn type_bytes(program: gutted.model.Program, sizes: gutted.types.Sizes, declaration: gutted.model.Declaration) -> Option<u64> {
+    let of = if declaration.shape is .Alias(inner) { stored_type(program, inner)? }
+        else { gutted.model.Type.Named(gutted.model.TypeId.of(declaration.name)) }
+    let layout = (try sizes.measure(of)).ok()?
+    .Some(layout.size)
+}
+
+priv fn find_types(session: Session, request: Request) -> Answer needs { gutted.analysis.Monitor } fails { Refusal } {
+    let .FindTypes { name, kind, member, ignore_case, size, offset, value, limit, after } = request else {
+        fail Refusal.bad_input("Expected a type search.", "")
+    }
+    if limit == 0 || limit > 1000 { fail Refusal.bad_input("--limit must be between 1 and 1000.", "") }
+    if kind.len() > 64 || size.len() > 64 || offset.len() > 64 {
+        fail Refusal.bad_input("Repeat each of --kind, --size and --offset at most 64 times.", "")
+    }
+    if value.is_some() && (!offset.is_empty() || !kind.is_empty() && !kind.any({ k => k == .Enum })) {
+        fail Refusal.bad_input("--value requires an enum and cannot be combined with --offset.", "")
+    }
+    if !offset.is_empty() && !kind.is_empty() && !kind.any({ k => k is .Struct | .Union }) {
+        fail Refusal.bad_input("--offset requires a struct or union.", "")
+    }
+    let needle = type_needle(name, "--name", ignore_case)?
+    let query = MemberQuery { name: type_needle(member, "--member", ignore_case)?, fold: ignore_case }
+    for text in offset {
+        let byte = place_distance(text) ?? fail Refusal.bad_input("Invalid --offset.", "Give a byte offset such as 8 or 0x10.")
+        let _ = query.offsets.insert(byte)
+    }
+    if value is .Some(text) { query.value = .Some(wanted_value(text)?) }
+    let ranges = [size_range(text)? for text in size]
+    let start = if after is .Some(raw) {
+        let bad = Refusal.bad_input("Invalid type search cursor.", "Use --after from the previous page.")
+        let n = place_distance(raw) ?? fail bad
+        if raw != "$n" { fail bad }
+        n
+    } else { 0u64 }
+    check_stored_cancelled()?
+    let declarations = session.program.declarations()
+    if start > declarations.len() { fail Refusal.bad_input("The cursor is past the end of the type list.", "") }
+    let sizes = gutted.types.Sizes { target: session.target }
+    for i in 0..declarations.len() {
+        if i % 256 == 0 { check_stored_cancelled()? }
+        let (declaration, _) = declarations[i]
+        let bytes = match declaration.shape {
+            .Struct { size: n, .. } | .Union { size: n, .. } => n,
+            .Enum { size: n, .. } => n.to_u64(),
+            .Alias(_) => continue,
+        }
+        sizes.known.insert(gutted.model.TypeId.of(declaration.name), .{ size: bytes, alignment: 1 })
+    }
+    let rows = Rows { table: .{ columns: ["name", "kind", "bytes", "match", "author"], rows: [] }, matching: "", limit, last: "" }
+    let widths: Vec<u64> = Vec.filled(rows.table.columns.len(), 0)
+    // Count declarations, including skipped ones, but only offer a continuation
+    // once another match is known to exist.
+    for i in start..declarations.len() {
+        if i % 256 == 0 { check_stored_cancelled()? }
+        let (declaration, by) = declarations[i]
+        let category = type_kind(declaration.shape)
+        if !kind.is_empty() && !kind.any({ k => k == category }) { continue }
+        if !type_contains(declaration.name, needle, ignore_case) { continue }
+        let bytes = type_bytes(session.program, sizes, declaration)
+        if !ranges.is_empty() {
+            let n = bytes ?? continue
+            if !ranges.any({ pair => pair.0 <= n && n <= pair.1 }) { continue }
+        }
+        let detail = matching_members(declaration.shape, query)? ?? continue
+        let about = gutted.model.Slot.Type(gutted.model.TypeId.of(declaration.name))
+        let cells: Vec<gutted.model.Text> = [
+            cell(declaration.name, .Type, .Some(about)), cell(std.text.ascii_lower_str(category.name()), .Keyword, .None),
+            cell(if bytes is .Some(n) { "$n" } else { "?" }, .Number, .None),
+            if detail.is_empty() { gutted.model.Text {} } else { cell(detail, .Text, .Some(about)) },
+            cell(session.program.layer(by).author, .Text, .None)
+        ]
+        let width: u64 = 0
+        for j in 0..cells.len() {
+            widths[j] = std.num.max(widths[j], escape_control_characters(cells[j].text).len())
+            width += widths[j] + 2
+        }
+        if width > MAX_STORED_OUTPUT / (rows.table.rows.len() + 1) {
+            if rows.table.rows.is_empty() { fail Refusal.bad_input("A type search row exceeds the 2 MiB limit.", "") }
+            rows.table.more = .Some(rows.last.clone())
+            break
+        }
+        if !append_row(mut rows, "${i + 1}", move cells) { break }
+    }
+    .Table(move rows.table)
+}

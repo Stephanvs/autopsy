@@ -36,6 +36,25 @@ Use UTF-8 headers. Keep literal includes under the directory of the file you imp
 
 Check the import summary before you continue. Gutted keeps usable declarations even when others fail. It reports up to ten problems with file names and line numbers, then counts the rest. If there are no usable declarations, the project stays unchanged.
 
+## Find a type
+
+`gut find-types` searches the named declarations in the project, including types copied from libraries. Try these searches after importing `sample.h`.
+
+```sh
+gut find-types --name packet --ignore-case --kind alias --kind struct
+gut find-types --kind struct --size 8 --size 16..32 --offset 0 --offset 0x8
+gut find-types --member data --offset 8
+gut find-types --member READY --value 4
+```
+
+The first search finds both `Packet` and `struct Packet`. The second requires fields starting at byte offsets 0 and 8. It accepts a size of 8 bytes or any size from 16 through 32 bytes, inclusive. The third finds `+8 data` on the structure. The last finds `READY = 4` in the enum created from the header's macros.
+
+- `--name` and `--member` match part of a name, with case preserved unless you add `--ignore-case` for ASCII letters. Member searches inspect fields, enum constants and parameters of named function types and callbacks. An applied prototype such as `gcd` belongs to its address and can be inspected with `gut show gcd`.
+- Repeat `--kind` to include several of `struct`, `union`, `enum`, `alias` and `function`. A function pointer typedef is an alias. A type without a known object size shows `?` and never matches `--size`.
+- Sizes, offsets and values accept decimal or `0x` hexadecimal numbers. Enum values use the sign shown by `gut show type`, so `-1` and `255` differ. With `--member`, the named constant must have the requested value or the named field must start at one of the requested offsets.
+
+Each type appears once in name order, with up to eight matching members and a count of the rest. Use `--limit` to request 1 to 1000 types per page. Repeat the same search with the printed `--after` number to continue.
+
 ## Change a prototype or a data type
 
 `gut retype PLACE TEXT` takes one C type or prototype. Quote the text as one argument. The final semicolon is optional.
