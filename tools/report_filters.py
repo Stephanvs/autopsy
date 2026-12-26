@@ -78,4 +78,83 @@ click('#filter-reset');
 click('#filter-apply');
 search('GC');
 check(namesOfRows().join() === 'gcd' && !one('.filter-hit'), 'reset restores case-insensitive substring search');
+
+function addRule(key, match, text) {
+    click('#filter-add');
+    const [column,kind,value] = el('filter-conditions').lastChild.children;
+    column.value = key;
+    kind.value = match;
+    value.value = text;
+    return {column,kind,value};
+}
+search('copy_twice');
+const copyAddress = one('.item small').textContent;
+search('');
+click('#filter-options');
+const firstRule = addRule('name','prefix',' ');
+check(document.activeElement === firstRule.column && el('filter-combine').parentElement.hidden,
+      'focus the new column and hide the unused combination selector');
+click('#filter-apply');
+check(el('filter-dialog').open && document.activeElement === firstRule.value, 'reject blank conditions');
+firstRule.value.value = 'co';
+const addressRule = addRule('at','glob','?'.repeat(129));
+click('#filter-apply');
+check(el('filter-dialog').open && !addressRule.value.validity.valid, 'bound column wildcard patterns');
+addressRule.kind.value = 'exact';
+addressRule.value.value = copyAddress;
+click('#filter-apply');
+check(namesOfRows().join() === 'copy_twice' && el('total').textContent === '1 / 11' &&
+      el('filter-options').dataset.count === '2', 'require name and address without a quick query');
+check(all('.item mark').map(node => node.textContent).join() === 'co,' + copyAddress,
+      'underline each rule in its own column');
+click('#filter-options');
+click('#filter-conditions > div:last-child button');
+check(document.activeElement === el('filter-add') && el('filter-combine').parentElement.hidden,
+      'removing a rule preserves focus');
+addRule('name','exact','gcd');
+el('filter-combine').value = 'any';
+click('#filter-apply');
+check(namesOfRows().join() === 'gcd,countdown,copy_twice', 'either condition can match the same column');
+search('gcd');
+check(namesOfRows().join() === 'gcd', 'intersect quick search and column rules');
+search('main');
+check(!one('.item'), 'quick search cannot bypass column rules');
+search('');
+click('#sort');
+click('#sort-apply');
+check(namesOfRows().join() === 'copy_twice,countdown,gcd', 'sort the matching subset');
+click('#filter-options');
+for (let i=0; i<6; i++) addRule('name','contains','x');
+check(el('filter-add').disabled && el('filter-dialog').scrollWidth <= el('filter-dialog').clientWidth,
+      'eight rules fit the dialog and prevent further additions');
+click('#filter-cancel');
+check(el('filter-options').dataset.count === '2', 'discard uncommitted rules');
+click('#imports');
+click('#filter-options');
+click('#filter-reset');
+addRule('symbol','exact','copy_twice');
+click('#filter-apply');
+check(!one('.import'), 'import name does not match the caller');
+click('#filter-options');
+one('#filter-conditions select').value = 'name';
+addRule('symbol','exact','snprintf');
+addRule('version','exact','GLIBC_2.2.5');
+click('#filter-apply');
+check(all('.import').length === 2 && all('.import mark').length === 4,
+      'combine caller, symbol and hidden version without marking unrelated cells');
+click('#strings');
+click('#filter-options');
+click('#filter-reset');
+addRule('text','contains','%s%s');
+addRule('name','glob','copy*');
+el('filter-action').value = 'mark';
+click('#filter-apply');
+check(all('.use').length > 1 && all('.use.filter-hit').length === 1 &&
+      one('.use.filter-hit span').textContent === '"%s%s"', 'highlight string uses by literal and caller');
+click('#filter-options');
+click('#filter-reset');
+click('#filter-apply');
+check(!el('filter-options').hasAttribute('data-count') && !one('.filter-hit'), 'reset removes column rules');
+click('#names');
+check(namesOfRows().join() === 'copy_twice,countdown,gcd', 'per-list filters survive another list reset');
 """
